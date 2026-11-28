@@ -2,7 +2,9 @@ package com.f0x1d.logfox.core.ui.dialog
 
 import android.app.Dialog
 import android.content.Context
+import android.content.ContextWrapper
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CompoundButton
@@ -76,7 +78,18 @@ fun Context.showCallbackDialog(
     tag: String,
     configure: (Context, Bundle?, MaterialAlertDialogBuilder) -> Unit,
 ) {
-    val activity = this as? FragmentActivity ?: return
+    // Preference (and any other themed) context is a ContextThemeWrapper, not the Activity.
+    // `this as? FragmentActivity` was therefore null for every settings item, the dialog was
+    // never shown and the item looked dead - picking the log backend, the theme, the text
+    // size, renaming a filter from settings: none of them opened anything.
+    val activity = findFragmentActivity()
+
+    if (activity == null) {
+        // Never silent: a missing dialog is indistinguishable from a broken button
+        Log.e(DIALOG_LOG_TAG, "showCallbackDialog($tag): context is not a FragmentActivity: $this")
+
+        return
+    }
 
     ViewModelProvider(activity)
         .get(DIALOG_VM_KEY, DialogHostViewModel::class.java)
@@ -99,7 +112,26 @@ fun Context.showCallbackDialog(
  * resolved to null and the tap silently did nothing.
  */
 inline fun <reified T : androidx.fragment.app.Fragment> Context.currentFragment(): T? =
-    (this as? FragmentActivity)?.supportFragmentManager?.findAddedFragment(T::class.java)
+    findFragmentActivity()?.supportFragmentManager?.findAddedFragment(T::class.java)
+
+/**
+ * Unwraps ContextStyle/ContextWrapper chains (Preference contexts, themed contexts) to reach
+ * the hosting [FragmentActivity]. Dialogs are shown through the activity's FragmentManager,
+ * so every caller that only holds a wrapped Context must go through this first.
+ */
+fun Context.findFragmentActivity(): FragmentActivity? {
+    var current: Context? = this
+    var depth = 0
+
+    while (current != null && depth++ < MAX_CONTEXT_WRAPPER_DEPTH) {
+        if (current is FragmentActivity) return current
+
+        val base = (current as? ContextWrapper)?.baseContext
+        current = if (base === current) null else base
+    }
+
+    return null
+}
 
 fun <T : androidx.fragment.app.Fragment> androidx.fragment.app.FragmentManager.findAddedFragment(
     type: Class<T>,
@@ -119,6 +151,8 @@ fun <T : androidx.fragment.app.Fragment> androidx.fragment.app.FragmentManager.f
 }
 
 private const val DIALOG_VM_KEY = "logfox_dialog_host"
+private const val DIALOG_LOG_TAG = "LogFoxDialog"
+private const val MAX_CONTEXT_WRAPPER_DEPTH = 16
 private const val KEY_TEXT_PREFIX = "widget_text_"
 private const val KEY_CHECKED_PREFIX = "widget_checked_"
 
