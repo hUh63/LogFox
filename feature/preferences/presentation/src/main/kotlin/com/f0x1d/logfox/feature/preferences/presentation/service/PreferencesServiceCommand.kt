@@ -17,5 +17,5 @@ internal sealed interface PreferencesServiceCommand {
     ) : PreferencesServiceCommand
 
     data class TerminalSupported(val type: TerminalType) : PreferencesServiceCommand
-    data object TerminalNotSupported : PreferencesServiceCommand
+    data class TerminalNotSupported(val type: TerminalType) : PreferencesServiceCommand
 }

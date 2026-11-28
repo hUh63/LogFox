@@ -27,8 +27,9 @@ internal class PreferencesServiceReducer @Inject constructor() : Reducer<Prefere
 
         is PreferencesServiceCommand.TerminalSelected -> {
             if (state.selectedTerminalType == command.type) {
-                // Same terminal selected, just restart logging
-                state.withSideEffects(PreferencesServiceSideEffect.RestartLogging)
+                // Already active: tapping the selected switch must neither save nor restart
+                // the logging service (it did, and a stray tap silently restarted capture)
+                state.noSideEffects()
             } else {
                 // Different terminal, check if it's supported
                 state.withSideEffects(
@@ -49,7 +50,9 @@ internal class PreferencesServiceReducer @Inject constructor() : Reducer<Prefere
         }
 
         is PreferencesServiceCommand.TerminalNotSupported -> {
-            state.withSideEffects(PreferencesServiceSideEffect.ShowTerminalUnavailableToast)
+            state.withSideEffects(
+                PreferencesServiceSideEffect.ShowTerminalUnavailableToast(command.type),
+            )
         }
 
         is PreferencesServiceCommand.StartOnBootChanged -> {

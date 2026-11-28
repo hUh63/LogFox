@@ -127,6 +127,8 @@
     <string name="terminal_default">Default</string>
     <string name="terminal_unavailable">Backend is unavailable</string>
     <string name="terminal_changed">Backend changed</string>
+    <string name="root_unavailable">Root access is unavailable. Grant superuser access to LogFox and try again.</string>
+    <string name="shizuku_unavailable">Shizuku is not running, or LogFox has no Shizuku permission.</string>
     <string name="terminal_unavailable_falling_back">Backend is unavailable, falling back to default</string>
     <string name="new_terminal_selected">New backend selected</string>
     <string name="new_terminal_selected_question">Would you like to restart logging using it?</string>

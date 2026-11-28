@@ -12,6 +12,6 @@ internal sealed interface PreferencesServiceSideEffect {
     // UI side effects - handled by Fragment
     data object ShowTerminalChangedToast : PreferencesServiceSideEffect
     data object ShowTerminalRestartDialog : PreferencesServiceSideEffect
-    data object ShowTerminalUnavailableToast : PreferencesServiceSideEffect
+    data class ShowTerminalUnavailableToast(val type: TerminalType) : PreferencesServiceSideEffect
     data object ShowAndroid13WarningDialog : PreferencesServiceSideEffect
 }

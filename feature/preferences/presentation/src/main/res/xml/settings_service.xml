@@ -7,9 +7,32 @@
         app:iconSpaceReserved="false"
         app:allowDividerAbove="false">
 
-        <Preference
-            android:title="@string/terminal"
-            android:key="pref_selected_terminal_index"
+        <!-- One switch per backend instead of one item that opened a dialog. A dialog only
+             worked while its callback could be resolved, and when it could not the item looked
+             simply dead; a switch reports the accepted backend in place and a rejected one with
+             a toast. -->
+        <SwitchPreferenceCompat
+            android:title="@string/terminal_default"
+            android:key="pref_terminal_default"
+            android:persistent="false"
+            app:singleLineTitle="false"
+            app:widgetLayout="@layout/preference_material_switch"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            android:title="@string/root"
+            android:key="pref_terminal_root"
+            android:persistent="false"
+            app:singleLineTitle="false"
+            app:widgetLayout="@layout/preference_material_switch"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            android:title="@string/shizuku"
+            android:key="pref_terminal_shizuku"
+            android:persistent="false"
+            app:singleLineTitle="false"
+            app:widgetLayout="@layout/preference_material_switch"
             app:iconSpaceReserved="false" />
 
         <SwitchPreferenceCompat

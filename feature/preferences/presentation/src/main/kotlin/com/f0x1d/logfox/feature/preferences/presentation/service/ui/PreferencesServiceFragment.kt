@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
+import android.util.Log
 import android.view.View
 import android.widget.EditText
 import java.net.Inet4Address
@@ -70,6 +71,8 @@ internal class PreferencesServiceFragment :
         }
 
         addPreferencesFromResource(R.xml.settings_service)
+
+        setupTerminalPreferences()
 
         findPreference<SwitchPreferenceCompat>("pref_start_on_boot")?.apply {
             setOnPreferenceChangeListener { _, newValue ->
@@ -310,26 +313,36 @@ internal class PreferencesServiceFragment :
     }
 
     override fun render(state: PreferencesServiceViewState) {
-        findPreference<Preference>("pref_selected_terminal_index")?.apply {
-            // Falling back to the raw keys instead of returning early: the names arrive with
-            // the first loaded state, and until then the item had no click listener at all,
-            // so tapping it did nothing at all
-            val terminalNamesArray = state.terminalNames
-                .ifEmpty { TerminalType.entries.map { it.key } }
-                .toTypedArray()
-            val selectedIndex = TerminalType.entries.indexOf(state.selectedTerminalType)
+        // The store is the only source of truth for which backend is active: a rejected
+        // backend (no root, Shizuku not running) leaves the switch where it was
+        findPreference<SwitchPreferenceCompat>("pref_terminal_default")?.isChecked =
+            state.selectedTerminalType == TerminalType.Default
 
-            setupAsListPreference(
-                setupDialog = { setIcon(Icons.ic_dialog_terminal) },
-                items = terminalNamesArray,
-                selected = { _ -> selectedIndex },
-                onSelected = { context, index ->
-                    val type = TerminalType.entries[index]
-                    context.currentFragment<PreferencesServiceFragment>()?.submit(PreferencesServiceCommand.TerminalSelected(type))
-                },
-            )
+        findPreference<SwitchPreferenceCompat>("pref_terminal_root")?.isChecked =
+            state.selectedTerminalType == TerminalType.Root
 
-            summary = terminalNamesArray.getOrNull(selectedIndex) ?: ""
+        findPreference<SwitchPreferenceCompat>("pref_terminal_shizuku")?.isChecked =
+            state.selectedTerminalType == TerminalType.Shizuku
+    }
+
+    private fun setupTerminalPreferences() {
+        bindTerminalSwitch("pref_terminal_default", TerminalType.Default)
+        bindTerminalSwitch("pref_terminal_root", TerminalType.Root)
+        bindTerminalSwitch("pref_terminal_shizuku", TerminalType.Shizuku)
+    }
+
+    private fun bindTerminalSwitch(key: String, type: TerminalType) {
+        findPreference<SwitchPreferenceCompat>(key)?.apply {
+            setOnPreferenceChangeListener { _, _ ->
+                Log.d(TERMINAL_LOG_TAG, "backend selected: $type")
+
+                send(PreferencesServiceCommand.TerminalSelected(type))
+
+                // Let the store move the switch: returning true here flipped the switch even
+                // when the backend was rejected, which looked like a successful switch that
+                // then silently reverted on the next screen visit
+                false
+            }
         }
     }
 
@@ -359,7 +372,14 @@ internal class PreferencesServiceFragment :
             }
 
             is PreferencesServiceSideEffect.ShowTerminalUnavailableToast -> {
-                requireContext().toast(Strings.terminal_unavailable)
+                // The reason matters: "Backend is unavailable" gave no hint about what to fix
+                requireContext().toast(
+                    when (sideEffect.type) {
+                        TerminalType.Root -> Strings.root_unavailable
+                        TerminalType.Shizuku -> Strings.shizuku_unavailable
+                        else -> Strings.terminal_unavailable
+                    },
+                )
             }
 
             is PreferencesServiceSideEffect.ShowAndroid13WarningDialog -> {
@@ -382,6 +402,7 @@ internal class PreferencesServiceFragment :
     }
 
     companion object {
+        private const val TERMINAL_LOG_TAG = "LogFoxTerminal"
         private const val MCP_SERVICE_CLASS = "com.f0x1d.logfox.mcp.impl.McpServerService"
         private const val MCP_SERVICE_ACTION_STOP = "mcp.STOP_SERVER"
         private const val MCP_SERVICE_ACTION_RESTART = "mcp.RESTART_SERVER"

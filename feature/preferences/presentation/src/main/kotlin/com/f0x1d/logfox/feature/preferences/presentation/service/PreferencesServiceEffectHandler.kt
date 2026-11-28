@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.preferences.presentation.service
 
 import android.content.Context
+import android.util.Log
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.feature.preferences.api.domain.terminal.GetSelectedTerminalTypeFlowUseCase
@@ -38,18 +39,28 @@ internal class PreferencesServiceEffectHandler @Inject constructor(
 
             is PreferencesServiceSideEffect.CheckTerminalSupport -> {
                 val terminal = terminals.getValue(effect.type)
-                if (terminal.isSupported()) {
+                // Visible in LogFox itself (logcat tag below): "the switch does nothing" can
+                // then be told apart from "the backend is not available on this device"
+                val supported = terminal.isSupported()
+
+                Log.d(TERMINAL_LOG_TAG, "isSupported(${effect.type}) = $supported")
+
+                if (supported) {
                     onCommand(PreferencesServiceCommand.TerminalSupported(effect.type))
                 } else {
-                    onCommand(PreferencesServiceCommand.TerminalNotSupported)
+                    onCommand(PreferencesServiceCommand.TerminalNotSupported(effect.type))
                 }
             }
 
             is PreferencesServiceSideEffect.SaveTerminalType -> {
+                Log.d(TERMINAL_LOG_TAG, "saving backend ${effect.type}")
+
                 setSelectedTerminalTypeUseCase(effect.type)
             }
 
             is PreferencesServiceSideEffect.RestartLogging -> {
+                Log.d(TERMINAL_LOG_TAG, "restarting logging service")
+
                 loggingServiceDelegate.restartLogging()
             }
 
@@ -70,5 +81,9 @@ internal class PreferencesServiceEffectHandler @Inject constructor(
                 Unit
             }
         }
+    }
+
+    private companion object {
+        const val TERMINAL_LOG_TAG = "LogFoxTerminal"
     }
 }
