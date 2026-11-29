@@ -11,20 +11,16 @@ internal class LogsViewStateMapper @Inject constructor(
 ) : ViewStateMapper<LogsState, LogsViewState> {
 
     override fun map(state: LogsState): LogsViewState {
+        // Only the persistent filters and the search are applied here. The quick level row
+        // is applied by the fragment right before submitting rows, so that toggling a level
+        // off can always bring rows back: filtering them in the mapper threw them away from
+        // the view state, and turning the level off again showed nothing.
         val filteredLogs = state.logs
             .filterAndSearch(
                 filters = state.filters,
                 query = state.query,
                 caseSensitive = state.caseSensitive,
             )
-            .let { lines ->
-                // Quick level filtering from the button row above the list (F0x1d/LogFox#259)
-                if (state.levelFilters.isEmpty()) {
-                    lines
-                } else {
-                    lines.filter { it.level in state.levelFilters }
-                }
-            }
 
         return LogsViewState(
             logs = filteredLogs.map { line ->

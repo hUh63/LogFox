@@ -36,6 +36,7 @@ import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
+import kotlinx.coroutines.CancellationException
 
 @AndroidEntryPoint
 internal class LogsFragment :
@@ -143,6 +144,15 @@ internal class LogsFragment :
 
                 send(LogsCommand.ToggleLevelFilter(level))
 
+                // Apply the filter to what is already on screen, without waiting for the
+                // state stream: this is the one action whose result the user must see
+                // immediately, and a stalled/throttled mapper used to leave every row in
+                // place while the summary already said "only S".
+                binding.root.post {
+                    runCatching { submitRows(viewModel.state.value, next) }
+                        .onFailure { Log.w(LOGS_LOG_TAG, "immediate level filter failed", it) }
+                }
+
                 if (next.isEmpty()) {
                     snackbar(Strings.level_filter_all)
                 } else {
@@ -237,45 +247,66 @@ internal class LogsFragment :
     }
 
     override fun render(state: LogsViewState) {
-        binding.processQueryAndFilters(
-            query = state.query,
-            filters = state.filters,
-            levels = state.levelFilters,
-        )
-        binding.processSelectedItems(
-            selecting = state.selecting,
-            selectedCount = state.selectedCount,
-        )
-        binding.processPaused(paused = state.paused)
-
-        levelButtons().forEach { (button, level) ->
-            val checked = level in state.levelFilters
-
-            if (button.isChecked != checked) button.isChecked = checked
+        // The rows go first, and each widget group is isolated: a toolbar that is not
+        // inflated yet (menu.findItem() == null) must never stop the list from being
+        // filtered. That NPE used to abort render() right after the level summary had been
+        // updated, so the summary said "only S" while the adapter kept every row.
+        step("rows") { submitRows(state) }
+        step("query_and_filters") {
+            binding.processQueryAndFilters(
+                query = state.query,
+                filters = state.filters,
+                levels = state.levelFilters,
+            )
         }
+        step("selected_items") {
+            binding.processSelectedItems(
+                selecting = state.selecting,
+                selectedCount = state.selectedCount,
+            )
+        }
+        step("paused") { binding.processPaused(paused = state.paused) }
+        step("level_buttons") {
+            levelButtons().forEach { (button, level) ->
+                val checked = level in state.levelFilters
 
-        val levelsChanged = state.levelFilters != lastLevelFilters
-        lastLevelFilters = state.levelFilters
+                if (button.isChecked != checked) button.isChecked = checked
+            }
+        }
+    }
 
-        // Always hand the rows to the adapter. Skipping this step used to leave the screen
-        // showing the pre-filter list even though the buttons and the summary had already
-        // switched to the new levels. AsyncListDiffer ignores an identical list, so there is
-        // no cost for re-submitting the same rows.
+    private inline fun step(label: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (throwable: Throwable) {
+            if (throwable is CancellationException) throw throwable
+
+            Log.e(LOGS_LOG_TAG, "render step failed: $label", throwable)
+        }
+    }
+
+    private fun submitRows(
+        state: LogsViewState,
+        levelsOverride: Set<LogLevel>? = null,
+    ) {
+        val levels = levelsOverride ?: state.levelFilters
+        val levelsChanged = levels != lastLevelFilters
+        lastLevelFilters = levels
         lastListRevision = state.listRevision
 
         // Filtered once more right before the adapter sees the rows: a level tap must
         // always reach the list, and the view state is the only other place that filters
-        val items = if (state.levelFilters.isEmpty()) {
+        val items = if (levels.isEmpty()) {
             state.logs
         } else {
-            state.logs.filter { item -> item.level in state.levelFilters }
+            state.logs.filter { item -> item.level in levels }
         }
 
         if (levelsChanged || items.size != state.logs.size) {
             Log.w(
                 LOGS_LOG_TAG,
                 "render: levelsChanged=$levelsChanged rows=${state.logs.size} -> ${items.size} " +
-                    "levels=${state.levelFilters} revision=${state.listRevision}",
+                    "levels=$levels revision=${state.listRevision}",
             )
         }
 
@@ -404,9 +435,12 @@ internal class LogsFragment :
     }
 
     private fun FragmentLogsBinding.processPaused(paused: Boolean) {
-        toolbar.menu.findItem(R.id.pause_item)
-            .setIcon(if (paused) Icons.ic_play else Icons.ic_pause)
-            .setTitle(if (paused) Strings.resume else Strings.pause)
+        // The menu may not be inflated yet (a freshly created view renders before the
+        // activity populates the options menu): findItem() returns null there.
+        toolbar.menu.findItem(R.id.pause_item)?.apply {
+            setIcon(if (paused) Icons.ic_play else Icons.ic_pause)
+            setTitle(if (paused) Strings.resume else Strings.pause)
+        }
 
         if (paused) {
             scrollFab.show()
@@ -420,7 +454,7 @@ internal class LogsFragment :
         count: Int,
     ) = toolbar.apply {
         val setVisibility = { itemId: Int, visible: Boolean ->
-            menu.findItem(itemId).isVisible = visible
+            menu.findItem(itemId)?.isVisible = visible
         }
         val visibleDuringSelection = { itemId: Int -> setVisibility(itemId, selecting) }
         val invisibleDuringSelection = { itemId: Int -> setVisibility(itemId, !selecting) }
