@@ -202,12 +202,22 @@ internal class LogsFragment :
         logsRecycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
-                    if (viewModel.state.value.paused && !recyclerView.canScrollVertically(1)) {
-                        if (viewModel.state.value.resumeLoggingWithBottomTouch) {
-                            send(LogsCommand.Resume)
+                    // Only a real finger drag may pause the flow. Resizing the window
+                    // (split screen / freeform), a data set change and our own
+                    // scrollToPosition() all end in SCROLL_STATE_IDLE, and pausing on those
+                    // froze the list right after every refresh - which is why the log
+                    // "stopped" as soon as the app was put into a small window.
+                    when (newState) {
+                        RecyclerView.SCROLL_STATE_DRAGGING -> send(LogsCommand.Pause)
+
+                        RecyclerView.SCROLL_STATE_IDLE -> {
+                            if (viewModel.state.value.paused &&
+                                viewModel.state.value.resumeLoggingWithBottomTouch &&
+                                !recyclerView.canScrollVertically(1)
+                            ) {
+                                send(LogsCommand.Resume)
+                            }
                         }
-                    } else {
-                        send(LogsCommand.Pause)
                     }
                 }
             },
@@ -451,33 +461,53 @@ internal class LogsFragment :
         items: List<LogLineItem>,
         paused: Boolean,
     ) {
-        placeholderLayout.root.apply {
-            if (items.isEmpty()) {
-                animate()
-                    .alpha(1f)
-                    .setStartDelay(1000)
-                    .setDuration(200)
-            } else {
-                animate().cancel()
-                alpha = 0f
+        try {
+            placeholderLayout.root.apply {
+                if (items.isEmpty()) {
+                    animate()
+                        .alpha(1f)
+                        .setStartDelay(1000)
+                        .setDuration(200)
+                } else {
+                    animate().cancel()
+                    alpha = 0f
+                }
             }
+        } catch (throwable: Throwable) {
+            Log.w(LOGS_LOG_TAG, "placeholder update failed", throwable)
         }
 
-        val layoutManager = logsRecycler.layoutManager as LinearLayoutManager
-        val savedState = layoutManager.onSaveInstanceState()
+        // A hard cast to LinearLayoutManager used to throw for the whole duration of a
+        // layout pass, and the list never got the new rows: the summary said "only E"
+        // while the adapter still showed D/I/W.
+        val layoutManager = logsRecycler.layoutManager as? LinearLayoutManager
+        val savedState = runCatching { layoutManager?.onSaveInstanceState() }.getOrNull()
+
+        Log.w(
+            LOGS_LOG_TAG,
+            "submit rows=${items.size} paused=$paused adapter=${adapter.itemCount}",
+        )
 
         // submitList(null) here made AsyncListDiffer take both "empty" fast paths, so the
         // DiffUtil callback never ran: every refresh removed and re-inserted all rows
         adapter.submitList(items) {
-            if (paused) {
-                layoutManager.onRestoreInstanceState(savedState)
-            } else {
-                scrollLogToBottom()
+            try {
+                if (paused) {
+                    if (savedState != null) layoutManager?.onRestoreInstanceState(savedState)
+                } else {
+                    scrollLogToBottom()
+                }
+            } catch (throwable: Throwable) {
+                // The commit callback runs on the main thread after render() returned, so
+                // an exception here escapes the render guard entirely
+                Log.w(LOGS_LOG_TAG, "scroll after submit failed", throwable)
             }
         }
     }
 
     private fun FragmentLogsBinding.scrollLogToBottom() {
+        if (adapter.itemCount == 0) return
+
         logsRecycler.stopScroll()
         logsRecycler.scrollToPosition(adapter.itemCount - 1)
     }
