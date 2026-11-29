@@ -19,7 +19,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
-import timber.log.Timber
 
 internal class EditFilterEffectHandler @Inject constructor(
     private val getFilterByIdFlowUseCase: GetFilterByIdFlowUseCase,
@@ -74,7 +73,7 @@ internal class EditFilterEffectHandler @Inject constructor(
                 val saved = runCatching { save(effect.save.copy(), isFinal = true) }
 
                 if (saved.isFailure) {
-                    saved.exceptionOrNull()?.let { Timber.e(it, "Failed to save filter") }
+                    saved.exceptionOrNull()?.printStackTrace()
                     closeRequested.set(false)
                     return
                 }
