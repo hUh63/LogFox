@@ -236,16 +236,53 @@ internal class LogsFragment :
     }
 
     override fun render(state: LogsViewState) {
-        // The rows go first, and each widget group is isolated: a toolbar that is not
-        // inflated yet (menu.findItem() == null) must never stop the list from being
-        // filtered. That NPE used to abort render() right after the level summary had been
-        // updated, so the summary said "only S" while the adapter kept every row.
-        step("rows") { submitRows(state) }
+        // Compute once, use everywhere: the summary, the toast and the adapter must all
+        // describe the same rows. Computing them separately is how the summary could say
+        // "only ID" while the adapter kept every line.
+        val items = if (state.levelFilters.isEmpty()) {
+            state.logs
+        } else {
+            state.logs.filter { item -> item.level in state.levelFilters }
+        }
+
+        val previousLevels = lastLevelFilters
+        val levelsChanged = previousLevels != null && state.levelFilters != previousLevels
+        lastLevelFilters = state.levelFilters
+        lastListRevision = state.listRevision
+
+        Log.w(
+            LOGS_LOG_TAG,
+            "render: levels=${state.levelFilters} changed=$levelsChanged " +
+                "rows=${state.logs.size}->${items.size} adapter=${adapter.itemCount} " +
+                "revision=${state.listRevision}",
+        )
+
+        // The toast must never depend on the widgets below succeeding
+        if (levelsChanged) {
+            step("toast") {
+                if (state.levelFilters.isEmpty()) {
+                    snackbar(Strings.level_filter_all)
+                } else {
+                    snackbar(
+                        Strings.level_filter_active,
+                        state.levelFilters.joinToString(" ") { it.letter },
+                    )
+                }
+            }
+        }
+
+        step("rows") {
+            binding.updateLogsList(
+                items = items,
+                paused = state.paused,
+            )
+        }
         step("query_and_filters") {
             binding.processQueryAndFilters(
                 query = state.query,
                 filters = state.filters,
                 levels = state.levelFilters,
+                visibleCount = items.size,
             )
         }
         step("selected_items") {
@@ -272,43 +309,6 @@ internal class LogsFragment :
 
             Log.e(LOGS_LOG_TAG, "render step failed: $label", throwable)
         }
-    }
-
-    private fun submitRows(state: LogsViewState) {
-        val levels = state.levelFilters
-        val previousLevels = lastLevelFilters
-        val levelsChanged = previousLevels != null && levels != previousLevels
-        lastLevelFilters = levels
-        lastListRevision = state.listRevision
-
-        // Filtered once more right before the adapter sees the rows: a level tap must
-        // always reach the list, and the view state is the only other place that filters
-        val items = if (levels.isEmpty()) {
-            state.logs
-        } else {
-            state.logs.filter { item -> item.level in levels }
-        }
-
-        if (levelsChanged || items.size != state.logs.size) {
-            Log.w(
-                LOGS_LOG_TAG,
-                "render: levelsChanged=$levelsChanged rows=${state.logs.size} -> ${items.size} " +
-                    "levels=$levels revision=${state.listRevision}",
-            )
-        }
-
-        if (levelsChanged) {
-            if (levels.isEmpty()) {
-                snackbar(Strings.level_filter_all)
-            } else {
-                snackbar(Strings.level_filter_active, levels.joinToString(" ") { it.letter })
-            }
-        }
-
-        binding.updateLogsList(
-            items = items,
-            paused = state.paused,
-        )
     }
 
     override fun handleSideEffect(sideEffect: LogsSideEffect) {
@@ -380,13 +380,18 @@ internal class LogsFragment :
         query: String?,
         filters: List<UserFilter>,
         levels: Set<LogLevel>,
+        visibleCount: Int,
     ) {
         // Levels get their own full-width line: inside the toolbar the subtitle only got the
-        // space left of the title and actions, so "Showing levels: V" was clipped
+        // space left of the title and actions, so "Showing levels: V" was clipped.
+        // The row count makes the applied filter verifiable at a glance: if the summary says
+        // "ID · 412" but the list still shows thousands of rows, the filter reached the
+        // summary and not the adapter.
         val levelSummary = if (levels.isEmpty()) {
             null
         } else {
-            getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter })
+            getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
+                " · $visibleCount"
         }
 
         levelFilterSummary.text = levelSummary
@@ -520,6 +525,8 @@ internal class LogsFragment :
         // submitList(null) here made AsyncListDiffer take both "empty" fast paths, so the
         // DiffUtil callback never ran: every refresh removed and re-inserted all rows
         adapter.submitList(items) {
+            Log.w(LOGS_LOG_TAG, "submitted rows=${items.size} adapter=${adapter.itemCount}")
+
             try {
                 if (paused) {
                     if (savedState != null) layoutManager?.onRestoreInstanceState(savedState)
