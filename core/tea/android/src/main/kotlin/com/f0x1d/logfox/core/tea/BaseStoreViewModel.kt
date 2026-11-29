@@ -20,7 +20,7 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
     initialState: State,
     reducer: Reducer<State, Command, SideEffect>,
     effectHandlers: List<EffectHandler<SideEffect, Command>>,
-    viewStateMapper: ViewStateMapper<State, ViewState>,
+    private val viewStateMapper: ViewStateMapper<State, ViewState>,
     initialSideEffects: List<SideEffect> = emptyList(),
     viewStateMappingDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     sideEffectPersistenceNamespace: String? = null,
