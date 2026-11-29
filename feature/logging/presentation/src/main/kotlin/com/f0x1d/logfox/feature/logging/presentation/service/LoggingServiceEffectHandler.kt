@@ -80,6 +80,7 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 logCollectionJob = effectScope.launch {
                     var failed = false
                     var cancelled = false
+                    var receivedAny = false
 
                     try {
                         startLoggingUseCase(
@@ -100,6 +101,8 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                                 )
                             )
                         }.collect { logLine ->
+                            receivedAny = true
+
                             withContext(defaultDispatcher) {
                                 // One failing step (full disk, broken recording file, dead
                                 // receiver) used to abort the whole collection flow, which
@@ -128,6 +131,19 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                         // Only a clean finish restarts collection; an error path already
                         // schedules its own retry and a cancellation must not restart at all
                         if (!failed && !cancelled) {
+                            // A logcat that dies immediately (no READ_LOGS, dead `su` session,
+                            // a device whose logcat rejects -T) ends the flow with zero lines
+                            // and used to be restarted with no delay: a spawn -> EOF -> spawn
+                            // hot loop that burned CPU and collected nothing. Back off, harder
+                            // when the session never produced a line.
+                            delay(
+                                if (receivedAny) {
+                                    FLOW_RESTART_DELAY_MS
+                                } else {
+                                    FLOW_RESTART_DELAY_EMPTY_MS
+                                },
+                            )
+
                             onCommand(LoggingServiceCommand.LoggingFlowCompleted)
                         }
                     }
@@ -198,7 +214,10 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
                         step("snapshot") {
                             val logs = getLogsSnapshotUseCase()
-                            Timber.d("Sending ${logs.size} logs to store")
+                            // Never log here: this loop runs every ~300 ms and logcat has no
+                            // pid exclusion, so a line written here is collected right back,
+                            // updates the list, and produces another line - a self-feeding
+                            // loop that floods the log list and starves the UI.
                             updateLogsUseCase(logs)
                         }
 
@@ -288,6 +307,12 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     companion object {
         private const val RETRY_DELAY_MS = 10_000L
         private const val MIN_UPDATE_INTERVAL_MS = 50L
+
+        /** Back-off before restarting a session that ended normally. */
+        private const val FLOW_RESTART_DELAY_MS = 1_000L
+
+        /** Back-off for a session that never delivered a single line. */
+        private const val FLOW_RESTART_DELAY_EMPTY_MS = 5_000L
     }
 
     // Keeps the log pipeline alive when a single step fails: rethrows cancellation only

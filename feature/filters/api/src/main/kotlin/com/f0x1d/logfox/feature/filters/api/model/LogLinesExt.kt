@@ -27,7 +27,10 @@ private fun List<LogLine>.filterByExtendedFilters(filters: List<UserFilter>): Li
     // Regexes are compiled once per filtering pass. Compiling inside the predicate meant
     // one Regex (NFA build) per log line per filter, i.e. tens of thousands of compilations
     // per refresh once a regex filter was enabled
-    val compiledFilters = filters.map { it.compile() }
+    // A filter whose regex does not compile is skipped entirely. Falling back to "matches
+    // everything" was fine for including filters, but for excluding ones it matched EVERY
+    // line and hid the whole log list.
+    val compiledFilters = filters.mapNotNull { it.compile() }
 
     val includingFilters = compiledFilters.filter { it.filter.including }
     val excludingFilters = compiledFilters.filter { !it.filter.including }
@@ -69,11 +72,16 @@ private class CompiledFilter(
     }
 }
 
-private fun UserFilter.compile() = CompiledFilter(
-    filter = this,
-    tagMatcher = compileMatcher(tag, tagRegex),
-    contentMatcher = compileMatcher(content, contentRegex),
-)
+private fun UserFilter.compile(): CompiledFilter? {
+    val tagMatcher = compileMatcher(tag, tagRegex) ?: return null
+    val contentMatcher = compileMatcher(content, contentRegex) ?: return null
+
+    return CompiledFilter(
+        filter = this,
+        tagMatcher = tagMatcher,
+        contentMatcher = contentMatcher,
+    )
+}
 
 private fun String?.equalsOrTrueIfNull(other: String) = if (this == null) true else other == this
 
@@ -84,12 +92,14 @@ private fun String?.equalsOrTrueIfNull(other: String) = if (this == null) true e
  * it as "matches nothing" emptied the whole list for an including filter with no hint at all,
  * and the edit screen now flags the broken expression anyway.
  */
-private fun compileMatcher(pattern: String?, regex: Boolean): (String) -> Boolean {
+private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boolean)? {
     if (pattern == null) return { true }
 
     if (!regex) return { other -> other.contains(pattern) }
 
-    val compiled = cachedRegex(pattern) ?: return { true }
+    // null means "this filter is unusable": the caller drops the whole filter instead of
+    // treating a broken pattern as a match (see filterByExtendedFilters)
+    val compiled = cachedRegex(pattern) ?: return null
 
     return { other -> compiled.containsMatchIn(other) }
 }

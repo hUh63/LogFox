@@ -99,9 +99,11 @@ internal class ShizukuTerminal @Inject constructor(
 
         Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> true
 
-        // Returning false forever meant a single "deny" (or an accidentally dismissed dialog)
-        // left this backend permanently unusable with no hint and no way to retry
-        Shizuku.shouldShowRequestPermissionRationale() -> {
+        // Both branches (rationale shown / "don't ask again") go through the same cooldown.
+        // When the user picked "don't ask again", requestPermission never calls back, so every
+        // start used to block for PERMISSION_TIMEOUT_MS (30 s) and then report Shizuku as
+        // unusable - on every single launch, because this path never recorded the attempt.
+        else -> {
             val now = SystemClock.elapsedRealtime()
 
             if (now - lastPermissionRequestAt < PERMISSION_RETRY_COOLDOWN_MS) {
@@ -112,8 +114,6 @@ internal class ShizukuTerminal @Inject constructor(
                 requestPermissionDialog()
             }
         }
-
-        else -> requestPermissionDialog()
     }
 
     private suspend fun requestPermissionDialog(): Boolean = withTimeoutOrNull(PERMISSION_TIMEOUT_MS) {

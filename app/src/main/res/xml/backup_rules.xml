@@ -6,4 +6,7 @@
     <exclude domain="file" path="recordings" />
     <exclude domain="file" path="dumps" />
     <exclude domain="file" path="timber.log" />
+    <!-- The MCP bearer token guards a server that listens on every interface; it must never
+         travel to another device through a backup -->
+    <exclude domain="sharedpref" path="mcp_secret.xml" />
 </full-backup-content>

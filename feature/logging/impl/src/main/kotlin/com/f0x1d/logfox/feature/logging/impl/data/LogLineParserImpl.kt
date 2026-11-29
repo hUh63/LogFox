@@ -30,7 +30,8 @@ internal class LogLineParserImpl @Inject constructor(
         val matchResult = logRegex.find(trimmed) ?: relaxedLogRegex.find(trimmed)
 
         if (matchResult == null) {
-            Timber.d("Match result is null for: $line")
+            // No log here: a line that cannot be parsed comes back through logcat on every
+            // refresh, so logging it feeds the collector with its own output.
             return@runCatching null
         }
 

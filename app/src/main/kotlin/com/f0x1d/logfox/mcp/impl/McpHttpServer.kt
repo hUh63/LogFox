@@ -776,8 +776,6 @@ internal class McpHttpServer(
             )
         }
 
-        val body = readBody(input, contentLength)
-
         val path = target.substringBefore('?')
         val queryString = target.substringAfter('?', "")
 
@@ -796,7 +794,23 @@ internal class McpHttpServer(
             }.toMap()
         }
 
-        return HttpRequest(method = method, path = path, query = query, body = body, headers = headers)
+        val unread = HttpRequest(
+            method = method,
+            path = path,
+            query = query,
+            body = "",
+            headers = headers,
+        )
+
+        // Authorize BEFORE allocating the body. Allocating ByteArray(contentLength) first
+        // let any device on the LAN (no token needed) make the app reserve up to
+        // MAX_BODY_BYTES per connection - 32 concurrent ones were enough to OOM the process.
+        // The body is never read for a request that is going to be rejected anyway.
+        if (!isAuthorized(unread) || !isAllowedOrigin(unread)) {
+            return unread
+        }
+
+        return unread.copy(body = readBody(input, contentLength))
     }
 
     private fun readBody(input: BufferedInputStream, length: Int): String {

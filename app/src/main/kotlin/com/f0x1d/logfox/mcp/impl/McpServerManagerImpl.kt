@@ -133,14 +133,26 @@ class McpServerManagerImpl @Inject constructor(
         // the risk; an empty token disables the check in McpHttpServer
         if (!preferences.getBoolean(PREF_MCP_SERVER_AUTH_ENABLED, true)) return ""
 
-        val existing = preferences.getString(PREF_MCP_SERVER_TOKEN, null)
+        // Stored in its own file and excluded from Auto Backup / device transfer: the token
+        // is the only thing guarding a server that listens on every interface, and the
+        // default preferences file is backed up
+        val secret = context.getSharedPreferences(SECRET_PREFS_NAME, Context.MODE_PRIVATE)
 
-        if (!existing.isNullOrBlank()) return existing
+        val migrated = secret.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }
+            ?: preferences.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }
+                ?.also { token ->
+                    runCatching {
+                        secret.edit().putString(PREF_MCP_SERVER_TOKEN, token).apply()
+                        preferences.edit().remove(PREF_MCP_SERVER_TOKEN).apply()
+                    }
+                }
+
+        if (migrated != null) return migrated
 
         val generated = UUID.randomUUID().toString().replace("-", "")
 
         runCatching {
-            preferences.edit().putString(PREF_MCP_SERVER_TOKEN, generated).apply()
+            secret.edit().putString(PREF_MCP_SERVER_TOKEN, generated).apply()
         }
 
         return generated
@@ -223,6 +235,7 @@ class McpServerManagerImpl @Inject constructor(
     private companion object {
         const val PREF_MCP_SERVER_RUNNING = "pref_mcp_server_running"
         const val PREF_MCP_SERVER_TOKEN = "pref_mcp_server_token"
+        const val SECRET_PREFS_NAME = "mcp_secret"
         const val PREF_MCP_SERVER_AUTH_ENABLED = "pref_mcp_server_auth_enabled"
         const val PREF_MCP_SERVER_ACTIVE_PORT = "pref_mcp_server_active_port"
         const val PREF_MCP_SERVER_ERROR = "pref_mcp_server_error"

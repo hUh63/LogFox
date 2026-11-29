@@ -27,6 +27,11 @@ internal class SearchLogsBottomSheetFragment :
         SearchLogsViewModel,
         >() {
 
+    /** Last query pushed into the field; null means "not applied yet". */
+    private var lastRenderedQuery: String? = null
+    private var queryApplied = false
+
+
     override val viewModel by viewModels<SearchLogsViewModel>()
 
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = SheetSearchBinding.inflate(inflater, container, false)
@@ -56,13 +61,20 @@ internal class SearchLogsBottomSheetFragment :
     }
 
     override fun render(state: SearchLogsViewState) {
-        // Writing the last submitted query back on every state change erased text the user
-        // was still typing (e.g. right after toggling case sensitivity)
-        val current = binding.queryText.text?.toString()
+        // Only mirror the saved query when it actually changed. The state query stays null
+        // until the user submits, so comparing the field against it on every render wiped
+        // whatever was being typed as soon as any other state changed (toggling the case
+        // sensitivity checkbox was enough).
+        if (!queryApplied || state.query != lastRenderedQuery) {
+            val current = binding.queryText.text?.toString()
 
-        if (current != state.query) {
-            binding.queryText.setText(state.query)
-            binding.queryText.setSelection(binding.queryText.text?.length ?: 0)
+            if (current != state.query) {
+                binding.queryText.setText(state.query)
+                binding.queryText.setSelection(binding.queryText.text?.length ?: 0)
+            }
+
+            lastRenderedQuery = state.query
+            queryApplied = true
         }
 
         binding.clearSearchButton.isVisible = state.query != null
