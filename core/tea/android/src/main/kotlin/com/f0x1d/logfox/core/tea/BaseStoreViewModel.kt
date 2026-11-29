@@ -10,7 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -74,11 +73,8 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
     val domainState: StateFlow<State> get() = store.state
 
     val state: StateFlow<ViewState> = store.state
-        // The mapper formats every visible log line. With a live log stream (a new batch
-        // every ~50 ms) it cannot keep up, so the mapped state fell seconds behind and a
-        // level tap / a fresh line only showed up much later - or never, when the queue kept
-        // growing. Conflating keeps only the newest state instead of processing all of them.
-        .conflate()
+        // StateFlow already conflates: a slow mapper makes the collector skip intermediate
+        // values instead of queueing them.
         .map { mapState(it) }
         .flowOn(viewStateMappingDispatcher)
         .stateIn(
