@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <application>
-        <receiver android:name=".receiver.RecordingReceiver" />
-    </application>
+    <!-- The recording notification actions are handled inside the recording service; the
+         receiver once declared here was never implemented (no class, no sender). -->
 
 </manifest>

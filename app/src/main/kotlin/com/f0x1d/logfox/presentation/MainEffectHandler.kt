@@ -50,11 +50,14 @@ internal class MainEffectHandler @Inject constructor(
             }
 
             MainSideEffect.HandleBackExit -> {
+                // The preference means "stop logging when leaving the app", not "never leave
+                // the app": returning here without finishing kept the user stuck on the setup
+                // screen (and on any root destination) whenever it was enabled.
                 if (getStopLoggingOnBackExitUseCase()) {
                     loggingServiceDelegate.killService()
-                } else {
-                    onCommand(MainCommand.FinishActivityRequested)
                 }
+
+                onCommand(MainCommand.FinishActivityRequested)
             }
 
             MainSideEffect.FinishActivity -> Unit // Handled by Activity

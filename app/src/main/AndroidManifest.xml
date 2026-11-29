@@ -53,8 +53,10 @@
 
                 <category android:name="android.intent.category.DEFAULT" />
 
+                <!-- No file:// here: the activity rejects anything that is not content://,
+                     and since Android 7 a sender cannot share a file uri anyway. Declaring it
+                     only offered LogFox in the picker and then closed immediately. -->
                 <data android:scheme="content" android:mimeType="application/octet-stream" android:pathPattern=".*\\.log" />
-                <data android:scheme="file" android:mimeType="application/octet-stream" android:pathPattern=".*\\.log" />
             </intent-filter>
         </activity>
 

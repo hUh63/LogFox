@@ -64,6 +64,12 @@ fun Context.showEditTextDialog(
                 .setNegativeButton(Strings.close) { _, _ ->
                     drafts.edit().remove(draftKey).apply()
                 }
+                // Back press / tapping outside also dismisses the dialog, and those paths
+                // skipped the two buttons: the cancelled text stayed in the draft file and
+                // came back the next time the same dialog was opened.
+                .setOnDismissListener {
+                    drafts.edit().remove(draftKey).apply()
+                }
                 .apply(setupDialog)
 
             dialogBinding.root.post {

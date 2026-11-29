@@ -275,11 +275,14 @@ internal class McpHttpServer(
 
             path == "/logs" -> handleLogsSse(output)
 
-            path == "/logs/clear" -> handleClearLogs(output)
+            // State-changing endpoints must be POST: a bare GET is what a cross-site
+            // <img>/<script> can trigger without an Origin header, which isAllowedOrigin
+            // cannot reject
+            path == "/logs/clear" && request.method == "POST" -> handleClearLogs(output)
 
             path == "/query" -> handleGetQuery(output)
 
-            path == "/query/set" -> handleSetQuery(request, output)
+            path == "/query/set" && request.method == "POST" -> handleSetQuery(request, output)
 
             path == "/filters" -> writeJson(output, filtersJson())
 

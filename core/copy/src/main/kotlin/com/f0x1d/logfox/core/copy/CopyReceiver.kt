@@ -15,8 +15,13 @@ class CopyReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        context.copyText(intent.getStringExtra(Intent.EXTRA_TEXT) ?: "")
-        context.toast(Strings.text_copied)
+        // A failed copy already toasted the reason; claiming success on top of it hid the
+        // failure and left the user with an empty clipboard
+        val copied = context.copyText(intent.getStringExtra(Intent.EXTRA_TEXT) ?: "")
+
+        if (copied) {
+            context.toast(Strings.text_copied)
+        }
 
         context.notificationManagerCompat.cancel(
             intent.getStringExtra(EXTRA_PACKAGE_NAME),

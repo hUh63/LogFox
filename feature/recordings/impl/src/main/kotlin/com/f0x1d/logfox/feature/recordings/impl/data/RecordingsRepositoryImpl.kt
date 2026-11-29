@@ -83,6 +83,10 @@ internal class RecordingsRepositoryImpl @Inject constructor(
             }
             e.printStackTrace()
 
+            // uniqueRecordingFile() already created the file on disk; throwing without
+            // deleting it left a 0-byte orphan that nothing ever cleaned up
+            runCatching { recordingFile.delete() }
+
             // A row pointing at a file that was never written opened an empty recording
             throw e
         } catch (_: TimeoutCancellationException) {

@@ -20,7 +20,9 @@ internal class ExportRecordingZipUseCaseImpl @Inject constructor(
 ) : ExportRecordingZipUseCase {
 
     override suspend fun invoke(recordingId: Long, uri: Uri) = runCatching {
-        val recording = recordingsRepository.getById(recordingId) ?: return@runCatching
+        // Same as the single-file export: a deleted recording must surface as a failure
+        val recording = recordingsRepository.getById(recordingId)
+            ?: error("Recording $recordingId no longer exists")
         val includeDeviceInfo = getIncludeDeviceInfoInArchivesUseCase()
         val logExtension = getLogFileExtensionUseCase()
         val suffix = dateTimeFormatter.formatForExport(recording.dateAndTime)

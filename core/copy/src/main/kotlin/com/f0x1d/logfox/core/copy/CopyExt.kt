@@ -11,7 +11,7 @@ import com.f0x1d.logfox.feature.strings.Strings
 // with nothing copied. Copying the beginning is useful, the error is not.
 private const val MAX_CLIPBOARD_CHARS = 100_000
 
-fun Context.copyText(text: String) {
+fun Context.copyText(text: String): Boolean {
     val payload = if (text.length <= MAX_CLIPBOARD_CHARS) text else text.take(MAX_CLIPBOARD_CHARS)
 
     val copied = runCatching {
@@ -24,4 +24,6 @@ fun Context.copyText(text: String) {
     if (copied && payload.length != text.length) {
         toast(Strings.copied_log_trimmed)
     }
+
+    return copied
 }

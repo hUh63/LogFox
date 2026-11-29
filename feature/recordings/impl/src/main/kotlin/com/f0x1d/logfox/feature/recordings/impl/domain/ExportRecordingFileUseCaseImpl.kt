@@ -16,7 +16,10 @@ internal class ExportRecordingFileUseCaseImpl @Inject constructor(
 ) : ExportRecordingFileUseCase {
 
     override suspend fun invoke(recordingId: Long, uri: Uri): Result<Unit> = runCatching {
-        val recording = recordingsRepository.getById(recordingId) ?: return@runCatching
+        // A missing row must fail: returning success wrote nothing, yet SAF had already
+        // created the target document, so the user got a 0-byte file and no message
+        val recording = recordingsRepository.getById(recordingId)
+            ?: error("Recording $recordingId no longer exists")
 
         // Recording file might be gone (cleared storage, deleted while recording is
         // still referenced by the database, restored backup, etc.) - reading it

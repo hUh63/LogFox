@@ -234,10 +234,29 @@ class LogFileViewerActivity : AppCompatActivity() {
     }.getOrNull()
 
 private fun decodeUtf8(bytes: ByteArray): String {
-    // The cap may land in the middle of a multi-byte character; decoding it produces a
-    // replacement character at the end of every large log file
+    // The read cap may land in the middle of a multi-byte character. Walking back over
+    // continuation bytes alone was not enough: when the tail held a COMPLETE character it
+    // dropped that character, and when the tail was a truncated one it left the lead byte in
+    // and produced a replacement character. Locate the last lead byte and check whether the
+    // bytes after it are enough for the whole sequence.
     var endIndex = bytes.size
-    while (endIndex > 0 && (bytes[endIndex - 1].toInt() and 0xC0) == 0x80) endIndex--
+    var leadIndex = endIndex - 1
+
+    while (leadIndex >= 0 && (bytes[leadIndex].toInt() and 0xC0) == 0x80) leadIndex--
+
+    if (leadIndex < 0) return ""
+
+    val lead = bytes[leadIndex].toInt() and 0xFF
+    val sequenceLength = when {
+        lead < 0x80 -> 1
+        lead and 0xE0 == 0xC0 -> 2
+        lead and 0xF0 == 0xE0 -> 3
+        lead and 0xF8 == 0xF0 -> 4
+        else -> 1
+    }
+
+    if (endIndex - leadIndex < sequenceLength) endIndex = leadIndex
+
     return bytes.decodeToString(endIndex = endIndex)
 }
 }
