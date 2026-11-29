@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -65,7 +66,19 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
         return mapped
     }
 
+    /**
+     * Raw domain state, updated synchronously by the store. Click handlers that must react
+     * immediately read this instead of [state]: the mapped view state is computed off the
+     * main thread and lags behind when the mapper is slow (thousands of log lines).
+     */
+    val domainState: StateFlow<State> get() = store.state
+
     val state: StateFlow<ViewState> = store.state
+        // The mapper formats every visible log line. With a live log stream (a new batch
+        // every ~50 ms) it cannot keep up, so the mapped state fell seconds behind and a
+        // level tap / a fresh line only showed up much later - or never, when the queue kept
+        // growing. Conflating keeps only the newest state instead of processing all of them.
+        .conflate()
         .map { mapState(it) }
         .flowOn(viewStateMappingDispatcher)
         .stateIn(

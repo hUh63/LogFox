@@ -130,40 +130,22 @@ internal class LogsFragment :
         levelButtons().forEach { (button, level) ->
             button.setOnClickListener {
                 // The store is the single source of truth: a level button is only a view of
-                // LogsState.levelFilters. MaterialButton must never toggle itself
-                // (app:toggleCheckedStateOnClick="false"), otherwise its highlight changes
-                // while the list stays unfiltered - which is exactly what used to happen.
-                val current = viewModel.state.value.levelFilters
-                val next = if (level in current) current - level else current + level
-
+                // LogsState.levelFilters. Never derive the next set from the mapped view
+                // state here - it lags behind the store, so rapid taps toggled the wrong
+                // direction and the list ended up filtered differently than the buttons.
+                // The summary, the highlight and the toast are all rendered from the state
+                // that actually came back (see submitRows()).
                 Log.w(
                     LOGS_LOG_TAG,
-                    "level tap ${level.letter}: ${current.joinToString(" ")} -> " +
-                        "${next.joinToString(" ")} (rows=${viewModel.state.value.logs.size})",
+                    "level tap ${level.letter} (paused=${viewModel.domainState.value.paused})",
                 )
 
                 send(LogsCommand.ToggleLevelFilter(level))
 
-                // A level tap is always "show me these rows now": if the list happened to be
-                // paused (old builds paused it on every layout change), leaving it paused made
-                // the fresh rows appear frozen - no new lines arrived, nothing was filtered.
-                if (viewModel.state.value.paused) {
+                // A level tap is always "show me these rows now": a paused list would keep
+                // showing the old rows, which looked like the filter did nothing.
+                if (viewModel.domainState.value.paused) {
                     send(LogsCommand.Resume)
-                }
-
-                // Apply the filter to what is already on screen, without waiting for the
-                // state stream: this is the one action whose result the user must see
-                // immediately, and a stalled/throttled mapper used to leave every row in
-                // place while the summary already said "only S".
-                binding.root.post {
-                    runCatching { submitRows(viewModel.state.value, next) }
-                        .onFailure { Log.w(LOGS_LOG_TAG, "immediate level filter failed", it) }
-                }
-
-                if (next.isEmpty()) {
-                    snackbar(Strings.level_filter_all)
-                } else {
-                    snackbar(Strings.level_filter_active, next.joinToString(" ") { it.letter })
                 }
             }
         }
@@ -292,12 +274,10 @@ internal class LogsFragment :
         }
     }
 
-    private fun submitRows(
-        state: LogsViewState,
-        levelsOverride: Set<LogLevel>? = null,
-    ) {
-        val levels = levelsOverride ?: state.levelFilters
-        val levelsChanged = levels != lastLevelFilters
+    private fun submitRows(state: LogsViewState) {
+        val levels = state.levelFilters
+        val previousLevels = lastLevelFilters
+        val levelsChanged = previousLevels != null && levels != previousLevels
         lastLevelFilters = levels
         lastListRevision = state.listRevision
 
@@ -315,6 +295,14 @@ internal class LogsFragment :
                 "render: levelsChanged=$levelsChanged rows=${state.logs.size} -> ${items.size} " +
                     "levels=$levels revision=${state.listRevision}",
             )
+        }
+
+        if (levelsChanged) {
+            if (levels.isEmpty()) {
+                snackbar(Strings.level_filter_all)
+            } else {
+                snackbar(Strings.level_filter_active, levels.joinToString(" ") { it.letter })
+            }
         }
 
         binding.updateLogsList(
