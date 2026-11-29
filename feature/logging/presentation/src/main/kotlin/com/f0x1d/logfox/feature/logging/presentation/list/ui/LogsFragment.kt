@@ -250,12 +250,14 @@ internal class LogsFragment :
         lastLevelFilters = state.levelFilters
         lastListRevision = state.listRevision
 
-        Log.w(
-            LOGS_LOG_TAG,
-            "render: levels=${state.levelFilters} changed=$levelsChanged " +
-                "rows=${state.logs.size}->${items.size} adapter=${adapter.itemCount} " +
-                "revision=${state.listRevision}",
-        )
+        if (levelsChanged || items.size != state.logs.size) {
+            Log.w(
+                LOGS_LOG_TAG,
+                "render: levels=${state.levelFilters} changed=$levelsChanged " +
+                    "rows=${state.logs.size}->${items.size} adapter=${adapter.itemCount} " +
+                    "revision=${state.listRevision}",
+            )
+        }
 
         // The toast must never depend on the widgets below succeeding
         if (levelsChanged) {

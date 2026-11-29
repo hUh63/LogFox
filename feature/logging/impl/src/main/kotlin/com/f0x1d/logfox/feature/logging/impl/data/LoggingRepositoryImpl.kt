@@ -136,6 +136,16 @@ internal class LoggingRepositoryImpl @Inject constructor(
                         continue
                     }
 
+                    // Drop our own diagnostic lines. logcat has no pid exclusion, so
+                    // everything LogFox writes to logcat comes right back through this
+                    // stream: a log call in render() produced a new line, which produced a
+                    // new render, and so on - a self-feeding loop that flooded the list.
+                    if (logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
+                        pending?.let { emit(it) }
+                        pending = null
+                        continue
+                    }
+
                     pending?.let { emit(it) }
                     pending = logLine
                 }
@@ -176,5 +186,13 @@ internal class LoggingRepositoryImpl @Inject constructor(
     private companion object {
         // How long a parsed record is held back waiting for possible continuation lines
         val CONTINUATION_WINDOW = 150.milliseconds
+
+        /** Tags this app writes about itself; never fed back into the log list. */
+        val INTERNAL_DIAGNOSTIC_TAGS = setOf(
+            "LogFoxLogs",
+            "LogFoxStore",
+            "LogFoxDialog",
+            "LogFoxTerminal",
+        )
     }
 }
