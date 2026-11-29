@@ -144,6 +144,13 @@ internal class LogsFragment :
 
                 send(LogsCommand.ToggleLevelFilter(level))
 
+                // A level tap is always "show me these rows now": if the list happened to be
+                // paused (old builds paused it on every layout change), leaving it paused made
+                // the fresh rows appear frozen - no new lines arrived, nothing was filtered.
+                if (viewModel.state.value.paused) {
+                    send(LogsCommand.Resume)
+                }
+
                 // Apply the filter to what is already on screen, without waiting for the
                 // state stream: this is the one action whose result the user must see
                 // immediately, and a stalled/throttled mapper used to leave every row in
