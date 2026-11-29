@@ -95,7 +95,26 @@ fun Context.showCallbackDialog(
         .get(DIALOG_VM_KEY, DialogHostViewModel::class.java)
         .put(tag, DialogSpec(configure))
 
-    if (activity.supportFragmentManager.findFragmentByTag(tag) != null) return
+    val existing = activity.supportFragmentManager.findFragmentByTag(tag)
+
+    if (existing is CallbackDialogFragment) {
+        // Only a dialog that is actually on screen blocks a second one. A fragment left
+        // behind by a failed/aborted show used to make this tag unreachable forever: every
+        // later tap returned here and nothing ever appeared ("the setting does nothing")
+        if (existing.dialog?.isShowing == true) return
+
+        runCatching {
+            // commitNow: the new dialog is shown right after, and a pending removal would
+            // still be found by findFragmentByTag (two instances with the same tag)
+            activity.supportFragmentManager.beginTransaction()
+                .remove(existing)
+                .commitNowAllowingStateLoss()
+        }.onFailure { Log.w(DIALOG_LOG_TAG, "Failed to drop a stale dialog '$tag'", it) }
+    } else if (existing != null) {
+        Log.w(DIALOG_LOG_TAG, "A non-dialog fragment already uses the tag '$tag'")
+
+        return
+    }
 
     CallbackDialogFragment()
         .apply { arguments = bundleOf(CallbackDialogFragment.KEY_TAG to tag) }

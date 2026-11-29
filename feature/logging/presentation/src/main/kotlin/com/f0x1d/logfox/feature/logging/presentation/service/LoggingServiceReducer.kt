@@ -47,17 +47,10 @@ internal class LoggingServiceReducer @Inject constructor() :
         }
 
         is LoggingServiceCommand.RestartLogging -> {
-            val terminal = state.currentTerminal
-            if (terminal != null) {
-                state.copy(isLoggingActive = false).withSideEffects(
-                    LoggingServiceSideEffect.StopLogCollection,
-                    LoggingServiceSideEffect.CancelLogUpdates,
-                    LoggingServiceSideEffect.ExitTerminal(terminal),
-                    LoggingServiceSideEffect.SelectTerminal,
-                )
-            } else {
-                state.withSideEffects(LoggingServiceSideEffect.SelectTerminal)
-            }
+            // One effect, executed in order: collection stop -> terminal exit -> select
+            state.copy(isLoggingActive = false).withSideEffects(
+                LoggingServiceSideEffect.RestartLogging(state.currentTerminal),
+            )
         }
 
         is LoggingServiceCommand.ClearLogs -> {
@@ -79,15 +72,13 @@ internal class LoggingServiceReducer @Inject constructor() :
         }
 
         is LoggingServiceCommand.TerminalFallback -> {
-            val oldTerminal = state.currentTerminal
-            val newTerminal = command.newTerminal
-            val sideEffects = buildList {
-                if (oldTerminal != null) {
-                    add(LoggingServiceSideEffect.ExitTerminal(oldTerminal))
-                }
-                add(LoggingServiceSideEffect.StartLogCollection(newTerminal))
-            }
-            state.copy(currentTerminal = newTerminal).withSideEffects(*sideEffects.toTypedArray())
+            // Exiting the old terminal and starting the new one is one ordered step now
+            state.copy(currentTerminal = command.newTerminal).withSideEffects(
+                LoggingServiceSideEffect.SwitchTerminal(
+                    previous = state.currentTerminal,
+                    new = command.newTerminal,
+                ),
+            )
         }
 
         is LoggingServiceCommand.LoggingError -> {

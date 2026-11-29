@@ -47,12 +47,12 @@ class LogFoxApp : Application(), ImageLoaderFactory {
             SharedPreferencesSideEffectPersistence(this, namespace)
         }
 
-        // LOGGING_ENABLED is a compile-time false, so nothing was ever planted: every
-        // Timber call in the terminal/Shizuku/MCP code was a no-op and runtime failures were
-        // invisible (the file tree stays opt-in because it writes to disk on every line)
-        if (BuildConfig.DEBUG) {
-            Timber.plant(if (LOGGING_ENABLED) timberFileTree else Timber.DebugTree())
-        }
+        // Planted in release builds too: this app is a log viewer, and with nothing planted
+        // every Timber call in the terminal/Shizuku/MCP/logging-service code was a no-op.
+        // Failures there were invisible both in logcat and in LogFox itself, so problems like
+        // "the backend switch does nothing" or "logging stopped" left no evidence at all.
+        // (The file tree stays opt-in: it writes to disk on every line.)
+        Timber.plant(if (LOGGING_ENABLED) timberFileTree else Timber.DebugTree())
         Timber.d("onCreate")
 
         // "MCP server is running" lives in SharedPreferences and is only cleared on a clean

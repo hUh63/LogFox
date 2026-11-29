@@ -12,6 +12,22 @@ internal sealed interface LoggingServiceSideEffect {
     data object CancelLogUpdates : LoggingServiceSideEffect
     data object NotifyLoggingStopped : LoggingServiceSideEffect
     data class ExitTerminal(val terminal: Terminal) : LoggingServiceSideEffect
+
+    /**
+     * Restart on whatever terminal is selected now.
+     *
+     * Stop/exit/select used to be three separate side effects, and the Store runs handlers
+     * concurrently - so the new collection could be started *before* the old terminal was
+     * exited. With one terminal instance (root/Shizuku are singletons) that exit then killed
+     * the collection that had just been started, and logging never resumed after a restart.
+     */
+    data class RestartLogging(val previous: Terminal?) : LoggingServiceSideEffect
+
+    /**
+     * Fallback to another terminal. Same reasoning as [RestartLogging]: exiting the previous
+     * terminal and starting the new one must happen in this order, inside one handler.
+     */
+    data class SwitchTerminal(val previous: Terminal?, val new: Terminal) : LoggingServiceSideEffect
     data class HandleLoggingError(val error: Throwable, val terminal: Terminal) : LoggingServiceSideEffect
 
     // UI side effects (handled by Service)

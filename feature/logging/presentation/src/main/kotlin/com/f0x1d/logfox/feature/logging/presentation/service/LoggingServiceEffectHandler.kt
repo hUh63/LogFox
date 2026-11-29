@@ -134,6 +134,38 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 }
             }
 
+            is LoggingServiceSideEffect.RestartLogging -> {
+                Timber.d("Restarting logging, previous terminal: ${effect.previous}")
+
+                logCollectionJob?.cancel()
+                logCollectionJob = null
+                logUpdatesJob?.cancel()
+                logUpdatesJob = null
+
+                effect.previous?.let { previous ->
+                    runCatching { exitTerminalUseCase(previous) }
+                        .onFailure { Timber.w(it, "Failed to exit the previous terminal") }
+                }
+
+                onCommand(LoggingServiceCommand.TerminalSelected(getSelectedTerminalUseCase()))
+            }
+
+            is LoggingServiceSideEffect.SwitchTerminal -> {
+                Timber.d("Switching terminal: ${effect.previous} -> ${effect.new}")
+
+                logCollectionJob?.cancel()
+                logCollectionJob = null
+                logUpdatesJob?.cancel()
+                logUpdatesJob = null
+
+                effect.previous?.let { previous ->
+                    runCatching { exitTerminalUseCase(previous) }
+                        .onFailure { Timber.w(it, "Failed to exit the previous terminal") }
+                }
+
+                onCommand(LoggingServiceCommand.TerminalSelected(effect.new))
+            }
+
             is LoggingServiceSideEffect.StopLogCollection -> {
                 Timber.d("Stopping log collection")
                 logCollectionJob?.cancel()

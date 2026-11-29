@@ -72,8 +72,6 @@ internal class PreferencesServiceFragment :
 
         addPreferencesFromResource(R.xml.settings_service)
 
-        setupTerminalPreferences()
-
         findPreference<SwitchPreferenceCompat>("pref_start_on_boot")?.apply {
             setOnPreferenceChangeListener { _, newValue ->
                 send(PreferencesServiceCommand.StartOnBootChanged(newValue as Boolean))
@@ -313,36 +311,29 @@ internal class PreferencesServiceFragment :
     }
 
     override fun render(state: PreferencesServiceViewState) {
-        // The store is the only source of truth for which backend is active: a rejected
-        // backend (no root, Shizuku not running) leaves the switch where it was
-        findPreference<SwitchPreferenceCompat>("pref_terminal_default")?.isChecked =
-            state.selectedTerminalType == TerminalType.Default
+        findPreference<Preference>("pref_selected_terminal_index")?.apply {
+            // Fall back to the raw keys while the names have not been loaded yet: returning
+            // early left the item without any click listener, so it looked dead
+            val terminalNamesArray = state.terminalNames
+                .ifEmpty { TerminalType.entries.map { it.key } }
+                .toTypedArray()
+            val selectedIndex = TerminalType.entries.indexOf(state.selectedTerminalType)
 
-        findPreference<SwitchPreferenceCompat>("pref_terminal_root")?.isChecked =
-            state.selectedTerminalType == TerminalType.Root
+            setupAsListPreference(
+                setupDialog = { setIcon(Icons.ic_dialog_terminal) },
+                items = terminalNamesArray,
+                selected = { _ -> selectedIndex },
+                onSelected = { context, index ->
+                    val type = TerminalType.entries[index]
 
-        findPreference<SwitchPreferenceCompat>("pref_terminal_shizuku")?.isChecked =
-            state.selectedTerminalType == TerminalType.Shizuku
-    }
+                    Log.d(TERMINAL_LOG_TAG, "backend selected: $type")
 
-    private fun setupTerminalPreferences() {
-        bindTerminalSwitch("pref_terminal_default", TerminalType.Default)
-        bindTerminalSwitch("pref_terminal_root", TerminalType.Root)
-        bindTerminalSwitch("pref_terminal_shizuku", TerminalType.Shizuku)
-    }
+                    context.currentFragment<PreferencesServiceFragment>()
+                        ?.submit(PreferencesServiceCommand.TerminalSelected(type))
+                },
+            )
 
-    private fun bindTerminalSwitch(key: String, type: TerminalType) {
-        findPreference<SwitchPreferenceCompat>(key)?.apply {
-            setOnPreferenceChangeListener { _, _ ->
-                Log.d(TERMINAL_LOG_TAG, "backend selected: $type")
-
-                send(PreferencesServiceCommand.TerminalSelected(type))
-
-                // Let the store move the switch: returning true here flipped the switch even
-                // when the backend was rejected, which looked like a successful switch that
-                // then silently reverted on the next screen visit
-                false
-            }
+            summary = terminalNamesArray.getOrNull(selectedIndex) ?: ""
         }
     }
 

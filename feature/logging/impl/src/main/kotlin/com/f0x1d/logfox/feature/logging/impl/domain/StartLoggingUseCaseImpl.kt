@@ -20,7 +20,11 @@ internal class StartLoggingUseCaseImpl @Inject constructor(
     ): Flow<LogLine> = loggingRepository.startLogging(
         terminal = terminal,
         startingId = startingId,
-        startLogsTime = lastLogTime?.let { it + 1 }
+        // A buffered timestamp can be in the future (clock change, an old line from a device
+        // with a skewed clock). `logcat -T <future>` then prints nothing at all until that
+        // moment, which looks exactly like "logging stopped after switching backends"
+        startLogsTime = lastLogTime
+            ?.let { minOf(it + 1, System.currentTimeMillis()) }
             ?: if (serviceSettingsRepository.showLogsFromAppLaunch().value) {
                 System.currentTimeMillis()
             } else {

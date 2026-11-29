@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.logging.presentation.list.ui
 
 import android.os.Bundle
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -51,6 +52,7 @@ internal class LogsFragment :
 
     /** Last [LogsViewState.listRevision] handed to the adapter. */
     private var lastListRevision = -1L
+    private var lastLevelFilters: Set<LogLevel>? = null
 
     /**
      * Resolved on every access on purpose. The fragment view can be re-created (switching
@@ -109,6 +111,7 @@ internal class LogsFragment :
         // A re-created view gets a brand new RecyclerView: force the next render to submit
         // the list again, otherwise the screen came back empty after switching backends
         lastListRevision = -1L
+        lastLevelFilters = null
 
         requireContext().isHorizontalOrientation.also { horizontalOrientation ->
             logsRecycler.applyInsetter {
@@ -235,11 +238,30 @@ internal class LogsFragment :
             if (button.isChecked != checked) button.isChecked = checked
         }
 
-        if (state.logsChanged || state.listRevision != lastListRevision) {
+        val levelsChanged = state.levelFilters != lastLevelFilters
+        lastLevelFilters = state.levelFilters
+
+        if (state.logsChanged || state.listRevision != lastListRevision || levelsChanged) {
             lastListRevision = state.listRevision
 
+            // Filtered once more right before the adapter sees the rows: a level tap must
+            // always reach the list, and the view state is the only other place that filters
+            val items = if (state.levelFilters.isEmpty()) {
+                state.logs
+            } else {
+                state.logs.filter { item -> item.level in state.levelFilters }
+            }
+
+            if (items.size != state.logs.size) {
+                Log.w(
+                    LOGS_LOG_TAG,
+                    "level filter in the fragment: ${state.logs.size} -> ${items.size} " +
+                        "levels=${state.levelFilters}",
+                )
+            }
+
             binding.updateLogsList(
-                items = state.logs,
+                items = items,
                 paused = state.paused,
             )
         }
@@ -460,3 +482,6 @@ internal class LogsFragment :
         Snackbar.make(binding.root, getString(messageRes, *args), Snackbar.LENGTH_LONG).show()
     }
 }
+
+// Diagnostics: visible in logcat (and in LogFox itself) for release builds too
+private const val LOGS_LOG_TAG = "LogFoxLogs"
