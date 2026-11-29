@@ -135,6 +135,12 @@ internal class LogsFragment :
                 val current = viewModel.state.value.levelFilters
                 val next = if (level in current) current - level else current + level
 
+                Log.w(
+                    LOGS_LOG_TAG,
+                    "level tap ${level.letter}: ${current.joinToString(" ")} -> " +
+                        "${next.joinToString(" ")} (rows=${viewModel.state.value.logs.size})",
+                )
+
                 send(LogsCommand.ToggleLevelFilter(level))
 
                 if (next.isEmpty()) {
@@ -241,30 +247,32 @@ internal class LogsFragment :
         val levelsChanged = state.levelFilters != lastLevelFilters
         lastLevelFilters = state.levelFilters
 
-        if (state.logsChanged || state.listRevision != lastListRevision || levelsChanged) {
-            lastListRevision = state.listRevision
+        // Always hand the rows to the adapter. Skipping this step used to leave the screen
+        // showing the pre-filter list even though the buttons and the summary had already
+        // switched to the new levels. AsyncListDiffer ignores an identical list, so there is
+        // no cost for re-submitting the same rows.
+        lastListRevision = state.listRevision
 
-            // Filtered once more right before the adapter sees the rows: a level tap must
-            // always reach the list, and the view state is the only other place that filters
-            val items = if (state.levelFilters.isEmpty()) {
-                state.logs
-            } else {
-                state.logs.filter { item -> item.level in state.levelFilters }
-            }
+        // Filtered once more right before the adapter sees the rows: a level tap must
+        // always reach the list, and the view state is the only other place that filters
+        val items = if (state.levelFilters.isEmpty()) {
+            state.logs
+        } else {
+            state.logs.filter { item -> item.level in state.levelFilters }
+        }
 
-            if (items.size != state.logs.size) {
-                Log.w(
-                    LOGS_LOG_TAG,
-                    "level filter in the fragment: ${state.logs.size} -> ${items.size} " +
-                        "levels=${state.levelFilters}",
-                )
-            }
-
-            binding.updateLogsList(
-                items = items,
-                paused = state.paused,
+        if (levelsChanged || items.size != state.logs.size) {
+            Log.w(
+                LOGS_LOG_TAG,
+                "render: levelsChanged=$levelsChanged rows=${state.logs.size} -> ${items.size} " +
+                    "levels=${state.levelFilters} revision=${state.listRevision}",
             )
         }
+
+        binding.updateLogsList(
+            items = items,
+            paused = state.paused,
+        )
     }
 
     override fun handleSideEffect(sideEffect: LogsSideEffect) {

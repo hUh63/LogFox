@@ -1,7 +1,9 @@
 package com.f0x1d.logfox.core.tea
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -44,13 +46,32 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
      */
     protected open fun restorePersistedSideEffect(persisted: PersistedSideEffect): SideEffect? = null
 
+    private val lastMappedState = AtomicReference<ViewState?>(null)
+
+    private fun mapState(state: State): ViewState {
+        val mapped = try {
+            viewStateMapper.map(state)
+        } catch (throwable: Throwable) {
+            if (throwable is CancellationException) throw throwable
+
+            // stateIn's collector dies on the first exception and the StateFlow keeps its
+            // LAST value forever. From the user's point of view the screen is frozen:
+            // level buttons and every other command still reach the Store (and produce
+            // snackbars), but render() is never called again and the list never changes.
+            Log.e("LogFoxStore", "viewStateMapper failed; keeping the flow alive", throwable)
+            lastMappedState.get() ?: throw throwable
+        }
+        lastMappedState.set(mapped)
+        return mapped
+    }
+
     val state: StateFlow<ViewState> = store.state
-        .map { viewStateMapper.map(it) }
+        .map { mapState(it) }
         .flowOn(viewStateMappingDispatcher)
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.Eagerly,
-            initialValue = viewStateMapper.map(initialState),
+            initialValue = mapState(initialState),
         )
     val sideEffects: Flow<SideEffect> = store.sideEffects
 
