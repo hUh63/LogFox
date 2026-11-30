@@ -1,12 +1,16 @@
 package com.f0x1d.logfox.feature.logging.presentation.list.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
 import androidx.fragment.app.viewModels
 import androidx.navigation.fragment.findNavController
@@ -30,6 +34,7 @@ import com.f0x1d.logfox.feature.logging.presentation.list.LogsViewModel
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsViewState
 import com.f0x1d.logfox.feature.logging.presentation.list.adapter.LogsAdapter
 import com.f0x1d.logfox.feature.logging.presentation.list.model.LogLineItem
+import com.f0x1d.logfox.feature.logging.presentation.overlay.OverlayLogService
 import com.f0x1d.logfox.feature.navigation.api.Directions
 import com.f0x1d.logfox.feature.strings.Plurals
 import com.f0x1d.logfox.feature.strings.Strings
@@ -132,11 +137,6 @@ internal class LogsFragment :
                 // direction and the list ended up filtered differently than the buttons.
                 // The summary, the highlight and the toast are all rendered from the state
                 // that actually came back (see submitRows()).
-                Log.w(
-                    LOGS_LOG_TAG,
-                    "level tap ${level.letter} (paused=${viewModel.domainState.value.paused})",
-                )
-
                 send(LogsCommand.ToggleLevelFilter(level))
 
                 // A level tap is always "show me these rows now": a paused list would keep
@@ -172,6 +172,9 @@ internal class LogsFragment :
             }
             setClickListenerOn(R.id.export_selected_item) {
                 send(LogsCommand.ExportSelectedClicked)
+            }
+            setClickListenerOn(R.id.overlay_item) {
+                openFloatingLogs()
             }
             setClickListenerOn(R.id.save_current_log_item) {
                 send(LogsCommand.SaveCurrentLogsClicked)
@@ -237,6 +240,48 @@ internal class LogsFragment :
         }
     }
 
+    /**
+     * Starts the floating live-log window, or explains what permission is missing.
+     *
+     * The overlay needs SYSTEM_ALERT_WINDOW, which the user grants in the system settings; the
+     * service re-checks it on start, so a stale grant (revoked later) can not leave a window
+     * that is invisible to taps but still registered.
+     */
+    private fun openFloatingLogs() {
+        val context = requireContext()
+
+        if (Settings.canDrawOverlays(context)) {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, OverlayLogService::class.java),
+                )
+            }.onFailure { throwable ->
+                if (throwable is CancellationException) throw throwable
+
+                Log.e(LOGS_LOG_TAG, "Failed to start floating logs", throwable)
+                Snackbar.make(binding.root, throwable.localizedMessage ?: "", Snackbar.LENGTH_LONG)
+                    .show()
+            }
+
+            return
+        }
+
+        Snackbar.make(binding.root, Strings.overlay_permission_required, Snackbar.LENGTH_LONG)
+            .show()
+
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}"),
+                ),
+            )
+        }.onFailure { throwable ->
+            Log.w(LOGS_LOG_TAG, "Failed to open the overlay permission screen", throwable)
+        }
+    }
+
     override fun render(state: LogsViewState) {
         // Compute once, use everywhere: the summary, the toast and the adapter must all
         // describe the same rows. Computing them separately is how the summary could say
@@ -250,15 +295,6 @@ internal class LogsFragment :
         val previousLevels = lastLevelFilters
         val levelsChanged = previousLevels != null && state.levelFilters != previousLevels
         lastLevelFilters = state.levelFilters
-
-        if (levelsChanged || items.size != state.logs.size) {
-            Log.w(
-                LOGS_LOG_TAG,
-                "render: levels=${state.levelFilters} changed=$levelsChanged " +
-                    "rows=${state.logs.size}->${items.size} adapter=${adapter.itemCount} " +
-                    "revision=${state.listRevision}",
-            )
-        }
 
         // The toast must never depend on the widgets below succeeding
         if (levelsChanged) {
@@ -476,6 +512,7 @@ internal class LogsFragment :
         invisibleDuringSelection(R.id.search_item)
         invisibleDuringSelection(R.id.filters_item)
         visibleDuringSelection(R.id.selected_item)
+        visibleOnlyInDefault(R.id.overlay_item)
         visibleOnlyInDefault(R.id.save_current_log_item)
         visibleOnlyInDefault(R.id.clear_item)
         visibleOnlyInDefault(R.id.restart_logging_item)
@@ -523,16 +560,9 @@ internal class LogsFragment :
         val layoutManager = logsRecycler.layoutManager as? LinearLayoutManager
         val savedState = runCatching { layoutManager?.onSaveInstanceState() }.getOrNull()
 
-        Log.w(
-            LOGS_LOG_TAG,
-            "submit rows=${items.size} paused=$paused adapter=${adapter.itemCount}",
-        )
-
         // submitList(null) here made AsyncListDiffer take both "empty" fast paths, so the
         // DiffUtil callback never ran: every refresh removed and re-inserted all rows
         adapter.submitList(items) {
-            Log.w(LOGS_LOG_TAG, "submitted rows=${items.size} adapter=${adapter.itemCount}")
-
             try {
                 if (paused) {
                     if (savedState != null) layoutManager?.onRestoreInstanceState(savedState)

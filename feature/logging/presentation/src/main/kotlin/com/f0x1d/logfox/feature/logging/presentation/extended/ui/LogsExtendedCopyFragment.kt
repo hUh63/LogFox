@@ -36,7 +36,7 @@ internal class LogsExtendedCopyFragment :
 
     private companion object {
         // TextView layout is O(n) on the main thread, the full text stays available for copying
-        const val MAX_PREVIEW_CHARS = 200_000
+        const val MAX_PREVIEW_CHARS = 1_000_000
     }
 
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = FragmentLogsExtendedCopyBinding.inflate(inflater, container, false)

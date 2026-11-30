@@ -1,0 +1,336 @@
+package com.f0x1d.logfox.feature.logging.presentation.overlay
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.Build
+import android.provider.Settings
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.f0x1d.logfox.core.context.OPEN_APP_INTENT_ID
+import com.f0x1d.logfox.core.ui.icons.Icons
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.logging.presentation.R
+import com.f0x1d.logfox.feature.logging.presentation.service.MainActivityPendingIntentProvider
+import com.f0x1d.logfox.feature.notifications.api.LOGGING_STATUS_CHANNEL_ID
+import com.f0x1d.logfox.feature.strings.Strings
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import timber.log.Timber
+import javax.inject.Inject
+import kotlin.math.abs
+
+/**
+ * A draggable floating window with the live log tail, modelled on the "floating logcat" that
+ * Logcat Extreme offers. It reads the same in-memory buffer the list uses, so nothing extra is
+ * collected and the window keeps working while the app itself is in the background.
+ *
+ * Everything here is an independent implementation: the panel is inflated from a local layout,
+ * positioned with a single [WindowManager.LayoutParams] and updated by a throttled collect on
+ * the logs flow.
+ */
+@AndroidEntryPoint
+class OverlayLogService : LifecycleService() {
+
+    companion object {
+        const val ACTION_STOP = "logfox.OVERLAY_STOP"
+
+        // Positive, and different from the LoggingService id so both can run side by side
+        private const val NOTIFICATION_ID = 0x10F2
+        private const val MAX_LINES = 300
+        private const val TAP_SLOP_DP = 6f
+    }
+
+    @Inject
+    internal lateinit var getLogsFlowUseCase: GetLogsFlowUseCase
+
+    @Inject
+    internal lateinit var mainActivityPendingIntentProvider: MainActivityPendingIntentProvider
+
+    private lateinit var windowManager: WindowManager
+
+    private var panelView: View? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+    private var panelText: TextView? = null
+    private var panelScroll: ScrollView? = null
+    private var pauseButton: TextView? = null
+
+    private var collectJob: Job? = null
+    private var paused = false
+
+    // Kept so resuming can repaint immediately: if logging itself is paused/stopped the flow
+    // emits nothing new, and the panel would stay frozen on the pre-pause frame
+    @Volatile
+    private var lastLines: List<LogLine>? = null
+
+    override fun onCreate() {
+        super.onCreate()
+
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        ensureForeground()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+
+        // startForegroundService() only gives ~5 s, and a re-start of an existing instance also
+        // reaches here, so this is not limited to onCreate()
+        ensureForeground()
+
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            // Revoked while the service was already running, or started from a stale check
+            Timber.w("Overlay permission missing, stopping floating logs")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (panelView == null) {
+            showPanel()
+        }
+
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        collectJob?.cancel()
+        collectJob = null
+        hidePanel()
+
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+
+        super.onDestroy()
+    }
+
+    private fun ensureForeground() {
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification(),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    0
+                },
+            )
+        }.onFailure { throwable ->
+            Timber.e(throwable, "Failed to enter the foreground, stopping floating logs")
+            stopSelf()
+        }
+    }
+
+    private fun notification() = NotificationCompat.Builder(this, LOGGING_STATUS_CHANNEL_ID)
+        .setContentTitle(getString(Strings.overlay_logs))
+        .setSmallIcon(Icons.ic_logfox)
+        .setOngoing(true)
+        .setContentIntent(mainActivityPendingIntentProvider.provide(OPEN_APP_INTENT_ID))
+        .build()
+
+    @SuppressLint("ClickableViewAccessibility", "InflateParams")
+    private fun showPanel() {
+        val view = runCatching {
+            LayoutInflater.from(this).inflate(R.layout.overlay_log_panel, null)
+        }.onFailure { throwable ->
+            Timber.e(throwable, "Failed to inflate the floating log panel")
+        }.getOrNull() ?: run {
+            stopSelf()
+            return
+        }
+
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            dp(320),
+            dp(220),
+            type,
+            // NOT_FOCUSABLE keeps the window from stealing input (an overlay that takes focus
+            // blocks the keyboard in whatever app is underneath); it can still be touched and
+            // scrolled.
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(8)
+            y = dp(96)
+        }
+
+        panelText = view.findViewById(R.id.panelText)
+        panelScroll = view.findViewById(R.id.panelScroll)
+        pauseButton = view.findViewById(R.id.pauseButton)
+
+        view.findViewById<TextView>(R.id.closeButton).setOnClickListener {
+            stopSelf()
+        }
+
+        pauseButton?.apply {
+            text = getString(Strings.pause)
+            setOnClickListener { setPaused(!paused) }
+        }
+
+        installDrag(view.findViewById(R.id.panelHeader), params)
+
+        val added = runCatching {
+            windowManager.addView(view, params)
+        }.onFailure { throwable ->
+            Timber.e(throwable, "Failed to add the floating log panel")
+        }.isSuccess
+
+        if (!added) {
+            stopSelf()
+            return
+        }
+
+        panelView = view
+        panelParams = params
+
+        startCollecting()
+    }
+
+    private fun hidePanel() {
+        val view = panelView ?: return
+        panelView = null
+        panelText = null
+        panelScroll = null
+        pauseButton = null
+        panelParams = null
+
+        runCatching { windowManager.removeView(view) }
+            .onFailure { throwable -> Timber.w(throwable, "Failed to remove the floating panel") }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun installDrag(handle: View?, params: WindowManager.LayoutParams) {
+        if (handle == null) return
+
+        val slop = TAP_SLOP_DP * resources.displayMetrics.density
+
+        var startX = 0
+        var startY = 0
+        var touchX = 0f
+        var touchY = 0f
+
+        handle.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x
+                    startY = params.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - touchX
+                    val dy = event.rawY - touchY
+
+                    if (abs(dx) > slop || abs(dy) > slop) {
+                        params.x = startX + dx.toInt()
+                        params.y = startY + dy.toInt()
+
+                        val view = panelView ?: return@setOnTouchListener true
+
+                        runCatching { windowManager.updateViewLayout(view, params) }
+                            .onFailure { throwable ->
+                                Timber.w(throwable, "Failed to move the floating panel")
+                            }
+                    }
+
+                    true
+                }
+
+                else -> true
+            }
+        }
+    }
+
+    private fun startCollecting() {
+        collectJob?.cancel()
+
+        collectJob = lifecycleScope.launch {
+            try {
+                getLogsFlowUseCase().collect { lines -> render(lines) }
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+
+                // One failed render must not end the stream: the window would freeze on the
+                // last frame while the notification still claimed it was live
+                Timber.e(e, "Floating log collection failed")
+            }
+        }
+    }
+
+    private fun setPaused(value: Boolean) {
+        paused = value
+        pauseButton?.text = getString(if (paused) Strings.resume else Strings.pause)
+
+        if (!paused) {
+            lastLines?.let { render(it) }
+        }
+    }
+
+    private fun render(lines: List<LogLine>) {
+        lastLines = lines
+
+        if (paused) return
+
+        val text = panelText ?: return
+
+        // Only the tail is rendered: a 60k-row buffer rebuilt into one string per tick would
+        // burn the UI thread for no visible benefit (the panel shows a few dozen rows)
+        val tail = if (lines.size > MAX_LINES) {
+            lines.subList(lines.size - MAX_LINES, lines.size)
+        } else {
+            lines
+        }
+
+        val builder = StringBuilder(tail.size * 64)
+
+        for (line in tail) {
+            builder
+                .append(line.level.letter)
+                .append(' ')
+                .append(line.tag)
+
+            if (line.content.isNotEmpty()) {
+                builder.append(": ").append(line.content)
+            }
+
+            builder.append('\n')
+        }
+
+        text.text = builder
+
+        panelScroll?.post {
+            runCatching { panelScroll?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+}

@@ -105,7 +105,7 @@ class StoredLogsTool(
     }
 
     companion object {
-        private const val MAX_FILE_CHARS = 500_000
+        private const val MAX_FILE_CHARS = 4_000_000
         private const val MAX_TOTAL_CHARS = 1_500_000
     }
 }

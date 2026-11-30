@@ -7,7 +7,25 @@ interface LogsSettingsRepository {
         const val LOGS_EXPANDED_DEFAULT = false
         const val LOGS_UPDATE_INTERVAL_DEFAULT = 300L
         const val LOGS_TEXT_SIZE_DEFAULT = 14
-        const val LOGS_DISPLAY_LIMIT_DEFAULT = 10000
+
+        // A flat 10_000 lines was both wasteful (a device with a 512 MB heap can hold far more)
+        // and cramped at the same time. The default is now derived from the heap budget: a log
+        // line costs roughly 400-600 bytes once the strings are counted, so a heap / 8 budget
+        // with a 2x safety factor still leaves plenty of room for the UI copies.
+        val LOGS_DISPLAY_LIMIT_DEFAULT: Int = logsDisplayLimitForHeap(
+            Runtime.getRuntime().maxMemory(),
+        )
+
+        fun logsDisplayLimitForHeap(heapBytes: Long): Int {
+            val heapMb = heapBytes / (1024L * 1024L)
+
+            return when {
+                heapMb >= 512L -> 60_000
+                heapMb >= 256L -> 40_000
+                heapMb >= 128L -> 24_000
+                else -> 12_000
+            }
+        }
     }
 
     fun logsUpdateInterval(): PreferenceStateFlow<Long>

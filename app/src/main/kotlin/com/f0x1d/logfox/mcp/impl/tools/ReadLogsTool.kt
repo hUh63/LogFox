@@ -128,7 +128,7 @@ class ReadLogsTool(
         private const val MODE_DUMP = "dump"
 
         private const val DEFAULT_COUNT = 100
-        private const val MAX_COUNT = 500
+        private const val MAX_COUNT = 2_000
 
         private const val LIVE_TIMEOUT_MS = 5000L
     }

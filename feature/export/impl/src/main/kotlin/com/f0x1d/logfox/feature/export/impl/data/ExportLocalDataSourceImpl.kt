@@ -94,6 +94,9 @@ internal class ExportLocalDataSourceImpl @Inject constructor(
     }
 
     private companion object {
-        const val MAX_IMPORT_BYTES = 64 * 1024 * 1024
+        // Importing a backup/filters file used to fail above 64 MB. The stream is still read
+        // chunk by chunk, only the resulting String is held, and 256 MB of *source bytes* is
+        // far beyond any real filter set while still bounded.
+        const val MAX_IMPORT_BYTES = 256 * 1024 * 1024
     }
 }

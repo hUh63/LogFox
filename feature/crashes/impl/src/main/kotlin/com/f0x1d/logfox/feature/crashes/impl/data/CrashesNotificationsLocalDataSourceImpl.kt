@@ -175,7 +175,7 @@ constructor(
 
         private const val CRASH_TAG_PREFIX = "crash:"
 
-        private const val MAX_NOTIFICATION_LOG_CHARS = 2000
-        private const val MAX_COPYABLE_LOG_CHARS = 100_000
+        private const val MAX_NOTIFICATION_LOG_CHARS = 6000
+        private const val MAX_COPYABLE_LOG_CHARS = 300_000
     }
 }

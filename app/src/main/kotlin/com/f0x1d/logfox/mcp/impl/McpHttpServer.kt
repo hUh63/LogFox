@@ -993,12 +993,14 @@ internal class McpHttpServer(
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
 
         private const val SSE_KEEPALIVE_MS = 15_000L
-        private const val MAX_BODY_BYTES = 4 * 1024 * 1024
+        // 4 MB rejected large tool payloads (long log ranges, big filter sets). The body is
+        // read into a bounded buffer right after authentication, so 16 MB is still safe.
+        private const val MAX_BODY_BYTES = 16 * 1024 * 1024
         private const val MAX_HEADERS = 100
         private const val MAX_LINE_BYTES = 8 * 1024
         private const val SOCKET_TIMEOUT_MS = 15_000
         private const val MAX_CLIENTS = 32
-        private const val MAX_CONCURRENT_REQUESTS = 8
+        private const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L
         private const val STREAM_TIMEOUT_MS = 10_000L
 

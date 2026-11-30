@@ -6,7 +6,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.LinkedList
+import java.util.ArrayDeque
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -15,7 +15,9 @@ internal class LogsBufferDataSourceImpl @Inject constructor(
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
 ) : LogsBufferDataSource {
 
-    private val buffer = LinkedList<LogLine>()
+    // An ArrayDeque hands out a contiguous snapshot and keeps the tail inserts cheap; the
+    // LinkedList version chased a node per line on every getAll() (once per update tick)
+    private val buffer = ArrayDeque<LogLine>()
     private val mutex = Mutex()
 
     override suspend fun add(logLine: LogLine, limit: Int) = withContext(defaultDispatcher) {
@@ -44,6 +46,8 @@ internal class LogsBufferDataSourceImpl @Inject constructor(
     }
 
     override suspend fun lastLog(): LogLine? = withContext(defaultDispatcher) {
-        mutex.withLock { buffer.lastOrNull() }
+        // lastOrNull() is the Iterable extension and walks the whole deque; ArrayDeque has an
+        // O(1) peekLast(), and this runs on every collected line
+        mutex.withLock { buffer.peekLast() }
     }
 }

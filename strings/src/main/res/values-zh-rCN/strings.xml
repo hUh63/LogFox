@@ -234,4 +234,6 @@
     <string name="file_too_large_to_render">文件过大，仅显示开头部分</string>
     <string name="mcp_server_auth">需要访问令牌</string>
     <string name="mcp_server_auth_desc">关闭后，同一网络下的任何设备都能读取和清空你的日志。修改后需重启服务器生效。</string>
+    <string name="overlay_logs">悬浮窗日志</string>
+    <string name="overlay_permission_required">请先授予 LogFox「显示在其他应用上层」权限才能显示悬浮窗</string>
 </resources>

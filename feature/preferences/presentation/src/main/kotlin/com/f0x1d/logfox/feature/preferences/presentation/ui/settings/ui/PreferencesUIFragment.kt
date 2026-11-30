@@ -13,6 +13,7 @@ import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.core.ui.preference.setupAsEditTextPreference
 import com.f0x1d.logfox.core.ui.preference.setupAsListPreference
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
+import com.f0x1d.logfox.feature.preferences.api.data.LogsSettingsRepository
 import com.f0x1d.logfox.feature.preferences.presentation.R
 import com.f0x1d.logfox.feature.preferences.presentation.fillWithStrings
 import com.f0x1d.logfox.feature.preferences.presentation.ui.settings.PreferencesUICommand
@@ -188,8 +189,19 @@ internal class PreferencesUIFragment :
                 },
                 save = { context, value ->
                     context.catchingNotNumber {
+                        // The field accepted anything: "0" emptied the buffer on every line and
+                        // a typo could ask for millions of rows. Clamp to a sane window that
+                        // still scales past the adaptive default.
+                        val limit = value?.toInt()?.coerceIn(
+                            MIN_LOGS_DISPLAY_LIMIT,
+                            maxOf(
+                                MIN_LOGS_DISPLAY_LIMIT,
+                                LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT * 2,
+                            ),
+                        )
+
                         context.currentFragment<PreferencesUIFragment>()?.submit(
-                            PreferencesUICommand.LogsDisplayLimitChanged(value?.toInt()),
+                            PreferencesUICommand.LogsDisplayLimitChanged(limit),
                         )
                     }
                 },
@@ -238,5 +250,9 @@ internal class PreferencesUIFragment :
                 Unit
             }
         }
+    }
+
+    private companion object {
+        const val MIN_LOGS_DISPLAY_LIMIT = 1_000
     }
 }

@@ -54,6 +54,11 @@
     </item>
 
     <item
+        android:id="@+id/overlay_item"
+        android:title="@string/overlay_logs"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/save_current_log_item"
         android:icon="@drawable/ic_save"
         android:title="@string/save_all_logs"

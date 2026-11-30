@@ -101,7 +101,7 @@ constructor() : Reducer<PreferencesUIState, PreferencesUICommand, PreferencesUIS
 
         is PreferencesUICommand.LogsDisplayLimitChanged -> {
             val limit =
-                command.limit?.coerceAtLeast(0)
+                command.limit?.coerceAtLeast(1)
                     ?: LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT
             state.copy(logsDisplayLimit = limit).withSideEffects(
                 PreferencesUISideEffect.SaveLogsDisplayLimit(limit),

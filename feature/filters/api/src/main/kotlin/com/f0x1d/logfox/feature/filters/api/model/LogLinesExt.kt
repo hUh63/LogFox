@@ -109,16 +109,22 @@ private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boole
  * recorder calls [suits] for every single log line, which silently turned into one Regex build
  * per filter per line (thousands per second while recording).
  */
+// A lock-free map: suits() runs for every single line while recording, so a synchronized
+// LinkedHashMap would serialise the whole pipeline on this cache. When the cap is reached only
+// one entry is dropped instead of clearing everything (clearing at 64 used to evict every hot
+// pattern at once for any filter set larger than the cap).
 private val regexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
 
-private const val MAX_CACHED_REGEX = 64
+private const val MAX_CACHED_REGEX = 256
 
 private fun cachedRegex(pattern: String): Regex? {
     regexCache[pattern]?.let { return it }
 
     val compiled = runCatching { Regex(pattern) }.getOrNull() ?: return null
 
-    if (regexCache.size >= MAX_CACHED_REGEX) regexCache.clear()
+    if (regexCache.size >= MAX_CACHED_REGEX) {
+        regexCache.keys.firstOrNull()?.let { stale -> regexCache.remove(stale) }
+    }
 
     regexCache[pattern] = compiled
 

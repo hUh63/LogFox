@@ -148,7 +148,17 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
     }
 
     private companion object {
-        const val MAX_DUMP_LINES = 50_000
-        const val MAX_DUMP_CHARS = 16L * 1024 * 1024
+        // Dumping a crash used to stop at 50k lines / 16 MB, which truncated long stacktraces
+        // on devices that had room for a lot more. Both limits now scale with the heap.
+        val MAX_DUMP_LINES: Int = if (Runtime.getRuntime().maxMemory() >= 512L * 1024 * 1024) {
+            200_000
+        } else {
+            100_000
+        }
+        val MAX_DUMP_CHARS: Long = if (Runtime.getRuntime().maxMemory() >= 512L * 1024 * 1024) {
+            64L * 1024 * 1024
+        } else {
+            32L * 1024 * 1024
+        }
     }
 }

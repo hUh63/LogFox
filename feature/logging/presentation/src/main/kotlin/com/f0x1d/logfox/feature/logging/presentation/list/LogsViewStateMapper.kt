@@ -3,12 +3,32 @@ package com.f0x1d.logfox.feature.logging.presentation.list
 import com.f0x1d.logfox.core.tea.ViewStateMapper
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.filters.api.model.filterAndSearch
+import com.f0x1d.logfox.feature.logging.presentation.list.model.LogLineItem
 import com.f0x1d.logfox.feature.logging.presentation.list.model.toPresentationModel
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
+/**
+ * Maps the log state to what the list renders.
+ *
+ * Every tick used to rebuild the whole list: [LogLine.formatOriginal] (a new string per line,
+ * plus one or two formatted dates) and a fresh [LogLineItem] for *every* buffered line. With a
+ * 10k-row buffer and a 300 ms update interval that was ~33k strings and objects per second, and
+ * with the buffer limit now scaling with the heap it would have been far worse - while the vast
+ * majority of those items were identical to the ones from the previous tick.
+ *
+ * Items are therefore cached per log line id and reused until one of their real inputs changes
+ * (shown values, text size, expanded state, selected state). The cache is a plain
+ * [ConcurrentHashMap] because the view state flow can be collected from more than one place;
+ * a miss simply re-formats a line, so a concurrent read can never produce wrong output.
+ */
 internal class LogsViewStateMapper @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
 ) : ViewStateMapper<LogsState, LogsViewState> {
+
+    private class CacheEntry(val signature: Int, val item: LogLineItem)
+
+    private val itemCache = ConcurrentHashMap<Long, CacheEntry>(512)
 
     override fun map(state: LogsState): LogsViewState {
         // Only the persistent filters and the search are applied here. The quick level row
@@ -22,20 +42,52 @@ internal class LogsViewStateMapper @Inject constructor(
                 caseSensitive = state.caseSensitive,
             )
 
-        return LogsViewState(
-            logs = filteredLogs.map { line ->
+        // Everything that affects the *formatted* text, hashed once per pass instead of
+        // being compared field by field for every row
+        val formatSignature = state.showLogValues.hashCode() * 31 + state.textSize
+        val expandedDefault = state.logsExpanded
+        val selectedIds = state.selectedIds
+        val overrides = state.expandedOverrides
+
+        val logs = ArrayList<LogLineItem>(filteredLogs.size)
+
+        for (line in filteredLogs) {
+            val expanded = overrides.getOrElse(line.id) { expandedDefault }
+            val selected = line.id in selectedIds
+
+            var signature = formatSignature * 31 + if (expanded) 1 else 0
+            signature = signature * 31 + if (selected) 1 else 0
+
+            val cached = itemCache[line.id]
+            val item = if (cached != null && cached.signature == signature) {
+                cached.item
+            } else {
                 line.toPresentationModel(
                     displayText = line.formatOriginal(
                         values = state.showLogValues,
                         formatDate = dateTimeFormatter::formatDate,
                         formatTime = dateTimeFormatter::formatTime,
                     ),
-                    expanded = state.expandedOverrides.getOrElse(line.id) { state.logsExpanded },
-                    selected = line.id in state.selectedIds,
+                    expanded = expanded,
+                    selected = selected,
                     // Guards against a 0 saved by an older build: 0 sp renders invisible rows
                     textSize = state.textSize.coerceIn(6, 40).toFloat(),
-                )
-            },
+                ).also { itemCache[line.id] = CacheEntry(signature, it) }
+            }
+
+            logs.add(item)
+        }
+
+        // Once lines get evicted from the buffer their entries would stay behind forever (a
+        // new line every few ms). Sweeping only when the cache has clearly outgrown the list
+        // keeps the hot path free of per-tick bookkeeping.
+        if (itemCache.size > filteredLogs.size * 2 + 1_024) {
+            val alive = filteredLogs.mapTo(HashSet(filteredLogs.size)) { it.id }
+            itemCache.keys.retainAll(alive)
+        }
+
+        return LogsViewState(
+            logs = logs,
             logsChanged = state.logsChanged,
             paused = state.paused,
             query = state.query,
@@ -44,8 +96,8 @@ internal class LogsViewStateMapper @Inject constructor(
             // Count only selected lines that survived the current query/filters. The toolbar
             // used to claim "N selected" while far fewer rows were highlighted, and
             // copy/export included lines the user could not see
-            selecting = filteredLogs.any { it.id in state.selectedIds },
-            selectedCount = filteredLogs.count { it.id in state.selectedIds },
+            selecting = filteredLogs.any { it.id in selectedIds },
+            selectedCount = filteredLogs.count { it.id in selectedIds },
             resumeLoggingWithBottomTouch = state.resumeLoggingWithBottomTouch,
             listRevision = state.listRevision,
         )

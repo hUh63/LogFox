@@ -29,7 +29,13 @@ class LogFileViewerActivity : AppCompatActivity() {
 
     private companion object {
         // Keep in memory something sane, huge files are truncated instead of crashing
-        private const val MAX_BYTES = 8 * 1024 * 1024
+        // 8 MB cut off most exported logs. Reading is streamed and the *render* cap below still
+        // protects the UI thread, so the file can be much larger than what is drawn at once.
+        private val MAX_BYTES: Int = if (Runtime.getRuntime().maxMemory() >= 512L * 1024 * 1024) {
+            64 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        }
 
         // TextView layout is O(n) and it was done twice (two views). Rendering multi-megabyte
         // text on the main thread froze the screen, so the preview is capped

@@ -259,4 +259,6 @@
     <string name="view_log_dump">View full log dump</string>
     <string name="mcp_server_auth">Require access token</string>
     <string name="mcp_server_auth_desc">Off: any device on the same network can read and clear your logs. Restart the server after changing this.</string>
+    <string name="overlay_logs">Floating logs</string>
+    <string name="overlay_permission_required">Grant the Display over other apps permission to LogFox to show the floating window</string>
 </resources>
