@@ -433,6 +433,10 @@ internal class CrashDetailsFragment :
         }
     }
 
+    private fun snackbar(message: CharSequence) {
+        Snackbar.make(binding.root, message, Snackbar.LENGTH_LONG).show()
+    }
+
     private fun snackbar(messageRes: Int) {
         Snackbar.make(binding.root, messageRes, Snackbar.LENGTH_SHORT).show()
     }
