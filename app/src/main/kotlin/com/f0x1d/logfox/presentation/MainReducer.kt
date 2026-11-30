@@ -21,6 +21,12 @@ internal class MainReducer @Inject constructor() : Reducer<MainState, MainComman
             MainSideEffect.SaveNotificationsPermissionAsked,
         )
 
+        MainCommand.MarkNotificationSettingsHintShown -> state.copy(
+            notificationSettingsHintShown = true,
+        ).withSideEffects(
+            MainSideEffect.SaveNotificationSettingsHintShown,
+        )
+
         MainCommand.BackPressedAtRoot -> state.withSideEffects(
             MainSideEffect.HandleBackExit,
         )

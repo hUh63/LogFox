@@ -125,11 +125,19 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
     }
 
     override suspend fun pause() = withContext(ioDispatcher) {
+        // Only a running recording can be paused. Without this check a pause tapped while the
+        // session was already SAVING/IDLE moved the state to PAUSED and re-posted a
+        // "paused" notification that nobody cancelled afterwards - a zombie notification
+        // whose buttons acted on a finished session.
+        if (state.value != RecordingState.RECORDING) return@withContext
+
         state.update { RecordingState.PAUSED }
         notificationsLocalDataSource.sendRecordingPausedNotification()
     }
 
     override suspend fun resume() = withContext(ioDispatcher) {
+        if (state.value != RecordingState.PAUSED) return@withContext
+
         state.update { RecordingState.RECORDING }
         notificationsLocalDataSource.sendRecordingNotification()
     }
@@ -179,6 +187,9 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
             recordingFile = null
             consecutiveWriteFailures = 0
             state.update { RecordingState.IDLE }
+
+            // A notification posted while the session was being saved must not outlive it
+            runCatching { notificationsLocalDataSource.cancelRecordingNotification() }
         }
     }
 

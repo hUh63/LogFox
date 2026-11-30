@@ -3,6 +3,12 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <Preference
+        android:title="@string/grant_notification_permission"
+        android:summary="@string/open_system_settings"
+        android:key="pref_grant_notification_permission"
+        app:iconSpaceReserved="false"/>
+
+    <Preference
         android:title="@string/no_notification_permission"
         android:summary="@string/notification_permission_is_required"
         android:key="pref_notifications_permission"

@@ -4,4 +4,6 @@ import com.fredporciuncula.flow.preferences.Preference
 
 internal interface NotificationsSettingsLocalDataSource {
     fun askedNotificationsPermission(): Preference<Boolean>
+
+    fun notificationSettingsHintShown(): Preference<Boolean>
 }

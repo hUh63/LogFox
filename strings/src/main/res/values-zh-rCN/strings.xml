@@ -89,6 +89,9 @@
     <string name="logs">日志</string>
     <string name="no_notification_permission">没有通知权限</string>
     <string name="notification_permission_is_required">发送崩溃通知需要通知权限</string>
+    <string name="grant_notification_permission">授予通知权限</string>
+    <string name="open_system_settings">打开系统设置</string>
+    <string name="notification_permission_denied_hint">通知权限已关闭，崩溃和录制通知无法显示。可以在系统设置中为 LogFox 开启。</string>
     <string name="logging_notification">日志的通知</string>
     <string name="resume_logging_with_bottom_edge_touch">跳转到底部时恢复记录</string>
     <string name="start_on_launch">跟随 App 启动</string>

@@ -210,8 +210,13 @@ internal class LogsFragment :
                         RecyclerView.SCROLL_STATE_DRAGGING -> send(LogsCommand.Pause)
 
                         RecyclerView.SCROLL_STATE_IDLE -> {
-                            if (viewModel.state.value.paused &&
-                                viewModel.state.value.resumeLoggingWithBottomTouch &&
+                            // Read the store's synchronous state: the mapped one lags behind,
+                            // so a fast drag followed by a quick release saw paused == false and
+                            // never resumed, leaving the list frozen on the old rows.
+                            val domain = viewModel.domainState.value
+
+                            if (domain.paused &&
+                                domain.resumeLoggingWithBottomTouch &&
                                 !recyclerView.canScrollVertically(1)
                             ) {
                                 send(LogsCommand.Resume)
@@ -223,7 +228,7 @@ internal class LogsFragment :
         )
 
         scrollFab.setOnClickListener {
-            if (viewModel.state.value.resumeLoggingWithBottomTouch) {
+            if (viewModel.domainState.value.resumeLoggingWithBottomTouch) {
                 send(LogsCommand.Resume)
             } else {
                 scrollLogToBottom()

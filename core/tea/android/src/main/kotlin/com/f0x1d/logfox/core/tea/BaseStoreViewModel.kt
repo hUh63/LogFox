@@ -22,7 +22,11 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
     effectHandlers: List<EffectHandler<SideEffect, Command>>,
     private val viewStateMapper: ViewStateMapper<State, ViewState>,
     initialSideEffects: List<SideEffect> = emptyList(),
-    viewStateMappingDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    // Main is the wrong default: a mapper for a screen with thousands of rows rebuilds every
+    // item on each state change, and the whole point of mapping off the store is that this does
+    // not block input. Mappers are pure data transforms (no Context/resources), so Default is
+    // safe; a caller that needs a specific thread can still pass one.
+    viewStateMappingDispatcher: CoroutineDispatcher = Dispatchers.Default,
     sideEffectPersistenceNamespace: String? = null,
 ) : ViewModel() {
 

@@ -6,6 +6,7 @@ import javax.inject.Inject
 internal class MainViewStateMapper @Inject constructor() : ViewStateMapper<MainState, MainViewState> {
     override fun map(state: MainState) = MainViewState(
         askedNotificationsPermission = state.askedNotificationsPermission,
+        notificationSettingsHintShown = state.notificationSettingsHintShown,
         openCrashesOnStartup = state.openCrashesOnStartup,
     )
 }

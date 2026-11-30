@@ -12,4 +12,6 @@ internal class NotificationsSettingsRepositoryImpl @Inject constructor(
 ) : NotificationsSettingsRepository {
 
     override fun askedNotificationsPermission(): PreferenceStateFlow<Boolean> = localDataSource.askedNotificationsPermission().asPreferenceStateFlow()
+
+    override fun notificationSettingsHintShown(): PreferenceStateFlow<Boolean> = localDataSource.notificationSettingsHintShown().asPreferenceStateFlow()
 }

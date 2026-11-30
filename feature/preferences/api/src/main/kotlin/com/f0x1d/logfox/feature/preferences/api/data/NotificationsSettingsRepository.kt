@@ -4,4 +4,7 @@ import com.f0x1d.logfox.core.preferences.api.PreferenceStateFlow
 
 interface NotificationsSettingsRepository {
     fun askedNotificationsPermission(): PreferenceStateFlow<Boolean>
+
+    /** Whether the one-time "open system settings" hint was already shown. */
+    fun notificationSettingsHintShown(): PreferenceStateFlow<Boolean>
 }

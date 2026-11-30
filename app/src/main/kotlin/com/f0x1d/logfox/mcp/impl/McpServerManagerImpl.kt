@@ -129,13 +129,11 @@ class McpServerManagerImpl @Inject constructor(
     private fun ensureToken(): String {
         val preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
-        // The toggle exists so LAN access can be used without a token when the user accepts
-        // the risk; an empty token disables the check in McpHttpServer
-        if (!preferences.getBoolean(PREF_MCP_SERVER_AUTH_ENABLED, true)) return ""
-
         // Stored in its own file and excluded from Auto Backup / device transfer: the token
         // is the only thing guarding a server that listens on every interface, and the
-        // default preferences file is backed up
+        // default preferences file is backed up. The migration runs before the auth toggle is
+        // checked - a token left behind by an older build must not stay in the backed-up file
+        // even while auth is disabled.
         val secret = context.getSharedPreferences(SECRET_PREFS_NAME, Context.MODE_PRIVATE)
 
         val migrated = secret.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }
@@ -146,6 +144,10 @@ class McpServerManagerImpl @Inject constructor(
                         preferences.edit().remove(PREF_MCP_SERVER_TOKEN).apply()
                     }
                 }
+
+        // The toggle exists so LAN access can be used without a token when the user accepts
+        // the risk; an empty token disables the check in McpHttpServer
+        if (!preferences.getBoolean(PREF_MCP_SERVER_AUTH_ENABLED, true)) return ""
 
         if (migrated != null) return migrated
 

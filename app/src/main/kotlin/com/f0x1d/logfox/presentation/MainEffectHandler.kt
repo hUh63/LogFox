@@ -8,6 +8,7 @@ import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.feature.logging.presentation.service.LoggingService
 import com.f0x1d.logfox.feature.preferences.api.domain.notifications.SetAskedNotificationsPermissionUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.notifications.SetNotificationSettingsHintShownUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetStopLoggingOnBackExitUseCase
 import dagger.hilt.android.qualifiers.ApplicationContext
 import timber.log.Timber
@@ -16,6 +17,7 @@ import javax.inject.Inject
 internal class MainEffectHandler @Inject constructor(
     @ApplicationContext private val context: Context,
     private val setAskedNotificationsPermissionUseCase: SetAskedNotificationsPermissionUseCase,
+    private val setNotificationSettingsHintShownUseCase: SetNotificationSettingsHintShownUseCase,
     private val getStopLoggingOnBackExitUseCase: GetStopLoggingOnBackExitUseCase,
     private val loggingServiceDelegate: LoggingServiceDelegate,
 ) : EffectHandler<MainSideEffect, MainCommand> {
@@ -47,6 +49,10 @@ internal class MainEffectHandler @Inject constructor(
 
             MainSideEffect.SaveNotificationsPermissionAsked -> {
                 setAskedNotificationsPermissionUseCase(true)
+            }
+
+            MainSideEffect.SaveNotificationSettingsHintShown -> {
+                setNotificationSettingsHintShownUseCase(true)
             }
 
             MainSideEffect.HandleBackExit -> {

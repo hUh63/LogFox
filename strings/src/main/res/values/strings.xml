@@ -105,6 +105,9 @@
     <string name="logs">Logs</string>
     <string name="no_notification_permission">No notifications permission</string>
     <string name="notification_permission_is_required">Permission is required to send notifications with crashes</string>
+    <string name="grant_notification_permission">Grant notification permission</string>
+    <string name="open_system_settings">Open system settings</string>
+    <string name="notification_permission_denied_hint">Notification permission is turned off, so crash and recording notifications cannot be shown. You can enable it in the system settings for LogFox.</string>
     <string name="logging_notification">Notification about logging</string>
     <string name="resume_logging_with_bottom_edge_touch">Resume logging with bottom edge touch</string>
     <string name="start_on_launch">Start on app launch</string>

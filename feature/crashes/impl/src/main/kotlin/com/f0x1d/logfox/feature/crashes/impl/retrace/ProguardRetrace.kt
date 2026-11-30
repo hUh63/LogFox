@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.impl.retrace
 
+import java.io.BufferedReader
+
 /**
  * A minimal but faithful implementation of ProGuard/R8 stack trace retracing.
  *
@@ -19,30 +21,40 @@ package com.f0x1d.logfox.feature.crashes.impl.retrace
  * ```
  *
  * Pure Kotlin on purpose: no Android dependencies, so it can be unit tested.
+ *
+ * **Memory / speed notes**
+ *
+ * A real mapping for a large app can contain millions of methods. The previous version built
+ * one `MethodMapping` object plus two `IntRange` objects per line, and matched four regular
+ * expressions per line while parsing. Both are gone:
+ *
+ * - parsing is a single hand-written scan over each line (no regex),
+ * - every method is stored as two int pairs in parallel `IntArray`s, so a method costs
+ *   ~4 ints + one string reference instead of three objects,
+ * - [parse] consumes a [BufferedReader], so the file never has to be loaded as one String.
  */
 class ProguardRetrace private constructor(
-    private val classes: Map<String, ClassMapping>,
+    private val classes: HashMap<String, ClassInfo>,
 ) {
 
-    data class MethodMapping(
-        val obfuscatedName: String,
-        val originalName: String,
-        val returnType: String,
-        val arguments: String,
-        /** Line range in the original source. */
-        val originalLines: IntRange?,
-        /** Line range in the obfuscated code (R8 inline frames only). */
-        val obfuscatedLines: IntRange?,
-    )
+    fun retrace(text: String): String {
+        val out = StringBuilder(text.length + 256)
+        var start = 0
 
-    data class ClassMapping(
-        val obfuscatedName: String,
-        val originalName: String,
-        val methods: Map<String, List<MethodMapping>>,
-    )
+        while (start <= text.length) {
+            val newline = text.indexOf('\n', start)
 
-    fun retrace(text: String): String = text.lineSequence().joinToString("\n") { line ->
-        retraceLine(line)
+            if (newline < 0) {
+                out.append(retraceLine(text.substring(start)))
+                break
+            }
+
+            out.append(retraceLine(text.substring(start, newline)))
+            out.append('\n')
+            start = newline + 1
+        }
+
+        return out.toString()
     }
 
     fun retraceLine(line: String): String {
@@ -68,49 +80,18 @@ class ProguardRetrace private constructor(
 
         val lineNumber = LINE_NUMBER_REGEX.find(location)?.groupValues?.get(1)?.toIntOrNull()
 
-        val method = pickMethod(classMapping.methods[obfuscatedMethod], lineNumber)
-            ?: return null
+        val group = classMapping.groups[obfuscatedMethod] ?: return null
+        val index = group.pickIndex(lineNumber)
+        if (index < 0) return null
 
-        val originalLine = originalLineNumber(method, lineNumber)
+        val originalLine = group.originalLineNumber(index, lineNumber)
         val source = buildSource(classMapping, location, originalLine)
 
-        return "${indent}at ${classMapping.originalName}.${method.originalName}($source)"
-    }
-
-    private fun pickMethod(candidates: List<MethodMapping>?, lineNumber: Int?): MethodMapping? {
-        if (candidates.isNullOrEmpty()) return null
-
-        if (lineNumber == null) {
-            return candidates.firstOrNull { it.obfuscatedLines == null } ?: candidates.first()
-        }
-
-        // Inlined frames carry the obfuscated range, so match that one first.
-        candidates.firstOrNull { mapping -> mapping.obfuscatedLines?.contains(lineNumber) == true }
-            ?.let { return it }
-
-        // ProGuard does not renumber lines, so the obfuscated line is also a source line.
-        candidates.firstOrNull { mapping -> mapping.originalLines?.contains(lineNumber) == true }
-            ?.let { return it }
-
-        // Nothing matched: keep the frame untouched instead of guessing the first overload.
-        return null
-    }
-
-    private fun originalLineNumber(method: MethodMapping, lineNumber: Int?): Int? {
-        if (lineNumber == null) return null
-
-        val obfuscated = method.obfuscatedLines
-        val original = method.originalLines
-
-        return if (obfuscated != null && original != null && lineNumber in obfuscated) {
-            original.first + (lineNumber - obfuscated.first)
-        } else {
-            lineNumber
-        }
+        return "${indent}at ${classMapping.originalName}.${group.originalNames[index]}($source)"
     }
 
     private fun buildSource(
-        classMapping: ClassMapping,
+        classMapping: ClassInfo,
         location: String,
         originalLine: Int?,
     ): String {
@@ -135,112 +116,253 @@ class ProguardRetrace private constructor(
         return "$prefix${classMapping.originalName}$suffix"
     }
 
+    /** All overloads/inline frames that share one obfuscated method name. */
+    private class MethodGroup {
+        private var size = 0
+
+        private var originalNames: Array<String?> = arrayOfNulls(2)
+        private var sourceStart = IntArray(2)
+        private var sourceEnd = IntArray(2)
+        private var obfuscatedStart = IntArray(2)
+        private var obfuscatedEnd = IntArray(2)
+
+        fun add(name: String, sourceStart: Int, sourceEnd: Int, obfuscatedStart: Int, obfuscatedEnd: Int) {
+            if (size == originalNames.size) grow()
+
+            originalNames[size] = name
+            this.sourceStart[size] = sourceStart
+            this.sourceEnd[size] = sourceEnd
+            this.obfuscatedStart[size] = obfuscatedStart
+            this.obfuscatedEnd[size] = obfuscatedEnd
+            size++
+        }
+
+        private fun grow() {
+            val newSize = size * 2
+
+            originalNames = originalNames.copyOf(newSize)
+            sourceStart = sourceStart.copyOf(newSize)
+            sourceEnd = sourceEnd.copyOf(newSize)
+            obfuscatedStart = obfuscatedStart.copyOf(newSize)
+            obfuscatedEnd = obfuscatedEnd.copyOf(newSize)
+        }
+
+        fun pickIndex(lineNumber: Int?): Int {
+            if (size == 0) return -1
+
+            if (lineNumber == null) {
+                for (index in 0 until size) {
+                    if (obfuscatedStart[index] < 0) return index
+                }
+
+                return 0
+            }
+
+            // Inlined frames carry the obfuscated range, so match that one first.
+            for (index in 0 until size) {
+                val start = obfuscatedStart[index]
+
+                if (start >= 0 && lineNumber in start..obfuscatedEnd[index]) return index
+            }
+
+            // ProGuard does not renumber lines, so the obfuscated line is also a source line.
+            for (index in 0 until size) {
+                if (lineNumber in sourceStart[index]..sourceEnd[index]) return index
+            }
+
+            // Nothing matched: keep the frame untouched instead of guessing an overload.
+            return -1
+        }
+
+        fun originalLineNumber(index: Int, lineNumber: Int?): Int? {
+            if (lineNumber == null) return null
+
+            val obfuscated = obfuscatedStart[index]
+            val source = sourceStart[index]
+
+            return if (obfuscated >= 0 && lineNumber in obfuscated..obfuscatedEnd[index]) {
+                source + (lineNumber - obfuscated)
+            } else {
+                lineNumber
+            }
+        }
+    }
+
+    private class ClassInfo(val originalName: String) {
+        val groups = HashMap<String, MethodGroup>(8)
+
+        fun add(method: ParsedMethod) {
+            groups.getOrPut(method.name) { MethodGroup() }.add(
+                name = method.name,
+                sourceStart = method.sourceStart,
+                sourceEnd = method.sourceEnd,
+                obfuscatedStart = method.obfuscatedStart,
+                obfuscatedEnd = method.obfuscatedEnd,
+            )
+        }
+    }
+
+    private class ParsedMethod(
+        val name: String,
+        val sourceStart: Int,
+        val sourceEnd: Int,
+        /** -1 when the mapping has no inline range for this entry. */
+        val obfuscatedStart: Int,
+        val obfuscatedEnd: Int,
+    )
+
     companion object {
-        val EMPTY = ProguardRetrace(emptyMap())
+        val EMPTY = ProguardRetrace(HashMap())
+
+        /**
+         * Hard stop for pathological files: real maps are far below this, and the index would
+         * need gigabytes beyond it.
+         */
+        private const val MAX_METHODS = 4_000_000
 
         private val FRAME_REGEX = Regex("""^(\s*)at\s+([^\s(]+)\((.*)\)\s*$""")
         private val LINE_NUMBER_REGEX = Regex(""":(\d+)\)?\s*$""")
         private val HEADER_REGEX =
             Regex("""^(\s*(?:Caused by:\s*|Suppressed:\s*)?)([A-Za-z_$][\w$.]*)(:.*)?$""")
 
-        private val CLASS_LINE_REGEX = Regex("""^(\S+)\s+->\s+(\S+):\s*$""")
-        private val METHOD_LINE_REGEX = Regex("""^\s+(\d+):(\d+):(.+)\s->\s(\S+)\s*$""")
-        private val METHOD_SIGNATURE_REGEX = Regex("""^(.*?)\s+([^\s(]+)\s*\((.*)\)$""")
-        private val INLINE_RANGE_REGEX = Regex("""^(.+?):(\d+):(\d+)$""")
+        /** Convenience overload for tests and in-memory callers. */
+        fun parse(mapping: String): ProguardRetrace = parse(mapping.reader().buffered())
 
-        fun parse(mapping: String): ProguardRetrace {
-            val builders = LinkedHashMap<String, MutableClassBuilder>()
+        /**
+         * Parses a mapping file line by line without ever holding the whole text in memory.
+         */
+        fun parse(reader: BufferedReader): ProguardRetrace {
+            val classes = HashMap<String, ClassInfo>(4096)
 
-            var current: MutableClassBuilder? = null
+            var current: ClassInfo? = null
+            var methods = 0
 
-            for (rawLine in mapping.lineSequence()) {
-                val line = rawLine.trimEnd()
+            reader.forEachLine { raw ->
+                val line = raw.trimEnd()
 
-                if (line.isBlank()) continue
+                if (line.isEmpty()) return@forEachLine
 
                 // A class header has no indentation
-                if (!line.first().isWhitespace()) {
-                    val classMatch = CLASS_LINE_REGEX.matchEntire(line)
-
-                    if (classMatch != null) {
-                        val originalName = classMatch.groupValues[1]
-                        val obfuscatedName = classMatch.groupValues[2]
-
-                        current = MutableClassBuilder(obfuscatedName, originalName)
-                        builders[obfuscatedName] = current
-                    } else {
-                        current = null
-                    }
-
-                    continue
+                if (line[0] != ' ' && line[0] != '\t') {
+                    current = parseClassHeader(line, classes)
+                    return@forEachLine
                 }
 
-                val builder = current ?: continue
+                val builder = current ?: return@forEachLine
+                val method = parseMethod(line) ?: return@forEachLine
 
-                // Field lines (`    java.lang.String name -> a`) do not match on purpose
-                val methodMatch = METHOD_LINE_REGEX.matchEntire(line) ?: continue
+                builder.add(method)
+                methods++
 
-                val sourceStart = methodMatch.groupValues[1].toIntOrNull() ?: continue
-                val sourceEnd = methodMatch.groupValues[2].toIntOrNull() ?: continue
-
-                var signature = methodMatch.groupValues[3].trim()
-                val obfuscatedMethodName = methodMatch.groupValues[4]
-
-                var obfuscatedStart: Int? = null
-                var obfuscatedEnd: Int? = null
-
-                INLINE_RANGE_REGEX.matchEntire(signature)?.let { inline ->
-                    signature = inline.groupValues[1]
-                    obfuscatedStart = inline.groupValues[2].toIntOrNull()
-                    obfuscatedEnd = inline.groupValues[3].toIntOrNull()
+                if (methods > MAX_METHODS) {
+                    throw IllegalStateException("Mapping file exceeds $MAX_METHODS methods")
                 }
-
-                val signatureMatch = METHOD_SIGNATURE_REGEX.matchEntire(signature)
-
-                val returnType = signatureMatch?.groupValues?.get(1)?.trim().orEmpty()
-                val originalMethodName = signatureMatch?.groupValues?.get(2)?.trim()
-                    ?: signature.substringBefore('(').trim()
-                val arguments = signatureMatch?.groupValues?.get(3).orEmpty()
-
-                builder.addMethod(
-                    MethodMapping(
-                        obfuscatedName = obfuscatedMethodName,
-                        originalName = originalMethodName,
-                        returnType = returnType,
-                        arguments = arguments,
-                        originalLines = rangeOf(sourceStart, sourceEnd),
-                        obfuscatedLines = if (obfuscatedStart != null && obfuscatedEnd != null) {
-                            rangeOf(obfuscatedStart, obfuscatedEnd)
-                        } else {
-                            null
-                        },
-                    ),
-                )
-            }
-
-            val classes = builders.mapValues { (obfuscatedName, builder) ->
-                ClassMapping(
-                    obfuscatedName = obfuscatedName,
-                    originalName = builder.originalName,
-                    methods = builder.methods.mapValues { (_, methods) -> methods.toList() },
-                )
             }
 
             return ProguardRetrace(classes)
         }
 
-        private fun rangeOf(start: Int, end: Int): IntRange =
-            if (start <= end) start..end else end..start
+        /** `com.example.Foo -> a.b.c:` */
+        private fun parseClassHeader(line: String, classes: HashMap<String, ClassInfo>): ClassInfo? {
+            if (!line.endsWith(':')) return null
 
-        private class MutableClassBuilder(
-            val obfuscatedName: String,
-            val originalName: String,
-        ) {
-            val methods = mutableMapOf<String, MutableList<MethodMapping>>()
+            val arrow = line.lastIndexOf(" -> ")
+            if (arrow <= 0) return null
 
-            fun addMethod(method: MethodMapping) {
-                methods.getOrPut(method.obfuscatedName) { mutableListOf() }.add(method)
+            val originalName = line.substring(0, arrow)
+            val obfuscatedName = line.substring(arrow + 4, line.length - 1)
+
+            if (originalName.isEmpty() || obfuscatedName.isEmpty()) return null
+
+            val info = ClassInfo(originalName)
+            classes[obfuscatedName] = info
+
+            return info
+        }
+
+        /**
+         * `    12:34:sig -> b` and `    12:34:sig:56:58 -> b` (inline frame).
+         *
+         * Field lines (`    java.lang.String name -> a`) have no `NN:NN:` prefix and are
+         * skipped by the first numeric check.
+         */
+        private fun parseMethod(line: String): ParsedMethod? {
+            var index = 0
+
+            while (index < line.length && (line[index] == ' ' || line[index] == '\t')) index++
+            if (index >= line.length) return null
+
+            val sourceStart = readInt(line, index) ?: return null
+            index = sourceStart.end
+
+            if (index >= line.length || line[index] != ':') return null
+            index++
+
+            val sourceEnd = readInt(line, index) ?: return null
+            index = sourceEnd.end
+
+            if (index >= line.length || line[index] != ':') return null
+            index++
+
+            val signatureStart = index
+
+            val arrow = line.lastIndexOf(" -> ")
+            if (arrow < signatureStart) return null
+
+            val obfuscatedName = line.substring(arrow + 4)
+            if (obfuscatedName.isEmpty()) return null
+
+            var signatureEnd = arrow
+            var obfuscatedLinesStart = -1
+            var obfuscatedLinesEnd = -1
+
+            // The optional inline range is the last two colon-separated numbers of the
+            // signature. Searching from the end avoids splitting type names that contain ':'.
+            val lastColon = line.lastIndexOf(':', arrow - 1)
+
+            if (lastColon > signatureStart) {
+                val secondLastColon = line.lastIndexOf(':', lastColon - 1)
+
+                if (secondLastColon > signatureStart) {
+                    val start = line.substring(secondLastColon + 1, lastColon).toIntOrNull()
+                    val end = line.substring(lastColon + 1, arrow).toIntOrNull()
+
+                    if (start != null && end != null) {
+                        obfuscatedLinesStart = minOf(start, end)
+                        obfuscatedLinesEnd = maxOf(start, end)
+                        signatureEnd = secondLastColon
+                    }
+                }
             }
+
+            if (signatureEnd <= signatureStart) return null
+
+            return ParsedMethod(
+                name = obfuscatedName,
+                sourceStart = minOf(sourceStart.value, sourceEnd.value),
+                sourceEnd = maxOf(sourceStart.value, sourceEnd.value),
+                obfuscatedStart = obfuscatedLinesStart,
+                obfuscatedEnd = obfuscatedLinesEnd,
+            )
+        }
+
+        private class IntValue(val value: Int, val end: Int)
+
+        private fun readInt(text: String, from: Int): IntValue? {
+            var index = from
+            var value = 0
+
+            while (index < text.length && text[index].isDigit()) {
+                value = value * 10 + (text[index] - '0')
+                index++
+
+                // 10 digits already exceeds any line number a mapping can contain
+                if (index - from > 9) return null
+            }
+
+            if (index == from) return null
+
+            return IntValue(value, index)
         }
     }
 }

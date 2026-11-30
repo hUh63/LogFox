@@ -61,7 +61,9 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetShowLogTidUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetShowLogTimeUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetShowLogUidUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.notifications.GetAskedNotificationsPermissionUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.notifications.GetNotificationSettingsHintShownUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.notifications.SetAskedNotificationsPermissionUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.notifications.SetNotificationSettingsHintShownUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetLogFileExtensionUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetIncludeAppInfoInExportsUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetIncludeDeviceInfoInArchivesUseCase
@@ -149,7 +151,9 @@ import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetShowLogTidUseCas
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetShowLogTimeUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetShowLogUidUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.notifications.GetAskedNotificationsPermissionUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.notifications.GetNotificationSettingsHintShownUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.notifications.SetAskedNotificationsPermissionUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.notifications.SetNotificationSettingsHintShownUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.service.GetLogFileExtensionUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.service.GetIncludeAppInfoInExportsUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.service.GetIncludeDeviceInfoInArchivesUseCaseImpl
@@ -573,6 +577,16 @@ internal interface PreferencesModule {
     fun bindSetAskedNotificationsPermissionUseCase(
         impl: SetAskedNotificationsPermissionUseCaseImpl,
     ): SetAskedNotificationsPermissionUseCase
+
+    @Binds
+    fun bindGetNotificationSettingsHintShownUseCase(
+        impl: GetNotificationSettingsHintShownUseCaseImpl,
+    ): GetNotificationSettingsHintShownUseCase
+
+    @Binds
+    fun bindSetNotificationSettingsHintShownUseCase(
+        impl: SetNotificationSettingsHintShownUseCaseImpl,
+    ): SetNotificationSettingsHintShownUseCase
 
     // Service Use Cases
     @Binds

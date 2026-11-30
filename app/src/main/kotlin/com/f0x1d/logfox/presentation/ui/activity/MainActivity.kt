@@ -2,8 +2,10 @@ package com.f0x1d.logfox.presentation.ui.activity
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -128,7 +130,12 @@ class MainActivity :
     }
 
     private fun showNotificationPermissionDialogIfNeeded(state: MainViewState) {
-        if (hasNotificationsPermission() || state.askedNotificationsPermission) return
+        if (hasNotificationsPermission()) return
+
+        if (state.askedNotificationsPermission) {
+            showNotificationSettingsHintIfNeeded(state)
+            return
+        }
 
         // A retained dialog: the previous Activity-owned AlertDialog was destroyed by a
         // rotation, losing the prompt forever (its "shown" flag stayed true). The spec
@@ -157,6 +164,52 @@ class MainActivity :
 
     private fun requestNotificationPermission() {
         requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    /**
+     * The permission was already asked (and denied): asking again does nothing on Android 13+,
+     * so the only way left is the system settings screen. This hint is shown exactly once and
+     * never again, whether the user opens the settings or dismisses it.
+     */
+    private fun showNotificationSettingsHintIfNeeded(state: MainViewState) {
+        if (state.notificationSettingsHintShown) return
+
+        showCallbackDialog(
+            tag = "notification_settings_hint_dialog",
+            configure = { context, _, builder ->
+                val activity = context as MainActivity
+
+                builder
+                    .setIcon(Icons.ic_dialog_notification_important)
+                    .setTitle(Strings.no_notification_permission)
+                    .setMessage(Strings.notification_permission_denied_hint)
+                    .setCancelable(false)
+                    .setPositiveButton(Strings.open_system_settings) { _, _ ->
+                        activity.openAppNotificationSettings()
+                        activity.markNotificationSettingsHintShown()
+                    }
+                    .setNegativeButton(Strings.close) { _, _ ->
+                        activity.markNotificationSettingsHintShown()
+                    }
+            },
+        )
+    }
+
+    private fun openAppNotificationSettings() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                },
+            )
+        }.onFailure { throwable ->
+            toast(Strings.error, throwable.localizedMessage)
+        }
+    }
+
+    private fun markNotificationSettingsHintShown() {
+        viewModel.send(MainCommand.MarkNotificationSettingsHintShown)
     }
 
     // Marking it when the dialog was shown meant a dialog lost to a rotation (it is not a

@@ -18,7 +18,13 @@ internal class NotificationsSettingsLocalDataSourceImpl @Inject constructor(
         defaultValue = false,
     )
 
+    override fun notificationSettingsHintShown(): Preference<Boolean> = booleanPreference(
+        key = KEY_NOTIFICATION_SETTINGS_HINT_SHOWN,
+        defaultValue = false,
+    )
+
     private companion object {
         const val KEY_ASKED_NOTIFICATIONS_PERMISSION = "pref_asked_notifications_permission"
+        const val KEY_NOTIFICATION_SETTINGS_HINT_SHOWN = "pref_notification_settings_hint_shown"
     }
 }
