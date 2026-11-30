@@ -87,7 +87,7 @@ class ProguardRetrace private constructor(
         val originalLine = group.originalLineNumber(index, lineNumber)
         val source = buildSource(classMapping, location, originalLine)
 
-        return "${indent}at ${classMapping.originalName}.${group.originalNames[index]}($source)"
+        return "${indent}at ${classMapping.originalName}.${group.originalName(index)}($source)"
     }
 
     private fun buildSource(
@@ -146,6 +146,8 @@ class ProguardRetrace private constructor(
             obfuscatedStart = obfuscatedStart.copyOf(newSize)
             obfuscatedEnd = obfuscatedEnd.copyOf(newSize)
         }
+
+        fun originalName(index: Int): String = originalNames[index].orEmpty()
 
         fun pickIndex(lineNumber: Int?): Int {
             if (size == 0) return -1
