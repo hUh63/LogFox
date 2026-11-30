@@ -51,8 +51,6 @@ internal class LogsFragment :
 
     override val viewModel by viewModels<LogsViewModel>()
 
-    /** Last [LogsViewState.listRevision] handed to the adapter. */
-    private var lastListRevision = -1L
     private var lastLevelFilters: Set<LogLevel>? = null
 
     /**
@@ -111,7 +109,6 @@ internal class LogsFragment :
     override fun FragmentLogsBinding.onViewCreated(view: View, savedInstanceState: Bundle?) {
         // A re-created view gets a brand new RecyclerView: force the next render to submit
         // the list again, otherwise the screen came back empty after switching backends
-        lastListRevision = -1L
         lastLevelFilters = null
 
         requireContext().isHorizontalOrientation.also { horizontalOrientation ->
@@ -253,7 +250,6 @@ internal class LogsFragment :
         val previousLevels = lastLevelFilters
         val levelsChanged = previousLevels != null && state.levelFilters != previousLevels
         lastLevelFilters = state.levelFilters
-        lastListRevision = state.listRevision
 
         if (levelsChanged || items.size != state.logs.size) {
             Log.w(
