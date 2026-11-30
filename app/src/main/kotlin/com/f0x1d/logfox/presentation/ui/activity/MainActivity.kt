@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.OnBackPressedCallback
@@ -196,15 +197,27 @@ class MainActivity :
     }
 
     private fun openAppNotificationSettings() {
-        runCatching {
-            startActivity(
-                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-                },
-            )
-        }.onFailure { throwable ->
-            toast(Strings.error, throwable.localizedMessage)
+        // ACTION_APP_NOTIFICATION_SETTINGS needs API 26 (minSdk here is 24): fall back to the
+        // app details screen, where notifications can be reached as well
+        val notificationSettings = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+
+        val opened = runCatching { startActivity(notificationSettings) }.isSuccess ||
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName"),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.onFailure { throwable ->
+                toast(getString(Strings.error, throwable.localizedMessage))
+            }.isSuccess
+
+        if (!opened) {
+            toast(getString(Strings.error, packageName))
         }
     }
 

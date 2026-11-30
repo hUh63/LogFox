@@ -2,12 +2,14 @@ package com.f0x1d.logfox.feature.preferences.presentation.notifications.ui
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import androidx.fragment.app.viewModels
 import androidx.preference.Preference
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
+import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.core.tea.BaseStorePreferenceFragment
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.notifications.api.LOGGING_STATUS_CHANNEL_ID
@@ -108,12 +110,28 @@ internal class PreferencesNotificationsFragment :
             }
 
             is PreferencesNotificationsSideEffect.OpenAppNotificationSettings -> {
-                startActivity(
-                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        putExtra(Settings.EXTRA_APP_PACKAGE, requireContext().packageName)
-                    },
-                )
+                val context = requireContext()
+
+                val opened = runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        },
+                    )
+                }.isSuccess || runCatching {
+                    // ACTION_APP_NOTIFICATION_SETTINGS is API 26+, the app supports 24
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}"),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }.isSuccess
+
+                if (!opened) {
+                    context.toast(Strings.no_notification_permission)
+                }
             }
 
             // Business logic side effects - handled by EffectHandler
