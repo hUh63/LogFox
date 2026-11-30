@@ -293,9 +293,12 @@ internal class LogsFragment :
             )
         }
         step("selected_items") {
+            // Counted over the rows that are actually on screen: since the level filter moved
+            // into this fragment, the view state's count still includes rows the user cannot
+            // see, and the toolbar claimed "N selected" for invisible lines.
             binding.processSelectedItems(
-                selecting = state.selecting,
-                selectedCount = state.selectedCount,
+                selecting = items.any { item -> item.selected },
+                selectedCount = items.count { item -> item.selected },
             )
         }
         step("paused") { binding.processPaused(paused = state.paused) }
