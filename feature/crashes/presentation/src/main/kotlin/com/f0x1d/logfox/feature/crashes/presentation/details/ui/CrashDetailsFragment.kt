@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.presentation.details.ui
 
+import com.f0x1d.logfox.feature.crashes.api.data.MappingImportResult
+
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
@@ -303,9 +305,7 @@ internal class CrashDetailsFragment :
             }
 
             is CrashDetailsSideEffect.MappingImported -> {
-                snackbar(
-                    if (sideEffect.success) Strings.mapping_imported else Strings.mapping_import_failed,
-                )
+                snackbar(mappingImportMessage(sideEffect.result))
             }
 
             is CrashDetailsSideEffect.CopyText -> {
@@ -415,6 +415,22 @@ internal class CrashDetailsFragment :
                     .setNegativeButton(android.R.string.cancel, null)
             },
         )
+    }
+
+    private fun mappingImportMessage(result: MappingImportResult): String = when (result) {
+        is MappingImportResult.Success -> getString(Strings.mapping_imported)
+
+        is MappingImportResult.Failure -> when (result.reason) {
+            MappingImportResult.Reason.TOO_LARGE ->
+                getString(Strings.mapping_too_large, result.maxBytes / (1024 * 1024))
+
+            MappingImportResult.Reason.TOO_MANY_METHODS ->
+                getString(Strings.mapping_too_many_methods, result.maxMethods)
+
+            MappingImportResult.Reason.NOT_A_MAPPING -> getString(Strings.mapping_not_a_mapping)
+
+            MappingImportResult.Reason.UNREADABLE -> getString(Strings.mapping_import_failed)
+        }
     }
 
     private fun snackbar(messageRes: Int) {

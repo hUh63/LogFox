@@ -249,6 +249,9 @@
     <string name="clear_mapping">Retrace: forget mapping</string>
     <string name="mapping_imported">Mapping imported, stack traces are retraced</string>
     <string name="mapping_import_failed">Could not read the mapping file</string>
+    <string name="mapping_too_large">Mapping file is too large (limit %1$d MB)</string>
+    <string name="mapping_too_many_methods">Mapping file contains more than %1$d methods</string>
+    <string name="mapping_not_a_mapping">This file is not a ProGuard/R8 mapping.txt</string>
     <string name="filters_import_failed">Could not import filters from the selected file</string>
     <string name="filters_export_failed">Could not export filters</string>
     <string name="mcp_server_notification_failed">MCP server could not start on port %1$d (port may be in use)</string>

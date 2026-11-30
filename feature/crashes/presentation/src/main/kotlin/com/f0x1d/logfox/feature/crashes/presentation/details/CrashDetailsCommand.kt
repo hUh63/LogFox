@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.presentation.details
 
+import com.f0x1d.logfox.feature.crashes.api.data.MappingImportResult
+
 import android.net.Uri
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
 
@@ -67,7 +69,7 @@ internal sealed interface CrashDetailsCommand {
 
     data class ImportMapping(val uri: Uri) : CrashDetailsCommand
 
-    data class MappingImported(val success: Boolean) : CrashDetailsCommand
+    data class MappingImported(val result: MappingImportResult) : CrashDetailsCommand
 
     data object ClearMappingClicked : CrashDetailsCommand
 

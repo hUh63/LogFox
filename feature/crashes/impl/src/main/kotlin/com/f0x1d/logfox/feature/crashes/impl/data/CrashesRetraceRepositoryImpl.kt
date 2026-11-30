@@ -2,9 +2,13 @@ package com.f0x1d.logfox.feature.crashes.impl.data
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.crashes.api.data.CrashesRetraceRepository
+import com.f0x1d.logfox.feature.crashes.api.data.MappingImportResult
+import com.f0x1d.logfox.feature.crashes.impl.retrace.NotAMappingException
 import com.f0x1d.logfox.feature.crashes.impl.retrace.ProguardRetrace
+import com.f0x1d.logfox.feature.crashes.impl.retrace.TooManyMethodsException
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -28,7 +32,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
          * line, so the only cost of a larger map is the index itself (a few ints per method),
          * not a copy of the text.
          */
-        const val MAX_MAPPING_BYTES = 512L * 1024 * 1024
+        const val MAX_MAPPING_BYTES = 1024L * 1024 * 1024
 
         const val COPY_BUFFER_BYTES = 64 * 1024
     }
@@ -40,45 +44,91 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
 
     override fun isMappingAvailable(): Boolean = mappingFile.exists()
 
-    override suspend fun importMapping(uri: Uri): Boolean = withContext(ioDispatcher) {
+    override suspend fun importMapping(uri: Uri): MappingImportResult = withContext(ioDispatcher) {
         val temporaryFile = File(context.filesDir, "$MAPPING_FILE_NAME.tmp")
+        temporaryFile.delete()
 
-        runCatching {
-            temporaryFile.delete()
+        // Ask the provider for the size first: copying a 1 GB file to disk only to reject it
+        // wastes both time and free space
+        val declaredSize = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else -1L } ?: -1L
+        }.getOrDefault(-1L)
 
-            val inputStream = context.contentResolver.openInputStream(uri)
-                ?: return@runCatching false
+        if (declaredSize > MAX_MAPPING_BYTES) {
+            return@withContext MappingImportResult.Failure(
+                reason = MappingImportResult.Reason.TOO_LARGE,
+                maxBytes = MAX_MAPPING_BYTES,
+            )
+        }
 
-            // Step 1: stream the file to disk without ever materialising it as a String.
-            // The old version buffered the whole text in a ByteArrayOutputStream, decoded it
-            // (3-4x the file size) and only then parsed it.
-            val copied = inputStream.use { input -> copyToFile(input, temporaryFile) }
+        val inputStream = runCatching { context.contentResolver.openInputStream(uri) }
+            .getOrNull() ?: return@withContext MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
 
-            if (!copied) {
+        // Step 1: stream the file to disk without ever materialising it as a String.
+        val copied = runCatching { inputStream.use { input -> copyToFile(input, temporaryFile) } }
+            .getOrElse { throwable ->
+                Timber.e(throwable, "Failed to read ProGuard mapping")
+
+                if (throwable is TooLargeException) {
+                    temporaryFile.delete()
+                    return@withContext MappingImportResult.Failure(
+                        reason = MappingImportResult.Reason.TOO_LARGE,
+                        maxBytes = MAX_MAPPING_BYTES,
+                    )
+                }
+
                 temporaryFile.delete()
-                return@runCatching false
+                return@withContext MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
             }
 
-            // Step 2: parse straight from the file, one line at a time.
-            val retrace = temporaryFile.bufferedReader().use { reader -> ProguardRetrace.parse(reader) }
+        if (!copied) {
+            temporaryFile.delete()
+            return@withContext MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
+        }
 
-            // Step 3: replace atomically so a crash in between never leaves a half file.
+        // Step 2: parse straight from the file, one line at a time.
+        val retrace = runCatching {
+            temporaryFile.bufferedReader().use { reader -> ProguardRetrace.parse(reader) }
+        }.getOrElse { throwable ->
+            temporaryFile.delete()
+
+            Timber.e(throwable, "Failed to parse ProGuard mapping")
+
+            return@withContext when (throwable) {
+                is TooManyMethodsException -> MappingImportResult.Failure(
+                    reason = MappingImportResult.Reason.TOO_MANY_METHODS,
+                    maxMethods = throwable.limit,
+                )
+
+                is NotAMappingException -> MappingImportResult.Failure(
+                    reason = MappingImportResult.Reason.NOT_A_MAPPING,
+                )
+
+                else -> MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
+            }
+        }
+
+        // Step 3: replace atomically so a crash in between never leaves a half file.
+        runCatching {
             mappingFile.delete()
 
             if (!temporaryFile.renameTo(mappingFile)) {
                 temporaryFile.copyTo(mappingFile, overwrite = true)
                 temporaryFile.delete()
             }
-
-            cached = retrace
-
-            true
-        }.getOrElse { throwable ->
-            Timber.e(throwable, "Failed to import ProGuard mapping")
-            runCatching { temporaryFile.delete() }
-            false
+        }.onFailure { throwable ->
+            Timber.e(throwable, "Failed to store ProGuard mapping")
+            temporaryFile.delete()
+            return@withContext MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
         }
+
+        cached = retrace
+
+        MappingImportResult.Success
     }
+
+    private class TooLargeException : java.io.IOException("Mapping file is larger than the limit")
 
     private fun copyToFile(inputStream: InputStream, target: File): Boolean {
         val buffer = ByteArray(COPY_BUFFER_BYTES)
@@ -93,7 +143,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
                 total += read
 
                 // Bail out instead of filling the disk with a file that is not a mapping
-                if (total > MAX_MAPPING_BYTES) return false
+                if (total > MAX_MAPPING_BYTES) throw TooLargeException()
 
                 output.write(buffer, 0, read)
             }

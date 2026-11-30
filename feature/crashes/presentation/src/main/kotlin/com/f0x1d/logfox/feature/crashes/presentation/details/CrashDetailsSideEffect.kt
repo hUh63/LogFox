@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.presentation.details
 
+import com.f0x1d.logfox.feature.crashes.api.data.MappingImportResult
+
 import com.f0x1d.logfox.core.tea.PersistableSideEffect
 import com.f0x1d.logfox.core.tea.ReliableSideEffect
 import android.net.Uri
@@ -22,7 +24,7 @@ internal sealed interface CrashDetailsSideEffect {
 
     data class FindInLog(val query: String, val text: String) : CrashDetailsSideEffect
 
-    data class MappingImported(val success: Boolean) : CrashDetailsSideEffect
+    data class MappingImported(val result: MappingImportResult) : CrashDetailsSideEffect
 
     data object ObservePreferences : CrashDetailsSideEffect
 

@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.presentation.details
 
+import com.f0x1d.logfox.feature.crashes.api.data.MappingImportResult
+
 import com.f0x1d.logfox.core.tea.ReduceResult
 import com.f0x1d.logfox.core.tea.Reducer
 import com.f0x1d.logfox.core.tea.noSideEffects
@@ -38,9 +40,9 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
         )
 
         is CrashDetailsCommand.MappingImported -> state.copy(
-            mappingAvailable = command.success || state.mappingAvailable,
+            mappingAvailable = command.result is MappingImportResult.Success || state.mappingAvailable,
         ).withSideEffects(
-            CrashDetailsSideEffect.MappingImported(command.success),
+            CrashDetailsSideEffect.MappingImported(command.result),
             CrashDetailsSideEffect.ReloadCrash,
         )
 

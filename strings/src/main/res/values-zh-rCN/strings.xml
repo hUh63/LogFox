@@ -227,6 +227,9 @@
     <string name="clear_mapping">反混淆：清除映射</string>
     <string name="mapping_imported">已导入映射，堆栈将按原名显示</string>
     <string name="mapping_import_failed">无法读取映射文件</string>
+    <string name="mapping_too_large">映射文件太大（上限 %1$d MB）</string>
+    <string name="mapping_too_many_methods">映射文件的方法数超过 %1$d</string>
+    <string name="mapping_not_a_mapping">该文件不是 ProGuard/R8 的 mapping.txt</string>
     <string name="mcp_server_notification_failed">MCP 服务器未能在端口 %1$d 上启动（端口可能已被占用）</string>
     <string name="file_too_large_to_render">文件过大，仅显示开头部分</string>
     <string name="mcp_server_auth">需要访问令牌</string>

@@ -117,9 +117,9 @@ internal class CrashDetailsEffectHandler @Inject constructor(
             }
 
             is CrashDetailsSideEffect.ImportMapping -> {
-                val success = importMappingUseCase(effect.uri)
+                val result = importMappingUseCase(effect.uri)
 
-                onCommand(CrashDetailsCommand.MappingImported(success))
+                onCommand(CrashDetailsCommand.MappingImported(result))
             }
 
             is CrashDetailsSideEffect.ClearMappingStored -> {

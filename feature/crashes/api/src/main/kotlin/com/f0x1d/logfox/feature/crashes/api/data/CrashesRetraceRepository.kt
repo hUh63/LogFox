@@ -10,8 +10,8 @@ interface CrashesRetraceRepository {
 
     fun isMappingAvailable(): Boolean
 
-    /** @return true when the file was parsed and stored successfully */
-    suspend fun importMapping(uri: Uri): Boolean
+    /** Parses and stores the file, reporting why it was rejected when that happens. */
+    suspend fun importMapping(uri: Uri): MappingImportResult
 
     suspend fun clearMapping()
 

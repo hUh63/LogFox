@@ -24,4 +24,6 @@ dependencies {
     implementation(libs.bundles.androidx)
     implementation(libs.timber)
     implementation(libs.bundles.androidx.navigation)
+
+    testImplementation(libs.junit)
 }
