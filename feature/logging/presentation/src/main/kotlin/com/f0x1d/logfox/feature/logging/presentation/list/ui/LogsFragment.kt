@@ -173,6 +173,9 @@ internal class LogsFragment :
             setClickListenerOn(R.id.export_selected_item) {
                 send(LogsCommand.ExportSelectedClicked)
             }
+            setClickListenerOn(R.id.dmesg_item) {
+                findNavController().navigate(Directions.action_logsFragment_to_dmesgFragment)
+            }
             setClickListenerOn(R.id.overlay_item) {
                 openFloatingLogs()
             }
@@ -512,6 +515,7 @@ internal class LogsFragment :
         invisibleDuringSelection(R.id.search_item)
         invisibleDuringSelection(R.id.filters_item)
         visibleDuringSelection(R.id.selected_item)
+        visibleOnlyInDefault(R.id.dmesg_item)
         visibleOnlyInDefault(R.id.overlay_item)
         visibleOnlyInDefault(R.id.save_current_log_item)
         visibleOnlyInDefault(R.id.clear_item)

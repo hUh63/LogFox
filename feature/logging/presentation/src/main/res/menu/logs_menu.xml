@@ -54,6 +54,11 @@
     </item>
 
     <item
+        android:id="@+id/dmesg_item"
+        android:title="@string/dmesg"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/overlay_item"
         android:title="@string/overlay_logs"
         app:showAsAction="never" />

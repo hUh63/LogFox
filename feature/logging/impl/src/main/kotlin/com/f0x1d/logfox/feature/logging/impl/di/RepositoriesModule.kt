@@ -1,8 +1,10 @@
 package com.f0x1d.logfox.feature.logging.impl.di
 
+import com.f0x1d.logfox.feature.logging.api.data.DmesgRepository
 import com.f0x1d.logfox.feature.logging.api.data.LogLineFormatterRepository
 import com.f0x1d.logfox.feature.logging.api.data.LogLineParser
 import com.f0x1d.logfox.feature.logging.api.data.LoggingRepository
+import com.f0x1d.logfox.feature.logging.impl.data.DmesgRepositoryImpl
 import com.f0x1d.logfox.feature.logging.impl.data.LogLineFormatterRepositoryImpl
 import com.f0x1d.logfox.feature.logging.impl.data.LogLineParserImpl
 import com.f0x1d.logfox.feature.logging.impl.data.LoggingRepositoryImpl
@@ -27,4 +29,7 @@ internal interface RepositoriesModule {
     @Binds
     @Singleton
     fun bindLogLineParser(impl: LogLineParserImpl): LogLineParser
+
+    @Binds
+    fun bindDmesgRepository(impl: DmesgRepositoryImpl): DmesgRepository
 }
