@@ -12,6 +12,26 @@
         app:navigationIcon="@drawable/ic_arrow_back"
         app:title="@string/notes" />
 
+    <com.google.android.material.textfield.TextInputLayout
+        android:id="@+id/search_layout"
+        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="12dp"
+        android:layout_marginTop="8dp"
+        app:hintEnabled="false"
+        app:startIconDrawable="@android:drawable/ic_menu_search">
+
+        <com.google.android.material.textfield.TextInputEditText
+            android:id="@+id/search_input"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="@string/search_notes_hint"
+            android:imeOptions="actionSearch"
+            android:inputType="text"
+            android:maxLines="1" />
+    </com.google.android.material.textfield.TextInputLayout>
+
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -31,6 +51,8 @@
             android:layout_gravity="center"
             android:gravity="center"
             android:padding="32dp"
+            android:drawableTop="@drawable/ic_notes_empty"
+            android:drawablePadding="12dp"
             android:text="@string/notes_empty"
             android:textColor="?android:attr/textColorSecondary"
             android:textSize="14sp"

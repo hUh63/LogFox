@@ -7,12 +7,18 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
+import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.CreateNoteTool
+import com.f0x1d.logfox.mcp.impl.tools.DeleteNoteTool
+import com.f0x1d.logfox.mcp.impl.tools.GetNotesTool
+import com.f0x1d.logfox.mcp.impl.tools.UpdateNoteTool
 import com.f0x1d.logfox.mcp.impl.tools.ListLogNotesTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
@@ -44,7 +50,10 @@ class McpServerManagerImpl @Inject constructor(
     private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
     private val getLogsSnapshotUseCase: GetLogsSnapshotUseCase,
     private val logNotesFlowUseCase: LogNotesFlowUseCase,
+    private val notesFlowUseCase: NotesFlowUseCase,
     private val saveNoteUseCase: SaveNoteUseCase,
+    private val getNoteOnceUseCase: GetNoteOnceUseCase,
+    private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
     private val gson: Gson,
     @ApplicationContext private val context: Context,
 ) : McpServerManager {
@@ -235,6 +244,12 @@ class McpServerManagerImpl @Inject constructor(
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             ListLogNotesTool(logNotesFlowUseCase = logNotesFlowUseCase),
             CreateNoteTool(saveNoteUseCase = saveNoteUseCase),
+            GetNotesTool(notesFlowUseCase = notesFlowUseCase),
+            UpdateNoteTool(
+                getNoteOnceUseCase = getNoteOnceUseCase,
+                saveNoteUseCase = saveNoteUseCase,
+            ),
+            DeleteNoteTool(deleteNoteByIdUseCase = deleteNoteByIdUseCase),
         ).forEach { tool ->
             result[tool.name] = tool
 

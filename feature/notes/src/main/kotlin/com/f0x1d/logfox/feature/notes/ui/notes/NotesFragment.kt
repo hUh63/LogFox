@@ -1,9 +1,12 @@
 package com.f0x1d.logfox.feature.notes.ui.notes
 
+import android.content.ClipboardManager
 import android.os.Bundle
 import android.view.View
+import androidx.core.content.getSystemService
 import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
@@ -11,11 +14,15 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.navigation.api.Directions
 import com.f0x1d.logfox.feature.notes.R
 import com.f0x1d.logfox.feature.notes.databinding.FragmentNotesBinding
+import com.f0x1d.logfox.feature.notes.model.Note
+import com.f0x1d.logfox.feature.strings.Strings
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 
@@ -30,9 +37,7 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
 
     private val adapter = NotesAdapter(
         onClick = { note -> openEditor(note.id) },
-        onLongClick = { note ->
-            showAreYouSureDeleteDialog { viewModel.delete(note) }
-        },
+        onLongClick = { note -> showActions(note) },
     )
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -41,6 +46,22 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
         _binding = FragmentNotesBinding.bind(view)
 
         binding.toolbar.setupBackButtonForNavController()
+        binding.toolbar.inflateMenu(R.menu.notes_menu)
+        binding.toolbar.setOnMenuItemClickListener { item ->
+            if (item.itemId == R.id.sort_item) {
+                viewModel.cycleSort()
+                updateSortTitle()
+                true
+            } else {
+                false
+            }
+        }
+
+        updateSortTitle()
+
+        binding.searchInput.doAfterTextChanged { text ->
+            viewModel.setQuery(text?.toString().orEmpty())
+        }
 
         binding.recycler.layoutManager = LinearLayoutManager(requireContext())
         binding.recycler.adapter = adapter
@@ -51,7 +72,7 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.notes.collect { notes ->
                     adapter.submitList(notes)
-                    binding.empty.isVisible = notes.isEmpty()
+                    renderEmpty(notes.size)
                 }
             }
         }
@@ -62,6 +83,59 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
         _binding = null
 
         super.onDestroyView()
+    }
+
+    private fun updateSortTitle() {
+        val title = when (viewModel.currentSort) {
+            NotesSort.UPDATED -> Strings.sort_updated
+            NotesSort.CREATED -> Strings.sort_created
+            NotesSort.TITLE -> Strings.sort_title
+        }
+
+        binding.toolbar.menu.findItem(R.id.sort_item)?.title = getString(Strings.sort_by) + ": " + getString(title)
+    }
+
+    private fun renderEmpty(count: Int) {
+        binding.empty.isVisible = count == 0
+
+        if (count == 0) {
+            binding.empty.setText(
+                if (viewModel.searching) Strings.notes_empty_search else Strings.notes_empty,
+            )
+        }
+    }
+
+    private fun showActions(note: Note) {
+        val context = context ?: return
+
+        MaterialAlertDialogBuilder(context)
+            .setItems(
+                arrayOf(
+                    getString(Strings.edit),
+                    getString(Strings.copy_log_line),
+                    getString(Strings.delete),
+                ),
+            ) { _, which ->
+                when (which) {
+                    0 -> openEditor(note.id)
+                    1 -> copyNote(note)
+                    else -> showAreYouSureDeleteDialog { viewModel.delete(note) }
+                }
+            }
+            .show()
+    }
+
+    private fun copyNote(note: Note) {
+        val context = context ?: return
+        val clipboard = context.getSystemService<ClipboardManager>() ?: return
+
+        val text = if (note.title.isBlank()) note.body else "${note.title}\n\n${note.body}"
+
+        runCatching {
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("LogFox", text))
+        }.onSuccess {
+            context.toast(Strings.copied)
+        }
     }
 
     private fun openEditor(noteId: Long?) {

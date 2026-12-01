@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.notes.ui.lognotes
 import android.os.Bundle
 import android.view.View
 import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
@@ -11,20 +12,20 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.f0x1d.logfox.core.copy.copyText
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureClearDialog
-import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
+import com.f0x1d.logfox.core.ui.dialog.showEditTextDialog
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.notes.R
 import com.f0x1d.logfox.feature.notes.databinding.FragmentLogNotesBinding
 import com.f0x1d.logfox.feature.notes.model.LogNote
 import com.f0x1d.logfox.feature.strings.Strings
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 
 /**
  * Notes that were attached to single log lines.
  *
- * Tapping a card copies the whole record (log line + note) so it can be pasted into a bug
- * report; long-pressing deletes it after confirmation.
+ * Tap = copy the record (line + note), long-press = a small action sheet (copy / edit / delete).
  */
 @AndroidEntryPoint
 internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
@@ -36,9 +37,7 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
 
     private val adapter = LogNotesAdapter(
         onClick = { note -> copyToClipboard(note) },
-        onLongClick = { note ->
-            showAreYouSureDeleteDialog { viewModel.delete(note) }
-        },
+        onLongClick = { note -> showActions(note) },
     )
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -57,6 +56,10 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
             }
         }
 
+        binding.searchInput.doAfterTextChanged { text ->
+            viewModel.setQuery(text?.toString().orEmpty())
+        }
+
         binding.recycler.layoutManager = LinearLayoutManager(requireContext())
         binding.recycler.adapter = adapter
 
@@ -64,8 +67,7 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.notes.collect { notes ->
                     adapter.submitList(notes)
-                    binding.empty.isVisible = notes.isEmpty()
-                    // The count makes "did my note actually save?" answerable without scrolling
+                    renderEmpty(notes.size)
                     binding.toolbar.title = "${getString(Strings.log_notes)} (${notes.size})"
                 }
             }
@@ -77,6 +79,46 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
         _binding = null
 
         super.onDestroyView()
+    }
+
+    private fun renderEmpty(count: Int) {
+        binding.empty.isVisible = count == 0
+
+        if (count == 0) {
+            binding.empty.setText(
+                if (viewModel.searching) Strings.log_notes_empty_search else Strings.log_notes_empty,
+            )
+        }
+    }
+
+    private fun showActions(note: LogNote) {
+        val context = context ?: return
+
+        MaterialAlertDialogBuilder(context)
+            .setItems(
+                arrayOf(
+                    getString(Strings.copy_log_line),
+                    getString(Strings.note_edit),
+                    getString(Strings.delete),
+                ),
+            ) { _, which ->
+                when (which) {
+                    0 -> copyToClipboard(note)
+                    1 -> editNote(note)
+                    else -> viewModel.delete(note)
+                }
+            }
+            .show()
+    }
+
+    private fun editNote(note: LogNote) {
+        val context = context ?: return
+
+        context.showEditTextDialog(
+            title = context.getString(Strings.note_edit),
+            initialText = note.note,
+            onSave = { _, text -> viewModel.updateNote(note, text.orEmpty()) },
+        )
     }
 
     private fun copyToClipboard(note: LogNote) {

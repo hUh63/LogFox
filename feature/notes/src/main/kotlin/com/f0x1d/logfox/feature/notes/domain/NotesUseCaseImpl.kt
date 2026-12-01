@@ -45,6 +45,22 @@ internal class SaveNoteUseCaseImpl @Inject constructor(
     }
 }
 
+internal class GetNoteOnceUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : GetNoteOnceUseCase {
+    override suspend fun invoke(id: Long): Note? = dataSource.getById(id)?.toModel()
+}
+
+internal class DeleteNoteByIdUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : DeleteNoteByIdUseCase {
+    override suspend fun invoke(id: Long) {
+        val existing = dataSource.getById(id) ?: return
+
+        dataSource.delete(existing)
+    }
+}
+
 internal class DeleteNoteUseCaseImpl @Inject constructor(
     private val dataSource: NoteDataSource,
 ) : DeleteNoteUseCase {

@@ -22,3 +22,12 @@ interface SaveNoteUseCase {
 interface DeleteNoteUseCase {
     suspend operator fun invoke(note: Note)
 }
+
+/** One-shot read for callers that are not collecting the list (e.g. the MCP server). */
+interface GetNoteOnceUseCase {
+    suspend operator fun invoke(id: Long): Note?
+}
+
+interface DeleteNoteByIdUseCase {
+    suspend operator fun invoke(id: Long)
+}

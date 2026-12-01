@@ -273,6 +273,15 @@
     <string name="clipboard_empty">Clipboard is empty</string>
     <string name="add_note">Add note</string>
     <string name="log_note_hint">Why does this line matter?</string>
+    <string name="search_notes_hint">Search notes</string>
+    <string name="copy_log_line">Copy log line</string>
+    <string name="edit">Edit</string>
+    <string name="sort_by">Sort by</string>
+    <string name="sort_updated">Last updated</string>
+    <string name="sort_created">Date created</string>
+    <string name="sort_title">Title</string>
+    <string name="log_notes_empty_search">Nothing matches that search</string>
+    <string name="notes_empty_search">Nothing matches that search</string>
     <string name="refresh">Refresh</string>
     <string name="overlay_permission_required">Grant the Display over other apps permission to LogFox to show the floating window</string>
 </resources>

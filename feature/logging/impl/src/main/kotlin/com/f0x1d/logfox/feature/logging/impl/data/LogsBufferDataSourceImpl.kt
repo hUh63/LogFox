@@ -32,16 +32,27 @@ internal class LogsBufferDataSourceImpl @Inject constructor(
             while (buffer.size > effectiveLimit) {
                 buffer.removeFirst()
             }
+
+            // Any mutation invalidates the shared snapshot
+            snapshot = null
         }
     }
 
+    // Cache of the last snapshot. Several consumers (the list mapper, the MCP server, crash
+    // dumps, the floating window) call getAll() within the same update cycle; without this
+    // each of them copied the whole buffer (tens of thousands of references) for nothing.
+    private var snapshot: List<LogLine>? = null
+
     override suspend fun getAll(): List<LogLine> = withContext(defaultDispatcher) {
-        mutex.withLock { buffer.toList() }
+        mutex.withLock {
+            snapshot ?: buffer.toList().also { snapshot = it }
+        }
     }
 
     override suspend fun clear() = withContext(defaultDispatcher) {
         mutex.withLock {
             buffer.clear()
+            snapshot = null
         }
     }
 
