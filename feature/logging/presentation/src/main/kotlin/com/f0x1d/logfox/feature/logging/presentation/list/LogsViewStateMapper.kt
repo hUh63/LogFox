@@ -55,7 +55,12 @@ internal class LogsViewStateMapper @Inject constructor(
             val expanded = overrides.getOrElse(line.id) { expandedDefault }
             val selected = line.id in selectedIds
 
-            var signature = formatSignature * 31 + if (expanded) 1 else 0
+            // dateAndTime is part of the signature because line ids restart from 0 after
+            // "clear logs" + "restart logging" (the buffer is empty, so the next session starts
+            // at id 0). Without it a cached item for the *old* id 0 would be reused for a brand
+            // new line and the list would show stale text under fresh rows.
+            var signature = line.dateAndTime.hashCode() * 31 + formatSignature
+            signature = signature * 31 + if (expanded) 1 else 0
             signature = signature * 31 + if (selected) 1 else 0
 
             val cached = itemCache[line.id]

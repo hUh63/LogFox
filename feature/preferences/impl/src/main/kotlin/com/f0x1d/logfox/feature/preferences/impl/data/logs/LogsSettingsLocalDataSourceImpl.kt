@@ -14,6 +14,29 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
 ) : BasePreferences(context),
     LogsSettingsLocalDataSource {
 
+    init {
+        migrateLegacyDisplayLimit()
+    }
+
+    /**
+     * The display limit used to default to a flat 10_000 and is now derived from the heap. Any
+     * device that never touched the setting still has 10_000 stored explicitly, so it would keep
+     * the crowded old value forever - exactly the case the new default is meant to fix. A stored
+     * value that is exactly the legacy default is therefore moved once; anything else (including
+     * a deliberately lower value) is left alone.
+     */
+    private fun migrateLegacyDisplayLimit() {
+        val newDefault = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT
+
+        if (newDefault <= LEGACY_DISPLAY_LIMIT) return
+
+        val prefs = sharedPreferences
+
+        if (prefs.getInt(KEY_LOGS_DISPLAY_LIMIT, LEGACY_DISPLAY_LIMIT) == LEGACY_DISPLAY_LIMIT) {
+            prefs.edit().putInt(KEY_LOGS_DISPLAY_LIMIT, newDefault).apply()
+        }
+    }
+
     override fun logsUpdateInterval(): Preference<Long> = longPreference(
         key = KEY_LOGS_UPDATE_INTERVAL,
         defaultValue = LogsSettingsRepository.LOGS_UPDATE_INTERVAL_DEFAULT,
@@ -85,6 +108,7 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     )
 
     private companion object {
+        const val LEGACY_DISPLAY_LIMIT = 10_000
         const val KEY_LOGS_UPDATE_INTERVAL = "pref_logs_update_interval"
         const val KEY_LOGS_TEXT_SIZE = "pref_logs_text_size"
         const val KEY_LOGS_DISPLAY_LIMIT = "pref_logs_display_limit"

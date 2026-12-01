@@ -38,8 +38,10 @@ class LogFileViewerActivity : AppCompatActivity() {
         }
 
         // TextView layout is O(n) and it was done twice (two views). Rendering multi-megabyte
-        // text on the main thread froze the screen, so the preview is capped
-        private const val MAX_RENDER_CHARS = 500_000
+        // text on the main thread froze the screen, so the preview stays capped - but 500k was
+        // frequently hit by real exported logs, so a device with a large heap gets twice that.
+        private val MAX_RENDER_CHARS: Int =
+            if (Runtime.getRuntime().maxMemory() >= 512L * 1024 * 1024) 1_000_000 else 500_000
 
         private const val KEY_WRAPPED = "wrapped"
         private const val KEY_TRUNCATION_NOTIFIED = "truncation_notified"
