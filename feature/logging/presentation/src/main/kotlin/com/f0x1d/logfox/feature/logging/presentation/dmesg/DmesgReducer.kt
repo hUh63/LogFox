@@ -19,7 +19,7 @@ internal class DmesgReducer @Inject constructor() :
         }
 
         is DmesgCommand.Loaded -> {
-            state.copy(text = command.text, loading = false, error = null)
+            state.copy(lines = command.lines, loading = false, error = null)
                 .noSideEffects()
         }
 
@@ -27,6 +27,18 @@ internal class DmesgReducer @Inject constructor() :
             // The previous dump is kept on screen: a failed refresh should not blank the page
             state.copy(loading = false, error = command.message)
                 .noSideEffects()
+        }
+
+        is DmesgCommand.ToggleLevel -> {
+            val levels = state.levels
+
+            state.copy(
+                levels = if (command.level in levels) levels - command.level else levels + command.level,
+            ).noSideEffects()
+        }
+
+        is DmesgCommand.ToggleAutoRefresh -> {
+            state.copy(autoRefresh = !state.autoRefresh).noSideEffects()
         }
     }
 }

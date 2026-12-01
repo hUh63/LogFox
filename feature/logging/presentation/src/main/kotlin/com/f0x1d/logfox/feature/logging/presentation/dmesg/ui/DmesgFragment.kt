@@ -6,9 +6,12 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.core.view.isVisible
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.lifecycleScope
 import com.f0x1d.logfox.core.copy.copyText
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
+import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.databinding.FragmentDmesgBinding
 import com.f0x1d.logfox.feature.logging.presentation.dmesg.DmesgCommand
 import com.f0x1d.logfox.feature.logging.presentation.dmesg.DmesgSideEffect
@@ -18,13 +21,16 @@ import com.f0x1d.logfox.feature.logging.presentation.dmesg.DmesgViewState
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Kernel ring buffer (dmesg) viewer.
  *
  * A one-shot read rather than a live stream: the kernel buffer is a snapshot anyway, and
- * polling it would need root on every tick. "Refresh" re-reads it through the selected
- * terminal (root / Shizuku).
+ * polling it needs root on every tick - hence the opt-in "auto refresh" instead of a hot loop.
  */
 @AndroidEntryPoint
 internal class DmesgFragment :
@@ -41,10 +47,26 @@ internal class DmesgFragment :
 
     private var fullText: String? = null
 
+    private var autoRefreshJob: Job? = null
+
+    /** The button that was last rendered as "on", to avoid touching every button on each frame */
+    private var renderedLevels: Set<LogLevel>? = null
+
     private companion object {
         // One TextView holding several megabytes is measured and laid out on the main thread
         const val MAX_PREVIEW_CHARS = 1_000_000
+
+        const val AUTO_REFRESH_INTERVAL_MS = 30_000L
     }
+
+    private fun levelButtons() = listOf(
+        binding.levelV to LogLevel.VERBOSE,
+        binding.levelD to LogLevel.DEBUG,
+        binding.levelI to LogLevel.INFO,
+        binding.levelW to LogLevel.WARNING,
+        binding.levelE to LogLevel.ERROR,
+        binding.levelF to LogLevel.FATAL,
+    )
 
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) =
         FragmentDmesgBinding.inflate(inflater, container, false)
@@ -57,6 +79,15 @@ internal class DmesgFragment :
         }
 
         toolbar.setupBackButtonForNavController()
+        toolbar.inflateMenu(R.menu.dmesg_menu)
+        toolbar.setOnMenuItemClickListener { item ->
+            if (item.itemId == R.id.auto_refresh_item) {
+                send(DmesgCommand.ToggleAutoRefresh)
+                true
+            } else {
+                false
+            }
+        }
 
         refreshButton.setOnClickListener {
             send(DmesgCommand.Refresh)
@@ -67,6 +98,10 @@ internal class DmesgFragment :
             val ctx = context ?: return@setOnClickListener
 
             ctx.copyText(text)
+        }
+
+        levelButtons().forEach { (button, level) ->
+            button.setOnClickListener { send(DmesgCommand.ToggleLevel(level)) }
         }
     }
 
@@ -79,7 +114,23 @@ internal class DmesgFragment :
         binding.errorText.isVisible = state.error != null
         binding.errorText.text = state.error
 
-        val text = state.text ?: return
+        binding.countText.text = getString(Strings.lines_count, state.totalLines)
+
+        renderLevels(state.levels)
+        renderAutoRefresh(state.autoRefresh)
+
+        val text = state.text
+
+        if (text == null) {
+            // Either nothing was read yet, or the level filter emptied the page
+            if (!state.loading && state.error == null && state.levels.isNotEmpty()) {
+                binding.dmesgText.setText(Strings.dmesg_no_matches)
+            } else {
+                binding.dmesgText.text = null
+            }
+
+            return
+        }
 
         val preview = if (text.length > MAX_PREVIEW_CHARS) {
             text.take(MAX_PREVIEW_CHARS) + "\n" +
@@ -92,6 +143,38 @@ internal class DmesgFragment :
         // the whole page and dropping the user's text selection
         if (binding.dmesgText.text?.toString() != preview) {
             binding.dmesgText.text = preview
+        }
+    }
+
+    private fun renderLevels(levels: Set<LogLevel>) {
+        if (renderedLevels == levels) return
+
+        renderedLevels = levels
+
+        levelButtons().forEach { (button, level) ->
+            // No filter = everything shown, so every button reads as "on"
+            val active = levels.isEmpty() || level in levels
+
+            button.alpha = if (active) 1f else 0.35f
+            button.isEnabled = true
+        }
+    }
+
+    private fun renderAutoRefresh(enabled: Boolean) {
+        binding.toolbar.menu.findItem(R.id.auto_refresh_item)?.isChecked = enabled
+
+        if (enabled) {
+            if (autoRefreshJob?.isActive == true) return
+
+            autoRefreshJob = viewLifecycleOwner.lifecycleScope.launch {
+                while (isActive) {
+                    delay(AUTO_REFRESH_INTERVAL_MS)
+                    send(DmesgCommand.Refresh)
+                }
+            }
+        } else {
+            autoRefreshJob?.cancel()
+            autoRefreshJob = null
         }
     }
 

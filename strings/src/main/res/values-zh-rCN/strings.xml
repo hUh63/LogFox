@@ -258,5 +258,8 @@
     <string name="log_notes_empty_search">没有匹配的备注</string>
     <string name="notes_empty_search">没有匹配的笔记</string>
     <string name="refresh">刷新</string>
+    <string name="auto_refresh">自动刷新（30 秒）</string>
+    <string name="dmesg_no_matches">当前过滤条件下没有内容</string>
+    <string name="lines_count">%1$d 行</string>
     <string name="overlay_permission_required">请先授予 LogFox「显示在其他应用上层」权限才能显示悬浮窗</string>
 </resources>

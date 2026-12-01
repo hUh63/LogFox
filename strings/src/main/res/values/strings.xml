@@ -283,5 +283,8 @@
     <string name="log_notes_empty_search">Nothing matches that search</string>
     <string name="notes_empty_search">Nothing matches that search</string>
     <string name="refresh">Refresh</string>
+    <string name="auto_refresh">Auto refresh (30 s)</string>
+    <string name="dmesg_no_matches">Nothing matches the selected levels</string>
+    <string name="lines_count">%1$d lines</string>
     <string name="overlay_permission_required">Grant the Display over other apps permission to LogFox to show the floating window</string>
 </resources>
