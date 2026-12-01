@@ -21,6 +21,7 @@ dependencies {
     implementation(projects.core.ui.base)
     implementation(projects.core.ui.icons)
     implementation(projects.core.ui.view)
+    implementation(projects.core.ui.dialog)
     implementation(projects.core.recycler)
     implementation(projects.core.di)
     implementation(projects.core.coroutines)
