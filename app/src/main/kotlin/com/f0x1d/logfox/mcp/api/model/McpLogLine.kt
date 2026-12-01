@@ -32,6 +32,28 @@ data class McpLogLine(
     }
 
     companion object {
+        /**
+         * Appends the formatted line straight into [builder].
+         *
+         * Formatting through [format] allocates a StringBuilder plus a String per line; a
+         * 2000-line response did that 4000 times for nothing.
+         */
+        fun appendFormatted(builder: StringBuilder, logLine: LogLine) {
+            builder.append(logLine.uid).append(' ')
+            builder.append(logLine.pid).append(' ')
+            builder.append(logLine.tid).append(' ')
+
+            val packageName = logLine.packageName
+            if (packageName != null) builder.append(packageName).append(' ')
+
+            builder
+                .append(logLine.level.letter)
+                .append('/')
+                .append(logLine.tag)
+                .append(": ")
+                .append(logLine.content)
+        }
+
         fun from(logLine: LogLine) = McpLogLine(
             id = logLine.id,
             dateAndTime = logLine.dateAndTime,

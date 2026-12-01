@@ -34,6 +34,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.OutputStreamWriter
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -893,7 +894,16 @@ internal class McpHttpServer(
         output: OutputStream,
         value: JsonElement,
         status: String = "200 OK",
-    ) = writeResponse(output, status, CONTENT_TYPE_JSON, gson.toJson(value).toByteArray())
+    ) {
+        // gson.toJson(value) builds the whole response as a String and .toByteArray() then
+        // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
+        // request. Gson can serialise straight into the byte buffer instead.
+        val buffer = ByteArrayOutputStream(1024)
+
+        OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
+
+        writeResponse(output, status, CONTENT_TYPE_JSON, buffer.toByteArray())
+    }
 
     private fun writeSseHeaders(output: OutputStream) {
         val header = buildString {

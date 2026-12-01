@@ -85,7 +85,17 @@ class ReadLogsTool(
         if (lines.isEmpty()) {
             ToolResult.text("No logs found (mode=$mode).")
         } else {
-            ToolResult.text(lines.joinToString(separator = "\n") { McpLogLine.from(it).format() })
+            // Building one StringBuilder beats a McpLogLine + a formatted String per line:
+            // a 2000-line response used to allocate ~4000 short-lived objects
+            ToolResult.text(
+                buildString {
+                    lines.forEachIndexed { index, line ->
+                        if (index > 0) append('\n')
+
+                        McpLogLine.appendFormatted(this, line)
+                    }
+                },
+            )
         }
     } catch (e: Exception) {
         Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
@@ -98,20 +108,23 @@ class ReadLogsTool(
      * duplicate the logging session, so only new lines are observed.
      */
     private suspend fun readLive(count: Int): List<LogLine> = withTimeoutOrNull(LIVE_TIMEOUT_MS) {
-        var knownIds: Set<Long>? = null
+        // Line ids are strictly increasing, so "new" means "id > the last id we saw". The
+        // previous implementation built a Set of every id on every tick (tens of thousands of
+        // longs, several times per second while a live read is open); walking the tail is O(new).
+        var lastId: Long? = null
 
         getLogsFlowUseCase()
             .map { lines ->
-                val known = knownIds
+                val last = lastId
 
-                if (known == null) {
-                    knownIds = lines.map { it.id }.toSet()
+                if (last == null) {
+                    lastId = lines.lastOrNull()?.id
 
                     emptyList()
                 } else {
-                    val fresh = lines.filter { it.id !in known }
+                    val fresh = lines.takeLastWhile { it.id > last }
 
-                    knownIds = known + fresh.map { it.id }
+                    if (fresh.isNotEmpty()) lastId = fresh.last().id
 
                     fresh
                 }

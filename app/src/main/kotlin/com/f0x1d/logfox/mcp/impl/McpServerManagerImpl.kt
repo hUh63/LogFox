@@ -7,9 +7,15 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
+import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.CreateNoteTool
+import com.f0x1d.logfox.mcp.impl.tools.ListLogNotesTool
+import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
+import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.GetFiltersTool
 import com.f0x1d.logfox.mcp.impl.tools.GetQueryTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
@@ -37,6 +43,8 @@ class McpServerManagerImpl @Inject constructor(
     private val updateQueryUseCase: UpdateQueryUseCase,
     private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
     private val getLogsSnapshotUseCase: GetLogsSnapshotUseCase,
+    private val logNotesFlowUseCase: LogNotesFlowUseCase,
+    private val saveNoteUseCase: SaveNoteUseCase,
     private val gson: Gson,
     @ApplicationContext private val context: Context,
 ) : McpServerManager {
@@ -223,6 +231,10 @@ class McpServerManagerImpl @Inject constructor(
             ClearLogsTool(clearLogsUseCase = clearLogsUseCase),
             GetFiltersTool(getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase),
             StoredLogsTool(context = context),
+            SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
+            LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
+            ListLogNotesTool(logNotesFlowUseCase = logNotesFlowUseCase),
+            CreateNoteTool(saveNoteUseCase = saveNoteUseCase),
         ).forEach { tool ->
             result[tool.name] = tool
 
