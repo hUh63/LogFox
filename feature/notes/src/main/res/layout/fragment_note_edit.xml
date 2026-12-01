@@ -38,8 +38,7 @@
         android:layout_marginHorizontal="16dp"
         android:layout_marginTop="10dp"
         android:layout_weight="1"
-        android:hint="@string/note_body_hint"
-        app:boxGravity="top">
+        android:hint="@string/note_body_hint">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/body_input"
