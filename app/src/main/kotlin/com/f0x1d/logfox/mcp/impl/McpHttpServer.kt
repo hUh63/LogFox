@@ -667,7 +667,13 @@ internal class McpHttpServer(
         JsonArray()
     }
 
-    private fun toolsListJson(): JsonObject = JsonObject().apply {
+    // Tool definitions never change for the lifetime of a server instance: rebuilding the
+    // whole schema tree on every tools/list call (clients poll it) was pure allocation
+    private val cachedToolsList: JsonObject by lazy { buildToolsListJson() }
+
+    private fun toolsListJson(): JsonObject = cachedToolsList
+
+    private fun buildToolsListJson(): JsonObject = JsonObject().apply {
         add(
             "tools",
             JsonArray().apply {

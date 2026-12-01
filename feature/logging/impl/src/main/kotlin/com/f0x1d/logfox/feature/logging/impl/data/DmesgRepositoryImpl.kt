@@ -32,17 +32,16 @@ internal class DmesgRepositoryImpl @Inject constructor(
             }
 
         // Some shells return exit code 0 while printing "Permission denied" into stderr, so the
-        // error output is checked as well instead of trusting the exit code alone
+        // error output is checked as well instead of trusting the exit code alone.
+        //
+        // Only stderr is inspected: dmesg *content* is full of SELinux "avc: denied" lines, and
+        // matching on stdout turned every such device into "you need root" even when the dump
+        // had been read successfully.
         val errorText = result.errorOutput.trim()
-        val denied = errorText.contains("denied", ignoreCase = true) ||
-            result.output.contains("denied", ignoreCase = true)
+        val denied = errorText.contains("denied", ignoreCase = true)
 
-        if (denied) {
+        if (denied || !result.isSuccessful) {
             throw DmesgUnavailableException(errorText.takeIf { it.isNotEmpty() } ?: DENIED_MESSAGE)
-        }
-
-        if (!result.isSuccessful) {
-            throw DmesgUnavailableException(errorText.takeIf { it.isNotEmpty() })
         }
 
         if (result.output.isBlank()) {

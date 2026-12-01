@@ -16,6 +16,7 @@ import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.notes.R
 import com.f0x1d.logfox.feature.notes.databinding.FragmentLogNotesBinding
 import com.f0x1d.logfox.feature.notes.model.LogNote
+import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 
@@ -64,6 +65,8 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
                 viewModel.notes.collect { notes ->
                     adapter.submitList(notes)
                     binding.empty.isVisible = notes.isEmpty()
+                    // The count makes "did my note actually save?" answerable without scrolling
+                    binding.toolbar.title = "${getString(Strings.log_notes)} (${notes.size})"
                 }
             }
         }
