@@ -10,12 +10,6 @@ internal class DmesgViewStateMapper @Inject constructor() :
     override fun map(state: DmesgState): DmesgViewState {
         val levels = state.levels
 
-        val counts = HashMap<LogLevel, Int>(8)
-
-        for (line in state.lines) {
-            counts.merge(line.level, 1, Int::plus)
-        }
-
         val visible = if (levels.isEmpty()) {
             state.lines
         } else {
@@ -40,7 +34,6 @@ internal class DmesgViewStateMapper @Inject constructor() :
             error = state.error,
             levels = levels,
             autoRefresh = state.autoRefresh,
-            levelCounts = counts,
             totalLines = visible.size,
         )
     }

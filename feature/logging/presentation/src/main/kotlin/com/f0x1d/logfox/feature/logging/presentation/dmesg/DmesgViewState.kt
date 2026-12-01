@@ -8,7 +8,5 @@ internal data class DmesgViewState(
     val error: String?,
     val levels: Set<LogLevel>,
     val autoRefresh: Boolean,
-    /** Per-level counts of the whole dump, so the filter row can show what is available */
-    val levelCounts: Map<LogLevel, Int>,
     val totalLines: Int,
 )

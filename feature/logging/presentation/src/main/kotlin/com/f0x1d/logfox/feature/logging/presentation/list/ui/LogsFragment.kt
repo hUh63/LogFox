@@ -291,7 +291,7 @@ internal class LogsFragment :
                     if (isAdded) {
                         Snackbar.make(
                             binding.root,
-                            Strings.add_note,
+                            Strings.note_added,
                             Snackbar.LENGTH_SHORT,
                         ).show()
                     }

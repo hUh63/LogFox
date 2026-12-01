@@ -1,9 +1,7 @@
 package com.f0x1d.logfox.feature.notes.ui.notes
 
-import android.content.ClipboardManager
 import android.os.Bundle
 import android.view.View
-import androidx.core.content.getSystemService
 import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
@@ -14,7 +12,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
-import com.f0x1d.logfox.core.context.toast
+import com.f0x1d.logfox.core.copy.copyText
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.navigation.api.Directions
@@ -127,15 +125,10 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
 
     private fun copyNote(note: Note) {
         val context = context ?: return
-        val clipboard = context.getSystemService<ClipboardManager>() ?: return
 
-        val text = if (note.title.isBlank()) note.body else "${note.title}\n\n${note.body}"
-
-        runCatching {
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("LogFox", text))
-        }.onSuccess {
-            context.toast(Strings.copied)
-        }
+        // copyText() applies the clipboard cap and tells the user when it had to trim:
+        // setPrimaryClip() on a multi-megabyte note throws TransactionTooLargeException
+        context.copyText(if (note.title.isBlank()) note.body else "${note.title}\n\n${note.body}")
     }
 
     private fun openEditor(noteId: Long?) {

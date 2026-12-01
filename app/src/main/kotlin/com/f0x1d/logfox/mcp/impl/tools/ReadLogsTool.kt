@@ -62,7 +62,7 @@ class ReadLogsTool(
                     "count",
                     JsonObject().apply {
                         addProperty("type", "integer")
-                        addProperty("description", "Maximum number of log lines to return (default: 100, max: 500)")
+                        addProperty("description", "Maximum number of log lines to return (default: 100, max: $MAX_COUNT)")
                         addProperty("default", 100)
                     },
                 )

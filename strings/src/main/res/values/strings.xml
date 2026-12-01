@@ -272,6 +272,7 @@
     <string name="paste">Paste</string>
     <string name="clipboard_empty">Clipboard is empty</string>
     <string name="add_note">Add note</string>
+    <string name="note_added">Note added</string>
     <string name="log_note_hint">Why does this line matter?</string>
     <string name="search_notes_hint">Search notes</string>
     <string name="copy_log_line">Copy log line</string>
