@@ -5,6 +5,8 @@ import androidx.room.Room
 import com.f0x1d.logfox.feature.database.impl.AppDatabase
 import com.f0x1d.logfox.feature.database.impl.data.dao.AppCrashDao
 import com.f0x1d.logfox.feature.database.impl.data.dao.DisabledAppDao
+import com.f0x1d.logfox.feature.database.impl.data.dao.LogNoteDao
+import com.f0x1d.logfox.feature.database.impl.data.dao.NoteDao
 import com.f0x1d.logfox.feature.database.impl.data.dao.LogRecordingDao
 import com.f0x1d.logfox.feature.database.impl.data.dao.UserFilterDao
 import dagger.Module
@@ -33,6 +35,7 @@ internal object RoomModule {
             AppDatabase.MIGRATION_9_10,
             AppDatabase.MIGRATION_10_11,
             AppDatabase.MIGRATION_11_12,
+            AppDatabase.MIGRATION_19_20,
         ).build()
 
     @Provides
@@ -46,4 +49,10 @@ internal object RoomModule {
 
     @Provides
     fun provideDisabledAppDao(database: AppDatabase): DisabledAppDao = database.disabledApps()
+
+    @Provides
+    fun provideLogNoteDao(database: AppDatabase): LogNoteDao = database.logNotes()
+
+    @Provides
+    fun provideNoteDao(database: AppDatabase): NoteDao = database.notes()
 }

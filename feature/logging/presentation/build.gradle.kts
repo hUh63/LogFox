@@ -28,6 +28,7 @@ dependencies {
     implementation(projects.core.copy)
     implementation(projects.feature.datetime.impl)
     implementation(projects.feature.navigation.api)
+    implementation(projects.feature.notes)
 
     implementation(projects.strings)
     implementation(libs.androidx.documentfile)

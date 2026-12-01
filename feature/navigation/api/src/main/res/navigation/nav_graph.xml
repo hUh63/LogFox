@@ -8,6 +8,7 @@
     <include app:graph="@navigation/crashes" />
     <include app:graph="@navigation/recordings" />
     <include app:graph="@navigation/settings" />
+    <include app:graph="@navigation/notes" />
 
     <fragment
         android:id="@+id/setupFragment"
@@ -19,6 +20,22 @@
         app:destination="@id/setupFragment"
         app:popUpTo="@id/nav_graph"
         app:popUpToInclusive="true" />
+
+    <action
+        android:id="@+id/action_global_logNotesFragment"
+        app:destination="@id/logNotesFragment"
+        app:enterAnim="@anim/nav_default_enter_anim"
+        app:exitAnim="@anim/nav_default_exit_anim"
+        app:popEnterAnim="@anim/nav_default_pop_enter_anim"
+        app:popExitAnim="@anim/nav_default_pop_exit_anim" />
+
+    <action
+        android:id="@+id/action_global_notesFragment"
+        app:destination="@id/notesFragment"
+        app:enterAnim="@anim/nav_default_enter_anim"
+        app:exitAnim="@anim/nav_default_exit_anim"
+        app:popEnterAnim="@anim/nav_default_pop_enter_anim"
+        app:popExitAnim="@anim/nav_default_pop_exit_anim" />
 
     <action
         android:id="@+id/action_global_recordingsFragment"

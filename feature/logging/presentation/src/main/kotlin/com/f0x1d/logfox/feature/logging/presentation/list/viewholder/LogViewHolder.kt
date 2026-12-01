@@ -13,6 +13,7 @@ class LogViewHolder(
     private val onSelectClick: (LogLineItem) -> Unit,
     private val onCopyClick: (LogLineItem) -> Unit,
     private val onCreateFilterClick: (LogLineItem) -> Unit,
+    private val onAddNoteClick: (LogLineItem) -> Unit,
 ) : BaseViewHolder<LogLineItem, ItemLogBinding>(binding) {
 
     private val popupMenu: PopupMenu = PopupMenu(
@@ -34,6 +35,11 @@ class LogViewHolder(
 
                 R.id.copy_item -> {
                     onCopyClick(item)
+                    true
+                }
+
+                R.id.add_note_item -> {
+                    onAddNoteClick(item)
                     true
                 }
 

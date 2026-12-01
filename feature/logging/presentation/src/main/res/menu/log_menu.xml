@@ -12,6 +12,11 @@
         android:icon="@drawable/ic_copy" />
 
     <item
+        android:id="@+id/add_note_item"
+        android:title="@string/add_note"
+        android:icon="@drawable/ic_save" />
+
+    <item
         android:id="@+id/create_filter_item"
         android:title="@string/create_filter"
         android:icon="@drawable/ic_filter" />

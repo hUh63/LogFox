@@ -13,6 +13,7 @@ class LogsAdapter(
     private val onSelectClick: (LogLineItem) -> Unit,
     private val onCopyClick: (LogLineItem) -> Unit,
     private val onCreateFilterClick: (LogLineItem) -> Unit,
+    private val onAddNoteClick: (LogLineItem) -> Unit,
 ) : BaseListAdapter<LogLineItem, ItemLogBinding>(diffCallback<LogLineItem>()) {
 
     override fun createHolder(layoutInflater: LayoutInflater, parent: ViewGroup) = LogViewHolder(
@@ -21,5 +22,6 @@ class LogsAdapter(
         onSelectClick = onSelectClick,
         onCopyClick = onCopyClick,
         onCreateFilterClick = onCreateFilterClick,
+        onAddNoteClick = onAddNoteClick,
     )
 }

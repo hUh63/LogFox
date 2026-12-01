@@ -2,10 +2,14 @@ package com.f0x1d.logfox.feature.database.impl.di
 
 import com.f0x1d.logfox.feature.database.api.data.AppCrashDataSource
 import com.f0x1d.logfox.feature.database.api.data.DisabledAppDataSource
+import com.f0x1d.logfox.feature.database.api.data.LogNoteDataSource
+import com.f0x1d.logfox.feature.database.api.data.NoteDataSource
 import com.f0x1d.logfox.feature.database.api.data.LogRecordingDataSource
 import com.f0x1d.logfox.feature.database.api.data.UserFilterDataSource
 import com.f0x1d.logfox.feature.database.impl.data.AppCrashDataSourceImpl
 import com.f0x1d.logfox.feature.database.impl.data.DisabledAppDataSourceImpl
+import com.f0x1d.logfox.feature.database.impl.data.LogNoteDataSourceImpl
+import com.f0x1d.logfox.feature.database.impl.data.NoteDataSourceImpl
 import com.f0x1d.logfox.feature.database.impl.data.LogRecordingDataSourceImpl
 import com.f0x1d.logfox.feature.database.impl.data.UserFilterDataSourceImpl
 import dagger.Binds
@@ -28,4 +32,10 @@ internal interface DataSourcesModule {
 
     @Binds
     fun bindDisabledAppDataSource(impl: DisabledAppDataSourceImpl): DisabledAppDataSource
+
+    @Binds
+    fun bindLogNoteDataSource(impl: LogNoteDataSourceImpl): LogNoteDataSource
+
+    @Binds
+    fun bindNoteDataSource(impl: NoteDataSourceImpl): NoteDataSource
 }

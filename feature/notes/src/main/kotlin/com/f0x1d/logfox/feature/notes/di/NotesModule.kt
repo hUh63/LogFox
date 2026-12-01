@@ -1,0 +1,56 @@
+package com.f0x1d.logfox.feature.notes.di
+
+import com.f0x1d.logfox.feature.notes.domain.AddLogNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.AddLogNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.ClearLogNotesUseCase
+import com.f0x1d.logfox.feature.notes.domain.ClearLogNotesUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.DeleteLogNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.DeleteLogNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.DeleteNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.DeleteNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.GetNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.UpdateLogNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.UpdateLogNoteUseCaseImpl
+import dagger.Binds
+import dagger.Module
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+
+@Module
+@InstallIn(SingletonComponent::class)
+internal interface NotesModule {
+
+    @Binds
+    fun bindLogNotesFlowUseCase(impl: LogNotesFlowUseCaseImpl): LogNotesFlowUseCase
+
+    @Binds
+    fun bindAddLogNoteUseCase(impl: AddLogNoteUseCaseImpl): AddLogNoteUseCase
+
+    @Binds
+    fun bindUpdateLogNoteUseCase(impl: UpdateLogNoteUseCaseImpl): UpdateLogNoteUseCase
+
+    @Binds
+    fun bindDeleteLogNoteUseCase(impl: DeleteLogNoteUseCaseImpl): DeleteLogNoteUseCase
+
+    @Binds
+    fun bindClearLogNotesUseCase(impl: ClearLogNotesUseCaseImpl): ClearLogNotesUseCase
+
+    @Binds
+    fun bindNotesFlowUseCase(impl: NotesFlowUseCaseImpl): NotesFlowUseCase
+
+    @Binds
+    fun bindGetNoteUseCase(impl: GetNoteUseCaseImpl): GetNoteUseCase
+
+    @Binds
+    fun bindSaveNoteUseCase(impl: SaveNoteUseCaseImpl): SaveNoteUseCase
+
+    @Binds
+    fun bindDeleteNoteUseCase(impl: DeleteNoteUseCaseImpl): DeleteNoteUseCase
+}

@@ -1,0 +1,24 @@
+package com.f0x1d.logfox.feature.notes.domain
+
+import com.f0x1d.logfox.feature.notes.model.Note
+import kotlinx.coroutines.flow.Flow
+
+interface NotesFlowUseCase {
+    operator fun invoke(): Flow<List<Note>>
+}
+
+interface GetNoteUseCase {
+    operator fun invoke(id: Long): Flow<Note?>
+}
+
+/**
+ * Creates (id == null) or updates a note and returns its id.
+ * Updating an unknown id silently creates a new note so a stale editor can never lose text.
+ */
+interface SaveNoteUseCase {
+    suspend operator fun invoke(id: Long?, title: String, body: String): Long
+}
+
+interface DeleteNoteUseCase {
+    suspend operator fun invoke(note: Note)
+}

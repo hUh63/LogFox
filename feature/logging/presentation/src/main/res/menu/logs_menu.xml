@@ -54,6 +54,16 @@
     </item>
 
     <item
+        android:id="@+id/log_notes_item"
+        android:title="@string/log_notes"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/notes_item"
+        android:title="@string/notes"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/dmesg_item"
         android:title="@string/dmesg"
         app:showAsAction="never" />

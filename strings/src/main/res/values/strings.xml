@@ -261,6 +261,18 @@
     <string name="mcp_server_auth_desc">Off: any device on the same network can read and clear your logs. Restart the server after changing this.</string>
     <string name="overlay_logs">Floating logs</string>
     <string name="dmesg">Kernel logs</string>
+    <string name="log_notes">Log notes</string>
+    <string name="log_notes_empty">No log notes yet.\n\nLong-press any log line and choose \"Add note\" to keep it here.</string>
+    <string name="notes">Notes</string>
+    <string name="notes_empty">No notes yet. Tap + to write one.</string>
+    <string name="note_new">New note</string>
+    <string name="note_edit">Edit note</string>
+    <string name="note_title_hint">Title</string>
+    <string name="note_body_hint">Write anything - paste a log excerpt with the button below</string>
+    <string name="paste">Paste</string>
+    <string name="clipboard_empty">Clipboard is empty</string>
+    <string name="add_note">Add note</string>
+    <string name="log_note_hint">Why does this line matter?</string>
     <string name="refresh">Refresh</string>
     <string name="overlay_permission_required">Grant the Display over other apps permission to LogFox to show the floating window</string>
 </resources>

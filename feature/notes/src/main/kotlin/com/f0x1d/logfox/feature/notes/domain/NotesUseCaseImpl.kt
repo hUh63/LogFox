@@ -1,0 +1,60 @@
+package com.f0x1d.logfox.feature.notes.domain
+
+import com.f0x1d.logfox.feature.database.api.data.NoteDataSource
+import com.f0x1d.logfox.feature.database.api.entity.NoteEntity
+import com.f0x1d.logfox.feature.notes.data.toModel
+import com.f0x1d.logfox.feature.notes.model.Note
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import javax.inject.Inject
+
+internal class NotesFlowUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : NotesFlowUseCase {
+    override fun invoke(): Flow<List<Note>> =
+        dataSource.getAllAsFlow().map { notes -> notes.map { it.toModel() } }
+}
+
+internal class GetNoteUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : GetNoteUseCase {
+    override fun invoke(id: Long): Flow<Note?> = dataSource.getAllAsFlow()
+        .map { notes -> notes.firstOrNull { it.id == id }?.toModel() }
+}
+
+internal class SaveNoteUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : SaveNoteUseCase {
+    override suspend fun invoke(id: Long?, title: String, body: String): Long {
+        val now = System.currentTimeMillis()
+        val existing = id?.let { dataSource.getById(it) }
+
+        return if (existing == null) {
+            dataSource.insert(
+                NoteEntity(
+                    title = title,
+                    body = body,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
+        } else {
+            dataSource.update(existing.copy(title = title, body = body, updatedAt = now))
+            existing.id
+        }
+    }
+}
+
+internal class DeleteNoteUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : DeleteNoteUseCase {
+    override suspend fun invoke(note: Note) = dataSource.delete(
+        NoteEntity(
+            id = note.id,
+            title = note.title,
+            body = note.body,
+            createdAt = note.createdAt,
+            updatedAt = note.updatedAt,
+        ),
+    )
+}

@@ -9,14 +9,18 @@ import androidx.room.migration.AutoMigrationSpec
 import androidx.room.migration.Migration
 import com.f0x1d.logfox.feature.database.impl.data.dao.AppCrashDao
 import com.f0x1d.logfox.feature.database.impl.data.dao.DisabledAppDao
+import com.f0x1d.logfox.feature.database.impl.data.dao.LogNoteDao
 import com.f0x1d.logfox.feature.database.impl.data.dao.LogRecordingDao
+import com.f0x1d.logfox.feature.database.impl.data.dao.NoteDao
 import com.f0x1d.logfox.feature.database.impl.data.dao.UserFilterDao
 import com.f0x1d.logfox.feature.database.impl.entity.AllowedLevelsConverter
 import com.f0x1d.logfox.feature.database.impl.entity.AppCrashRoomEntity
 import com.f0x1d.logfox.feature.database.impl.entity.CrashTypeConverter
 import com.f0x1d.logfox.feature.database.impl.entity.DisabledAppRoomEntity
 import com.f0x1d.logfox.feature.database.impl.entity.FileConverter
+import com.f0x1d.logfox.feature.database.impl.entity.LogNoteRoomEntity
 import com.f0x1d.logfox.feature.database.impl.entity.LogRecordingRoomEntity
+import com.f0x1d.logfox.feature.database.impl.entity.NoteRoomEntity
 import com.f0x1d.logfox.feature.database.impl.entity.UserFilterRoomEntity
 
 @Database(
@@ -25,8 +29,10 @@ import com.f0x1d.logfox.feature.database.impl.entity.UserFilterRoomEntity
         LogRecordingRoomEntity::class,
         UserFilterRoomEntity::class,
         DisabledAppRoomEntity::class,
+        LogNoteRoomEntity::class,
+        NoteRoomEntity::class,
     ],
-    version = 19,
+    version = 20,
     autoMigrations = [
         AutoMigration(
             from = 12,
@@ -109,12 +115,44 @@ internal abstract class AppDatabase : RoomDatabase() {
             it.execSQL("CREATE INDEX index_AppCrash_date_and_time ON AppCrash(date_and_time)")
         }
 
+        // Hand-written on purpose: AutoMigration(19, 20) would need 19.json next to the
+        // sources, and only schemas up to 17 are checked in - a plain CREATE TABLE needs no
+        // schema diff at compile time.
+        val MIGRATION_19_20 = Migration(19, 20) {
+            it.execSQL(
+                "CREATE TABLE IF NOT EXISTS LogNote(" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                    "log_id INTEGER NOT NULL, " +
+                    "date_and_time INTEGER NOT NULL, " +
+                    "level TEXT NOT NULL, " +
+                    "tag TEXT NOT NULL, " +
+                    "content TEXT NOT NULL, " +
+                    "note TEXT NOT NULL, " +
+                    "created_at INTEGER NOT NULL)",
+            )
+            it.execSQL("CREATE INDEX IF NOT EXISTS index_LogNote_created_at ON LogNote(created_at)")
+
+            it.execSQL(
+                "CREATE TABLE IF NOT EXISTS Note(" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                    "title TEXT NOT NULL, " +
+                    "body TEXT NOT NULL, " +
+                    "created_at INTEGER NOT NULL, " +
+                    "updated_at INTEGER NOT NULL)",
+            )
+            it.execSQL("CREATE INDEX IF NOT EXISTS index_Note_updated_at ON Note(updated_at)")
+        }
+
         @DeleteColumn(tableName = "AppCrash", columnName = "log_dump")
         class AutoMigration12_13 : AutoMigrationSpec
     }
 
     abstract fun appCrashes(): AppCrashDao
     abstract fun logRecordings(): LogRecordingDao
+    abstract fun logNotes(): LogNoteDao
+
+    abstract fun notes(): NoteDao
+
     abstract fun userFilters(): UserFilterDao
     abstract fun disabledApps(): DisabledAppDao
 }

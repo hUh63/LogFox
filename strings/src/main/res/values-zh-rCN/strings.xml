@@ -236,6 +236,18 @@
     <string name="mcp_server_auth_desc">关闭后，同一网络下的任何设备都能读取和清空你的日志。修改后需重启服务器生效。</string>
     <string name="overlay_logs">悬浮窗日志</string>
     <string name="dmesg">内核日志</string>
+    <string name="log_notes">日志备注</string>
+    <string name="log_notes_empty">还没有日志备注。\n\n长按任意一条日志，选择「添加备注」即可收藏到这里。</string>
+    <string name="notes">笔记</string>
+    <string name="notes_empty">还没有笔记。点右下角 + 新建一条。</string>
+    <string name="note_new">新建笔记</string>
+    <string name="note_edit">编辑笔记</string>
+    <string name="note_title_hint">标题</string>
+    <string name="note_body_hint">随便写点什么，用下面的按钮可以粘贴日志片段</string>
+    <string name="paste">粘贴</string>
+    <string name="clipboard_empty">剪贴板是空的</string>
+    <string name="add_note">添加备注</string>
+    <string name="log_note_hint">这条日志为什么重要？</string>
     <string name="refresh">刷新</string>
     <string name="overlay_permission_required">请先授予 LogFox「显示在其他应用上层」权限才能显示悬浮窗</string>
 </resources>

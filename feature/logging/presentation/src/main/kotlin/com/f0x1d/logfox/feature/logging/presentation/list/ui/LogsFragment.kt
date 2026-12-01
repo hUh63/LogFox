@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -36,12 +37,17 @@ import com.f0x1d.logfox.feature.logging.presentation.list.adapter.LogsAdapter
 import com.f0x1d.logfox.feature.logging.presentation.list.model.LogLineItem
 import com.f0x1d.logfox.feature.logging.presentation.overlay.OverlayLogService
 import com.f0x1d.logfox.feature.navigation.api.Directions
+import com.f0x1d.logfox.core.ui.dialog.showEditTextDialog
+import com.f0x1d.logfox.feature.notes.domain.AddLogNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.LogNoteSource
 import com.f0x1d.logfox.feature.strings.Plurals
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import javax.inject.Inject
 
 @AndroidEntryPoint
 internal class LogsFragment :
@@ -55,6 +61,9 @@ internal class LogsFragment :
         >() {
 
     override val viewModel by viewModels<LogsViewModel>()
+
+    @Inject
+    internal lateinit var addLogNoteUseCase: AddLogNoteUseCase
 
     private var lastLevelFilters: Set<LogLevel>? = null
 
@@ -87,6 +96,9 @@ internal class LogsFragment :
             },
             onCreateFilterClick = { item ->
                 send(LogsCommand.CreateFilterFromLog(item.logLineId))
+            },
+            onAddNoteClick = { item ->
+                addNote(item)
             },
         )
     }
@@ -173,6 +185,12 @@ internal class LogsFragment :
             setClickListenerOn(R.id.export_selected_item) {
                 send(LogsCommand.ExportSelectedClicked)
             }
+            setClickListenerOn(R.id.log_notes_item) {
+                findNavController().navigate(Directions.action_global_logNotesFragment)
+            }
+            setClickListenerOn(R.id.notes_item) {
+                findNavController().navigate(Directions.action_global_notesFragment)
+            }
             setClickListenerOn(R.id.dmesg_item) {
                 findNavController().navigate(Directions.action_logsFragment_to_dmesgFragment)
             }
@@ -241,6 +259,45 @@ internal class LogsFragment :
         requireActivity().onBackPressedDispatcher.apply {
             addCallback(viewLifecycleOwner, clearSelectionOnBackPressedCallback)
         }
+    }
+
+    /**
+     * Attaches a note to a log line.
+     *
+     * Everything is taken from the rendered item: the buffer may evict the line while the
+     * dialog is open, and a note pointing at a vanished line would be useless later.
+     */
+    private fun addNote(item: LogLineItem) {
+        val context = requireContext()
+
+        val source = LogNoteSource(
+            logId = item.logLineId,
+            dateAndTime = item.dateAndTime,
+            level = item.level,
+            tag = item.tag,
+            content = item.content,
+        )
+
+        context.showEditTextDialog(
+            title = context.getString(Strings.add_note),
+            initialText = null,
+            setupViews = { views -> views.textLayout.setHint(Strings.log_note_hint) },
+            onSave = { _, text ->
+                val note = text?.trim()
+
+                if (!note.isNullOrEmpty()) viewLifecycleOwner.lifecycleScope.launch {
+                    addLogNoteUseCase(source, note)
+
+                    if (isAdded) {
+                        Snackbar.make(
+                            binding.root,
+                            Strings.add_note,
+                            Snackbar.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            },
+        )
     }
 
     /**
@@ -515,6 +572,8 @@ internal class LogsFragment :
         invisibleDuringSelection(R.id.search_item)
         invisibleDuringSelection(R.id.filters_item)
         visibleDuringSelection(R.id.selected_item)
+        visibleOnlyInDefault(R.id.log_notes_item)
+        visibleOnlyInDefault(R.id.notes_item)
         visibleOnlyInDefault(R.id.dmesg_item)
         visibleOnlyInDefault(R.id.overlay_item)
         visibleOnlyInDefault(R.id.save_current_log_item)
