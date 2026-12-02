@@ -48,6 +48,7 @@ import com.f0x1d.logfox.feature.crashes.presentation.details.CrashDetailsState
 import com.f0x1d.logfox.feature.crashes.presentation.details.CrashDetailsViewModel
 import com.f0x1d.logfox.feature.crashes.presentation.details.CrashDetailsViewState
 import com.f0x1d.logfox.feature.strings.Strings
+import com.f0x1d.logfox.feature.navigation.api.Directions
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.google.android.material.snackbar.Snackbar
 import androidx.lifecycle.lifecycleScope
@@ -479,7 +480,15 @@ internal class CrashDetailsFragment :
                     saveNoteUseCase(id = null, title = finalTitle, body = log)
 
                     if (isAdded) {
-                        snackbar(Strings.note_added)
+                        // Jumping straight to the new note saves a trip through the menu:
+                        // the whole point of the action is keeping the crash somewhere
+                        Snackbar.make(binding.root, Strings.note_added, Snackbar.LENGTH_LONG)
+                            .setAction(Strings.view) {
+                                runCatching {
+                                    findNavController().navigate(Directions.action_global_notesFragment)
+                                }
+                            }
+                            .show()
                     }
                 }
             },

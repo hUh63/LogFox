@@ -58,6 +58,9 @@ class OverlayLogService : LifecycleService() {
         // The buffer can update faster than anyone can read it; rebuilding the tail string on
         // every emission kept the main thread busy for no visible benefit
         private const val MIN_RENDER_INTERVAL_MS = 120L
+
+        // How much of the panel has to stay on screen while dragging
+        private const val MIN_VISIBLE_DP = 72
     }
 
     @Inject
@@ -281,8 +284,19 @@ class OverlayLogService : LifecycleService() {
                     val dy = event.rawY - touchY
 
                     if (abs(dx) > slop || abs(dy) > slop) {
-                        params.x = startX + dx.toInt()
-                        params.y = startY + dy.toInt()
+                        // Clamped: a window with LAYOUT_NO_LIMITS could be dragged completely
+                        // off screen and there was no way to get it back
+                        val metrics = resources.displayMetrics
+                        val minVisible = dp(MIN_VISIBLE_DP)
+
+                        params.x = (startX + dx.toInt()).coerceIn(
+                            minVisible - params.width,
+                            metrics.widthPixels - minVisible,
+                        )
+                        params.y = (startY + dy.toInt()).coerceIn(
+                            0,
+                            metrics.heightPixels - minVisible,
+                        )
 
                         val view = panelView ?: return@setOnTouchListener true
 

@@ -181,4 +181,14 @@ internal class DmesgFragment :
     override fun handleSideEffect(sideEffect: DmesgSideEffect) {
         // Business logic only - handled by EffectHandler
     }
+
+    override fun onDestroyView() {
+        // Both fields describe views that are about to be destroyed. Without the reset a
+        // recreated view (rotation, theme change) hit the "already rendered" short circuit and
+        // the level chips silently lost their dimmed state.
+        renderedLevels = null
+        fullText = null
+
+        super.onDestroyView()
+    }
 }
