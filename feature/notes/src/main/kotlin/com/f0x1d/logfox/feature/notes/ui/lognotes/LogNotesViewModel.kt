@@ -38,7 +38,7 @@ internal class LogNotesViewModel @Inject constructor(
     // table on every keystroke, which gets slow once there are thousands of notes.
     // flatMapLatest cancels the previous query as soon as a newer one arrives.
     val notes = query
-        .debounce(SEARCH_DEBOUNCE_MS)
+        .debounce { text -> if (text.isBlank()) 0L else SEARCH_DEBOUNCE_MS }
         .flatMapLatest { text ->
             if (text.isBlank()) {
                 logNotesFlowUseCase()

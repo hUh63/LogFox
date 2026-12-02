@@ -24,6 +24,7 @@ data class McpLogLine(
 ) {
 
     fun format(): String = buildString {
+        appendId(this, id)
         append(uid).append(' ')
         append(pid).append(' ')
         append(tid).append(' ')
@@ -37,8 +38,13 @@ data class McpLogLine(
          *
          * Formatting through [format] allocates a StringBuilder plus a String per line; a
          * 2000-line response did that 4000 times for nothing.
+         *
+         * The line starts with `#id`: without it a caller can neither pass `since_id` back to
+         * read_logs nor ask get_log_line for a line it just saw.
          */
         fun appendFormatted(builder: StringBuilder, logLine: LogLine) {
+            appendId(builder, logLine.id)
+
             builder.append(logLine.uid).append(' ')
             builder.append(logLine.pid).append(' ')
             builder.append(logLine.tid).append(' ')
@@ -52,6 +58,11 @@ data class McpLogLine(
                 .append(logLine.tag)
                 .append(": ")
                 .append(logLine.content)
+        }
+
+        /** `#123 ` prefix shared by every textual representation of a line. */
+        fun appendId(builder: StringBuilder, id: Long) {
+            builder.append('#').append(id).append(' ')
         }
 
         fun from(logLine: LogLine) = McpLogLine(

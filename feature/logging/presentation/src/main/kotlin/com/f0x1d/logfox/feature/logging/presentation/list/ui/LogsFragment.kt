@@ -661,7 +661,9 @@ internal class LogsFragment :
             setTitle(if (paused) Strings.resume else Strings.pause)
         }
 
-        if (paused) {
+        // The selection bar floats over the same corner: showing both put the FAB behind the
+        // bar, half covered and half tappable
+        if (paused && !selectionBar.isVisible) {
             scrollFab.show()
         } else {
             scrollFab.hide()

@@ -38,7 +38,7 @@ internal class NotesViewModel @Inject constructor(
     // Search runs in SQLite (flatMapLatest cancels stale queries); only the sort order
     // is applied in memory, since it is a cheap comparison on the already-filtered page
     private val searchedNotes = query
-        .debounce(SEARCH_DEBOUNCE_MS)
+        .debounce { text -> if (text.isBlank()) 0L else SEARCH_DEBOUNCE_MS }
         .flatMapLatest { text ->
             if (text.isBlank()) {
                 notesFlowUseCase()

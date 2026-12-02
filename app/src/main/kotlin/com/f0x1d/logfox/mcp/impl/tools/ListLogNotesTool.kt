@@ -22,7 +22,8 @@ class ListLogNotesTool(
 
     override val description: String =
         "List notes the user attached to specific log lines (newest first). " +
-            "Each item contains the original line plus the user's note."
+            "Each item starts with #id (the id of the original log line, usable with " +
+            "get_log_line), then the line and the user's note."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -56,6 +57,9 @@ class ListLogNotesTool(
         ToolResult.text(
             notes.joinToString("\n") { note ->
                 buildString {
+                    // #id is the id of the log line the note was taken from, so it can be
+                    // passed straight to get_log_line for the surrounding context
+                    append('#').append(note.logId).append(' ')
                     append('[').append(note.level.letter).append("] ")
 
                     if (note.tag.isNotEmpty()) append(note.tag).append(": ")

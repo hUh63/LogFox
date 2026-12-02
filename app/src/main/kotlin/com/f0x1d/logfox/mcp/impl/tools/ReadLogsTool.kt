@@ -31,7 +31,9 @@ class ReadLogsTool(
     override val description: String =
         "Read Android logcat logs. Use mode='snapshot' to get buffered logs, " +
             "mode='live' to capture new logs for a few seconds, or mode='dump' for the last single log line. " +
-            "Returns formatted log lines as text. Logs are in format: UID PID TID Package Level/Tag: Content"
+            "Returns formatted log lines as text, one per line, each starting with #id " +
+            "(pass the highest #id back as since_id to poll incrementally). " +
+            "Line format: #id UID PID TID Package Level/Tag: Content"
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -94,10 +96,19 @@ class ReadLogsTool(
 
                 // Incremental polling: ids are strictly increasing, so a caller can pass the
                 // last id it saw and only get what arrived since - no duplicate lines, and the
-                // takeLast(count) window no longer hides new rows behind old ones
-                val filtered = if (sinceId != null) snapshot.filter { it.id > sinceId } else snapshot
+                // takeLast(count) window no longer hides new rows behind old ones. A binary
+                // search keeps the cost at O(log n) instead of filtering (copying) the buffer
+                if (sinceId == null) {
+                    snapshot.takeLast(count)
+                } else {
+                    val start = firstIndexAfter(snapshot, sinceId)
 
-                filtered.takeLast(count)
+                    if (start >= snapshot.size) {
+                        emptyList()
+                    } else {
+                        snapshot.subList(start, snapshot.size).takeLast(count)
+                    }
+                }
             }
         }
 
@@ -121,6 +132,24 @@ class ReadLogsTool(
     } catch (e: Exception) {
         Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
         ToolResult.Error("Failed to read logs: ${e.message}")
+    }
+
+    /**
+     * Index of the first line with `id > [sinceId]`, assuming strictly increasing ids.
+     *
+     * Returns `lines.size` when nothing is newer.
+     */
+    private fun firstIndexAfter(lines: List<LogLine>, sinceId: Long): Int {
+        var low = 0
+        var high = lines.size
+
+        while (low < high) {
+            val middle = (low + high) ushr 1
+
+            if (lines[middle].id <= sinceId) low = middle + 1 else high = middle
+        }
+
+        return low
     }
 
     /**

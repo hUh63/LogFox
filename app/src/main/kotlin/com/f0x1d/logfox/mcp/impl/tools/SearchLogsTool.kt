@@ -4,6 +4,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
@@ -27,7 +28,8 @@ class SearchLogsTool(
     override val description: String =
         "Search the buffered logs. Filters by case-insensitive substring (or regex when regex=true), " +
             "optionally by exact level (V/D/I/W/E/F/S) and by tag substring. " +
-            "Returns matching lines plus how many lines were scanned and how many matched."
+            "Returns matching lines (each prefixed with #id, usable with get_log_line) plus how " +
+            "many lines were scanned and how many matched."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -126,6 +128,7 @@ class SearchLogsTool(
                 matched++
 
                 if (matched <= count) {
+                    McpLogLine.appendId(builder, line.id)
                     builder.append('[').append(line.level.letter).append("] ")
                     builder.append(line.tag)
                     appendSep(builder)
