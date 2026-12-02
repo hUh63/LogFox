@@ -274,4 +274,20 @@
     <string name="dmesg_empty">内核日志为空（dmesg 没有任何输出）</string>
     <string name="lines_count">%1$d 行</string>
     <string name="overlay_permission_required">请先授予 LogFox「显示在其他应用上层」权限才能显示悬浮窗</string>
+    <string name="file_saved">已保存</string>
+    <string name="copied_log_trimmed">日志过长，已复制开头部分。需要完整内容请使用「导出」。</string>
+    <string name="notification_channels">通知频道</string>
+    <string name="notification_channels_note">Android 会永久保留应用已删除的通知频道记录，任何应用都无法清除。可在此查看，或在系统「应用信息」中清除 LogFox 数据来重置（同时会重置全部设置）。</string>
+    <string name="crash_deleted">该崩溃记录已不存在</string>
+    <string name="filter_name_hint">未命名筛选</string>
+    <string name="filter_name">筛选名称</string>
+    <string name="rename_filter">重命名筛选</string>
+    <string name="discard_changes">放弃修改？</string>
+    <string name="discard_changes_message">未保存的修改将会丢失。</string>
+    <string name="terminal_changed">后端已切换</string>
+    <string name="root_unavailable">无法获取 Root 权限。请给 LogFox 授予超级用户权限后重试。</string>
+    <string name="shizuku_unavailable">Shizuku 未运行，或 LogFox 没有 Shizuku 权限。</string>
+    <string name="filters_import_failed">无法从所选文件导入筛选</string>
+    <string name="filters_export_failed">无法导出筛选</string>
+    <string name="view_log_dump">查看完整日志转储</string>
 </resources>
