@@ -457,14 +457,18 @@ internal class LogsFragment :
         }
         step("paused") { binding.processPaused(paused = state.paused) }
         step("level_presets") {
+            // render() is not a FragmentLogsBinding extension (only onViewCreated is), so the
+            // chip views have to be reached through binding here
             val allChecked = state.levelFilters.isEmpty()
 
-            if (levelPresetAll.isChecked != allChecked) levelPresetAll.isChecked = allChecked
+            if (binding.levelPresetAll.isChecked != allChecked) {
+                binding.levelPresetAll.isChecked = allChecked
+            }
 
             val errorsChecked = state.levelFilters == errorLevels
 
-            if (levelPresetErrors.isChecked != errorsChecked) {
-                levelPresetErrors.isChecked = errorsChecked
+            if (binding.levelPresetErrors.isChecked != errorsChecked) {
+                binding.levelPresetErrors.isChecked = errorsChecked
             }
         }
         step("level_buttons") {
