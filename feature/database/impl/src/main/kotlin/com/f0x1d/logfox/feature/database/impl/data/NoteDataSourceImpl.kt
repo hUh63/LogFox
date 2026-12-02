@@ -16,6 +16,9 @@ internal class NoteDataSourceImpl @Inject constructor(
     override fun getAllAsFlow(): Flow<List<NoteEntity>> =
         noteDao.getAllAsFlow().map { notes -> notes.map { it.toEntity() } }
 
+    override fun searchAsFlow(query: String): Flow<List<NoteEntity>> =
+        noteDao.searchAsFlow(query).map { notes -> notes.map { it.toEntity() } }
+
     override suspend fun getById(id: Long): NoteEntity? = noteDao.getById(id)?.toEntity()
 
     override suspend fun insert(note: NoteEntity): Long = noteDao.insert(note.toRoomEntity())

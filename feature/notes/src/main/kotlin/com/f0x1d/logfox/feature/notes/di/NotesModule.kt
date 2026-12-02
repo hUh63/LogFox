@@ -20,6 +20,10 @@ import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCase
 import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.SearchLogNotesUseCase
+import com.f0x1d.logfox.feature.notes.domain.SearchLogNotesUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.SearchNotesUseCase
+import com.f0x1d.logfox.feature.notes.domain.SearchNotesUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.UpdateLogNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.UpdateLogNoteUseCaseImpl
 import dagger.Binds
@@ -35,6 +39,9 @@ internal interface NotesModule {
     fun bindLogNotesFlowUseCase(impl: LogNotesFlowUseCaseImpl): LogNotesFlowUseCase
 
     @Binds
+    fun bindSearchLogNotesUseCase(impl: SearchLogNotesUseCaseImpl): SearchLogNotesUseCase
+
+    @Binds
     fun bindAddLogNoteUseCase(impl: AddLogNoteUseCaseImpl): AddLogNoteUseCase
 
     @Binds
@@ -48,6 +55,9 @@ internal interface NotesModule {
 
     @Binds
     fun bindNotesFlowUseCase(impl: NotesFlowUseCaseImpl): NotesFlowUseCase
+
+    @Binds
+    fun bindSearchNotesUseCase(impl: SearchNotesUseCaseImpl): SearchNotesUseCase
 
     @Binds
     fun bindGetNoteUseCase(impl: GetNoteUseCaseImpl): GetNoteUseCase

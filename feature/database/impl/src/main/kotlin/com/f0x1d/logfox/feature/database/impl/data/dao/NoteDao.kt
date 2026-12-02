@@ -14,6 +14,14 @@ internal interface NoteDao {
     @Query("SELECT * FROM Note ORDER BY updated_at DESC")
     fun getAllAsFlow(): Flow<List<NoteRoomEntity>>
 
+    @Query(
+        "SELECT * FROM Note WHERE " +
+            "instr(lower(title), lower(:query)) > 0 OR " +
+            "instr(lower(body), lower(:query)) > 0 " +
+            "ORDER BY updated_at DESC",
+    )
+    fun searchAsFlow(query: String): Flow<List<NoteRoomEntity>>
+
     @Query("SELECT * FROM Note WHERE id = :id")
     suspend fun getById(id: Long): NoteRoomEntity?
 

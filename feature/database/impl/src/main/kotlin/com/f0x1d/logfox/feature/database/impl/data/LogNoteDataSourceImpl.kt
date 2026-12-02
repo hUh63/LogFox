@@ -16,6 +16,9 @@ internal class LogNoteDataSourceImpl @Inject constructor(
     override fun getAllAsFlow(): Flow<List<LogNoteEntity>> =
         logNoteDao.getAllAsFlow().map { notes -> notes.map { it.toEntity() } }
 
+    override fun searchAsFlow(query: String): Flow<List<LogNoteEntity>> =
+        logNoteDao.searchAsFlow(query).map { notes -> notes.map { it.toEntity() } }
+
     override suspend fun getAll(): List<LogNoteEntity> =
         logNoteDao.getAll().map { it.toEntity() }
 

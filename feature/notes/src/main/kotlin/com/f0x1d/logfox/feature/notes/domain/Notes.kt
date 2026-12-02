@@ -7,6 +7,11 @@ interface NotesFlowUseCase {
     operator fun invoke(): Flow<List<Note>>
 }
 
+/** Full-text search over note title and body (executed by SQLite). */
+interface SearchNotesUseCase {
+    operator fun invoke(query: String): Flow<List<Note>>
+}
+
 interface GetNoteUseCase {
     operator fun invoke(id: Long): Flow<Note?>
 }

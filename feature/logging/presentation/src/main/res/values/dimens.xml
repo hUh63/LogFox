@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Outer gap of the floating selection bar -->
+    <dimen name="logs_selection_bar_margin">8dp</dimen>
+    <!-- Bar content height plus its outer gap: the list is padded by this while a
+         selection is active so the last row can still be scrolled fully into view -->
+    <dimen name="logs_selection_bar_height">64dp</dimen>
+</resources>

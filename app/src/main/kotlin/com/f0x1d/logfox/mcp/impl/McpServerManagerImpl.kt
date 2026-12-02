@@ -20,6 +20,7 @@ import com.f0x1d.logfox.mcp.impl.tools.DeleteNoteTool
 import com.f0x1d.logfox.mcp.impl.tools.GetNotesTool
 import com.f0x1d.logfox.mcp.impl.tools.UpdateNoteTool
 import com.f0x1d.logfox.mcp.impl.tools.ListLogNotesTool
+import com.f0x1d.logfox.mcp.impl.tools.GetLogLineTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.GetFiltersTool
@@ -242,6 +243,7 @@ class McpServerManagerImpl @Inject constructor(
             StoredLogsTool(context = context),
             SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
+            GetLogLineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             ListLogNotesTool(logNotesFlowUseCase = logNotesFlowUseCase),
             CreateNoteTool(saveNoteUseCase = saveNoteUseCase),
             GetNotesTool(notesFlowUseCase = notesFlowUseCase),

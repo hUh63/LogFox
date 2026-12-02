@@ -66,6 +66,17 @@ class ReadLogsTool(
                         addProperty("default", 100)
                     },
                 )
+                add(
+                    "since_id",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "Only return lines with an id greater than this. Pass the highest id you " +
+                                "have already seen to poll incrementally instead of re-reading the tail.",
+                        )
+                    },
+                )
             },
         )
     }
@@ -73,11 +84,21 @@ class ReadLogsTool(
     override suspend fun call(params: JsonObject): ToolResult = try {
         val mode = params.stringOrNull("mode") ?: MODE_SNAPSHOT
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
+        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
 
         val lines = when (mode) {
             MODE_LIVE -> readLive(count)
             MODE_DUMP -> listOfNotNull(getLogsSnapshotUseCase().lastOrNull())
-            else -> getLogsSnapshotUseCase().takeLast(count)
+            else -> {
+                val snapshot = getLogsSnapshotUseCase()
+
+                // Incremental polling: ids are strictly increasing, so a caller can pass the
+                // last id it saw and only get what arrived since - no duplicate lines, and the
+                // takeLast(count) window no longer hides new rows behind old ones
+                val filtered = if (sinceId != null) snapshot.filter { it.id > sinceId } else snapshot
+
+                filtered.takeLast(count)
+            }
         }
 
         Timber.d("MCP read_logs: mode=$mode, count=${lines.size}")

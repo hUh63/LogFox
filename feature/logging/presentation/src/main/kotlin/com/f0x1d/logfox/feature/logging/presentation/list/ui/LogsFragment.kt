@@ -12,6 +12,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
+import androidx.core.view.updateLayoutParams
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
@@ -42,6 +46,7 @@ import com.f0x1d.logfox.feature.notes.domain.AddLogNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.LogNoteSource
 import com.f0x1d.logfox.feature.strings.Plurals
 import com.f0x1d.logfox.feature.strings.Strings
+import com.google.android.material.chip.Chip
 import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
@@ -67,6 +72,9 @@ internal class LogsFragment :
 
     private var lastLevelFilters: Set<LogLevel>? = null
 
+    /** Bottom padding the list had before the selection bar existed (-1 = not measured yet) */
+    private var recyclerBaseBottomPadding = -1
+
     /**
      * Resolved on every access on purpose. The fragment view can be re-created (switching
      * the service backend does exactly that) while the fragment instance survives; a
@@ -82,6 +90,14 @@ internal class LogsFragment :
         binding.levelF to LogLevel.FATAL,
         binding.levelS to LogLevel.SILENT,
     )
+
+    /**
+     * "Errors+" preset: everything that is worth looking at when something went wrong.
+     *
+     * Most real debugging sessions start here, and picking three chips by hand (and then
+     * remembering to drop them again) was the most repeated gesture in the screen.
+     */
+    private val errorLevels = setOf(LogLevel.ERROR, LogLevel.FATAL, LogLevel.SILENT)
 
     private val adapter by lazy {
         LogsAdapter(
@@ -153,10 +169,42 @@ internal class LogsFragment :
 
                 // A level tap is always "show me these rows now": a paused list would keep
                 // showing the old rows, which looked like the filter did nothing.
-                if (viewModel.domainState.value.paused) {
-                    send(LogsCommand.Resume)
-                }
+                resumeIfPaused()
             }
+        }
+
+        // Presets are plain SetLevelFilter commands: the reducer owns the new set, so the
+        // chips can never disagree with the rows that are actually shown
+        levelPresetAll.setOnClickListener {
+            send(LogsCommand.SetLevelFilter(emptySet()))
+            resumeIfPaused()
+        }
+        levelPresetErrors.setOnClickListener {
+            send(LogsCommand.SetLevelFilter(errorLevels))
+            resumeIfPaused()
+        }
+
+        selectionBarCopy.setOnClickListener {
+            send(LogsCommand.CopySelectedLogs)
+        }
+        selectionBarExtendedCopy.setOnClickListener {
+            send(LogsCommand.OpenExtendedCopy)
+        }
+        selectionBarToRecording.setOnClickListener {
+            send(LogsCommand.SelectedToRecording)
+        }
+        selectionBarClear.setOnClickListener {
+            send(LogsCommand.ClearSelection)
+        }
+
+        // The bar floats above the list; keep it clear of the gesture/navigation area
+        ViewCompat.setOnApplyWindowInsetsListener(selectionBar) { view, insets ->
+            val bottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            val baseMargin = view.resources.getDimensionPixelSize(R.dimen.logs_selection_bar_margin)
+
+            view.updateLayoutParams<ViewGroup.MarginLayoutParams> { bottomMargin = baseMargin + bottom }
+
+            insets
         }
 
         toolbar.menu.apply {
@@ -185,26 +233,33 @@ internal class LogsFragment :
             setClickListenerOn(R.id.export_selected_item) {
                 send(LogsCommand.ExportSelectedClicked)
             }
-            setClickListenerOn(R.id.log_notes_item) {
-                findNavController().navigate(Directions.action_global_logNotesFragment)
+            // Menu.findItem() only looks at the top level, so grouped entries have to be
+            // resolved through their parent's sub menu - a plain findItem().setOnMenuItem
+            // ClickListener() silently did nothing for them
+            findItem(R.id.notes_menu_item)?.subMenu?.apply {
+                setClickListenerOn(R.id.log_notes_item) {
+                    findNavController().navigate(Directions.action_global_logNotesFragment)
+                }
+                setClickListenerOn(R.id.notes_item) {
+                    findNavController().navigate(Directions.action_global_notesFragment)
+                }
             }
-            setClickListenerOn(R.id.notes_item) {
-                findNavController().navigate(Directions.action_global_notesFragment)
-            }
-            setClickListenerOn(R.id.dmesg_item) {
-                findNavController().navigate(Directions.action_logsFragment_to_dmesgFragment)
-            }
-            setClickListenerOn(R.id.overlay_item) {
-                openFloatingLogs()
-            }
-            setClickListenerOn(R.id.save_current_log_item) {
-                send(LogsCommand.SaveCurrentLogsClicked)
-            }
-            setClickListenerOn(R.id.clear_item) {
-                send(LogsCommand.ClearLogs)
-            }
-            setClickListenerOn(R.id.restart_logging_item) {
-                send(LogsCommand.RestartLogging)
+            findItem(R.id.tools_menu_item)?.subMenu?.apply {
+                setClickListenerOn(R.id.dmesg_item) {
+                    findNavController().navigate(Directions.action_logsFragment_to_dmesgFragment)
+                }
+                setClickListenerOn(R.id.overlay_item) {
+                    openFloatingLogs()
+                }
+                setClickListenerOn(R.id.save_current_log_item) {
+                    send(LogsCommand.SaveCurrentLogsClicked)
+                }
+                setClickListenerOn(R.id.clear_item) {
+                    send(LogsCommand.ClearLogs)
+                }
+                setClickListenerOn(R.id.restart_logging_item) {
+                    send(LogsCommand.RestartLogging)
+                }
             }
             setClickListenerOn(R.id.exit_item) {
                 send(LogsCommand.KillService)
@@ -258,6 +313,13 @@ internal class LogsFragment :
 
         requireActivity().onBackPressedDispatcher.apply {
             addCallback(viewLifecycleOwner, clearSelectionOnBackPressedCallback)
+        }
+    }
+
+    /** A filter change is always "show me these rows now", never a silent no-op. */
+    private fun resumeIfPaused() {
+        if (viewModel.domainState.value.paused) {
+            send(LogsCommand.Resume)
         }
     }
 
@@ -394,6 +456,17 @@ internal class LogsFragment :
             )
         }
         step("paused") { binding.processPaused(paused = state.paused) }
+        step("level_presets") {
+            val allChecked = state.levelFilters.isEmpty()
+
+            if (levelPresetAll.isChecked != allChecked) levelPresetAll.isChecked = allChecked
+
+            val errorsChecked = state.levelFilters == errorLevels
+
+            if (levelPresetErrors.isChecked != errorsChecked) {
+                levelPresetErrors.isChecked = errorsChecked
+            }
+        }
         step("level_buttons") {
             levelButtons().forEach { (button, level) ->
                 val checked = level in state.levelFilters
@@ -534,6 +607,46 @@ internal class LogsFragment :
             selecting = selecting,
             count = selectedCount,
         )
+
+        if (selectionBar.isVisible != selecting) {
+            selectionBar.isVisible = selecting
+
+            // The bar covers the bottom of the list; without this the last row could never be
+            // scrolled fully into view while a selection is active
+            updateRecyclerBottomPadding(selecting)
+        }
+
+        if (selecting) {
+            selectionBarCount.text = resources.getQuantityString(
+                Plurals.selected_count,
+                selectedCount,
+                selectedCount,
+            )
+        }
+    }
+
+    /**
+     * Grows the list's bottom padding by the selection bar height.
+     *
+     * The padding is recomputed from the value the list had before any bar was shown, so
+     * repeated renders (which happen on every log batch) can not accumulate it.
+     */
+    private fun updateRecyclerBottomPadding(selecting: Boolean) {
+        val recycler = binding.logsRecycler
+
+        if (recyclerBaseBottomPadding < 0) recyclerBaseBottomPadding = recycler.paddingBottom
+
+        val barHeight = resources.getDimensionPixelSize(R.dimen.logs_selection_bar_height)
+        val extra = if (selecting) barHeight else 0
+
+        if (recycler.paddingBottom != recyclerBaseBottomPadding + extra) {
+            recycler.setPadding(
+                recycler.paddingLeft,
+                recycler.paddingTop,
+                recycler.paddingRight,
+                recyclerBaseBottomPadding + extra,
+            )
+        }
     }
 
     private fun FragmentLogsBinding.processPaused(paused: Boolean) {
@@ -572,13 +685,10 @@ internal class LogsFragment :
         invisibleDuringSelection(R.id.search_item)
         invisibleDuringSelection(R.id.filters_item)
         visibleDuringSelection(R.id.selected_item)
-        visibleOnlyInDefault(R.id.log_notes_item)
-        visibleOnlyInDefault(R.id.notes_item)
-        visibleOnlyInDefault(R.id.dmesg_item)
-        visibleOnlyInDefault(R.id.overlay_item)
-        visibleOnlyInDefault(R.id.save_current_log_item)
-        visibleOnlyInDefault(R.id.clear_item)
-        visibleOnlyInDefault(R.id.restart_logging_item)
+        // Only the parents: their children live in a sub menu and are not visible to
+        // Menu.findItem(), which returned null and left the groups on screen during selection
+        visibleOnlyInDefault(R.id.notes_menu_item)
+        visibleOnlyInDefault(R.id.tools_menu_item)
         visibleOnlyInDefault(R.id.exit_item)
 
         title = when {

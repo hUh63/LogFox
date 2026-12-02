@@ -15,6 +15,13 @@ internal class LogNotesFlowUseCaseImpl @Inject constructor(
         dataSource.getAllAsFlow().map { notes -> notes.map { it.toModel() } }
 }
 
+internal class SearchLogNotesUseCaseImpl @Inject constructor(
+    private val dataSource: LogNoteDataSource,
+) : SearchLogNotesUseCase {
+    override fun invoke(query: String): Flow<List<LogNote>> =
+        dataSource.searchAsFlow(query).map { notes -> notes.map { it.toModel() } }
+}
+
 internal class AddLogNoteUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,
 ) : AddLogNoteUseCase {

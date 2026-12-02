@@ -53,41 +53,52 @@
         </menu>
     </item>
 
+    <!-- Notes and tools used to be a flat run of nine entries; grouping them cuts the
+         overflow menu down to the entries that act on the list itself -->
     <item
-        android:id="@+id/log_notes_item"
-        android:title="@string/log_notes"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/notes_item"
+        android:id="@+id/notes_menu_item"
         android:title="@string/notes"
-        app:showAsAction="never" />
+        app:showAsAction="never">
+        <menu>
+            <item
+                android:id="@+id/log_notes_item"
+                android:title="@string/log_notes"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/notes_item"
+                android:title="@string/all_notes"
+                app:showAsAction="never" />
+        </menu>
+    </item>
 
     <item
-        android:id="@+id/dmesg_item"
-        android:title="@string/dmesg"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/overlay_item"
-        android:title="@string/overlay_logs"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/save_current_log_item"
-        android:icon="@drawable/ic_save"
-        android:title="@string/save_all_logs"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/clear_item"
-        android:title="@string/clear"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/restart_logging_item"
-        android:title="@string/restart_logging"
-        app:showAsAction="never" />
+        android:id="@+id/tools_menu_item"
+        android:title="@string/tools"
+        app:showAsAction="never">
+        <menu>
+            <item
+                android:id="@+id/dmesg_item"
+                android:title="@string/dmesg"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/overlay_item"
+                android:title="@string/overlay_logs"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/save_current_log_item"
+                android:icon="@drawable/ic_save"
+                android:title="@string/save_all_logs"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/clear_item"
+                android:title="@string/clear"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/restart_logging_item"
+                android:title="@string/restart_logging"
+                app:showAsAction="never" />
+        </menu>
+    </item>
 
     <item
         android:id="@+id/exit_item"

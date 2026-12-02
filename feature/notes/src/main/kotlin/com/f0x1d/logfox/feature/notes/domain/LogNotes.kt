@@ -22,6 +22,11 @@ data class LogNoteSource(
     val content: String,
 )
 
+/** Full-text search over note text, log body and tag (executed by SQLite, not in memory). */
+interface SearchLogNotesUseCase {
+    operator fun invoke(query: String): Flow<List<LogNote>>
+}
+
 interface AddLogNoteUseCase {
     suspend operator fun invoke(source: LogNoteSource, note: String): Long
 }

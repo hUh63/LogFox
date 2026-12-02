@@ -66,6 +66,11 @@
         app:showAsAction="ifRoom" />
 
     <item
+        android:id="@+id/save_as_note_item"
+        android:title="@string/save_as_note"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/dump_item"
         android:title="@string/view_log_dump"
         app:showAsAction="never" />

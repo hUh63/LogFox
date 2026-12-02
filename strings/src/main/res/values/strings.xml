@@ -273,6 +273,14 @@
     <string name="clipboard_empty">Clipboard is empty</string>
     <string name="add_note">Add note</string>
     <string name="note_added">Note added</string>
+    <string name="save_as_note">Save as note</string>
+    <string name="save_as_note_hint">Note title</string>
+    <string name="clear_selection">Clear selection</string>
+    <string name="level_filter_errors_only">Errors+</string>
+    <string name="tools">Tools</string>
+    <string name="notes_found_count">Results: %1$d</string>
+    <string name="all_notes">All notes</string>
+    <string name="crash_log_empty">The crash log is empty, nothing to save</string>
     <string name="log_note_hint">Why does this line matter?</string>
     <string name="search_notes_hint">Search notes</string>
     <string name="copy_log_line">Copy log line</string>

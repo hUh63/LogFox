@@ -7,6 +7,8 @@ interface LogNoteDataSource {
 
     fun getAllAsFlow(): Flow<List<LogNoteEntity>>
 
+    fun searchAsFlow(query: String): Flow<List<LogNoteEntity>>
+
     suspend fun getAll(): List<LogNoteEntity>
 
     suspend fun getById(id: Long): LogNoteEntity?

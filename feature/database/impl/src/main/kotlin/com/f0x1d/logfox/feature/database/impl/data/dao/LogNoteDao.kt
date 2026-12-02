@@ -17,6 +17,17 @@ internal interface LogNoteDao {
     @Query("SELECT * FROM LogNote ORDER BY created_at DESC")
     suspend fun getAll(): List<LogNoteRoomEntity>
 
+    // instr() instead of LIKE: user input containing % or _ would otherwise act as
+    // wildcards, and LIKE needed an ESCAPE clause to be correct at all
+    @Query(
+        "SELECT * FROM LogNote WHERE " +
+            "instr(lower(note), lower(:query)) > 0 OR " +
+            "instr(lower(content), lower(:query)) > 0 OR " +
+            "instr(lower(tag), lower(:query)) > 0 " +
+            "ORDER BY created_at DESC",
+    )
+    fun searchAsFlow(query: String): Flow<List<LogNoteRoomEntity>>
+
     @Query("SELECT * FROM LogNote WHERE id = :id")
     suspend fun getById(id: Long): LogNoteRoomEntity?
 

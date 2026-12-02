@@ -30,6 +30,7 @@ import com.f0x1d.logfox.core.tea.BaseStoreFragment
 import com.f0x1d.logfox.core.ui.base.ext.snackbar
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
+import com.f0x1d.logfox.core.ui.dialog.showEditTextDialog
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDialog
 import com.f0x1d.logfox.core.ui.glide.loadIcon
 import com.f0x1d.logfox.core.ui.icons.Icons
@@ -37,6 +38,7 @@ import com.f0x1d.logfox.core.ui.theme.Colors
 import com.f0x1d.logfox.core.ui.view.setClickListenerOn
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
+import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.crashes.presentation.R
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.DialogReplaceBinding
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.FragmentCrashDetailsBinding
@@ -48,7 +50,10 @@ import com.f0x1d.logfox.feature.crashes.presentation.details.CrashDetailsViewSta
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.google.android.material.snackbar.Snackbar
+import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.launch
+import javax.inject.Inject
 import dev.chrisbanes.insetter.applyInsetter
 
 @AndroidEntryPoint
@@ -63,6 +68,9 @@ internal class CrashDetailsFragment :
         >() {
 
     override val viewModel by viewModels<CrashDetailsViewModel>()
+
+    @Inject
+    internal lateinit var saveNoteUseCase: SaveNoteUseCase
 
     private var highlightsApplied = false
 
@@ -137,6 +145,9 @@ internal class CrashDetailsFragment :
             }
             setClickListenerOn(R.id.delete_item) {
                 send(CrashDetailsCommand.DeleteClicked)
+            }
+            setClickListenerOn(R.id.save_as_note_item) {
+                saveAsNote()
             }
             setClickListenerOn(R.id.dump_item) {
                 send(CrashDetailsCommand.ViewLogDumpClicked)
@@ -431,6 +442,48 @@ internal class CrashDetailsFragment :
 
             MappingImportResult.Reason.UNREADABLE -> getString(Strings.mapping_import_failed)
         }
+    }
+
+    /**
+     * Copies the whole crash report into a free-form note.
+     *
+     * Crashes used to be a dead end: you could read them or export a file, but not keep the
+     * conclusion anywhere inside the app. The note is editable afterwards and shows up in the
+     * Notes screen (and through MCP).
+     */
+    private fun saveAsNote() {
+        val state = viewModel.domainState.value
+        val log = state.crashLog ?: state.originalCrashLog
+
+        if (log.isNullOrBlank()) {
+            snackbar(Strings.crash_log_empty)
+            return
+        }
+
+        val context = requireContext()
+        val crash = state.crash
+
+        val defaultTitle = buildString {
+            append(crash?.appName ?: crash?.packageName ?: getString(Strings.app_name))
+            append(" - ")
+            append(getString(Strings.save_as_note))
+        }
+
+        context.showEditTextDialog(
+            title = context.getString(Strings.save_as_note),
+            initialText = defaultTitle,
+            onSave = { _, title ->
+                val finalTitle = title?.trim().orEmpty().ifBlank { defaultTitle }
+
+                viewLifecycleOwner.lifecycleScope.launch {
+                    saveNoteUseCase(id = null, title = finalTitle, body = log)
+
+                    if (isAdded) {
+                        snackbar(Strings.note_added)
+                    }
+                }
+            },
+        )
     }
 
     private fun snackbar(message: CharSequence) {

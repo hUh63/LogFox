@@ -7,6 +7,8 @@ interface NoteDataSource {
 
     fun getAllAsFlow(): Flow<List<NoteEntity>>
 
+    fun searchAsFlow(query: String): Flow<List<NoteEntity>>
+
     suspend fun getById(id: Long): NoteEntity?
 
     suspend fun insert(note: NoteEntity): Long

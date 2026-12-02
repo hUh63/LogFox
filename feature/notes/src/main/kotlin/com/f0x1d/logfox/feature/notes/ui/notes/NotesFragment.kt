@@ -71,6 +71,14 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
                 viewModel.notes.collect { notes ->
                     adapter.submitList(notes)
                     renderEmpty(notes.size)
+
+                    // While searching the list may look unchanged (same rows, different order),
+                    // so a result count is what tells the user the query actually ran
+                    binding.toolbar.subtitle = if (viewModel.searching) {
+                        getString(Strings.notes_found_count, notes.size)
+                    } else {
+                        null
+                    }
                 }
             }
         }
