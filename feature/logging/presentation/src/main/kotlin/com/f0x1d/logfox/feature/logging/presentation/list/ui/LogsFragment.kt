@@ -171,6 +171,19 @@ internal class LogsFragment :
                 // showing the old rows, which looked like the filter did nothing.
                 resumeIfPaused()
             }
+
+            // Long press = solo that level (and long press again to clear). Choosing three
+            // chips by hand - and remembering to drop the others again - was the most
+            // repeated gesture when digging into one level.
+            button.setOnLongClickListener {
+                val current = viewModel.domainState.value.levelFilters
+                val solo = setOf(level)
+
+                send(LogsCommand.SetLevelFilter(if (current == solo) emptySet() else solo))
+                resumeIfPaused()
+
+                true
+            }
         }
 
         // Presets are plain SetLevelFilter commands: the reducer owns the new set, so the

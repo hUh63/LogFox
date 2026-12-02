@@ -259,6 +259,7 @@
     <string name="log_note_hint">这条日志为什么重要？</string>
     <string name="search_notes_hint">搜索备注</string>
     <string name="copy_log_line">复制日志行</string>
+    <string name="copy_note">复制笔记</string>
     <string name="edit">编辑</string>
     <string name="sort_by">排序</string>
     <string name="sort_updated">按更新时间</string>
@@ -269,6 +270,8 @@
     <string name="refresh">刷新</string>
     <string name="auto_refresh">自动刷新（30 秒）</string>
     <string name="dmesg_no_matches">当前过滤条件下没有内容</string>
+    <string name="dmesg_permission_denied">内核日志需要 root 或 Shizuku 权限才能读取。请在「设置 → 终端」中切换后端后刷新。</string>
+    <string name="dmesg_empty">内核日志为空（dmesg 没有任何输出）</string>
     <string name="lines_count">%1$d 行</string>
     <string name="overlay_permission_required">请先授予 LogFox「显示在其他应用上层」权限才能显示悬浮窗</string>
 </resources>

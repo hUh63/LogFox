@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.logging.impl.data
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.data.DmesgRepository
 import com.f0x1d.logfox.feature.logging.api.exception.DmesgUnavailableException
+import com.f0x1d.logfox.feature.logging.api.exception.DmesgUnavailableReason
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.impl.dmesg.DmesgParser
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
@@ -28,7 +29,10 @@ internal class DmesgRepositoryImpl @Inject constructor(
         val result = runCatching { terminal.executeNow(COMMAND) }
             .getOrElse { throwable ->
                 Timber.w(throwable, "dmesg execution failed")
-                throw DmesgUnavailableException(throwable.localizedMessage)
+                throw DmesgUnavailableException(
+                    DmesgUnavailableReason.OTHER,
+                    throwable.localizedMessage,
+                )
             }
 
         // Some shells return exit code 0 while printing "Permission denied" into stderr, so the
@@ -38,22 +42,43 @@ internal class DmesgRepositoryImpl @Inject constructor(
         // matching on stdout turned every such device into "you need root" even when the dump
         // had been read successfully.
         val errorText = result.errorOutput.trim()
-        val denied = errorText.contains("denied", ignoreCase = true)
 
-        if (denied || !result.isSuccessful) {
-            throw DmesgUnavailableException(errorText.takeIf { it.isNotEmpty() } ?: DENIED_MESSAGE)
+        // toybox dmesg reports the missing capability as "dmesg: klogctl: Permission denied",
+        // which used to be shown verbatim as a warning in the viewer
+        if (isPermissionDenied(errorText)) {
+            Timber.d("dmesg denied through %s: %s", terminal.type.key, errorText)
+
+            throw DmesgUnavailableException(
+                DmesgUnavailableReason.PERMISSION,
+                errorText.takeIf { it.isNotEmpty() },
+            )
+        }
+
+        if (!result.isSuccessful) {
+            Timber.d("dmesg failed through %s: %s", terminal.type.key, errorText)
+
+            throw DmesgUnavailableException(
+                DmesgUnavailableReason.OTHER,
+                errorText.takeIf { it.isNotEmpty() },
+            )
         }
 
         if (result.output.isBlank()) {
-            throw DmesgUnavailableException(EMPTY_MESSAGE)
+            throw DmesgUnavailableException(DmesgUnavailableReason.EMPTY)
         }
 
         DmesgParser.parse(result.output)
     }
 
+    private fun isPermissionDenied(text: String): Boolean {
+        if (text.isEmpty()) return false
+
+        return text.contains("denied", ignoreCase = true) ||
+            text.contains("not permitted", ignoreCase = true) ||
+            text.contains("klogctl", ignoreCase = true)
+    }
+
     private companion object {
         const val COMMAND = "dmesg"
-        const val DENIED_MESSAGE = "Permission denied: kernel logs require root or Shizuku"
-        const val EMPTY_MESSAGE = "dmesg returned no output"
     }
 }

@@ -1,12 +1,19 @@
 package com.f0x1d.logfox.feature.logging.presentation.dmesg
 
+import android.content.Context
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.logging.api.domain.LoadDmesgLogsUseCase
+import com.f0x1d.logfox.feature.logging.api.exception.DmesgUnavailableException
+import com.f0x1d.logfox.feature.logging.api.exception.DmesgUnavailableReason
+import com.f0x1d.logfox.feature.strings.Strings
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import timber.log.Timber
 import javax.inject.Inject
 
 internal class DmesgEffectHandler @Inject constructor(
     private val loadDmesgLogsUseCase: LoadDmesgLogsUseCase,
+    @ApplicationContext private val context: Context,
 ) : EffectHandler<DmesgSideEffect, DmesgCommand> {
 
     override suspend fun handle(
@@ -22,13 +29,29 @@ internal class DmesgEffectHandler @Inject constructor(
                     .onFailure { throwable ->
                         if (throwable is CancellationException) throw throwable
 
-                        onCommand(
-                            DmesgCommand.Failed(
-                                throwable.localizedMessage ?: throwable.javaClass.simpleName,
-                            ),
-                        )
+                        Timber.w(throwable, "Failed to read the kernel ring buffer")
+
+                        onCommand(DmesgCommand.Failed(messageFor(throwable)))
                     }
             }
         }
+    }
+
+    /**
+     * Turns the failure into something the user can act on.
+     *
+     * `dmesg` reports a missing capability as "dmesg: klogctl: Permission denied" on stderr;
+     * that used to be rendered verbatim as a warning banner. The raw text stays in logcat.
+     */
+    private fun messageFor(throwable: Throwable): String = when {
+        throwable is DmesgUnavailableException &&
+            throwable.reason == DmesgUnavailableReason.PERMISSION ->
+            context.getString(Strings.dmesg_permission_denied)
+
+        throwable is DmesgUnavailableException &&
+            throwable.reason == DmesgUnavailableReason.EMPTY ->
+            context.getString(Strings.dmesg_empty)
+
+        else -> throwable.localizedMessage ?: throwable.javaClass.simpleName
     }
 }

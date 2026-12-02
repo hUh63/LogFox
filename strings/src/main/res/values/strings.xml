@@ -284,6 +284,7 @@
     <string name="log_note_hint">Why does this line matter?</string>
     <string name="search_notes_hint">Search notes</string>
     <string name="copy_log_line">Copy log line</string>
+    <string name="copy_note">Copy note</string>
     <string name="edit">Edit</string>
     <string name="sort_by">Sort by</string>
     <string name="sort_updated">Last updated</string>
@@ -294,6 +295,8 @@
     <string name="refresh">Refresh</string>
     <string name="auto_refresh">Auto refresh (30 s)</string>
     <string name="dmesg_no_matches">Nothing matches the selected levels</string>
+    <string name="dmesg_permission_denied">Kernel logs can only be read with root or Shizuku. Switch the backend in Settings → Terminal, then refresh.</string>
+    <string name="dmesg_empty">The kernel log is empty (dmesg printed nothing)</string>
     <string name="lines_count">%1$d lines</string>
     <string name="overlay_permission_required">Grant the Display over other apps permission to LogFox to show the floating window</string>
 </resources>

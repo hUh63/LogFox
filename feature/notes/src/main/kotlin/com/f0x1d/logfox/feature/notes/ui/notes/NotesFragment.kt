@@ -22,7 +22,9 @@ import com.f0x1d.logfox.feature.notes.model.Note
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import timber.log.Timber
 
 /** Free-form troubleshooting notes: a note can hold anything, including pasted log excerpts. */
 @AndroidEntryPoint
@@ -69,15 +71,25 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.notes.collect { notes ->
-                    adapter.submitList(notes)
-                    renderEmpty(notes.size)
+                    // A failing frame (a transient DB error while the list is being replaced)
+                    // must not take the screen - and the app - down with it
+                    runCatching {
+                        adapter.submitList(notes)
+                        renderEmpty(notes.size)
 
-                    // While searching the list may look unchanged (same rows, different order),
-                    // so a result count is what tells the user the query actually ran
-                    binding.toolbar.subtitle = if (viewModel.searching) {
-                        getString(Strings.notes_found_count, notes.size)
-                    } else {
-                        null
+                        // The count makes the list self-describing (and, while searching,
+                        // proves the query actually ran even when the rows look the same)
+                        binding.toolbar.title = "${getString(Strings.notes)} (${notes.size})"
+
+                        binding.toolbar.subtitle = if (viewModel.searching) {
+                            getString(Strings.notes_found_count, notes.size)
+                        } else {
+                            null
+                        }
+                    }.onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
+
+                        Timber.w(throwable, "Failed to render notes")
                     }
                 }
             }
@@ -118,7 +130,7 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
             .setItems(
                 arrayOf(
                     getString(Strings.edit),
-                    getString(Strings.copy_log_line),
+                    getString(Strings.copy_note),
                     getString(Strings.delete),
                 ),
             ) { _, which ->

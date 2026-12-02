@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -20,6 +21,7 @@ import androidx.lifecycle.lifecycleScope
 import com.f0x1d.logfox.core.context.OPEN_APP_INTENT_ID
 import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.service.MainActivityPendingIntentProvider
@@ -52,10 +54,17 @@ class OverlayLogService : LifecycleService() {
         private const val NOTIFICATION_ID = 0x10F2
         private const val MAX_LINES = 300
         private const val TAP_SLOP_DP = 6f
+
+        // The buffer can update faster than anyone can read it; rebuilding the tail string on
+        // every emission kept the main thread busy for no visible benefit
+        private const val MIN_RENDER_INTERVAL_MS = 120L
     }
 
     @Inject
     internal lateinit var getLogsFlowUseCase: GetLogsFlowUseCase
+
+    @Inject
+    internal lateinit var getLogsSnapshotUseCase: GetLogsSnapshotUseCase
 
     @Inject
     internal lateinit var mainActivityPendingIntentProvider: MainActivityPendingIntentProvider
@@ -70,6 +79,9 @@ class OverlayLogService : LifecycleService() {
 
     private var collectJob: Job? = null
     private var paused = false
+
+    private var lastRenderAt = 0L
+    private var pendingRender: Runnable? = null
 
     // Kept so resuming can repaint immediately: if logging itself is paused/stopped the flow
     // emits nothing new, and the panel would stay frozen on the pre-pause frame
@@ -104,6 +116,11 @@ class OverlayLogService : LifecycleService() {
 
         if (panelView == null) {
             showPanel()
+        } else if (collectJob?.isActive != true) {
+            // The window survived but its collector did not (it used to end after the first
+            // failed frame). Without this the panel stayed frozen - showing rows the list had
+            // long moved past - until the app was restarted.
+            startCollecting()
         }
 
         return START_NOT_STICKY
@@ -112,6 +129,10 @@ class OverlayLogService : LifecycleService() {
     override fun onDestroy() {
         collectJob?.cancel()
         collectJob = null
+
+        pendingRender?.let { pending -> panelText?.removeCallbacks(pending) }
+        pendingRender = null
+
         hidePanel()
 
         runCatching {
@@ -186,6 +207,16 @@ class OverlayLogService : LifecycleService() {
 
         view.findViewById<TextView>(R.id.closeButton).setOnClickListener {
             stopSelf()
+        }
+
+        // Tapping the title opens the app: the panel is often used while another app is in
+        // front, and getting back to the full list meant finding the launcher icon again
+        view.findViewById<TextView>(R.id.panelTitle)?.setOnClickListener {
+            runCatching {
+                mainActivityPendingIntentProvider.provide(OPEN_APP_INTENT_ID).send()
+            }.onFailure { throwable ->
+                Timber.w(throwable, "Failed to open the app from the floating panel")
+            }
         }
 
         pauseButton?.apply {
@@ -273,15 +304,30 @@ class OverlayLogService : LifecycleService() {
         collectJob?.cancel()
 
         collectJob = lifecycleScope.launch {
-            try {
-                getLogsFlowUseCase().collect { lines -> render(lines) }
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
+            // Paint what is already buffered immediately. The panel used to stay empty until
+            // the next update tick, which took as long as the configured interval - and never
+            // filled at all when logging was paused at that moment, which read as "the
+            // floating window is blank".
+            runCatching { getLogsSnapshotUseCase() }
+                .getOrNull()
+                ?.let { snapshot -> safelyRender(snapshot) }
 
-                // One failed render must not end the stream: the window would freeze on the
-                // last frame while the notification still claimed it was live
-                Timber.e(e, "Floating log collection failed")
-            }
+            getLogsFlowUseCase().collect { lines -> safelyRender(lines) }
+        }
+    }
+
+    /**
+     * One failing frame must neither end the stream nor reach the default handler: the panel
+     * would freeze on the last frame (while the notification still claimed it was live), or the
+     * service would take the whole process down.
+     */
+    private fun safelyRender(lines: List<LogLine>) {
+        try {
+            render(lines)
+        } catch (throwable: Throwable) {
+            if (throwable is CancellationException) throw throwable
+
+            Timber.w(throwable, "Failed to render a floating log frame")
         }
     }
 
@@ -290,11 +336,59 @@ class OverlayLogService : LifecycleService() {
         pauseButton?.text = getString(if (paused) Strings.resume else Strings.pause)
 
         if (!paused) {
-            lastLines?.let { render(it) }
+            // Resume has to repaint right away: logging may be paused/stopped, so waiting for
+            // the next emission would leave the panel frozen on the pre-pause frame
+            lastLines?.let { lines -> safelyRenderNow(lines) }
+        }
+    }
+
+    private fun safelyRenderNow(lines: List<LogLine>) {
+        try {
+            renderNow(lines)
+        } catch (throwable: Throwable) {
+            if (throwable is CancellationException) throw throwable
+
+            Timber.w(throwable, "Failed to repaint the floating log panel")
         }
     }
 
     private fun render(lines: List<LogLine>) {
+        lastLines = lines
+
+        if (paused) return
+
+        // Throttle the repaints: the last frame is scheduled instead of dropped, so the panel
+        // never lags behind the list it mirrors
+        val now = SystemClock.elapsedRealtime()
+        val wait = MIN_RENDER_INTERVAL_MS - (now - lastRenderAt)
+
+        if (wait > 0) {
+            scheduleRender(wait)
+            return
+        }
+
+        renderNow(lines)
+    }
+
+    private fun scheduleRender(delayMs: Long) {
+        val text = panelText ?: return
+
+        pendingRender?.let { pending -> text.removeCallbacks(pending) }
+
+        val runnable = Runnable {
+            pendingRender = null
+
+            if (!paused) {
+                lastLines?.let { lines -> safelyRenderNow(lines) }
+            }
+        }
+
+        pendingRender = runnable
+        text.postDelayed(runnable, delayMs)
+    }
+
+    private fun renderNow(lines: List<LogLine>) {
+        lastRenderAt = SystemClock.elapsedRealtime()
         lastLines = lines
 
         if (paused) return

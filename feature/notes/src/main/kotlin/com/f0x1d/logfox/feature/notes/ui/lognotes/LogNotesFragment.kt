@@ -20,7 +20,9 @@ import com.f0x1d.logfox.feature.notes.model.LogNote
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import timber.log.Timber
 
 /**
  * Notes that were attached to single log lines.
@@ -66,9 +68,17 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.notes.collect { notes ->
-                    adapter.submitList(notes)
-                    renderEmpty(notes.size)
-                    binding.toolbar.title = "${getString(Strings.log_notes)} (${notes.size})"
+                    // A failing frame (a transient DB error while the list is being replaced)
+                    // must not take the screen - and the app - down with it
+                    runCatching {
+                        adapter.submitList(notes)
+                        renderEmpty(notes.size)
+                        binding.toolbar.title = "${getString(Strings.log_notes)} (${notes.size})"
+                    }.onFailure { throwable ->
+                        if (throwable is CancellationException) throw throwable
+
+                        Timber.w(throwable, "Failed to render log notes")
+                    }
                 }
             }
         }
