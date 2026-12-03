@@ -198,6 +198,15 @@ object StartupGuard {
         val file = File(dir, "$STARTUP_CRASH_PREFIX$time.txt")
         runCatching { file.writeText(report) }
             .onFailure { Log.e(TAG, "failed to write startup crash report", it) }
+
+        // A copy outside the private directory: when the app cannot be opened at all, the user
+        // can still reach this file with a file manager or `adb pull`. That is exactly the case
+        // this report exists for.
+        runCatching {
+            val externalDir = context.getExternalFilesDir("startup") ?: return@runCatching
+            if (!externalDir.exists()) externalDir.mkdirs()
+            File(externalDir, "$STARTUP_CRASH_PREFIX$time.txt").writeText(report)
+        }.onFailure { Log.e(TAG, "failed to write the external startup crash report", it) }
     }
 
     private fun formatTime(time: Long): String = runCatching {

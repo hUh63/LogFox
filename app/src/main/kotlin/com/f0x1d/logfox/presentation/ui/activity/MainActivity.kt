@@ -160,13 +160,14 @@ class MainActivity :
                 val dateAndTime = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
 
                 // Deleting a file can fail; without this check the same launch crash would be
-                // added again on every start
+                // added again on every start. When the lookup itself fails (the database may be
+                // exactly what crashed) try the insert anyway - a failed insert keeps the file.
                 val alreadyImported = runCatching {
                     crashesRepository.getAllByDateAndTime(
                         dateAndTime = dateAndTime,
                         packageName = packageName,
                     )
-                }.getOrNull()?.isNotEmpty() ?: true
+                }.getOrNull()?.isNotEmpty() ?: false
 
                 if (alreadyImported) {
                     StartupGuard.deletePending(file)
