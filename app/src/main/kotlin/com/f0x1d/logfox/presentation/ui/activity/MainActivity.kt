@@ -14,6 +14,7 @@ import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination
 import androidx.navigation.fragment.NavHostFragment
@@ -37,7 +38,15 @@ import com.f0x1d.logfox.presentation.MainSideEffect
 import com.f0x1d.logfox.presentation.MainViewModel
 import com.f0x1d.logfox.presentation.MainViewState
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
+import com.f0x1d.logfox.feature.crashes.api.data.CrashesRepository
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
+import com.f0x1d.logfox.feature.crashes.api.model.CrashType
+import com.f0x1d.logfox.startup.StartupGuard
+import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity :
@@ -45,6 +54,9 @@ class MainActivity :
     NavController.OnDestinationChangedListener {
 
     private val viewModel by viewModels<MainViewModel>()
+
+    @Inject
+    lateinit var crashesRepository: CrashesRepository
 
     private val navController by lazy {
         val navHostFragment = supportFragmentManager.findFragmentById(
@@ -114,6 +126,82 @@ class MainActivity :
 
                 else -> Unit // Handled by EffectHandler
             }
+        }
+
+        finishStartup()
+    }
+
+    /**
+     * Called once the activity is really created (binding inflated, navigation set up).
+     *
+     * Clears the failed-launch counter and turns a previous launch crash into a regular crash
+     * row - an app that closes right after the icon was tapped then leaves evidence in the
+     * crashes screen instead of vanishing silently.
+     */
+    private fun finishStartup() {
+        val safeMode = StartupGuard.isSafeMode
+        val failure = StartupGuard.lastFailure
+
+        StartupGuard.markLaunched()
+
+        importStartupCrashes()
+
+        if (safeMode) {
+            showSafeModeNotice(failure)
+        }
+    }
+
+    private fun importStartupCrashes() {
+        val pending = StartupGuard.pendingStartupCrashes()
+        if (pending.isEmpty()) return
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            pending.forEach { file ->
+                val dateAndTime = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
+
+                // Deleting a file can fail; without this check the same launch crash would be
+                // added again on every start
+                val alreadyImported = runCatching {
+                    crashesRepository.getAllByDateAndTime(
+                        dateAndTime = dateAndTime,
+                        packageName = packageName,
+                    )
+                }.getOrNull()?.isNotEmpty() ?: true
+
+                if (alreadyImported) {
+                    StartupGuard.deletePending(file)
+                    return@forEach
+                }
+
+                val inserted = runCatching {
+                    crashesRepository.insert(
+                        AppCrash(
+                            appName = getString(Strings.app_name),
+                            packageName = packageName,
+                            crashType = CrashType.JAVA,
+                            dateAndTime = dateAndTime,
+                            logFile = file,
+                        ),
+                    )
+                }.isSuccess
+
+                if (inserted) StartupGuard.deletePending(file)
+            }
+        }
+    }
+
+    private fun showSafeModeNotice(failure: String?) {
+        runCatching {
+            snackbar(
+                getString(
+                    Strings.startup_safe_mode,
+                    failure ?: getString(Strings.startup_safe_mode_unknown),
+                ),
+            ).setDuration(Snackbar.LENGTH_INDEFINITE)
+                .setAction(Strings.startup_safe_mode_open_crashes) {
+                    runCatching { navController.navigate(Directions.crashes) }
+                }
+                .show()
         }
     }
 

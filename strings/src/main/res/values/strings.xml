@@ -299,4 +299,7 @@
     <string name="dmesg_empty">The kernel log is empty (dmesg printed nothing)</string>
     <string name="lines_count">%1$d lines</string>
     <string name="overlay_permission_required">Grant the Display over other apps permission to LogFox to show the floating window</string>
+    <string name="startup_safe_mode">Last launch failed (%1$s). Safe mode is on - some features are disabled for this session.</string>
+    <string name="startup_safe_mode_unknown">unknown reason</string>
+    <string name="startup_safe_mode_open_crashes">Show crashes</string>
 </resources>

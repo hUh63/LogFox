@@ -1,0 +1,206 @@
+package com.f0x1d.logfox.startup
+
+import android.app.Application
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
+import android.util.Log
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Keeps a broken initialization step from turning "tap the icon" into "the app closes".
+ *
+ * Two problems are solved here:
+ *
+ *  1. Every step of [Application.onCreate] runs through [step]. A failure is recorded and
+ *     skipped instead of propagating - the process survives even when a single dependency
+ *     cannot be created (a linker error from a missing class, a broken preferences value,
+ *     a notification channel the OEM refused, ...).
+ *  2. Uncaught exceptions are written to `filesDir/crashes/startup_crash_*.txt` BEFORE the
+ *     process dies. Those files are converted into regular crash rows on the next start
+ *     (see `MainActivity.importStartupCrashes`), so a launch-time crash is visible and
+ *     exportable from the crashes screen instead of leaving no trace at all.
+ *
+ * After a crash the next start enters *safe mode*: non-essential initialisation is skipped so
+ * the user can actually get into the app, see what failed and reset it.
+ */
+object StartupGuard {
+
+    private const val TAG = "StartupGuard"
+
+    private const val PREFS_NAME = "startup_guard"
+    private const val KEY_CONSECUTIVE_CRASHES = "consecutive_crashes"
+    private const val KEY_LAST_STAGE = "last_stage"
+    private const val KEY_LAST_FAILURE = "last_failure"
+
+    private const val CRASH_DIR = "crashes"
+    private const val STARTUP_CRASH_PREFIX = "startup_crash_"
+
+    private var prefs: SharedPreferences? = null
+
+    @Volatile
+    private var applicationContext: Context? = null
+
+    @Volatile
+    private var currentStage: String = STAGE_APP
+
+    @Volatile
+    private var crashHandlerInstalled: Boolean = false
+
+    /** True when the previous launch did not reach the main screen. */
+    @Volatile
+    var isSafeMode: Boolean = false
+        private set
+
+    /** Human readable description of the last failed stage, for the UI. */
+    @Volatile
+    var lastFailure: String? = null
+        private set
+
+    const val STAGE_APP = "application"
+
+    /**
+     * Installs the uncaught exception handler as early as possible. It has to be in place
+     * before Hilt's generated `onCreate` runs the field injection, because a failure there is
+     * one of the ways the process dies before the first frame - and without this nothing at
+     * all would be written down.
+     */
+    fun installCrashHandler(context: Context) {
+        applicationContext = context.applicationContext ?: context
+
+        if (crashHandlerInstalled) return
+        crashHandlerInstalled = true
+
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            // Never let the report itself take the process down differently than the original
+            runCatching { recordCrash(thread, error) }
+            if (previous != null) {
+                previous.uncaughtException(thread, error)
+            }
+        }
+    }
+
+    fun install(application: Application) {
+        installCrashHandler(application)
+
+        val context = applicationContext ?: application
+        val stored = runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull()
+        prefs = stored
+
+        val consecutive = runCatching {
+            stored?.getInt(KEY_CONSECUTIVE_CRASHES, 0) ?: 0
+        }.getOrDefault(0)
+
+        // Any crash that happens before markLaunched() counts as a failed launch, so the very
+        // next start already runs in safe mode. This is deliberate: after several versions that
+        // could not be opened, being able to open the app matters more than every feature.
+        isSafeMode = consecutive > 0
+        lastFailure = runCatching { stored?.getString(KEY_LAST_FAILURE, null) }.getOrNull()
+
+        stage(STAGE_APP)
+    }
+
+    fun stage(name: String) {
+        currentStage = name
+        runCatching { prefs?.edit()?.putString(KEY_LAST_STAGE, name)?.apply() }
+    }
+
+    /**
+     * Runs [block] and swallows anything it throws, including [LinkageError]s that R8 or a
+     * broken library can produce at class-load time. Those are exactly the failures that used
+     * to kill the process before the first frame.
+     */
+    fun <T> step(name: String, block: () -> T): T? {
+        stage(name)
+        return try {
+            block()
+        } catch (t: Throwable) {
+            val message = "$name: ${t.javaClass.simpleName}: ${t.message}"
+            lastFailure = message
+            runCatching { prefs?.edit()?.putString(KEY_LAST_FAILURE, message)?.apply() }
+            runCatching { Log.e(TAG, "startup step '$name' failed", t) }
+
+            // A missing class cannot be worked around by the next steps either: switch the rest
+            // of this launch to safe mode.
+            if (t is LinkageError) isSafeMode = true
+            null
+        }
+    }
+
+    /** Called once the main screen is really up. Clears the failed-launch counter. */
+    fun markLaunched() {
+        isSafeMode = false
+        runCatching {
+            prefs?.edit()?.putInt(KEY_CONSECUTIVE_CRASHES, 0)?.apply()
+        }
+    }
+
+    /** Startup crash files that still have to be turned into crash rows. */
+    fun pendingStartupCrashes(): List<File> {
+        val context = applicationContext ?: return emptyList()
+        val dir = File(context.filesDir, CRASH_DIR)
+        val files = runCatching {
+            dir.listFiles { file -> file.isFile && file.name.startsWith(STARTUP_CRASH_PREFIX) }
+        }.getOrNull() ?: return emptyList()
+
+        return files.sortedBy { it.lastModified() }
+    }
+
+    fun deletePending(file: File) {
+        runCatching { file.delete() }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun recordCrash(thread: Thread, error: Throwable) {
+        val context = applicationContext ?: return
+        val stored = prefs
+        val stage = currentStage
+        val time = System.currentTimeMillis()
+
+        val consecutive = runCatching {
+            (stored?.getInt(KEY_CONSECUTIVE_CRASHES, 0) ?: 0) + 1
+        }.getOrDefault(1)
+
+        runCatching {
+            stored?.edit()
+                ?.putInt(KEY_CONSECUTIVE_CRASHES, consecutive)
+                ?.putString(KEY_LAST_STAGE, stage)
+                ?.putString(KEY_LAST_FAILURE, "${error.javaClass.simpleName}: ${error.message}")
+                ?.apply()
+        }
+
+        val versionName = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()
+
+        val report = buildString {
+            appendLine("startup crash")
+            appendLine("time: ${formatTime(time)}")
+            appendLine("stage: $stage")
+            appendLine("thread: ${thread.name}")
+            appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            appendLine("app: ${versionName ?: "unknown"}")
+            appendLine("consecutive failed launches: $consecutive")
+            appendLine()
+            appendLine(error.stackTraceToString())
+        }
+
+        val dir = File(context.filesDir, CRASH_DIR)
+        runCatching { if (!dir.exists()) dir.mkdirs() }
+
+        val file = File(dir, "$STARTUP_CRASH_PREFIX$time.txt")
+        runCatching { file.writeText(report) }
+            .onFailure { Log.e(TAG, "failed to write startup crash report", it) }
+    }
+
+    private fun formatTime(time: Long): String = runCatching {
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(time))
+    }.getOrDefault(time.toString())
+}

@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="crashes">崩潰</string>
+    <string name="startup_safe_mode">上次啟動失敗（%1$s）。已進入安全模式，部分功能本次暫時關閉。</string>
+    <string name="startup_safe_mode_unknown">未知原因</string>
+    <string name="startup_safe_mode_open_crashes">查看崩潰</string>
     <string name="pause">暫停</string>
     <string name="settings">設定</string>
     <string name="no_root">未檢測到 Root</string>

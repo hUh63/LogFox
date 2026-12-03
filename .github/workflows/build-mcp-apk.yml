@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Version name for the APK'
+        description: 'Version name for the APK (leave empty to use the tag/branch default)'
         required: false
-        default: '2.1.10-hUh63-1.15'
+        default: ''
       version_code:
-        description: 'Version code for the APK'
+        description: 'Version code for the APK (leave empty to derive it from the version name)'
         required: false
-        default: '95'
+        default: ''
   push:
     branches:
       - master
@@ -27,11 +27,11 @@ permissions:
   contents: write
 
 env:
-  # On a tag push `github.event.inputs` is empty, so the tag name is used as the version
-  # name (a `v` prefix is stripped in the Resolve version step). Without this every tag
-  # release silently shipped the hard-coded default version and could not be installed
-  # over the previous build.
-  VERSION_NAME: ${{ inputs.version_name || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '2.1.10-hUh63-1.61' }}
+  # The tag name always wins: `inputs.version_name` had a hard-coded default, and on a
+  # workflow_dispatch with empty inputs that stale default took precedence over the tag - a
+  # 1.61 build shipped as "1.15" (versionCode 95, lower than the installed one). The default
+  # inputs are empty now, and the tag is checked first regardless of how the run started.
+  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.62' }}
   # Derived from the version name below when not passed explicitly (…-1.16 → 96). It used to
   # be a hard-coded literal, which was forgotten on every bump - the release then shipped with
   # the previous build's code and could not be installed over it

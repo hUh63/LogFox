@@ -57,7 +57,19 @@ class McpServerService : LifecycleService() {
 
         Timber.d("[MCP] Service onCreate() called")
 
-        startForeground(NOTIFICATION_ID, notification())
+        // A missing notification channel or icon used to make this throw, and a throwing
+        // onCreate kills the whole process with RemoteServiceException - right after the user
+        // tapped the icon. Without a foreground notification the service cannot keep running
+        // anyway, so stop quietly instead of taking the app down.
+        val foregroundStarted = runCatching { startForeground(NOTIFICATION_ID, notification()) }
+            .onFailure { Timber.e(it, "[MCP] Failed to enter the foreground, stopping the service") }
+            .isSuccess
+
+        if (!foregroundStarted) {
+            stopSelf()
+
+            return
+        }
 
         // The system may restart the service (START_STICKY) even after the user
         // disabled the server, so the preference is verified here as well.
