@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.crashes.presentation.appcrashes
 
+import android.util.Log
 import com.f0x1d.logfox.core.di.DefaultDispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteCrashUseCase
@@ -10,7 +11,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import timber.log.Timber
 import javax.inject.Inject
 
 internal class AppCrashesEffectHandler @Inject constructor(
@@ -42,7 +42,7 @@ internal class AppCrashesEffectHandler @Inject constructor(
                             onCommand(AppCrashesCommand.CrashesLoaded(crashes))
                         } catch (throwable: Throwable) {
                             if (throwable is CancellationException) throw throwable
-                            Timber.e(throwable, "Failed to handle a crashes update")
+                            Log.e("AppCrashes", "Failed to handle a crashes update", throwable)
                         }
                     }
             }
