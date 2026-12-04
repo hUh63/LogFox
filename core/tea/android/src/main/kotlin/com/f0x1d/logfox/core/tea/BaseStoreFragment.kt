@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.core.tea
 
 import android.os.Bundle
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -12,7 +13,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.viewbinding.ViewBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import timber.log.Timber
 
 /**
  * Base Fragment for TEA architecture with ViewBinding support.
@@ -38,6 +38,10 @@ abstract class BaseStoreFragment<
     SideEffect,
     VM : BaseStoreViewModel<ViewState, State, Command, SideEffect>,
     > : Fragment() {
+
+    private companion object {
+        private const val TAG = "BaseStoreFragment"
+    }
 
     private var _binding: VB? = null
     protected val binding: VB get() = _binding!!
@@ -89,7 +93,7 @@ abstract class BaseStoreFragment<
         } catch (t: Throwable) {
             // One broken layout must not take the rest of the app down with it
             inflateFailed = true
-            Timber.e(t, "failed to inflate the view of ${this::class.java.simpleName}")
+            Log.e(TAG, "failed to inflate the view of ${this::class.java.simpleName}", t)
 
             fallbackView(inflater, container, t)
         }
