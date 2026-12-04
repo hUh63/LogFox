@@ -14,12 +14,11 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
             apply(pluginId("android-application"))
         }
 
-        // R8's full optimization is able to remove or merge classes that are only reached
-        // through reflection (Hilt, Room, Gson). When that happens the process dies on the very
-        // first frame with a LinkageError and the user only sees "the app closes when I tap the
-        // icon". Minification stays available, but off by default so a release build behaves
-        // like the debug build that has always installed and opened.
-        val minifyEnabled = providers.gradleProperty("logfox.minify").orNull?.toBoolean() ?: false
+        // R8 keeps its default (on). The launch crash that looked like a minification problem
+        // turned out to be a layout inflated at startup (`fragment_logs`), not a class removed
+        // by R8 - see `scripts/check_layouts.py`. Minification can still be disabled with
+        // `-Plogfox.minify=false` when a release-only failure has to be ruled out.
+        val minifyEnabled = providers.gradleProperty("logfox.minify").orNull?.toBoolean() ?: true
 
         extensions.configure<ApplicationExtension> {
             configureKotlinAndroid(this)

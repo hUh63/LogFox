@@ -229,6 +229,8 @@
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/selection_bar_copy"
                 style="@style/Widget.Material3.Button.IconButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
                 android:contentDescription="@android:string/copy"
                 app:icon="@drawable/ic_copy"
                 app:iconTint="?attr/colorOnSurfaceVariant" />
@@ -236,6 +238,8 @@
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/selection_bar_extended_copy"
                 style="@style/Widget.Material3.Button.IconButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
                 android:contentDescription="@string/extended_copy"
                 app:icon="@drawable/ic_export"
                 app:iconTint="?attr/colorOnSurfaceVariant" />
@@ -243,6 +247,8 @@
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/selection_bar_to_recording"
                 style="@style/Widget.Material3.Button.IconButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
                 android:contentDescription="@string/to_recording"
                 app:icon="@drawable/ic_recording"
                 app:iconTint="?attr/colorOnSurfaceVariant" />
@@ -250,6 +256,8 @@
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/selection_bar_clear"
                 style="@style/Widget.Material3.Button.IconButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
                 android:contentDescription="@string/clear_selection"
                 app:icon="@drawable/ic_clear"
                 app:iconTint="?attr/colorOnSurfaceVariant" />

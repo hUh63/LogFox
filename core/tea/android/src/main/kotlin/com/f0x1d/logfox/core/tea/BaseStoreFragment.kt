@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -11,6 +12,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.viewbinding.ViewBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import timber.log.Timber
 
 /**
  * Base Fragment for TEA architecture with ViewBinding support.
@@ -39,6 +41,13 @@ abstract class BaseStoreFragment<
 
     private var _binding: VB? = null
     protected val binding: VB get() = _binding!!
+
+    /**
+     * Set when [inflateBinding] threw. A layout mistake (`You must supply a layout_width
+     * attribute` and friends) used to propagate through FragmentManager on the main thread and
+     * close the whole app right after launch; now only this screen is replaced by an error view.
+     */
+    private var inflateFailed: Boolean = false
 
     /**
      * The ViewModel for this fragment. Should be obtained via `by viewModels()` or similar.
@@ -74,12 +83,44 @@ abstract class BaseStoreFragment<
         container: ViewGroup?,
         savedInstanceState: Bundle?,
     ): View {
-        _binding = inflateBinding(inflater, container)
-        return binding.root
+        return try {
+            _binding = inflateBinding(inflater, container)
+            binding.root
+        } catch (t: Throwable) {
+            // One broken layout must not take the rest of the app down with it
+            inflateFailed = true
+            Timber.e(t, "failed to inflate the view of ${this::class.java.simpleName}")
+
+            fallbackView(inflater, container, t)
+        }
+    }
+
+    private fun fallbackView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        error: Throwable,
+    ): View {
+        val context = container?.context ?: inflater.context
+
+        return TextView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+
+            val padding = (16 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding, padding, padding)
+
+            text = "This screen could not be loaded.\n\n" +
+                "${error.javaClass.simpleName}: ${error.message}"
+        }
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+
+        // Nothing below can run without a binding: the fallback view has no state or effects
+        if (inflateFailed) return
 
         binding.onViewCreated(view, savedInstanceState)
 

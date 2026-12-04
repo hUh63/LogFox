@@ -31,7 +31,7 @@ env:
   # workflow_dispatch with empty inputs that stale default took precedence over the tag - a
   # 1.61 build shipped as "1.15" (versionCode 95, lower than the installed one). The default
   # inputs are empty now, and the tag is checked first regardless of how the run started.
-  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.63' }}
+  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.64' }}
   # Derived from the version name below when not passed explicitly (…-1.16 → 96). It used to
   # be a hard-coded literal, which was forgotten on every bump - the release then shipped with
   # the previous build's code and could not be installed over it
@@ -57,6 +57,9 @@ jobs:
           echo "VERSION_NAME=${NAME}" >> "$GITHUB_ENV"
           echo "VERSION_CODE=${CODE}" >> "$GITHUB_ENV"
           echo "Building ${NAME} (versionCode ${CODE})"
+
+      - name: Check layouts
+        run: python3 scripts/check_layouts.py
 
       - name: Setup JDK 21
         uses: actions/setup-java@v4
