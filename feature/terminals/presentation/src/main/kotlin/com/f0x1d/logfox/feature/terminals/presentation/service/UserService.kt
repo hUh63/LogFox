@@ -33,7 +33,7 @@ class UserService() : IUserService.Stub() {
         const val EXECUTE_TIMEOUT_MS = 60_000L
 
         /** Unit separator used by the client to keep argument boundaries. */
-        const val COMMAND_SEPARATOR = '\u001F'
+        const val COMMAND_SEPARATOR = "\u001F"
 
         // Shutdown must always finish, even if a pipe coroutine is stuck in read()
         const val DESTROY_TIMEOUT_MS = 2_000L

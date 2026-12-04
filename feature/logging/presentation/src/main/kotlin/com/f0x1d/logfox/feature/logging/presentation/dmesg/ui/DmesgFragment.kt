@@ -171,7 +171,7 @@ internal class DmesgFragment :
             autoRefreshJob = viewLifecycleOwner.lifecycleScope.launch {
                 // A screen in the back stack (STOPPED) kept running dmesg every few seconds:
                 // repeatOnLifecycle suspends the loop until the view is started again
-                viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (isActive) {
                         delay(AUTO_REFRESH_INTERVAL_MS)
                         send(DmesgCommand.Refresh)

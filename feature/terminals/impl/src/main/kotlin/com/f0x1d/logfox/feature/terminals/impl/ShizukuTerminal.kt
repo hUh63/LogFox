@@ -44,7 +44,7 @@ internal class ShizukuTerminal @Inject constructor(
          * logcat, tags with spaces). Arguments are joined with a unit separator and split back
          * into an array inside the service.
          */
-        const val COMMAND_SEPARATOR = '\u001F'
+        const val COMMAND_SEPARATOR = "\u001F"
 
         // Shizuku callbacks are not guaranteed to arrive (dialog dismissed, Shizuku
         // killed, device profile where the user service can't be started). Waiting
