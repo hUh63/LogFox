@@ -15,6 +15,10 @@
         <item name="android:fontFamily">@font/google_sans</item>
     </style>
 
+    <style name="TextAppearance.LogFox.BottomNavigationView.Title.Active" parent="TextAppearance.LogFox.BottomNavigationView.Title">
+        <item name="android:textStyle">bold</item>
+    </style>
+
     <style name="ThemeOverlay.LogFox.BottomSheetDialog" parent="ThemeOverlay.Material3.DayNight.BottomSheetDialog">
         <item name="android:windowIsFloating">false</item>
         <item name="android:windowSoftInputMode">adjustResize</item>

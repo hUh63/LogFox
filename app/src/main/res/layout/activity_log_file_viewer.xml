@@ -46,7 +46,7 @@
                 android:id="@+id/log_text_scrollable_container"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:scrollbars="none">
+                android:scrollbars="horizontal">
 
                 <com.f0x1d.logfox.core.ui.view.NoDragTextView
                     android:id="@+id/log_text_scrollable"

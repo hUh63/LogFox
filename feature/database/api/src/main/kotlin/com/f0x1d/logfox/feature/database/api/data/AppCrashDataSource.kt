@@ -17,6 +17,8 @@ interface AppCrashDataSource {
 
     suspend fun getAllByDateAndTime(dateAndTime: Long, packageName: String): List<AppCrashEntity>
 
+    suspend fun existsByDateAndTime(dateAndTime: Long, packageName: String): Boolean
+
     suspend fun insert(appCrash: AppCrashEntity): Long
 
     suspend fun update(appCrash: AppCrashEntity)

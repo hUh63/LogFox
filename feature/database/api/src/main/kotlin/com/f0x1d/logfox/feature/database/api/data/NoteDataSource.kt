@@ -11,6 +11,8 @@ interface NoteDataSource {
 
     suspend fun getById(id: Long): NoteEntity?
 
+    fun getByIdAsFlow(id: Long): Flow<NoteEntity?>
+
     suspend fun insert(note: NoteEntity): Long
 
     suspend fun update(note: NoteEntity)

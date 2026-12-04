@@ -14,6 +14,9 @@ interface CrashesRepository {
 
     suspend fun getAllByDateAndTime(dateAndTime: Long, packageName: String): List<AppCrash>
 
+    /** Cheap "is this crash already stored" check that never loads the crash body. */
+    suspend fun existsByDateAndTime(dateAndTime: Long, packageName: String): Boolean
+
     suspend fun insert(appCrash: AppCrash): Long
 
     suspend fun update(item: AppCrash)

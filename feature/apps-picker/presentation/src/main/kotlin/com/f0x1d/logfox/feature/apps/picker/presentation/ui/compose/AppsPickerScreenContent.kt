@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -134,6 +135,18 @@ private fun AppsContent(
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(),
 ) {
+    if (items.isEmpty()) {
+        Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                text = stringResource(Strings.no_apps_found),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        return
+    }
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = contentPadding,
@@ -177,7 +190,8 @@ internal fun AppContent(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(85.dp)
+            // min, not fixed: a large system font scale cropped the two text lines
+            .heightIn(min = 85.dp)
             .clickable { onClick(item) }
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -190,10 +204,8 @@ internal fun AppContent(
         )
 
         Column(
-            modifier = Modifier
-                .weight(1f)
-                .height(60.dp),
-            verticalArrangement = Arrangement.SpaceEvenly,
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.Center,
         ) {
             Text(
                 text = item.title,

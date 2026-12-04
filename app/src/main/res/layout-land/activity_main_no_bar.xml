@@ -21,7 +21,7 @@
         android:id="@+id/navigation_rail"
         android:layout_width="wrap_content"
         android:layout_height="0dp"
-        app:itemTextAppearanceActive="@style/TextAppearance.LogFox.BottomNavigationView.Title"
+        app:itemTextAppearanceActive="@style/TextAppearance.LogFox.BottomNavigationView.Title.Active"
         app:itemTextAppearanceInactive="@style/TextAppearance.LogFox.BottomNavigationView.Title"
         app:menu="@menu/main_menu"
         app:layout_constraintTop_toTopOf="parent"

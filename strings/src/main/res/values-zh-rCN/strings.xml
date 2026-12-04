@@ -2,6 +2,7 @@
 <resources>
     <string name="crashes">崩溃</string>
     <string name="startup_safe_mode">上次启动失败（%1$s）。已进入安全模式，部分功能本次暂时关闭。</string>
+    <string name="no_apps_found">没有可显示的应用</string>
     <string name="startup_safe_mode_unknown">未知原因</string>
     <string name="startup_safe_mode_open_crashes">查看崩溃</string>
     <string name="pause">暂停</string>

@@ -86,7 +86,7 @@ internal class LogsViewStateMapper @Inject constructor(
         // Once lines get evicted from the buffer their entries would stay behind forever (a
         // new line every few ms). Sweeping only when the cache has clearly outgrown the list
         // keeps the hot path free of per-tick bookkeeping.
-        if (itemCache.size > filteredLogs.size * 2 + 1_024) {
+        if (itemCache.size > filteredLogs.size + 1_024) {
             val alive = filteredLogs.mapTo(HashSet(filteredLogs.size)) { it.id }
             itemCache.keys.retainAll(alive)
         }

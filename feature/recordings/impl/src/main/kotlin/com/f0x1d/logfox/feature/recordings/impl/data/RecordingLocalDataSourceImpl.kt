@@ -10,7 +10,8 @@ import com.f0x1d.logfox.feature.database.api.data.LogRecordingDataSource
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
-import com.f0x1d.logfox.feature.filters.api.model.suits
+import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
+import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
 import com.f0x1d.logfox.feature.logging.api.data.LogLineFormatterRepository
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.preferences.api.data.LogsSettingsRepository
@@ -81,9 +82,44 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
     private var consecutiveWriteFailures = 0
     private var droppedLinesCount = 0
 
+    // Filters are compiled once per filter-set instance instead of once per log line, and the
+    // display limit is cached for a few seconds: both used to allocate/read on every line
+    private var cachedMatcherFilters: List<UserFilter>? = null
+    private var cachedMatcher: LogFilterMatcher? = null
+
+    @Volatile
+    private var cachedLimit: Int = 0
+
+    @Volatile
+    private var cachedLimitAt: Long = 0L
+
+    private fun currentMatcher(): LogFilterMatcher {
+        val filters = enabledFilters.value
+
+        cachedMatcher?.let { matcher -> if (cachedMatcherFilters === filters) return matcher }
+
+        return filters.compileMatcher().also { matcher ->
+            cachedMatcherFilters = filters
+            cachedMatcher = matcher
+        }
+    }
+
+    private fun displayLimit(): Int {
+        val now = System.currentTimeMillis()
+
+        if (now - cachedLimitAt < LIMIT_CACHE_MS) return cachedLimit
+
+        val limit = logsSettingsRepository.logsDisplayLimit().value
+        cachedLimit = limit
+        cachedLimitAt = now
+
+        return limit
+    }
+
     private companion object {
         const val TAG = "RecordingLocalDataSource"
         const val MAX_WRITE_RETRIES = 3
+        const val LIMIT_CACHE_MS = 5_000L
     }
 
     override suspend fun record() = withContext(ioDispatcher) {
@@ -205,11 +241,11 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
 
     override suspend fun processLogLine(logLine: LogLine) {
         if (state.value != RecordingState.RECORDING) return
-        if (!logLine.suits(enabledFilters.value)) return
+        if (!currentMatcher().matches(logLine)) return
 
         val shouldDump = linesMutex.withLock {
             recordedLines.add(logLine)
-            recordedLines.size >= logsSettingsRepository.logsDisplayLimit().value
+            recordedLines.size >= displayLimit()
         }
 
         if (shouldDump) {

@@ -32,7 +32,7 @@ import com.f0x1d.logfox.feature.database.impl.entity.UserFilterRoomEntity
         LogNoteRoomEntity::class,
         NoteRoomEntity::class,
     ],
-    version = 20,
+    version = 21,
     autoMigrations = [
         AutoMigration(
             from = 12,
@@ -141,6 +141,20 @@ internal abstract class AppDatabase : RoomDatabase() {
                     "updated_at INTEGER NOT NULL)",
             )
             it.execSQL("CREATE INDEX IF NOT EXISTS index_Note_updated_at ON Note(updated_at)")
+        }
+
+        // The old index was not unique, so duplicated packages could exist: collapse them onto
+        // the lowest id before turning the index unique
+        val MIGRATION_20_21 = Migration(20, 21) {
+            it.execSQL(
+                "DELETE FROM DisabledApp WHERE id NOT IN " +
+                    "(SELECT MIN(id) FROM DisabledApp GROUP BY package_name)",
+            )
+            it.execSQL("DROP INDEX IF EXISTS index_DisabledApp_package_name")
+            it.execSQL(
+                "CREATE UNIQUE INDEX IF NOT EXISTS index_DisabledApp_package_name " +
+                    "ON DisabledApp(package_name)",
+            )
         }
 
         @DeleteColumn(tableName = "AppCrash", columnName = "log_dump")

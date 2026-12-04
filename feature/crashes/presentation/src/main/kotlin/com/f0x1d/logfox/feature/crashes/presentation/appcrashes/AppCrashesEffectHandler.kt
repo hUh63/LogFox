@@ -6,9 +6,11 @@ import com.f0x1d.logfox.feature.crashes.api.domain.DeleteCrashUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesCount
 import com.f0x1d.logfox.feature.crashes.presentation.appcrashes.di.PackageName
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import timber.log.Timber
 import javax.inject.Inject
 
 internal class AppCrashesEffectHandler @Inject constructor(
@@ -34,7 +36,14 @@ internal class AppCrashesEffectHandler @Inject constructor(
                     }
                     .flowOn(defaultDispatcher)
                     .collect { crashes ->
-                        onCommand(AppCrashesCommand.CrashesLoaded(crashes))
+                        // A single failing emission used to cancel the collector, and the list
+                        // silently stopped updating for the rest of its lifetime
+                        try {
+                            onCommand(AppCrashesCommand.CrashesLoaded(crashes))
+                        } catch (throwable: Throwable) {
+                            if (throwable is CancellationException) throw throwable
+                            Timber.e(throwable, "Failed to handle a crashes update")
+                        }
                     }
             }
 

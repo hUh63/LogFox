@@ -30,7 +30,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -387,6 +386,7 @@ internal class McpHttpServer(
                 try {
                     handleJsonRpc(message)
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     Timber.e(e, "[MCP] Failed to process message for $sessionId")
                     null
                 }
@@ -422,6 +422,7 @@ internal class McpHttpServer(
         val response = try {
             handleJsonRpc(message)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Timber.e(e, "[MCP] /mcp error")
             errorResponse(message.get("id"), -32603, "Internal error: ${e.message}")
         }
@@ -552,7 +553,7 @@ internal class McpHttpServer(
         val collecting = scope.launch {
             var knownIds: Set<Long>? = null
 
-            runCatching {
+            try {
                 getLogsFlowUseCase().collect { batch ->
                     val known = knownIds
 
@@ -568,7 +569,15 @@ internal class McpHttpServer(
 
                     fresh.forEach { line -> lines.send(McpLogLine.from(line)) }
                 }
-            }.onFailure { Timber.e(it, "[MCP] /logs error") }
+            } catch (throwable: Throwable) {
+                if (throwable is CancellationException) throw throwable
+
+                Timber.e(throwable, "[MCP] /logs error")
+            } finally {
+                // Closing the channel wakes the write loop below. Without it a dead collection
+                // kept the SSE connection alive forever with keepalives and no log lines.
+                lines.close()
+            }
         }
 
         try {
@@ -598,6 +607,7 @@ internal class McpHttpServer(
 
             writeJson(output, okJson("Logs cleared successfully."))
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Timber.e(e, "[MCP] /logs/clear error")
 
             writeJson(output, JsonObject().apply { addProperty("error", e.message.orEmpty()) }, status = "500 Internal Server Error")
@@ -662,6 +672,7 @@ internal class McpHttpServer(
             }
         }
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         Timber.e(e, "[MCP] Failed to load filters")
 
         JsonArray()
@@ -980,7 +991,6 @@ internal class McpHttpServer(
     )
 
     companion object {
-        private const val TAG = "[MCP]"
 
         const val HOST = "0.0.0.0"
 
@@ -1003,7 +1013,6 @@ internal class McpHttpServer(
 
         private const val EVENT_ENDPOINT = "endpoint"
         private const val EVENT_MESSAGE = "message"
-        private const val EVENT_ERROR = "error"
 
         private const val CONTENT_TYPE_TEXT = "text/plain; charset=utf-8"
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"

@@ -6,6 +6,37 @@ fun LogLine.suits(filters: List<UserFilter>) = listOf(this)
     .filterAndSearch(filters)
     .isNotEmpty()
 
+/**
+ * A filter set compiled once and reused for every log line.
+ *
+ * [suits] compiled every enabled filter (and allocated two single-element lists) per line;
+ * on the recording path that is thousands of short-lived objects per second.
+ */
+interface LogFilterMatcher {
+    fun matches(logLine: LogLine): Boolean
+}
+
+private class LogFilterMatcherImpl(
+    private val includingFilters: List<CompiledFilter>,
+    private val excludingFilters: List<CompiledFilter>,
+) : LogFilterMatcher {
+    override fun matches(logLine: LogLine): Boolean {
+        if (excludingFilters.any { it.lineSuits(logLine) }) return false
+
+        return includingFilters.isEmpty() || includingFilters.any { it.lineSuits(logLine) }
+    }
+}
+
+/** Compiles [this] once - reuse the result for every line instead of calling [suits]. */
+fun List<UserFilter>.compileMatcher(): LogFilterMatcher {
+    val compiled = mapNotNull { it.compile() }
+
+    return LogFilterMatcherImpl(
+        includingFilters = compiled.filter { it.filter.including },
+        excludingFilters = compiled.filter { !it.filter.including },
+    )
+}
+
 fun List<LogLine>.filterAndSearch(
     filters: List<UserFilter>,
     query: String? = null,

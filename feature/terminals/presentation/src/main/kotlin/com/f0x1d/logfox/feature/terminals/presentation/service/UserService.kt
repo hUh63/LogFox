@@ -32,6 +32,9 @@ class UserService() : IUserService.Stub() {
         // A shell command that never exits must not pin a binder thread forever
         const val EXECUTE_TIMEOUT_MS = 60_000L
 
+        /** Unit separator used by the client to keep argument boundaries. */
+        const val COMMAND_SEPARATOR = '\u001F'
+
         // Shutdown must always finish, even if a pipe coroutine is stuck in read()
         const val DESTROY_TIMEOUT_MS = 2_000L
     }
@@ -68,7 +71,14 @@ class UserService() : IUserService.Stub() {
     }
 
     override fun executeNow(command: String?) = runBlocking(Dispatchers.IO) {
-        val process = runCatching { Runtime.getRuntime().exec(command) }
+        val args = command?.split(COMMAND_SEPARATOR)?.toTypedArray()
+
+        if (args.isNullOrEmpty()) {
+            return@runBlocking TerminalResult(exitCode = -1, errorOutput = "Empty command")
+        }
+
+        // exec(String) tokenises on whitespace and destroyed arguments that contain a space
+        val process = runCatching { Runtime.getRuntime().exec(args) }
             .getOrElse { throwable ->
                 return@runBlocking TerminalResult(
                     exitCode = -1,
@@ -102,7 +112,13 @@ class UserService() : IUserService.Stub() {
 
         val processId = latestId.incrementAndGet()
 
-        val process = Runtime.getRuntime().exec(command)
+        val args = command?.split(COMMAND_SEPARATOR)?.toTypedArray()
+
+        if (args.isNullOrEmpty()) {
+            return -1L
+        }
+
+        val process = Runtime.getRuntime().exec(args)
         currentProcesses[processId] = process
 
         return processId

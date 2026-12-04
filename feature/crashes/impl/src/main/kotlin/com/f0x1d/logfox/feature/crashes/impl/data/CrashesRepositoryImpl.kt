@@ -80,6 +80,11 @@ internal class CrashesRepositoryImpl @Inject constructor(
         notificationsLocalDataSource.cancelCrashNotificationFor(item)
     }
 
+    override suspend fun existsByDateAndTime(dateAndTime: Long, packageName: String): Boolean =
+        withContext(ioDispatcher) {
+            appCrashDataSource.existsByDateAndTime(dateAndTime, packageName)
+        }
+
     override suspend fun clearDeletedIfNeeded() = withContext(ioDispatcher) {
         appCrashDataSource.clearIfNeeded()
     }

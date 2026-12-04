@@ -36,14 +36,15 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
                 .onFailure { Timber.w(it, "Failed to read disabled apps") }
                 .getOrDefault(false)) return
 
-        // Avoid duplicates
-        val existingCrashes = runCatching {
-            crashesRepository.getAllByDateAndTime(
+        // Avoid duplicates. EXISTS keeps the legacy `log` column (hundreds of KB per row) out
+        // of memory - the old version hydrated every matching row only to check for emptiness
+        val alreadyStored = runCatching {
+            crashesRepository.existsByDateAndTime(
                 dateAndTime = appCrash.dateAndTime,
                 packageName = appCrash.packageName,
             )
         }.onFailure { Timber.w(it, "Failed to check for duplicate crash") }.getOrNull()
-        if (!existingCrashes.isNullOrEmpty()) return
+        if (alreadyStored == true) return
 
         val crashLog = logLines.joinToString(separator = "\n") { it.originalContent }
 

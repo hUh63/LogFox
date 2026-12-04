@@ -62,7 +62,7 @@ class GetLogLineTool(
         val contextLines = (params.intOrNull("context") ?: DEFAULT_CONTEXT).coerceIn(0, MAX_CONTEXT)
 
         val lines = getLogsSnapshotUseCase()
-        val index = lines.indexOfFirst { line -> line.id == id }
+        val index = lines.indexOfLogId(id)
 
         if (index < 0) {
             ToolResult.text("No log line with id=$id in the current buffer (it may have been evicted).")

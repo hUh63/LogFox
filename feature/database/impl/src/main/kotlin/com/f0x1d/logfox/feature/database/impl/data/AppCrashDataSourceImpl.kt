@@ -43,5 +43,8 @@ internal class AppCrashDataSourceImpl @Inject constructor(
 
     override suspend fun deleteAll(time: Long) = dao.deleteAll(time)
 
+    override suspend fun existsByDateAndTime(dateAndTime: Long, packageName: String): Boolean =
+        dao.existsByDateAndTime(dateAndTime, packageName)
+
     override suspend fun clearIfNeeded() = dao.clearIfNeeded()
 }

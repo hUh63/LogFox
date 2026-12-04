@@ -25,6 +25,9 @@ internal interface NoteDao {
     @Query("SELECT * FROM Note WHERE id = :id")
     suspend fun getById(id: Long): NoteRoomEntity?
 
+    @Query("SELECT * FROM Note WHERE id = :id")
+    fun getByIdAsFlow(id: Long): Flow<NoteRoomEntity?>
+
     @Insert
     suspend fun insert(note: NoteRoomEntity): Long
 

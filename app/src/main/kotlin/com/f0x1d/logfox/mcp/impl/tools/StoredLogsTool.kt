@@ -85,11 +85,14 @@ class StoredLogsTool(
      * the heap (files are still read through a small buffer).
      */
     private fun readLimited(file: File): String = file.bufferedReader().use { reader ->
-        val buffer = CharArray(MAX_FILE_CHARS)
+        // Size-aware: the old code allocated MAX_FILE_CHARS (4M chars, 8 MB) for a 2 KB crash
+        // log, once per file
+        val capacity = minOf(MAX_FILE_CHARS, (file.length() + 1).coerceAtLeast(1)).toInt()
+        val buffer = CharArray(capacity)
         var total = 0
 
-        while (total < MAX_FILE_CHARS) {
-            val read = reader.read(buffer, total, MAX_FILE_CHARS - total)
+        while (total < capacity) {
+            val read = reader.read(buffer, total, capacity - total)
 
             if (read < 0) {
                 break
@@ -105,7 +108,7 @@ class StoredLogsTool(
     }
 
     companion object {
-        private const val MAX_FILE_CHARS = 4_000_000
-        private const val MAX_TOTAL_CHARS = 1_500_000
+        private const val MAX_FILE_CHARS = 1_000_000L
+        private const val MAX_TOTAL_CHARS = 400_000
     }
 }

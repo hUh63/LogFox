@@ -38,6 +38,14 @@ internal class ShizukuTerminal @Inject constructor(
     companion object {
         private const val SHIZUKU_PERMISSION_REQUEST_ID = 8
 
+        /**
+         * The user service re-splits a single string with StringTokenizer, so a plain space
+         * separator broke every argument containing a space (`-T "01-01 00:00:00.000"` for
+         * logcat, tags with spaces). Arguments are joined with a unit separator and split back
+         * into an array inside the service.
+         */
+        const val COMMAND_SEPARATOR = '\u001F'
+
         // Shizuku callbacks are not guaranteed to arrive (dialog dismissed, Shizuku
         // killed, device profile where the user service can't be started). Waiting
         // forever left the setup screen doing literally nothing on click, see
@@ -199,7 +207,7 @@ internal class ShizukuTerminal @Inject constructor(
         // RemoteException here used to crash the app right after the first
         // Shizuku authorization
         runCatching {
-            service.executeNow(command.joinToString(" "))
+            service.executeNow(command.joinToString(COMMAND_SEPARATOR))
         }.getOrElse { throwable ->
             Timber.w(throwable, "Shizuku user service failed, resetting")
             resetUserService()
@@ -210,7 +218,7 @@ internal class ShizukuTerminal @Inject constructor(
 
     override fun execute(vararg command: String) = runCatching {
         userService?.run {
-            val processId = execute(command.joinToString(" "))
+            val processId = execute(command.joinToString(COMMAND_SEPARATOR))
 
             // Every binder call can return null (the :service process restarted, its
             // process table was cleared, ...). Returning on the first null leaked the

@@ -50,6 +50,13 @@ internal interface AppCrashDao {
     )
     suspend fun getAllByDateAndTime(dateAndTime: Long, packageName: String): List<AppCrashRoomEntity>
 
+    // Only "is there one" is needed when a crash is collected: SELECT * hydrated the legacy
+    // `log` column (hundreds of KB per row) just to run isNullOrEmpty() on the result
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM AppCrash WHERE date_and_time = :dateAndTime AND package_name = :packageName)",
+    )
+    suspend fun existsByDateAndTime(dateAndTime: Long, packageName: String): Boolean
+
     @Insert
     suspend fun insert(appCrash: AppCrashRoomEntity): Long
 
@@ -76,15 +83,16 @@ internal interface AppCrashDao {
     @Query("UPDATE AppCrash SET is_deleted = 1, deleted_time = :time WHERE id = :id")
     suspend fun markDeleted(id: Long, time: Long = System.currentTimeMillis())
 
+    @Query(
+        "DELETE FROM AppCrash WHERE is_deleted = 1 AND deleted_time IS NOT NULL AND deleted_time <= :threshold",
+    )
+    suspend fun deleteExpiredDeleted(threshold: Long): Int
+
     @Transaction
     suspend fun clearIfNeeded() {
-        val itemsToDelete = getAll(deleted = true).filter {
-            (System.currentTimeMillis() - (it.deletedTime ?: 0)) >= DAYS_30
-        }.also {
-            if (it.isEmpty()) return
-        }
-
-        _delete(itemsToDelete)
+        // One DELETE instead of hydrating every soft-deleted row (a SELECT * that included the
+        // legacy `log` column) and issuing one DELETE per row - this runs after every crash
+        deleteExpiredDeleted(System.currentTimeMillis() - DAYS_30)
     }
 
     @Delete

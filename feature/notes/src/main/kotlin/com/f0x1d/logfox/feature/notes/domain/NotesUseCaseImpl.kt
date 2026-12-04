@@ -25,8 +25,9 @@ internal class SearchNotesUseCaseImpl @Inject constructor(
 internal class GetNoteUseCaseImpl @Inject constructor(
     private val dataSource: NoteDataSource,
 ) : GetNoteUseCase {
-    override fun invoke(id: Long): Flow<Note?> = dataSource.getAllAsFlow()
-        .map { notes -> notes.firstOrNull { it.id == id }?.toModel() }
+    // A single row instead of "read every note (body included) and pick one in memory"
+    override fun invoke(id: Long): Flow<Note?> =
+        dataSource.getByIdAsFlow(id).map { note -> note?.toModel() }
 }
 
 internal class SaveNoteUseCaseImpl @Inject constructor(

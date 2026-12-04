@@ -6,7 +6,9 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.core.view.isVisible
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.f0x1d.logfox.core.copy.copyText
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
@@ -167,9 +169,13 @@ internal class DmesgFragment :
             if (autoRefreshJob?.isActive == true) return
 
             autoRefreshJob = viewLifecycleOwner.lifecycleScope.launch {
-                while (isActive) {
-                    delay(AUTO_REFRESH_INTERVAL_MS)
-                    send(DmesgCommand.Refresh)
+                // A screen in the back stack (STOPPED) kept running dmesg every few seconds:
+                // repeatOnLifecycle suspends the loop until the view is started again
+                viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (isActive) {
+                        delay(AUTO_REFRESH_INTERVAL_MS)
+                        send(DmesgCommand.Refresh)
+                    }
                 }
             }
         } else {
@@ -188,6 +194,9 @@ internal class DmesgFragment :
         // the level chips silently lost their dimmed state.
         renderedLevels = null
         fullText = null
+
+        autoRefreshJob?.cancel()
+        autoRefreshJob = null
 
         super.onDestroyView()
     }
