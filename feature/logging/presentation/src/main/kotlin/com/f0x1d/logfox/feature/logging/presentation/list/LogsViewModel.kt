@@ -10,6 +10,7 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeUseCa
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetResumeLoggingWithBottomTouchUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.SharingStarted
 import javax.inject.Inject
 
 @HiltViewModel
@@ -50,4 +51,7 @@ internal class LogsViewModel @Inject constructor(
         LogsSideEffect.CheckLogcatSilent,
     ),
     viewStateMappingDispatcher = defaultDispatcher,
+    // Thousands of rows are re-filtered and re-formatted on every tick; keep doing that in the
+    // background and the app burns CPU (and battery) for a screen nobody is looking at.
+    viewStateSharingStarted = SharingStarted.WhileSubscribed(5_000),
 )

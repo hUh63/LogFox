@@ -572,23 +572,36 @@ internal class McpHttpServer(
         val lines = Channel<McpLogLine>(capacity = 1024, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
         val collecting = scope.launch {
-            var knownIds: Set<Long>? = null
+            // Ids are assigned monotonically, so "newer than the last id we sent" is both
+            // correct and cheap - the previous implementation rebuilt a Set of every id in
+            // the buffer (up to 10k) on every tick, for every connected client.
+            var lastSeenId: Long? = null
 
             try {
                 getLogsFlowUseCase().collect { batch ->
-                    val known = knownIds
+                    if (batch.isEmpty()) return@collect
 
-                    val fresh = if (known == null) {
-                        emptyList()
+                    val newest = batch.last().id
+                    val previous = lastSeenId
+                    lastSeenId = newest
+
+                    // The connection starts from "now": the first snapshot is only remembered
+                    if (previous == null) return@collect
+
+                    var start = batch.size
+
+                    if (newest >= previous) {
+                        // New lines always sit at the tail, so walk backwards to the first
+                        // unseen index instead of scanning the whole buffer
+                        while (start > 0 && batch[start - 1].id > previous) start--
                     } else {
-                        batch.filter { it.id !in known }
+                        // Buffer cleared / collection restarted from id 0: all of it is new
+                        start = 0
                     }
 
-                    // Keep only the current snapshot instead of every id ever seen: the old
-                    // accumulating set grew without bound for the whole connection
-                    knownIds = batch.map { it.id }.toSet()
-
-                    fresh.forEach { line -> lines.send(McpLogLine.from(line)) }
+                    for (position in start until batch.size) {
+                        lines.send(McpLogLine.from(batch[position]))
+                    }
                 }
             } catch (throwable: Throwable) {
                 if (throwable is CancellationException) throw throwable

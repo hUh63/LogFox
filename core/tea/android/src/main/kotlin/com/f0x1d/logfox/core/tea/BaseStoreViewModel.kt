@@ -28,6 +28,10 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
     // safe; a caller that needs a specific thread can still pass one.
     viewStateMappingDispatcher: CoroutineDispatcher = Dispatchers.Default,
     sideEffectPersistenceNamespace: String? = null,
+    // Screens with thousands of rows (the log list) keep paying the mapping cost in the
+    // background even though nothing renders: WhileSubscribed stops that work while the view
+    // is gone. Screens whose state is read synchronously right after creation keep Eagerly.
+    viewStateSharingStarted: SharingStarted = SharingStarted.Eagerly,
 ) : ViewModel() {
 
     // Passed in the constructor (not an overridable property) because the Store is built
@@ -83,7 +87,7 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
         .flowOn(viewStateMappingDispatcher)
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.Eagerly,
+            started = viewStateSharingStarted,
             initialValue = mapState(initialState),
         )
     val sideEffects: Flow<SideEffect> = store.sideEffects
