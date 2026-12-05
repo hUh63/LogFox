@@ -168,4 +168,4 @@ class LogStatsTool(
 
 /** Levels that deserve to be surfaced by default: errors and fatals. */
 private fun com.f0x1d.logfox.feature.logging.api.model.LogLevel.isProblem(): Boolean =
-    name == "ERROR" || name == "FATAL" || letter == 'E' || letter == 'F'
+    name == "ERROR" || name == "FATAL" || letter == "E" || letter == "F"
