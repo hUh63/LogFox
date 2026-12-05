@@ -130,6 +130,7 @@
     <string name="terminal_default">Default</string>
     <string name="terminal_unavailable">Backend is unavailable</string>
     <string name="terminal_changed">Backend changed</string>
+    <string name="waiting_confirmation">Waiting for confirmation…</string>
     <string name="root_unavailable">Root access is unavailable. Grant superuser access to LogFox and try again.</string>
     <string name="shizuku_unavailable">Shizuku is not running, or LogFox has no Shizuku permission.</string>
     <string name="terminal_unavailable_falling_back">Backend is unavailable, falling back to default</string>
@@ -172,6 +173,7 @@
     <string name="to_recording">To recording</string>
     <string name="no_logs">There are currently no logs</string>
     <string name="waiting_for_logs">Waiting for logs</string>
+    <string name="waiting_for_logs_hint">No new lines for a while? Open the menu and tap Restart logging, or switch the backend under Settings → Service.</string>
     <string name="all_logs_were_filtered_out">All logs were filtered out</string>
     <string name="no_crashes">There are currently no crashes</string>
     <string name="no_apps_found">No apps to show</string>

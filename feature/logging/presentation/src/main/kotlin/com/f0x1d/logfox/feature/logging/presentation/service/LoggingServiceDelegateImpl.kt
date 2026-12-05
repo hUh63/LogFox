@@ -17,6 +17,10 @@ internal class LoggingServiceDelegateImpl @Inject constructor(
         context.sendService<LoggingService>(LoggingService.ACTION_RESTART_LOGGING)
     }
 
+    override fun ensureLogging() {
+        context.sendService<LoggingService>(LoggingService.ACTION_ENSURE_LOGGING)
+    }
+
     override fun killService() {
         context.sendService<LoggingService>(LoggingService.ACTION_KILL_SERVICE)
     }

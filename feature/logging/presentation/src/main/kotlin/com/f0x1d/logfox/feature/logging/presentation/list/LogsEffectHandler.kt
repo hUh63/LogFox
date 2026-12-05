@@ -20,7 +20,9 @@ import com.f0x1d.logfox.feature.preferences.api.domain.service.GetLogFileExtensi
 import com.f0x1d.logfox.feature.recordings.api.domain.CreateRecordingFromLinesUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
@@ -65,15 +67,31 @@ internal class LogsEffectHandler @Inject constructor(
                         filters = filters,
                         showLogValues = showLogValues,
                     )
-                }.collect { command ->
-                    // One bad emission (dirty row, formatter failure, ...) must not kill the
-                    // only collector of the screen: without this the log list froze forever.
-                    runCatching { onCommand(command) }
-                        .onFailure { throwable ->
-                            if (throwable is CancellationException) throw throwable
-                            throwable.printStackTrace()
-                        }
                 }
+                    // A single failing upstream (a preferences listener that could not be
+                    // re-registered after the app came back from the background, a Room query
+                    // that hit a closed cursor) used to terminate this combine for good: the
+                    // log list then froze even though the service kept collecting, and every
+                    // filter/level button appeared to do nothing. Re-subscribe instead.
+                    .retryWhen { cause, _ ->
+                        if (cause is CancellationException) {
+                            false
+                        } else {
+                            cause.printStackTrace()
+                            delay(LOGS_RELOAD_RETRY_MS)
+                            true
+                        }
+                    }
+                    .collect { command ->
+                        // One bad emission (dirty row, formatter failure, ...) must not kill
+                        // the only collector of the screen: without this the log list froze
+                        // forever.
+                        runCatching { onCommand(command) }
+                            .onFailure { throwable ->
+                                if (throwable is CancellationException) throw throwable
+                                throwable.printStackTrace()
+                            }
+                    }
             }
 
             is LogsSideEffect.ObservePreferences -> {
@@ -87,6 +105,14 @@ internal class LogsEffectHandler @Inject constructor(
                         textSize = textSize,
                         logsExpanded = logsExpanded,
                     )
+                }.retryWhen { cause, _ ->
+                    if (cause is CancellationException) {
+                        false
+                    } else {
+                        cause.printStackTrace()
+                        delay(LOGS_RELOAD_RETRY_MS)
+                        true
+                    }
                 }.collect { command ->
                     runCatching { onCommand(command) }
                         .onFailure { throwable ->
@@ -158,5 +184,10 @@ internal class LogsEffectHandler @Inject constructor(
             // UI side effects - handled by Fragment
             else -> Unit
         }
+    }
+
+    private companion object {
+        /** Delay before re-subscribing a combine whose upstream completed exceptionally. */
+        const val LOGS_RELOAD_RETRY_MS = 1_000L
     }
 }

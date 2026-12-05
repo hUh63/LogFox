@@ -7,6 +7,16 @@ internal sealed interface LoggingServiceSideEffect {
     data object SelectTerminal : LoggingServiceSideEffect
     data class StartLogCollection(val terminal: Terminal) : LoggingServiceSideEffect
     data object StopLogCollection : LoggingServiceSideEffect
+
+    /**
+     * Make sure a collector is alive without restarting a healthy one.
+     *
+     * Sent when the app comes back to the foreground: a foreground service can be destroyed
+     * by an aggressive ROM while the process survives, and nothing else would ever notice -
+     * the UI kept showing the last snapshot forever.
+     */
+    data object EnsureLogCollection : LoggingServiceSideEffect
+
     data object ClearLogs : LoggingServiceSideEffect
     data object ScheduleLogUpdates : LoggingServiceSideEffect
     data object CancelLogUpdates : LoggingServiceSideEffect

@@ -7,7 +7,8 @@ internal class PreferencesServiceViewStateMapper @Inject constructor() :
     ViewStateMapper<PreferencesServiceState, PreferencesServiceViewState> {
 
     override fun map(state: PreferencesServiceState) = PreferencesServiceViewState(
-        selectedTerminalType = state.selectedTerminalType,
+        selectedTerminalType = state.pendingTerminalType ?: state.selectedTerminalType,
         terminalNames = state.terminalNames,
+        switching = state.pendingTerminalType != null,
     )
 }

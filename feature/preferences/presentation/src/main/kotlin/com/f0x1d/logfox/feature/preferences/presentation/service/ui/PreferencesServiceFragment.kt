@@ -333,7 +333,12 @@ internal class PreferencesServiceFragment :
                 },
             )
 
-            summary = terminalNamesArray.getOrNull(selectedIndex) ?: ""
+            val name = terminalNamesArray.getOrNull(selectedIndex) ?: ""
+            summary = if (state.switching) {
+                "${getString(Strings.waiting_confirmation)} $name"
+            } else {
+                name
+            }
         }
     }
 
@@ -356,8 +361,14 @@ internal class PreferencesServiceFragment :
                                     PreferencesServiceCommand.ConfirmRestartLogging,
                                 )
                             }
-                            // "No" is a negative answer, not a neutral one
-                            .setNegativeButton(Strings.no, null)
+                            // "No" is a negative answer, not a neutral one: it must also drop
+                            // the not-yet-saved selection, otherwise the screen keeps showing
+                            // a backend that is not running
+                            .setNegativeButton(Strings.no) { _, _ ->
+                                context.currentFragment<PreferencesServiceFragment>()?.submit(
+                                    PreferencesServiceCommand.CancelRestartLogging,
+                                )
+                            }
                     },
                 )
             }

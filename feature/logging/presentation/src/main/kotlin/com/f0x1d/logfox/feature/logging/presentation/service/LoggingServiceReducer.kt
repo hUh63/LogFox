@@ -53,6 +53,17 @@ internal class LoggingServiceReducer @Inject constructor() :
             )
         }
 
+        is LoggingServiceCommand.EnsureLogging -> {
+            // Only heals an already-active session. A session the user stopped must stay
+            // stopped; "logging restarted by itself when I opened the app" is worse than the
+            // bug this fixes.
+            if (state.isLoggingActive) {
+                state.withSideEffects(LoggingServiceSideEffect.EnsureLogCollection)
+            } else {
+                state.noSideEffects()
+            }
+        }
+
         is LoggingServiceCommand.ClearLogs -> {
             state.withSideEffects(LoggingServiceSideEffect.ClearLogs)
         }

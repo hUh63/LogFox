@@ -52,15 +52,17 @@ internal class PreferencesServiceEffectHandler @Inject constructor(
                 }
             }
 
-            is PreferencesServiceSideEffect.SaveTerminalType -> {
-                Log.d(TERMINAL_LOG_TAG, "saving backend ${effect.type}")
-
-                setSelectedTerminalTypeUseCase(effect.type)
-            }
-
             is PreferencesServiceSideEffect.RestartLogging -> {
                 Log.d(TERMINAL_LOG_TAG, "restarting logging service")
 
+                loggingServiceDelegate.restartLogging()
+            }
+
+            is PreferencesServiceSideEffect.ApplyTerminalType -> {
+                Log.d(TERMINAL_LOG_TAG, "applying backend ${effect.type}")
+
+                // Order matters: the service reads this preference when it restarts
+                setSelectedTerminalTypeUseCase(effect.type)
                 loggingServiceDelegate.restartLogging()
             }
 

@@ -99,6 +99,13 @@ class SearchLogsTool(
         val matcher: (String) -> Boolean
 
         if (regex) {
+            // A pathological pattern (nested quantifiers) can take minutes on a 60k-line
+            // buffer and pins a request permit the whole time. Cap the pattern length and
+            // keep the compile failure readable.
+            if (query.length > MAX_REGEX_LENGTH) {
+                return ToolResult.Error("Regex too long (max $MAX_REGEX_LENGTH characters)")
+            }
+
             // compile() throws on a bad pattern: turn a broken request into a readable error
             // instead of a failed tool call
             val compiled = runCatching { Regex(query, RegexOption.IGNORE_CASE) }.getOrElse { error ->
@@ -168,5 +175,6 @@ class SearchLogsTool(
     private companion object {
         const val DEFAULT_COUNT = 100
         const val MAX_COUNT = 2_000
+        const val MAX_REGEX_LENGTH = 512
     }
 }

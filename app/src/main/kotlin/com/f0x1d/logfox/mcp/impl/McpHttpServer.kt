@@ -24,7 +24,6 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -384,7 +383,12 @@ internal class McpHttpServer(
         scope.launch {
             val response = requestSemaphore.withPermit {
                 try {
-                    handleJsonRpc(message)
+                    // A tool that never returns (a hung terminal, a blocking file read) used
+                    // to hold a request permit forever: after MAX_CONCURRENT_REQUESTS such
+                    // calls every client hung with no error at all. Bound the whole request,
+                    // not just the tool's own waits.
+                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
+                        ?: errorResponse(message.get("id"), -32603, "Request timed out")
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     Timber.e(e, "[MCP] Failed to process message for $sessionId")
@@ -420,7 +424,8 @@ internal class McpHttpServer(
         }
 
         val response = try {
-            handleJsonRpc(message)
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
+                ?: errorResponse(message.get("id"), -32603, "Request timed out")
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Timber.e(e, "[MCP] /mcp error")
@@ -501,12 +506,6 @@ internal class McpHttpServer(
     private suspend fun toolResultJson(result: ToolResult): JsonObject = when (result) {
         is ToolResult.Value -> JsonObject().apply { add("content", blocksJson(result.content)) }
 
-        is ToolResult.Stream -> {
-            val blocks = withTimeoutOrNull(STREAM_TIMEOUT_MS) { result.flow.toList() } ?: emptyList()
-
-            JsonObject().apply { add("content", blocksJson(blocks)) }
-        }
-
         is ToolResult.Error -> toolErrorJson(result.message)
     }
 
@@ -527,14 +526,36 @@ internal class McpHttpServer(
     }
 
     private fun blocksJson(blocks: List<ContentBlock>): JsonArray = JsonArray().apply {
-        blocks.forEach { block ->
-            add(
-                JsonObject().apply {
-                    addProperty("type", ContentBlock.TYPE_TEXT)
-                    addProperty("text", block.text ?: block.data?.toString().orEmpty())
-                },
-            )
+        // One cap for every tool: a 200k-line buffer asked for the whole thing used to build
+        // tens of megabytes of JSON in memory (then copy it twice while writing) and stall
+        // the client while it parsed it. Truncation is explicit so a caller knows to narrow
+        // the query instead of silently losing lines.
+        var used = 0
+
+        for (block in blocks) {
+            val text = block.text ?: block.data?.toString().orEmpty()
+            val remaining = MAX_CONTENT_CHARS - used
+
+            if (text.length > remaining) {
+                add(textBlockJson(text.take(remaining.coerceAtLeast(0))))
+                add(
+                    textBlockJson(
+                        "\n[TRUNCATED: response exceeded $MAX_CONTENT_CHARS characters, " +
+                            "narrow the query (count/limit/since_id)]",
+                    ),
+                )
+
+                break
+            }
+
+            add(textBlockJson(text))
+            used += text.length
         }
+    }
+
+    private fun textBlockJson(text: String): JsonObject = JsonObject().apply {
+        addProperty("type", ContentBlock.TYPE_TEXT)
+        addProperty("text", text)
     }
 
     // endregion
@@ -1018,16 +1039,23 @@ internal class McpHttpServer(
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
 
         private const val SSE_KEEPALIVE_MS = 15_000L
-        // 4 MB rejected large tool payloads (long log ranges, big filter sets). The body is
-        // read into a bounded buffer right after authentication, so 16 MB is still safe.
-        private const val MAX_BODY_BYTES = 16 * 1024 * 1024
+
+        /** Whole-request budget; a stuck tool must not pin a request permit forever. */
+        private const val REQUEST_TIMEOUT_MS = 30_000L
+
+        /** Hard cap on the textual payload of one tool result (~256 KB of UTF-16). */
+        private const val MAX_CONTENT_CHARS = 256_000
+        // Every request this server understands is small: a tool call carries a handful of
+        // arguments, query/set carries one string. The old 16 MB limit still allowed 32
+        // authenticated-but-hostile clients to make the app reserve 512 MB at once; 1 MB is
+        // far above any legitimate payload.
+        private const val MAX_BODY_BYTES = 1024 * 1024
         private const val MAX_HEADERS = 100
         private const val MAX_LINE_BYTES = 8 * 1024
         private const val SOCKET_TIMEOUT_MS = 15_000
         private const val MAX_CLIENTS = 32
         private const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L
-        private const val STREAM_TIMEOUT_MS = 10_000L
 
         private val ENDPOINTS = listOf(
             Triple("/sse", "GET", "MCP SSE transport"),

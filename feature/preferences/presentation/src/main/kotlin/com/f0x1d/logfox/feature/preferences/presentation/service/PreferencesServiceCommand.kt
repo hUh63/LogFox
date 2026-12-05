@@ -10,6 +10,9 @@ internal sealed interface PreferencesServiceCommand {
     data class ShowLogsFromAppLaunchChanged(val enabled: Boolean) : PreferencesServiceCommand
     data object ConfirmRestartLogging : PreferencesServiceCommand
 
+    /** User declined the restart: the picked backend must not be saved either. */
+    data object CancelRestartLogging : PreferencesServiceCommand
+
     // Commands from effect handler
     data class PreferencesLoaded(
         val selectedTerminalType: TerminalType,

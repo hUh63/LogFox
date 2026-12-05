@@ -31,7 +31,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
         startingId: Long,
         startLogsTime: Long?,
     ): Flow<LogLine> = flow {
-        val formattedTimestamp = startLogsTime?.let { formatTimestampForLogcat(it) }
+        val formattedTimestamp = startLogsTime?.let { formatTimestampForLogcat(effectiveStartTime(it)) }
 
         val command = LoggingRepository.COMMAND + if (formattedTimestamp == null) {
             emptyArray()
@@ -183,9 +183,36 @@ internal class LoggingRepositoryImpl @Inject constructor(
         return "$seconds.$millis"
     }
 
+    /**
+     * Caps how far back a restarted session replays.
+     *
+     * `-T <last line time>` is correct for a quick restart, but after the app sat in the
+     * background (or the process was frozen) for hours the buffer holds a timestamp from
+     * hours ago, and logcat then dumps *everything* since then into the list in one burst:
+     * hundreds of thousands of parsed lines, allocations and a frozen UI - which the user
+     * reads as "logging broke when I came back". A short overlap keeps the list continuous
+     * without the avalanche.
+     */
+    private fun effectiveStartTime(lastLogTime: Long): Long {
+        val now = System.currentTimeMillis()
+        val age = now - lastLogTime
+
+        return if (age in 0 until MAX_BACKFILL_WINDOW_MS) {
+            lastLogTime
+        } else {
+            now - SHORT_BACKFILL_WINDOW_MS
+        }
+    }
+
     private companion object {
         // How long a parsed record is held back waiting for possible continuation lines
         val CONTINUATION_WINDOW = 150.milliseconds
+
+        /** Beyond this age the last buffered line is no longer a useful resume point. */
+        const val MAX_BACKFILL_WINDOW_MS = 120_000L
+
+        /** Small overlap kept when the last line is too old to replay from. */
+        const val SHORT_BACKFILL_WINDOW_MS = 3_000L
 
         /** Tags this app writes about itself; never fed back into the log list. */
         val INTERNAL_DIAGNOSTIC_TAGS = setOf(

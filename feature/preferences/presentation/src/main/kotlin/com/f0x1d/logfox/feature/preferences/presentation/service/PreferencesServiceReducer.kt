@@ -39,11 +39,11 @@ internal class PreferencesServiceReducer @Inject constructor() : Reducer<Prefere
         }
 
         is PreferencesServiceCommand.TerminalSupported -> {
-            state.copy(selectedTerminalType = command.type).withSideEffects(
-                PreferencesServiceSideEffect.SaveTerminalType(command.type),
-                // Saving and restarting are two steps: without an immediate confirmation the
-                // only feedback was a dialog, and "No" (save without restarting) looked like
-                // nothing happened at all
+            // Only remembered, not saved: the backend becomes effective (and persisted) when
+            // the user accepts the restart. Saving here made "No" a lie.
+            state.copy(
+                pendingTerminalType = command.type,
+            ).withSideEffects(
                 PreferencesServiceSideEffect.ShowTerminalChangedToast,
                 PreferencesServiceSideEffect.ShowTerminalRestartDialog,
             )
@@ -73,7 +73,26 @@ internal class PreferencesServiceReducer @Inject constructor() : Reducer<Prefere
         }
 
         is PreferencesServiceCommand.ConfirmRestartLogging -> {
-            state.withSideEffects(PreferencesServiceSideEffect.RestartLogging)
+            val pending = state.pendingTerminalType
+
+            if (pending == null) {
+                // Dialog answered after the state moved on (e.g. another selection): nothing
+                // to apply
+                state.noSideEffects()
+            } else {
+                state.copy(
+                    selectedTerminalType = pending,
+                    pendingTerminalType = null,
+                ).withSideEffects(
+                    PreferencesServiceSideEffect.ApplyTerminalType(pending),
+                )
+            }
+        }
+
+        is PreferencesServiceCommand.CancelRestartLogging -> {
+            // Drop the pending choice so the switch falls back to the backend that is really
+            // in use
+            state.copy(pendingTerminalType = null).noSideEffects()
         }
     }
 }

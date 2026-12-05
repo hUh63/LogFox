@@ -131,6 +131,7 @@
     <string name="to_recording">轉為錄製</string>
     <string name="no_logs">目前沒有日誌</string>
     <string name="waiting_for_logs">等待日誌載入</string>
+    <string name="waiting_for_logs_hint">長時間沒有新日誌？點右上角選單選擇「重新啟動日誌記錄」，或在「設定 → 服務」中切換後端。</string>
     <string name="all_logs_were_filtered_out">所有日誌都被過濾掉了</string>
     <string name="no_crashes">目前沒有崩潰記錄</string>
     <string name="no_recordings">目前沒有錄製</string>
@@ -173,6 +174,7 @@
     <string name="discard_changes">放棄變更？</string>
     <string name="discard_changes_message">未儲存的變更將會遺失。</string>
     <string name="terminal_changed">後端已切換</string>
+    <string name="waiting_confirmation">等待確認…</string>
     <string name="root_unavailable">無法取得 Root 權限。請授予 LogFox 超級使用者權限後重試。</string>
     <string name="shizuku_unavailable">Shizuku 未執行，或 LogFox 沒有 Shizuku 權限。</string>
     <string name="filters_import_failed">無法從所選檔案匯入篩選</string>

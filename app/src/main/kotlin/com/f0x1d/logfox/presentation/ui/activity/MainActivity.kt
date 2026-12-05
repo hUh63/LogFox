@@ -25,6 +25,7 @@ import com.f0x1d.logfox.R
 import com.f0x1d.logfox.core.compat.contrastedNavBarAvailable
 import com.f0x1d.logfox.core.compat.gesturesAvailable
 import com.f0x1d.logfox.core.context.hasNotificationsPermission
+import com.f0x1d.logfox.core.context.hasPermissionToReadLogs
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
 import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.core.ui.base.activity.BaseActivity
@@ -41,6 +42,7 @@ import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.f0x1d.logfox.feature.crashes.api.data.CrashesRepository
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
 import com.f0x1d.logfox.feature.crashes.api.model.CrashType
+import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.startup.StartupGuard
 import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
@@ -57,6 +59,29 @@ class MainActivity :
 
     @Inject
     lateinit var crashesRepository: CrashesRepository
+
+    @Inject
+    lateinit var loggingServiceDelegate: LoggingServiceDelegate
+
+    /**
+     * Every return to the foreground heals the log pipeline.
+     *
+     * The foreground service can be destroyed while the process survives (aggressive ROMs,
+     * background restrictions). Until now nothing ever re-started it: the UI kept showing the
+     * last snapshot and switching the backend sent commands to a service that was gone. This
+     * call is idempotent - a healthy session is left untouched.
+     */
+    override fun onStart() {
+        super.onStart()
+
+        if (!StartupGuard.isSafeMode && hasPermissionToReadLogs) {
+            runCatching { loggingServiceDelegate.ensureLogging() }
+                .onFailure { throwable ->
+                    if (throwable is kotlinx.coroutines.CancellationException) throw throwable
+                    android.util.Log.w("LogFoxLogs", "ensureLogging failed", throwable)
+                }
+        }
+    }
 
     private val navController by lazy {
         val navHostFragment = supportFragmentManager.findFragmentById(

@@ -31,6 +31,9 @@ class LoggingService : LifecycleService() {
         const val ACTION_CLEAR_LOGS = "logfox.CLEAR_LOGS"
         const val ACTION_KILL_SERVICE = "logfox.KILL_SERVICE"
 
+        /** Idempotent heal request sent whenever the app returns to the foreground. */
+        const val ACTION_ENSURE_LOGGING = "logfox.ENSURE_LOGGING"
+
         // Must be positive: -1 is rejected by some OEM implementations of startForeground
         private const val NOTIFICATION_ID = 0x10F0
     }
@@ -83,7 +86,13 @@ class LoggingService : LifecycleService() {
         when (intent?.action) {
             ACTION_RESTART_LOGGING -> store.send(LoggingServiceCommand.RestartLogging)
             ACTION_CLEAR_LOGS -> clearLogs()
+            ACTION_ENSURE_LOGGING -> store.send(LoggingServiceCommand.EnsureLogging)
             ACTION_KILL_SERVICE -> store.send(LoggingServiceCommand.KillService)
+
+            // System re-created the service (or someone started it without an action).
+            // StartLogging is idempotent in the reducer: it only selects a terminal when no
+            // session is active, so the duplicate from onCreate costs nothing.
+            null -> store.send(LoggingServiceCommand.StartLogging)
         }
 
         return START_NOT_STICKY

@@ -7,6 +7,9 @@ internal sealed interface LoggingServiceCommand {
     data object StartLogging : LoggingServiceCommand
     data object StopLogging : LoggingServiceCommand
     data object RestartLogging : LoggingServiceCommand
+
+    /** App returned to the foreground: heal a dead collector, never restart a live one. */
+    data object EnsureLogging : LoggingServiceCommand
     data object ClearLogs : LoggingServiceCommand
     data object KillService : LoggingServiceCommand
 

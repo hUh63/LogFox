@@ -100,7 +100,27 @@ fun Context.catchingNotNumber(block: () -> Unit) = try {
     toast(Strings.this_is_not_a_number)
 }
 
-inline fun <reified T> Context.sendService(action: String) = startService(Intent(this, T::class.java).setAction(action))
+/**
+ * Sends a command to a service that runs in the foreground.
+ *
+ * Plain [Context.startService] throws `IllegalStateException` on Android 8+ when the process is
+ * in the background, which is exactly when a backend switch is triggered from a notification or
+ * a background callback - the command was silently lost. The platform also requires such a
+ * service to enter the foreground, so `startForegroundService` is the correct entry point; the
+ * plain call stays as a fallback for the (rare) case where the platform rejects the first one.
+ */
+inline fun <reified T> Context.sendService(action: String) {
+    val intent = Intent(this, T::class.java).setAction(action)
+
+    val started = runCatching { ContextCompat.startForegroundService(this, intent) }
+
+    if (started.isFailure) {
+        runCatching { startService(intent) }
+            .onFailure { started.exceptionOrNull()?.let { error -> error.addSuppressed(it) } }
+
+        started.exceptionOrNull()?.printStackTrace()
+    }
+}
 
 @SuppressLint("InlinedApi")
 fun Context.hasNotificationsPermission() = if (shouldRequestNotificationsPermission) {

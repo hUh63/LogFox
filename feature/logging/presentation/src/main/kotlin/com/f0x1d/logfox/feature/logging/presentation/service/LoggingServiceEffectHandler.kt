@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.logging.presentation.service
 
 import android.content.Context
 import com.f0x1d.logfox.core.di.DefaultDispatcher
+import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.crashes.api.domain.FlushPendingCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ProcessLogLineCrashesUseCase
@@ -17,6 +18,7 @@ import com.f0x1d.logfox.feature.preferences.api.domain.terminal.ShouldFallbackTo
 import com.f0x1d.logfox.feature.recordings.api.domain.NotifyLoggingStoppedUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.ProcessLogLineRecordingUseCase
 import com.f0x1d.logfox.feature.strings.Strings
+import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.domain.ExitTerminalUseCase
 import com.f0x1d.logfox.feature.terminals.api.domain.GetDefaultTerminalUseCase
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
@@ -30,7 +32,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -53,6 +54,7 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     private val shouldFallbackToDefaultTerminalUseCase: ShouldFallbackToDefaultTerminalUseCase,
     private val broadcastLogEventUseCase: BroadcastLogEventUseCase,
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
+    @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : EffectHandler<LoggingServiceSideEffect, LoggingServiceCommand> {
 
     private val effectScope = CoroutineScope(defaultDispatcher + SupervisorJob())
@@ -60,24 +62,47 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     private var logCollectionJob: Job? = null
     private var logUpdatesJob: Job? = null
 
+    /** Consecutive sessions that ended without delivering a single line, used for back-off. */
+    private var emptySessions = 0
+
     override suspend fun handle(
         effect: LoggingServiceSideEffect,
         onCommand: suspend (LoggingServiceCommand) -> Unit,
     ) {
         when (effect) {
             is LoggingServiceSideEffect.SelectTerminal -> {
-                val terminal = getSelectedTerminalUseCase()
+                val terminal = safeSelectedTerminal()
+
+                if (terminal == null) {
+                    // Nothing selectable: reporting it beats leaving the service "logging"
+                    // with no collector at all
+                    Timber.e("No terminal backend available, cannot start logging")
+                    onCommand(
+                        LoggingServiceCommand.ShowToast(
+                            context.getString(Strings.terminal_unavailable_falling_back),
+                        )
+                    )
+                    return
+                }
+
                 Timber.d("Selected terminal: $terminal")
                 onCommand(LoggingServiceCommand.TerminalSelected(terminal))
             }
 
             is LoggingServiceSideEffect.StartLogCollection -> {
                 Timber.d("Starting log collection with terminal: ${effect.terminal}")
-                val lastLog = getLastLogUseCase()
+
+                val lastLog = runCatching { getLastLogUseCase() }.getOrNull()
                 val startingId = lastLog?.id?.plus(1) ?: 0L
 
+                // The push loop is independent of the collector: a collector restart must
+                // never stop the only thing that delivers the buffer to the UI
+                ensureLogUpdates()
+
                 logCollectionJob?.cancel()
-                logCollectionJob = effectScope.launch {
+                // Collection parses logcat, writes recordings and queries the database:
+                // it belongs on the IO pool, and pinning it here is free (no per-line hop)
+                logCollectionJob = effectScope.launch(ioDispatcher) {
                     var failed = false
                     var cancelled = false
                     var receivedAny = false
@@ -103,15 +128,18 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                         }.collect { logLine ->
                             receivedAny = true
 
-                            withContext(defaultDispatcher) {
-                                // One failing step (full disk, broken recording file, dead
-                                // receiver) used to abort the whole collection flow, which
-                                // stopped logging for good
-                                step("store") { addLogLineUseCase(logLine) }
-                                step("crashes") { processLogLineCrashesUseCase(logLine) }
-                                step("recording") { processLogLineRecordingUseCase(logLine) }
-                                step("broadcast") { broadcastLogEventUseCase(logLine) }
-                            }
+                            // The flow already runs on the IO dispatcher (flowOn in the
+                            // repository) and every use case below either touches memory, a
+                            // file or the database. The old `withContext(defaultDispatcher)`
+                            // here moved every single log line across threads for nothing.
+                            //
+                            // One failing step (full disk, broken recording file, dead
+                            // receiver) used to abort the whole collection flow, which
+                            // stopped logging for good
+                            step("store") { addLogLineUseCase(logLine) }
+                            step("crashes") { processLogLineCrashesUseCase(logLine) }
+                            step("recording") { processLogLineRecordingUseCase(logLine) }
+                            step("broadcast") { broadcastLogEventUseCase(logLine) }
                         }
                     } catch (cancellationException: CancellationException) {
                         cancelled = true
@@ -128,21 +156,26 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                             )
                         )
                     } finally {
+                        if (receivedAny) emptySessions = 0
+
                         // Only a clean finish restarts collection; an error path already
                         // schedules its own retry and a cancellation must not restart at all
                         if (!failed && !cancelled) {
                             // A logcat that dies immediately (no READ_LOGS, dead `su` session,
                             // a device whose logcat rejects -T) ends the flow with zero lines
                             // and used to be restarted with no delay: a spawn -> EOF -> spawn
-                            // hot loop that burned CPU and collected nothing. Back off, harder
-                            // when the session never produced a line.
-                            delay(
-                                if (receivedAny) {
-                                    FLOW_RESTART_DELAY_MS
-                                } else {
-                                    FLOW_RESTART_DELAY_EMPTY_MS
-                                },
-                            )
+                            // hot loop that burned CPU and collected nothing. Back off,
+                            // exponentially, when session after session produces nothing.
+                            val delayMs = if (receivedAny) {
+                                emptySessions = 0
+                                FLOW_RESTART_DELAY_MS
+                            } else {
+                                emptySessions = (emptySessions + 1).coerceAtMost(MAX_EMPTY_BACKOFF_EXPONENT)
+                                (FLOW_RESTART_DELAY_EMPTY_MS shl (emptySessions - 1))
+                                    .coerceAtMost(MAX_EMPTY_BACKOFF_MS)
+                            }
+
+                            delay(delayMs)
 
                             onCommand(LoggingServiceCommand.LoggingFlowCompleted)
                         }
@@ -155,15 +188,31 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
                 logCollectionJob?.cancel()
                 logCollectionJob = null
-                logUpdatesJob?.cancel()
-                logUpdatesJob = null
+
+                // Deliberately NOT cancelling logUpdatesJob: switching the backend used to
+                // kill the only loop that pushes the buffer to the UI, and the restart then
+                // depended on a later command arriving. When that command failed (unknown
+                // terminal key, dead root session) the list froze for good - exactly the
+                // "switching the backend does nothing" report.
+                ensureLogUpdates()
 
                 effect.previous?.let { previous ->
                     runCatching { exitTerminalUseCase(previous) }
                         .onFailure { Timber.w(it, "Failed to exit the previous terminal") }
                 }
 
-                onCommand(LoggingServiceCommand.TerminalSelected(getSelectedTerminalUseCase()))
+                val terminal = safeSelectedTerminal()
+
+                if (terminal == null) {
+                    Timber.e("Restart requested but no terminal is available")
+                    onCommand(
+                        LoggingServiceCommand.ShowToast(
+                            context.getString(Strings.terminal_unavailable_falling_back),
+                        )
+                    )
+                } else {
+                    onCommand(LoggingServiceCommand.TerminalSelected(terminal))
+                }
             }
 
             is LoggingServiceSideEffect.SwitchTerminal -> {
@@ -171,8 +220,8 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
                 logCollectionJob?.cancel()
                 logCollectionJob = null
-                logUpdatesJob?.cancel()
-                logUpdatesJob = null
+
+                ensureLogUpdates()
 
                 effect.previous?.let { previous ->
                     runCatching { exitTerminalUseCase(previous) }
@@ -188,6 +237,27 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 logCollectionJob = null
             }
 
+            is LoggingServiceSideEffect.EnsureLogCollection -> {
+                ensureLogUpdates()
+
+                // isActive already covers the normal case; a job that ended on its own has
+                // already scheduled its own restart, so only a *missing* collector is rebuilt
+                if (logCollectionJob?.isActive == true) {
+                    Timber.d("Log collection is healthy, nothing to heal")
+                    return
+                }
+
+                val terminal = safeSelectedTerminal()
+
+                if (terminal == null) {
+                    Timber.e("Ensure requested but no terminal is available")
+                    return
+                }
+
+                Timber.d("Healing a dead log collection with terminal: $terminal")
+                onCommand(LoggingServiceCommand.TerminalSelected(terminal))
+            }
+
             is LoggingServiceSideEffect.ClearLogs -> {
                 Timber.d("Clearing logs")
                 clearLogsUseCase()
@@ -195,40 +265,7 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
             is LoggingServiceSideEffect.ScheduleLogUpdates -> {
                 Timber.d("Scheduling log updates")
-                logUpdatesJob?.cancel()
-                logUpdatesJob = effectScope.launch {
-                    while (true) {
-                        // Reading the interval used to sit outside any protection: one bad
-                        // preference value killed the only loop that ever pushes logs to the
-                        // UI, so the list froze until the app was restarted
-                        val interval = try {
-                            getLogsUpdateIntervalUseCase().coerceAtLeast(MIN_UPDATE_INTERVAL_MS)
-                        } catch (cancellationException: CancellationException) {
-                            throw cancellationException
-                        } catch (throwable: Throwable) {
-                            Timber.w(throwable, "Failed to read logs update interval")
-                            MIN_UPDATE_INTERVAL_MS
-                        }
-
-                        delay(interval)
-
-                        step("snapshot") {
-                            val logs = getLogsSnapshotUseCase()
-                            // Never log here: this loop runs every ~300 ms and logcat has no
-                            // pid exclusion, so a line written here is collected right back,
-                            // updates the list, and produces another line - a self-feeding
-                            // loop that floods the log list and starves the UI.
-                            updateLogsUseCase(logs)
-                        }
-
-                        // A crash whose process died and nothing else logged stayed
-                        // "collecting" forever: it was neither stored nor notified until some
-                        // unrelated line arrived. This tick completes stale collections.
-                        step("crash-flush") {
-                            flushPendingCrashesUseCase()
-                        }
-                    }
-                }
+                ensureLogUpdates()
             }
 
             is LoggingServiceSideEffect.CancelLogUpdates -> {
@@ -256,12 +293,22 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
                 when {
                     error is TerminalNotSupportedException -> {
-                        if (shouldFallbackToDefaultTerminalUseCase()) {
+                        // Both lookups can throw (unknown preference key, terminal map without
+                        // the default); an uncaught one used to end the whole handler command
+                        val shouldFallback = runCatching { shouldFallbackToDefaultTerminalUseCase() }
+                            .getOrDefault(false)
+                        val fallback = if (shouldFallback) {
+                            runCatching { getDefaultTerminalUseCase() }.getOrNull()
+                        } else {
+                            null
+                        }
+
+                        if (fallback != null) {
                             val message = context.getString(Strings.terminal_unavailable_falling_back)
                             onCommand(LoggingServiceCommand.ShowToast(message))
                             onCommand(
                                 LoggingServiceCommand.TerminalFallback(
-                                    newTerminal = getDefaultTerminalUseCase(),
+                                    newTerminal = fallback,
                                 )
                             )
                         } else {
@@ -304,6 +351,74 @@ internal class LoggingServiceEffectHandler @Inject constructor(
         logUpdatesJob = null
     }
 
+    /**
+     * Starts the buffer -> UI push loop unless it is already running.
+     *
+     * Idempotent on purpose: this loop is the only path that ever delivers log lines to the
+     * UI, MCP server and floating window, so it must not be tied to any one collector or
+     * terminal switch. Previously every restart cancelled it and relied on the *next* command
+     * to bring it back; when that command failed the list stayed frozen until the app was
+     * killed, which is exactly the "logs stop updating after switching backend / returning
+     * from background" report.
+     */
+    private fun ensureLogUpdates() {
+        if (logUpdatesJob?.isActive == true) return
+
+        logUpdatesJob = effectScope.launch {
+            while (true) {
+                // Reading the interval used to sit outside any protection: one bad
+                // preference value killed the only loop that ever pushes logs to the
+                // UI, so the list froze until the app was restarted
+                val interval = try {
+                    getLogsUpdateIntervalUseCase().coerceAtLeast(MIN_UPDATE_INTERVAL_MS)
+                } catch (cancellationException: CancellationException) {
+                    throw cancellationException
+                } catch (throwable: Throwable) {
+                    Timber.w(throwable, "Failed to read logs update interval")
+                    MIN_UPDATE_INTERVAL_MS
+                }
+
+                delay(interval)
+
+                step("snapshot") {
+                    val logs = getLogsSnapshotUseCase()
+                    // Never log here: this loop runs every ~300 ms and logcat has no
+                    // pid exclusion, so a line written here is collected right back,
+                    // updates the list, and produces another line - a self-feeding
+                    // loop that floods the log list and starves the UI.
+                    updateLogsUseCase(logs)
+                }
+
+                // A crash whose process died and nothing else logged stayed
+                // "collecting" forever: it was neither stored nor notified until some
+                // unrelated line arrived. This tick completes stale collections.
+                step("crash-flush") {
+                    flushPendingCrashesUseCase()
+                }
+            }
+        }
+    }
+
+    /**
+     * Resolves the backend to collect from without ever throwing.
+     *
+     * `getSelectedTerminalUseCase()` is `Map.getValue(preference)`: a stale/unknown key (an
+     * older build, a hand-edited preferences file) or a terminal missing from the map threw
+     * NoSuchElementException inside the effect handler, which is caught by the Store and ends
+     * that command - so the whole switch silently did nothing.
+     */
+    private fun safeSelectedTerminal(): Terminal? {
+        val selected = runCatching { getSelectedTerminalUseCase() }
+            .onFailure { Timber.e(it, "Selected terminal is unavailable") }
+            .getOrNull()
+
+        if (selected != null) return selected
+
+        return runCatching { getDefaultTerminalUseCase() }
+            .onFailure { Timber.e(it, "Default terminal is unavailable") }
+            .getOrNull()
+    }
+
     companion object {
         private const val RETRY_DELAY_MS = 10_000L
         private const val MIN_UPDATE_INTERVAL_MS = 50L
@@ -313,6 +428,12 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
         /** Back-off for a session that never delivered a single line. */
         private const val FLOW_RESTART_DELAY_EMPTY_MS = 5_000L
+
+        /** Cap for the exponential empty-session back-off. */
+        private const val MAX_EMPTY_BACKOFF_MS = 30_000L
+
+        /** 5s, 10s, 20s, then the cap. */
+        private const val MAX_EMPTY_BACKOFF_EXPONENT = 4
     }
 
     // Keeps the log pipeline alive when a single step fails: rethrows cancellation only
