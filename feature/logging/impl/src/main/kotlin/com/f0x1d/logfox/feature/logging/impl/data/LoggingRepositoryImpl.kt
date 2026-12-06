@@ -43,9 +43,10 @@ internal class LoggingRepositoryImpl @Inject constructor(
             terminal = terminal,
             command = command,
             startingId = startingId,
-            // 60 s of silence is common on an idle device; a shorter window only tore the
-            // stream down and rebuilt logcat over and over
-            readLineTimeout = 60.seconds,
+            // Silence is normal: poll less often and tolerate many idle windows instead of
+            // tearing logcat down and spawning it again every minute
+            readLineTimeout = IDLE_POLL_INTERVAL,
+            idleRetries = MAX_IDLE_POLLS,
         )
     }.flowOn(ioDispatcher)
 
@@ -57,6 +58,8 @@ internal class LoggingRepositoryImpl @Inject constructor(
             command = command,
             startingId = 0,
             readLineTimeout = 1.seconds,
+            // A dump writes once and exits: one idle window is enough to know it is done
+            idleRetries = 1,
         )
     }.flowOn(ioDispatcher)
 
@@ -65,6 +68,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
         command: Array<String>,
         startingId: Long,
         readLineTimeout: Duration,
+        idleRetries: Int,
     ) {
         if (terminal.isSupported().not()) {
             Timber.d("Terminal $terminal is not supported")
@@ -114,6 +118,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
             // lines (stack traces, messages with newlines) can be appended to it instead
             // of being dropped
             var pending: LogLine? = null
+            var idleWaits = 0
 
             while (true) {
                 val line: String?
@@ -124,15 +129,21 @@ internal class LoggingRepositoryImpl @Inject constructor(
                     }
 
                     if (line == null) {
-                        // Idle or EOF. End the flow *normally* instead of throwing: the old
-                        // `withTimeout` raised a CancellationException, which the collection
-                        // code now (correctly) treats as a real cancel - so a live logcat
-                        // that was simply idle stopped for good.
-                        break
+                        // EOF (process gone / pipe closed) ends the flow immediately.
+                        if (lines.isClosedForReceive) break
+
+                        // Otherwise the device is just quiet. Ending the flow here made the
+                        // service respawn logcat every idle window; only give up after many
+                        // consecutive idle windows so a *hung* logcat is still replaced
+                        if (++idleWaits >= idleRetries) break
+
+                        continue
                     }
+
+                    idleWaits = 0
                 } else {
-                    // Only hold a record for a moment: waiting the full idle timeout for a
-                    // continuation would make the last line of a quiet logcat appear 60 s late
+                    // Only hold a record for a moment: waiting a full idle window for a
+                    // continuation would delay the last line of a quiet logcat by that much
                     line = withTimeoutOrNull(CONTINUATION_WINDOW) {
                         lines.receiveCatching().getOrNull()
                     }
@@ -236,6 +247,12 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
         /** Lines buffered between the reader thread and the collector (backpressure). */
         const val READER_BUFFER = 256
+
+        /** How often a silent stream is checked for liveness (no polling, just a timeout). */
+        val IDLE_POLL_INTERVAL = 30.seconds
+
+        /** Consecutive silent windows (~10 min) before the stream is considered dead. */
+        const val MAX_IDLE_POLLS = 20
 
         /** Tags this app writes about itself; never fed back into the log list. */
         val INTERNAL_DIAGNOSTIC_TAGS = setOf(
