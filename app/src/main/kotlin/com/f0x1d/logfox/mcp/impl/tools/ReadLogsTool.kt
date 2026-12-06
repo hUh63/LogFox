@@ -33,6 +33,8 @@ class ReadLogsTool(
             "mode='live' to capture new logs for a few seconds, or mode='dump' for the last single log line. " +
             "Returns formatted log lines as text, one per line, each starting with #id " +
             "(pass the highest #id back as since_id to poll incrementally). " +
+            "To wait for new output, prefer wait_for_logs: it long-polls server-side, so one " +
+            "request replaces a polling loop. " +
             "Line format: #id UID PID TID Package Level/Tag: Content"
 
     override val inputSchema: JsonObject = JsonObject().apply {

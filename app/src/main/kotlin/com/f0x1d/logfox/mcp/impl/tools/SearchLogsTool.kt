@@ -28,6 +28,7 @@ class SearchLogsTool(
     override val description: String =
         "Search the buffered logs. Filters by case-insensitive substring (or regex when regex=true), " +
             "optionally by exact level (V/D/I/W/E/F/S) and by tag substring. " +
+            "Pass since_id to search only lines newer than what you have already seen. " +
             "Returns matching lines (each prefixed with #id, usable with get_log_line) plus how " +
             "many lines were scanned and how many matched."
 
@@ -74,6 +75,17 @@ class SearchLogsTool(
                         addProperty("default", 100)
                     },
                 )
+                add(
+                    "since_id",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "Only search lines with an id greater than this. Use the last id you " +
+                                "already saw to search incrementally instead of rescanning the buffer.",
+                        )
+                    },
+                )
             },
         )
 
@@ -88,6 +100,7 @@ class SearchLogsTool(
         val tagQuery = params.stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() }
         val regex = runCatching { params.get("regex")?.asBoolean }.getOrNull() ?: false
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
+        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
 
         if (query.isBlank() && levelText == null && tagQuery == null) {
             return ToolResult.Error("Provide at least one of query, level or tag")
@@ -126,10 +139,16 @@ class SearchLogsTool(
         val result = withContext(Dispatchers.Default) {
             val lines = getLogsSnapshotUseCase()
 
+            // Incremental search: skip everything the caller has already seen instead of
+            // scanning the whole buffer again on every poll (O(log n) start index)
+            val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
+
             var matched = 0
             val builder = StringBuilder()
 
-            for (line in lines) {
+            for (position in start until lines.size) {
+                val line = lines[position]
+
                 if (level != null && line.level != level) continue
                 if (tagQuery != null && !line.tag.contains(tagQuery, ignoreCase = true)) continue
                 if (!matcher(line.content)) continue
@@ -145,7 +164,7 @@ class SearchLogsTool(
                 }
             }
 
-            Triple(lines.size, matched, builder)
+            Triple(lines.size - start, matched, builder)
         }
 
         val (scanned, matched, builder) = result
@@ -158,6 +177,7 @@ class SearchLogsTool(
             addProperty("scanned", scanned)
             addProperty("matched", matched)
             addProperty("returned", returned)
+            sinceId?.let { addProperty("since_id", it) }
         }
 
         if (matched == 0) {

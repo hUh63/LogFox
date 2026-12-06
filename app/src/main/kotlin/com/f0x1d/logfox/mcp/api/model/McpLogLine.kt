@@ -65,6 +65,100 @@ data class McpLogLine(
             builder.append('#').append(id).append(' ')
         }
 
+        /**
+         * Appends the JSON object for [logLine] directly.
+         *
+         * The `/logs` SSE stream used to allocate an [McpLogLine] per line and serialise it
+         * through Gson (reflective adapter lookup per call). At a few thousand lines per
+         * second that was the single most expensive thing the server did; this writes the
+         * same wire shape into a reused builder with no object and no reflection.
+         *
+         * Field order and names match what Gson produced for [McpLogLine], so clients see
+         * no difference.
+         */
+        fun appendJson(builder: StringBuilder, logLine: LogLine) {
+            builder.append("{\"id\":").append(logLine.id)
+            builder.append(",\"dateAndTime\":").append(logLine.dateAndTime)
+
+            builder.append(",\"uid\":")
+            appendJsonString(builder, logLine.uid)
+
+            builder.append(",\"pid\":")
+            appendJsonString(builder, logLine.pid)
+
+            builder.append(",\"tid\":")
+            appendJsonString(builder, logLine.tid)
+
+            builder.append(",\"packageName\":")
+            val packageName = logLine.packageName
+            if (packageName == null) {
+                builder.append("null")
+            } else {
+                appendJsonString(builder, packageName)
+            }
+
+            builder.append(",\"level\":")
+            appendJsonString(builder, logLine.level.name)
+
+            builder.append(",\"tag\":")
+            appendJsonString(builder, logLine.tag)
+
+            builder.append(",\"content\":")
+            appendJsonString(builder, logLine.content)
+
+            builder.append('}')
+        }
+
+        /**
+         * JSON string escaping without allocating per character.
+         *
+         * Escapes exactly what the JSON spec requires (and what Gson did): quote,
+         * backslash, and control characters. Everything else, including non-ASCII, is
+         * copied as-is.
+         */
+        fun appendJsonString(builder: StringBuilder, value: String) {
+            builder.append('"')
+
+            var copied = 0
+            val length = value.length
+
+            var index = 0
+
+            while (index < length) {
+                val char = value[index]
+                val escape: String? = when (char) {
+                    '"' -> "\\\""
+                    '\\' -> "\\\\"
+                    '\n' -> "\\n"
+                    '\r' -> "\\r"
+                    '\t' -> "\\t"
+                    '\b' -> "\\b"
+                    '\u000C' -> "\\f"
+                    else -> null
+                }
+
+                if (escape != null) {
+                    if (copied < index) builder.append(value, copied, index)
+
+                    builder.append(escape)
+                    copied = index + 1
+                } else if (char < ' ') {
+                    if (copied < index) builder.append(value, copied, index)
+
+                    builder.append("\\u00")
+                        .append(Character.forDigit(char.code shr 4, 16))
+                        .append(Character.forDigit(char.code and 0xF, 16))
+                    copied = index + 1
+                }
+
+                index++
+            }
+
+            if (copied < length) builder.append(value, copied, length)
+
+            builder.append('"')
+        }
+
         fun from(logLine: LogLine) = McpLogLine(
             id = logLine.id,
             dateAndTime = logLine.dateAndTime,

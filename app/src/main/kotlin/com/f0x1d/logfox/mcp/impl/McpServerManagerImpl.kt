@@ -3,6 +3,7 @@ package com.f0x1d.logfox.mcp.impl
 import android.content.Context
 import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
@@ -52,6 +53,7 @@ class McpServerManagerImpl @Inject constructor(
     private val updateQueryUseCase: UpdateQueryUseCase,
     private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
     private val getLogsSnapshotUseCase: GetLogsSnapshotUseCase,
+    private val getBufferedLogsCountUseCase: GetBufferedLogsCountUseCase,
     private val logNotesFlowUseCase: LogNotesFlowUseCase,
     private val notesFlowUseCase: NotesFlowUseCase,
     private val saveNoteUseCase: SaveNoteUseCase,
@@ -220,6 +222,9 @@ class McpServerManagerImpl @Inject constructor(
                 .putBoolean(PREF_MCP_SERVER_RUNNING, server != null)
                 .putInt(PREF_MCP_SERVER_ACTIVE_PORT, port)
                 .putString(PREF_MCP_SERVER_ERROR, error)
+                // The settings screen lives in another module and cannot see the tool map;
+                // publishing the names lets it show what the server actually offers.
+                .putString(PREF_MCP_TOOL_NAMES, tools.keys.joinToString(", "))
                 .apply()
         }
     }
@@ -256,7 +261,7 @@ class McpServerManagerImpl @Inject constructor(
             DeleteNoteTool(deleteNoteByIdUseCase = deleteNoteByIdUseCase),
             ServerInfoTool(
                 context = context,
-                getLogsSnapshotUseCase = getLogsSnapshotUseCase,
+                getBufferedLogsCountUseCase = getBufferedLogsCountUseCase,
             ),
         ).forEach { tool ->
             result[tool.name] = tool
@@ -276,6 +281,7 @@ class McpServerManagerImpl @Inject constructor(
         const val PREF_MCP_SERVER_AUTH_ENABLED = "pref_mcp_server_auth_enabled"
         const val PREF_MCP_SERVER_ACTIVE_PORT = "pref_mcp_server_active_port"
         const val PREF_MCP_SERVER_ERROR = "pref_mcp_server_error"
+        const val PREF_MCP_TOOL_NAMES = "pref_mcp_tool_names"
     }
 
     private suspend fun isPortAvailable(port: Int): Boolean = withContext(Dispatchers.IO) {

@@ -63,6 +63,11 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         }
     }
 
+    override suspend fun size(): Int = mutex.withLock {
+        // O(1): never builds the snapshot just to count it
+        buffer.size
+    }
+
     override suspend fun clear() {
         mutex.withLock {
             buffer.clear()

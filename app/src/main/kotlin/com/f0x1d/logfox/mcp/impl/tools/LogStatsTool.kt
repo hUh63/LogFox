@@ -5,6 +5,7 @@ import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +29,8 @@ class LogStatsTool(
     override val description: String =
         "Summarise the buffered logs in one pass: total lines, per-level counts, top tags and " +
             "packages, the newest/oldest #id (usable with since_id), and the most recent " +
-            "error/fatal lines. Use it before reading lines to decide where to look."
+            "error/fatal lines. Pass since_id to summarise only new lines, or level to focus on " +
+            "one severity. Use it before reading lines to decide where to look."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -55,6 +57,23 @@ class LogStatsTool(
                         addProperty("default", 10)
                     },
                 )
+                add(
+                    "since_id",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "Only summarise lines with an id greater than this (incremental stats).",
+                        )
+                    },
+                )
+                add(
+                    "level",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only summarise lines with this level letter (V/D/I/W/E/F/S)")
+                    },
+                )
             },
         )
     }
@@ -64,16 +83,30 @@ class LogStatsTool(
     override suspend fun call(params: JsonObject): ToolResult = try {
         val top = (params.intOrNull("top") ?: DEFAULT_TOP).coerceIn(1, MAX_TOP)
         val errors = (params.intOrNull("errors") ?: DEFAULT_ERRORS).coerceIn(0, MAX_ERRORS)
+        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val levelText = params.stringOrNull("level")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+
+        val levelFilter = levelText?.let { text ->
+            com.f0x1d.logfox.feature.logging.api.model.LogLevel.entries
+                .firstOrNull { it.letter.equals(text, ignoreCase = true) || it.name == text }
+                ?: return ToolResult.Error("Unknown level: $levelText")
+        }
 
         val stats = withContext(Dispatchers.Default) {
             val lines = getLogsSnapshotUseCase()
+
+            val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
 
             val levels = LinkedHashMap<String, Int>()
             val tags = HashMap<String, Int>()
             val packages = HashMap<String, Int>()
             val errorLines = ArrayDeque<com.f0x1d.logfox.feature.logging.api.model.LogLine>(errors)
 
-            for (line in lines) {
+            for (position in start until lines.size) {
+                val line = lines[position]
+
+                if (levelFilter != null && line.level != levelFilter) continue
+
                 levels.merge(line.level.letter, 1, Int::plus)
                 if (line.tag.isNotEmpty()) tags.merge(line.tag, 1, Int::plus)
 
@@ -87,9 +120,10 @@ class LogStatsTool(
             }
 
             Stats(
-                total = lines.size,
+                total = lines.size - start,
+                buffered = lines.size,
                 newestId = lines.lastOrNull()?.id,
-                oldestId = lines.firstOrNull()?.id,
+                oldestId = if (start < lines.size) lines[start].id else null,
                 levels = levels,
                 tags = tags.entries.sortedByDescending { it.value }.take(top),
                 packages = packages.entries.sortedByDescending { it.value }.take(top),
@@ -101,6 +135,9 @@ class LogStatsTool(
 
         val json = JsonObject().apply {
             addProperty("total", stats.total)
+            addProperty("buffered", stats.buffered)
+            sinceId?.let { addProperty("since_id", it) }
+            levelText?.let { addProperty("level", it) }
             stats.newestId?.let { addProperty("newest_id", it) }
             stats.oldestId?.let { addProperty("oldest_id", it) }
 
@@ -152,6 +189,7 @@ class LogStatsTool(
 
     private class Stats(
         val total: Int,
+        val buffered: Int,
         val newestId: Long?,
         val oldestId: Long?,
         val levels: Map<String, Int>,

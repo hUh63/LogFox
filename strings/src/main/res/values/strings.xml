@@ -320,4 +320,5 @@
     <string name="startup_safe_mode_unknown">unknown reason</string>
     <string name="startup_safe_mode_open_crashes">Show crashes</string>
     <string name="new_logs_chip">%1$d new lines</string>
+    <string name="mcp_tools">MCP tools</string>
 </resources>

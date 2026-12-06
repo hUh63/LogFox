@@ -9,7 +9,7 @@ import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 
@@ -94,9 +94,10 @@ class WaitForLogsTool(
 
         if (lines.isEmpty() && timeoutMs > 0) {
             // The flow is the same snapshot stream the UI uses, so this resolves on the next
-            // buffer update instead of waking up on its own timer
+            // buffer update instead of waking up on its own timer. firstOrNull (not first)
+            // so an upstream that ends quietly is reported as a timeout, not as an error.
             val batch = withTimeoutOrNull(timeoutMs.toLong()) {
-                getLogsFlowUseCase().first { batch -> batch.isNotEmpty() && batch.last().id > sinceId }
+                getLogsFlowUseCase().firstOrNull { batch -> batch.isNotEmpty() && batch.last().id > sinceId }
             }
 
             if (batch != null) {

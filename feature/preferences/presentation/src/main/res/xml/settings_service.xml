@@ -116,6 +116,14 @@
             android:key="pref_mcp_server_port"
             app:iconSpaceReserved="false" />
 
+        <!-- What the server actually offers: a client can call exactly these tools -->
+        <Preference
+            android:title="@string/mcp_tools"
+            android:key="pref_mcp_server_tools"
+            android:persistent="false"
+            android:selectable="false"
+            app:iconSpaceReserved="false" />
+
         <SwitchPreferenceCompat
             android:title="@string/mcp_server_auth"
             android:summary="@string/mcp_server_auth_desc"

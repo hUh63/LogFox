@@ -226,4 +226,5 @@
     <string name="mcp_token_updated">權杖已更新</string>
     <string name="mcp_link_hint">請將上方權杖作為 Authorization: Bearer 標頭使用。</string>
     <string name="new_logs_chip">%1$d 筆新日誌</string>
+    <string name="mcp_tools">MCP 工具</string>
 </resources>

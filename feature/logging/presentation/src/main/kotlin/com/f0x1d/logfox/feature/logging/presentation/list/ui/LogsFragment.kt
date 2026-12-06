@@ -84,6 +84,9 @@ internal class LogsFragment :
      */
     private var followedLogId: Long = -1L
 
+    /** Last count rendered into the "N new lines" chip (-1 = nothing rendered yet). */
+    private var lastNewLogsCount: Int = -1
+
     /** Bottom padding the list had before the selection bar existed (-1 = not measured yet) */
     private var recyclerBaseBottomPadding = -1
 
@@ -330,7 +333,9 @@ internal class LogsFragment :
                     // Back at the tail means everything on screen has been read: drop the
                     // "N new lines" counter and re-anchor the follow position
                     if (!recyclerView.canScrollVertically(1)) {
-                        binding.newLogsChip.isVisible = false
+                        if (binding.newLogsChip.isVisible) binding.newLogsChip.isVisible = false
+
+                        lastNewLogsCount = 0
                         adapter.currentList.lastOrNull()?.let { followedLogId = it.logLineId }
                     }
                 }
@@ -339,6 +344,7 @@ internal class LogsFragment :
 
         binding.newLogsChip.setOnClickListener {
             binding.newLogsChip.isVisible = false
+            lastNewLogsCount = 0
 
             if (viewModel.domainState.value.resumeLoggingWithBottomTouch) {
                 send(LogsCommand.Resume)
@@ -381,10 +387,13 @@ internal class LogsFragment :
         //    reader waits forever) -> only a fresh collection recovers it, and the user is
         //    looking at the screen right now, so one restart costs nothing.
         runCatching {
-            val lastLineTime = viewModel.domainState.value.logs.lastOrNull()?.dateAndTime ?: 0L
+            val domain = viewModel.domainState.value
+            val lastLineTime = domain.logs.lastOrNull()?.dateAndTime ?: 0L
             val silentFor = System.currentTimeMillis() - lastLineTime
 
-            if (lastLineTime > 0L && silentFor > STALE_RESTART_MS) {
+            // A paused list is paused because the user asked for it: never restart behind
+            // their back, just make sure the service is alive
+            if (!domain.paused && lastLineTime > 0L && silentFor > STALE_RESTART_MS) {
                 Log.w(LOGS_LOG_TAG, "log pipeline silent for ${silentFor}ms, restarting collection")
                 loggingServiceDelegate.restartLogging()
             } else {
@@ -833,11 +842,17 @@ internal class LogsFragment :
         try {
             placeholderLayout.root.apply {
                 if (items.isEmpty()) {
-                    animate()
-                        .alpha(1f)
-                        .setStartDelay(1000)
-                        .setDuration(200)
-                } else {
+                    // Only start the reveal once: restarting it on every refresh tick kept
+                    // pushing the 1 s delay forward while the animation was running
+                    if (alpha == 0f) {
+                        animate()
+                            .alpha(1f)
+                            .setStartDelay(1000)
+                            .setDuration(200)
+                    }
+                } else if (alpha != 0f) {
+                    // Idempotent: called on every refresh tick, touching the animator when
+                    // the placeholder is already hidden is wasted work
                     animate().cancel()
                     alpha = 0f
                 }
@@ -850,7 +865,14 @@ internal class LogsFragment :
         // layout pass, and the list never got the new rows: the summary said "only E"
         // while the adapter still showed D/I/W.
         val layoutManager = logsRecycler.layoutManager as? LinearLayoutManager
-        val savedState = runCatching { layoutManager?.onSaveInstanceState() }.getOrNull()
+
+        // Only a paused list needs its scroll position restored; snapshotting it on every
+        // 300 ms refresh (the RecyclerView state is a Parcelable) was pure allocation
+        val savedState = if (paused) {
+            runCatching { layoutManager?.onSaveInstanceState() }.getOrNull()
+        } else {
+            null
+        }
 
         // Auto-follow only when the user was already at the bottom. The old code scrolled to
         // the end on *every* refresh, so scrolling up to read history was fought by a
@@ -911,6 +933,12 @@ internal class LogsFragment :
     }
 
     private fun FragmentLogsBinding.updateNewLogsChip(count: Int) {
+        // Called on every refresh tick: touching a view with the same value costs a layout
+        // pass and an invalidation for nothing
+        if (count == lastNewLogsCount) return
+
+        lastNewLogsCount = count
+
         if (count <= 0) {
             newLogsChip.isVisible = false
             return

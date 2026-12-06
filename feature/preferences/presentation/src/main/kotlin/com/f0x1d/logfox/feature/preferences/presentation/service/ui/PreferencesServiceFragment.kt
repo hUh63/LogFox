@@ -194,6 +194,10 @@ internal class PreferencesServiceFragment :
 
         findPreference<Preference>(PREF_MCP_SERVER_PORT)?.summary = getString(Strings.default_port, configuredPort.toString())
 
+        // What a client can actually call; the list is published by the server manager
+        findPreference<Preference>(PREF_MCP_SERVER_TOOLS)?.summary =
+            preferences.getString(PREF_MCP_TOOL_NAMES, null)?.takeIf { it.isNotBlank() } ?: "—"
+
         // The token lives in its own (non-backed-up) preferences file - reading it from the
         // default file here is why the settings screen never showed one. The address no
         // longer carries the secret: clients send `Authorization: Bearer <token>`.
@@ -632,6 +636,10 @@ internal class PreferencesServiceFragment :
         private const val PREF_MCP_SERVER_RUNNING = "pref_mcp_server_running"
         private const val PREF_MCP_SERVER_ACTIVE_PORT = "pref_mcp_server_active_port"
         private const val PREF_MCP_SERVER_ERROR = "pref_mcp_server_error"
+
+        // Published by McpServerManagerImpl.publishState (tool names never change at runtime)
+        private const val PREF_MCP_TOOL_NAMES = "pref_mcp_tool_names"
+        private const val PREF_MCP_SERVER_TOOLS = "pref_mcp_server_tools"
 
         private const val MCP_DEFAULT_PORT = 8765
         private const val MCP_MIN_PORT = 1024

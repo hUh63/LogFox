@@ -2,7 +2,7 @@ package com.f0x1d.logfox.mcp.impl.tools
 
 import android.content.Context
 import androidx.preference.PreferenceManager
-import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
@@ -19,7 +19,7 @@ import timber.log.Timber
  */
 class ServerInfoTool(
     @ApplicationContext private val context: Context,
-    private val getLogsSnapshotUseCase: GetLogsSnapshotUseCase,
+    private val getBufferedLogsCountUseCase: GetBufferedLogsCountUseCase,
 ) : McpTool {
 
     override val name: String = "server_info"
@@ -39,7 +39,7 @@ class ServerInfoTool(
     override suspend fun call(params: JsonObject): ToolResult = try {
         val preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
-        val buffered = runCatching { getLogsSnapshotUseCase().size }.getOrDefault(0)
+        val buffered = runCatching { getBufferedLogsCountUseCase() }.getOrDefault(0)
 
         val json = JsonObject().apply {
             addProperty("name", "LogFox")

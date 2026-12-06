@@ -121,15 +121,15 @@ class StoredLogsTool(
             root.walkTopDown()
                 .filter { it.isFile }
                 .sortedBy { it.path }
+                .take((MAX_LISTED_FILES - count).coerceAtLeast(0))
                 .forEach { file ->
-                    if (count >= MAX_LISTED_FILES) return@forEach
-
                     val relative = file.relativeTo(context.filesDir).path
 
                     files.add(
                         JsonObject().apply {
                             addProperty("path", relative)
                             addProperty("size", file.length())
+                            addProperty("modified", file.lastModified())
                         },
                     )
 
@@ -162,6 +162,7 @@ class StoredLogsTool(
             JsonObject().apply {
                 addProperty("path", file.relativeTo(context.filesDir).path)
                 addProperty("size", file.length())
+                addProperty("modified", file.lastModified())
                 addProperty("truncated", text.length >= maxChars)
             },
         )
@@ -219,6 +220,7 @@ class StoredLogsTool(
                     JsonObject().apply {
                         addProperty("path", file.relativeTo(context.filesDir).path)
                         addProperty("size", file.length())
+                        addProperty("modified", file.lastModified())
                     },
                 )
 

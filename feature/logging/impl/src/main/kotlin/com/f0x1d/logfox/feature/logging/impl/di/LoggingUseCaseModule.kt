@@ -8,6 +8,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.ExportLogsToUriUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.FormatLogLineUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLastLogUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.LoadDmesgLogsUseCase
@@ -30,6 +31,7 @@ import com.f0x1d.logfox.feature.logging.impl.domain.BroadcastLogEventUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetCaseSensitiveFlowUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetLogcatSilentTagUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetCaseSensitiveUseCaseImpl
+import com.f0x1d.logfox.feature.logging.impl.domain.GetBufferedLogsCountUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetLastLogUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetLogsFlowUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.LoadDmesgLogsUseCaseImpl
@@ -104,6 +106,9 @@ internal interface LoggingUseCaseModule {
 
     @Binds
     fun bindGetLogsSnapshotUseCase(impl: GetLogsSnapshotUseCaseImpl): GetLogsSnapshotUseCase
+
+    @Binds
+    fun bindGetBufferedLogsCountUseCase(impl: GetBufferedLogsCountUseCaseImpl): GetBufferedLogsCountUseCase
 
     @Binds
     fun bindGetLastLogUseCase(impl: GetLastLogUseCaseImpl): GetLastLogUseCase

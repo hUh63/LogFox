@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.mcp.impl
 
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -251,7 +252,7 @@ internal class McpHttpServer(
         when {
             request.method == METHOD_OPTIONS -> writeResponse(output, "204 No Content", CONTENT_TYPE_TEXT, ByteArray(0))
 
-            path == "/help" || path == "/" -> writeJson(output, buildHelpDoc())
+            path == "/help" || path == "/" -> writeJson(output, helpDoc())
 
             path == "/health" -> writeJson(
                 output,
@@ -290,7 +291,7 @@ internal class McpHttpServer(
 
             path == "/filters" -> handleToolByName("get_filters", "", output)
 
-            path == "/tools" -> writeJson(output, toolsListJson())
+            path == "/tools" -> writeRawJson(output, toolsListBytes())
 
             path.startsWith("/tools/") && path.endsWith("/call") && request.method == "POST" ->
                 handleToolByName(
@@ -714,8 +715,11 @@ internal class McpHttpServer(
         Timber.d("[MCP] GET /logs")
 
         // Bounded: a slow client used to grow an UNLIMITED channel for as long as it stayed
-        // connected, which could end in an OOM
-        val lines = Channel<McpLogLine>(capacity = 1024, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        // connected, which could end in an OOM.
+        // Carries LogLine references (no copies): the consumer serialises each one with the
+        // hand-written writer below, so a busy device no longer allocates a snapshot object
+        // plus a Gson String per line.
+        val lines = Channel<LogLine>(capacity = 1024, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
         val collecting = scope.launch {
             // Ids are assigned monotonically, so "newer than the last id we sent" is both
@@ -746,7 +750,7 @@ internal class McpHttpServer(
                     }
 
                     for (position in start until batch.size) {
-                        lines.send(McpLogLine.from(batch[position]))
+                        lines.send(batch[position])
                     }
                 }
             } catch (throwable: Throwable) {
@@ -763,6 +767,13 @@ internal class McpHttpServer(
         // Batched flushing: per-line flush meant one flush per buffered line on top of the
         // syscalls. Lines now leave the process at most SSE_FLUSH_INTERVAL_MS late (or in
         // batches of SSE_BATCH_MAX_EVENTS), which no log consumer can notice.
+        //
+        // The writer encodes chars straight into the socket buffer: the old path built a
+        // Gson String, then a byte array, then a second array for UTF-8 - three copies per
+        // line. The StringBuilder is reused for every event.
+        val writer = OutputStreamWriter(buffered, Charsets.UTF_8)
+        val eventBuilder = StringBuilder(512)
+
         var pendingEvents = 0
 
         try {
@@ -772,18 +783,24 @@ internal class McpHttpServer(
 
                 if (line == null) {
                     if (pendingEvents > 0) {
-                        buffered.flush()
+                        writer.flush()
                         pendingEvents = 0
                     } else {
-                        buffered.write(": keepalive  \n\n".toByteArray())
-                        buffered.flush()
+                        writer.write(SSE_KEEPALIVE_TEXT)
+                        writer.flush()
                     }
                 } else {
-                    writeEvent(buffered, EVENT_MESSAGE, gson.toJson(line), flush = false)
+                    eventBuilder.setLength(0)
+                    McpLogLine.appendJson(eventBuilder, line)
+
+                    writer.write(EVENT_MESSAGE_PREFIX_TEXT)
+                    writer.append(eventBuilder)
+                    writer.write(SSE_END_TEXT)
+
                     pendingEvents++
 
                     if (pendingEvents >= SSE_BATCH_MAX_EVENTS) {
-                        buffered.flush()
+                        writer.flush()
                         pendingEvents = 0
                     }
                 }
@@ -793,7 +810,7 @@ internal class McpHttpServer(
 
             Timber.d("[MCP] /logs stream closed: ${throwable.message}")
         } finally {
-            runCatching { buffered.flush() }
+            runCatching { writer.flush() }
             collecting.cancel()
             lines.close()
         }
@@ -895,6 +912,19 @@ internal class McpHttpServer(
     // Tool definitions never change for the lifetime of a server instance: rebuilding the
     // whole schema tree on every tools/list call (clients poll it) was pure allocation
     private val cachedToolsList: JsonObject by lazy { buildToolsListJson() }
+
+    // Discovery endpoints are pure, immutable data and clients poll them: re-serialising the
+    // 16 tool schemas (and the whole help document, which embeds them as strings) on every
+    // request was pure waste.
+    private val cachedToolsListBytes: ByteArray by lazy {
+        gson.toJson(cachedToolsList).toByteArray(Charsets.UTF_8)
+    }
+
+    private val cachedHelpDoc: JsonObject by lazy { buildHelpDoc() }
+
+    private fun toolsListBytes(): ByteArray = cachedToolsListBytes
+
+    private fun helpDoc(): JsonObject = cachedHelpDoc
 
     /**
      * Answers with the client's revision when we speak it, otherwise with our newest one -
@@ -1176,6 +1206,20 @@ internal class McpHttpServer(
         runCatching { output.close() }
     }
 
+    private fun writeRawJson(
+        output: OutputStream,
+        body: ByteArray,
+        status: String = "200 OK",
+        extraHeaders: Map<String, String> = emptyMap(),
+    ) {
+        writeHead(output, status, CONTENT_TYPE_JSON, body.size, extraHeaders)
+
+        output.write(body)
+        output.flush()
+
+        runCatching { output.close() }
+    }
+
     private fun writeSseHeaders(output: OutputStream) {
         val header = buildString {
             append("HTTP/1.1 200 OK\r\n")
@@ -1300,6 +1344,11 @@ internal class McpHttpServer(
 
         private val MESSAGE_PREFIX_BYTES = "event: message\ndata: ".toByteArray()
         private val SSE_END_BYTES = "\n\n".toByteArray()
+
+        /** Char forms used by the /logs writer, which encodes straight into the buffer. */
+        private const val EVENT_MESSAGE_PREFIX_TEXT = "event: message\ndata: "
+        private const val SSE_END_TEXT = "\n\n"
+        private const val SSE_KEEPALIVE_TEXT = ": keepalive  \n\n"
         private const val MAX_CONCURRENT_STREAMS = 4
 
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */

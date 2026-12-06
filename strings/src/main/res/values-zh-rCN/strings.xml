@@ -311,4 +311,5 @@
     <string name="filters_export_failed">无法导出筛选</string>
     <string name="view_log_dump">查看完整日志转储</string>
     <string name="new_logs_chip">%1$d 条新日志</string>
+    <string name="mcp_tools">MCP 工具</string>
 </resources>
