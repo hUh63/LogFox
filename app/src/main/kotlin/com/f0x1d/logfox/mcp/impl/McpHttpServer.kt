@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
 import com.f0x1d.logfox.mcp.api.ContentBlock
+import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
@@ -477,6 +478,13 @@ internal class McpHttpServer(
         }
 
         val newSessionId = if (isInitialize) {
+            // Bounded: a client looping on initialize must not grow this set forever. The cap
+            // is far above any real client count; the oldest sessions are simply forgotten
+            // and their next request gets the normal "unknown session" 404.
+            if (httpSessionIds.size >= McpProtocol.MAX_SESSIONS) {
+                httpSessionIds.firstOrNull()?.let { httpSessionIds.remove(it) }
+            }
+
             UUID.randomUUID().toString().also { httpSessionIds.add(it) }
         } else {
             null
@@ -504,6 +512,8 @@ internal class McpHttpServer(
      * Optional server -> client stream. This server has nothing to push on its own, so the
      * stream only keeps the connection alive; that is enough for clients that always open it.
      */
+    private val activeStreams = java.util.concurrent.atomic.AtomicInteger()
+
     private suspend fun handleMcpGet(request: HttpRequest, output: OutputStream) {
         val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
 
@@ -516,9 +526,22 @@ internal class McpHttpServer(
             return
         }
 
-        writeSseHeaders(output)
+        // A handful of long-lived streams is plenty; more would eat the client slots that
+        // ordinary tool calls need.
+        if (activeStreams.incrementAndGet() > MAX_CONCURRENT_STREAMS) {
+            activeStreams.decrementAndGet()
+
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Too many open streams") },
+                status = "429 Too Many Requests",
+            )
+            return
+        }
 
         try {
+            writeSseHeaders(output)
+
             while (running.get()) {
                 output.write(": keepalive\n\n".toByteArray())
                 output.flush()
@@ -529,6 +552,8 @@ internal class McpHttpServer(
             if (throwable is CancellationException) throw throwable
 
             Timber.d("[MCP] /mcp GET stream closed: ${throwable.message}")
+        } finally {
+            activeStreams.decrementAndGet()
         }
     }
 
@@ -1167,13 +1192,13 @@ internal class McpHttpServer(
         )
 
         /** Newest protocol revision this server speaks (Streamable HTTP transport). */
-        const val PROTOCOL_VERSION = "2025-06-18"
+        const val PROTOCOL_VERSION = McpProtocol.VERSION
 
         /** Revisions we can answer during initialize, newest first. */
-        val SUPPORTED_PROTOCOL_VERSIONS = listOf("2025-06-18", "2025-03-26", "2024-11-05")
+        val SUPPORTED_PROTOCOL_VERSIONS = McpProtocol.SUPPORTED_VERSIONS
 
         /** Streamable HTTP session header, echoed on initialize and required afterwards. */
-        const val HEADER_SESSION_ID = "Mcp-Session-Id"
+        const val HEADER_SESSION_ID = McpProtocol.HEADER_SESSION_ID
 
         const val SERVER_NAME = "LogFox"
         const val SERVER_VERSION = "2.0"
@@ -1193,6 +1218,7 @@ internal class McpHttpServer(
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
 
         private const val SSE_KEEPALIVE_MS = 15_000L
+        private const val MAX_CONCURRENT_STREAMS = 4
 
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */
         private const val REQUEST_TIMEOUT_MS = 30_000L

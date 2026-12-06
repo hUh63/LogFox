@@ -3,6 +3,7 @@ package com.f0x1d.logfox.mcp.impl.tools
 import android.content.Context
 import androidx.preference.PreferenceManager
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
+import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.google.gson.JsonArray
@@ -40,13 +41,13 @@ class ServerInfoTool(
 
         val json = JsonObject().apply {
             addProperty("name", "LogFox")
-            addProperty("protocolVersion", PROTOCOL_VERSION)
+            addProperty("protocolVersion", McpProtocol.VERSION)
             add(
                 "supportedProtocolVersions",
-                JsonArray().apply { SUPPORTED_PROTOCOL_VERSIONS.forEach { add(it) } },
+                JsonArray().apply { McpProtocol.SUPPORTED_VERSIONS.forEach { add(it) } },
             )
-            addProperty("transport", "streamable-http (/mcp) with legacy sse (/sse)")
-            addProperty("sessionHeader", "Mcp-Session-Id")
+            addProperty("transport", McpProtocol.TRANSPORT_DESCRIPTION)
+            addProperty("sessionHeader", McpProtocol.HEADER_SESSION_ID)
             addProperty("running", preferences.getBoolean(PREF_RUNNING, false))
             addProperty("port", preferences.getInt(PREF_ACTIVE_PORT, DEFAULT_PORT))
             addProperty("authenticationEnabled", preferences.getBoolean(PREF_AUTH, true))
@@ -60,9 +61,6 @@ class ServerInfoTool(
     }
 
     private companion object {
-        const val PROTOCOL_VERSION = "2025-06-18"
-        val SUPPORTED_PROTOCOL_VERSIONS = listOf("2025-06-18", "2025-03-26", "2024-11-05")
-
         const val DEFAULT_PORT = 8765
 
         // Mirrors McpServerManagerImpl's published state keys

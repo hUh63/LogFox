@@ -339,8 +339,21 @@ internal class PreferencesServiceFragment :
         },
     )
 
+    /**
+     * The service starts/stops on a background thread and publishes its state afterwards, so
+     * a single refresh often ran before the new status existed and the screen stayed on
+     * "stopped". Retry a few times instead of asking the user to reopen the screen.
+     */
     private fun refreshMcpPreferencesLater() {
-        runCatching { view?.postDelayed({ refreshMcpPreferences() }, MCP_REFRESH_DELAY_MS * 2) }
+        val view = view ?: return
+
+        listOf(MCP_REFRESH_DELAY_MS, MCP_REFRESH_DELAY_MS * 3, MCP_REFRESH_DELAY_MS * 6).forEach { delayMs ->
+            runCatching {
+                view.postDelayed({
+                    if (isAdded && this.view === view) refreshMcpPreferences()
+                }, delayMs)
+            }
+        }
     }
 
     private fun copyMcpLink(link: String?) {
@@ -364,7 +377,7 @@ internal class PreferencesServiceFragment :
             ContextCompat.startForegroundService(requireContext(), mcpServerIntent())
         }
 
-        runCatching { requireView().postDelayed({ refreshMcpPreferences() }, MCP_REFRESH_DELAY_MS) }
+        refreshMcpPreferencesLater()
     }
 
     private fun stopMcpServer() {
@@ -375,7 +388,7 @@ internal class PreferencesServiceFragment :
             )
         }
 
-        runCatching { requireView().postDelayed({ refreshMcpPreferences() }, MCP_REFRESH_DELAY_MS) }
+        refreshMcpPreferencesLater()
     }
 
     private fun restartMcpServer() {
@@ -386,7 +399,7 @@ internal class PreferencesServiceFragment :
             )
         }
 
-        runCatching { requireView().postDelayed({ refreshMcpPreferences() }, MCP_REFRESH_DELAY_MS * 2) }
+        refreshMcpPreferencesLater()
     }
 
     private fun mcpServerIntent() = Intent().apply {
