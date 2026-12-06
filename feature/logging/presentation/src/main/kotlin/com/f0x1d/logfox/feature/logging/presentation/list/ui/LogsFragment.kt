@@ -30,6 +30,7 @@ import com.f0x1d.logfox.core.ui.view.setClickListenerOn
 import com.f0x1d.logfox.core.ui.view.setupCloseButton
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
+import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.databinding.FragmentLogsBinding
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsCommand
@@ -69,6 +70,9 @@ internal class LogsFragment :
 
     @Inject
     internal lateinit var addLogNoteUseCase: AddLogNoteUseCase
+
+    @Inject
+    internal lateinit var loggingServiceDelegate: LoggingServiceDelegate
 
     private var lastLevelFilters: Set<LogLevel>? = null
 
@@ -354,6 +358,39 @@ internal class LogsFragment :
         requireActivity().onBackPressedDispatcher.apply {
             addCallback(viewLifecycleOwner, clearSelectionOnBackPressedCallback)
         }
+
+        // The level chips are the filter the user is reading through. A fragment/view
+        // recreation must not silently drop them - that is exactly what "the level filter
+        // stopped working after I came back" looks like.
+        runCatching {
+            savedInstanceState?.getStringArrayList(KEY_LEVEL_FILTERS)
+                ?.mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { levels -> send(LogsCommand.SetLevelFilter(levels.toSet())) }
+        }.onFailure { Log.w(LOGS_LOG_TAG, "restoring level filters failed", it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        // Returning to the list heals the service side as well: a foreground service can be
+        // reaped while the activity stays in the foreground (aggressive ROMs), and the
+        // periodic buffer -> list push is the only thing that ever moves new lines in - with
+        // it gone the list and the level chips both look dead. Idempotent when healthy.
+        runCatching { loggingServiceDelegate.ensureLogging() }
+            .onFailure { Log.w(LOGS_LOG_TAG, "ensureLogging failed", it) }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+
+        runCatching {
+            val levels = viewModel.domainState.value.levelFilters
+
+            if (levels.isNotEmpty()) {
+                outState.putStringArrayList(KEY_LEVEL_FILTERS, ArrayList(levels.map { it.name }))
+            }
+        }.onFailure { Log.w(LOGS_LOG_TAG, "saving level filters failed", it) }
     }
 
     /** A filter change is always "show me these rows now", never a silent no-op. */
@@ -867,7 +904,7 @@ internal class LogsFragment :
             return
         }
 
-        newLogsChip.text = context.getString(Strings.new_logs_chip, count)
+        newLogsChip.text = newLogsChip.context.getString(Strings.new_logs_chip, count)
         newLogsChip.isVisible = true
     }
 
@@ -889,3 +926,6 @@ internal class LogsFragment :
 
 // Diagnostics: visible in logcat (and in LogFox itself) for release builds too
 private const val LOGS_LOG_TAG = "LogFoxLogs"
+
+/** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
+private const val KEY_LEVEL_FILTERS = "logfox_level_filters"

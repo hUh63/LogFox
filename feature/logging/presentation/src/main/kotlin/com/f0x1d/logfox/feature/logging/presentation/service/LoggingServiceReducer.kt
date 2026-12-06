@@ -58,7 +58,14 @@ internal class LoggingServiceReducer @Inject constructor() :
             // stopped; "logging restarted by itself when I opened the app" is worse than the
             // bug this fixes.
             if (state.isLoggingActive) {
-                state.withSideEffects(LoggingServiceSideEffect.EnsureLogCollection)
+                // Also re-arm the buffer -> UI push loop. It is the only thing that ever
+                // delivers new lines to the list, and it can be gone while the collection
+                // job still runs (e.g. the service was recreated while the activity stayed
+                // in the foreground). Both effects are idempotent.
+                state.withSideEffects(
+                    LoggingServiceSideEffect.EnsureLogCollection,
+                    LoggingServiceSideEffect.ScheduleLogUpdates,
+                )
             } else {
                 state.noSideEffects()
             }

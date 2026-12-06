@@ -21,8 +21,9 @@ import com.f0x1d.logfox.feature.recordings.api.domain.CreateRecordingFromLinesUs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
@@ -72,16 +73,10 @@ internal class LogsEffectHandler @Inject constructor(
                     // re-registered after the app came back from the background, a Room query
                     // that hit a closed cursor) used to terminate this combine for good: the
                     // log list then froze even though the service kept collecting, and every
-                    // filter/level button appeared to do nothing. Re-subscribe instead.
-                    .retryWhen { cause, _ ->
-                        if (cause is CancellationException) {
-                            false
-                        } else {
-                            cause.printStackTrace()
-                            delay(LOGS_RELOAD_RETRY_MS)
-                            true
-                        }
-                    }
+                    // filter/level button appeared to do nothing. Re-subscribe instead - and
+                    // also re-subscribe when an upstream *completes* (retryWhen only saw
+                    // exceptions, so a preferences flow that ended quietly froze the screen).
+                    .restartable(LOGS_RELOAD_RETRY_MS)
                     .collect { command ->
                         // One bad emission (dirty row, formatter failure, ...) must not kill
                         // the only collector of the screen: without this the log list froze
@@ -105,15 +100,7 @@ internal class LogsEffectHandler @Inject constructor(
                         textSize = textSize,
                         logsExpanded = logsExpanded,
                     )
-                }.retryWhen { cause, _ ->
-                    if (cause is CancellationException) {
-                        false
-                    } else {
-                        cause.printStackTrace()
-                        delay(LOGS_RELOAD_RETRY_MS)
-                        true
-                    }
-                }.collect { command ->
+                }.restartable(LOGS_RELOAD_RETRY_MS).collect { command ->
                     runCatching { onCommand(command) }
                         .onFailure { throwable ->
                             if (throwable is CancellationException) throw throwable
@@ -189,5 +176,27 @@ internal class LogsEffectHandler @Inject constructor(
     private companion object {
         /** Delay before re-subscribing a combine whose upstream completed exceptionally. */
         const val LOGS_RELOAD_RETRY_MS = 1_000L
+    }
+}
+
+/**
+ * Re-subscribes to [this] whenever it fails **or completes**.
+ *
+ * `retryWhen` only saw exceptions: an upstream preferences flow that completed quietly (its
+ * SharedPreferences listener can be dropped while the app sits in another screen) ended the
+ * combine for good - the list then stopped updating with no error logged anywhere, and the
+ * level chips looked dead because the screen was never re-rendered.
+ */
+private fun <T> Flow<T>.restartable(delayMs: Long): Flow<T> = flow {
+    while (true) {
+        try {
+            this@restartable.collect { emit(it) }
+        } catch (cancellationException: CancellationException) {
+            throw cancellationException
+        } catch (throwable: Throwable) {
+            throwable.printStackTrace()
+        }
+
+        delay(delayMs)
     }
 }
