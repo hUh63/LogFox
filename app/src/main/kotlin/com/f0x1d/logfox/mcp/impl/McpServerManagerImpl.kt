@@ -110,10 +110,6 @@ class McpServerManagerImpl @Inject constructor(
                 gson = gson,
                 tools = tools,
                 getLogsFlowUseCase = getLogsFlowUseCase,
-                clearLogsUseCase = clearLogsUseCase,
-                getQueryFlowUseCase = getQueryFlowUseCase,
-                updateQueryUseCase = updateQueryUseCase,
-                getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase,
             )
 
             // Publish the instance *before* starting: start() suspends on IO while binding,

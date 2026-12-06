@@ -27,7 +27,10 @@ class ClearLogsTool(
 
         Timber.d("MCP clear_logs: success")
 
-        ToolResult.text("Logs cleared successfully.")
+        ToolResult.text(
+            "Logs cleared successfully.",
+            JsonObject().apply { addProperty("cleared", true) },
+        )
     } catch (e: Exception) {
         Timber.e(e, "MCP clear_logs failed")
         ToolResult.Error("Failed to clear logs: ${e.message}")

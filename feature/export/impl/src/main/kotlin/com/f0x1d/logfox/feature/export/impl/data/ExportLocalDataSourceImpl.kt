@@ -6,6 +6,8 @@ import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.io.exportToZip
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -32,6 +34,30 @@ internal class ExportLocalDataSourceImpl @Inject constructor(
     override suspend fun writeContentToUri(uri: Uri, content: String): Unit = withContext(ioDispatcher) {
         openOutputStreamOrThrow(uri).use {
             it.write(content.encodeToByteArray())
+        }
+    }
+
+    override suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>): Unit = withContext(ioDispatcher) {
+        openOutputStreamOrThrow(uri).bufferedWriter().use { writer ->
+            var first = true
+            var written = 0
+
+            lines.forEach { line ->
+                // Sequence.forEach never suspends, so a cancelled export would still write the
+                // whole file. Checking every 4096 lines keeps it cooperative without paying for
+                // a context lookup per line
+                if (++written and CHECK_ACTIVE_MASK == 0) {
+                    currentCoroutineContext().ensureActive()
+                }
+
+                if (!first) writer.write('\n'.code)
+
+                writer.write(line)
+
+                first = false
+            }
+
+            writer.flush()
         }
     }
 
@@ -98,5 +124,8 @@ internal class ExportLocalDataSourceImpl @Inject constructor(
         // chunk by chunk, only the resulting String is held, and 256 MB of *source bytes* is
         // far beyond any real filter set while still bounded.
         const val MAX_IMPORT_BYTES = 256 * 1024 * 1024
+
+        /** Checks for cancellation once every 4096 lines (0xFFF set). */
+        const val CHECK_ACTIVE_MASK = 0xFFF
     }
 }

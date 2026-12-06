@@ -142,7 +142,7 @@ class LogStatsTool(
             }
         }
 
-        ToolResult.text(json.toString())
+        ToolResult.text(json.toString(), json)
     } catch (e: Exception) {
         Timber.e(e, "MCP log_stats failed")
         ToolResult.Error("Failed to build log stats: ${e.message}")

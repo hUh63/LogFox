@@ -42,7 +42,11 @@ class GetFiltersTool(
             }
         }
 
-        ToolResult.text(array.toString())
+        // structuredContent must be a JSON object per the protocol, not a bare array
+        ToolResult.text(
+            array.toString(),
+            JsonObject().apply { add("filters", array) },
+        )
     } catch (e: Exception) {
         Timber.e(e, "MCP get_filters failed")
         ToolResult.Error("Failed to get filters: ${e.message}")

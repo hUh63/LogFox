@@ -150,18 +150,27 @@ class SearchLogsTool(
 
         Timber.d("MCP search_logs: scanned=$scanned matched=$matched")
 
+        val returned = minOf(matched, count)
+
+        val structured = JsonObject().apply {
+            addProperty("scanned", scanned)
+            addProperty("matched", matched)
+            addProperty("returned", returned)
+        }
+
         if (matched == 0) {
-            return ToolResult.text("No matches (scanned $scanned buffered lines).")
+            return ToolResult.text("No matches (scanned $scanned buffered lines).", structured)
         }
 
         ToolResult.text(
             buildString {
                 append("scanned=").append(scanned)
                 append(" matched=").append(matched)
-                append(" returned=").append(minOf(matched, count))
+                append(" returned=").append(returned)
                 append('\n')
                 append(builder.toString().trimEnd('\n'))
             },
+            structured,
         )
     } catch (e: Exception) {
         Timber.e(e, "MCP search_logs failed")

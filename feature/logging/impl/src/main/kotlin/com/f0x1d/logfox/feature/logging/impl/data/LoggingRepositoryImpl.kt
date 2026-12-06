@@ -7,15 +7,14 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.exception.TerminalNotSupportedException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
-import java.io.BufferedReader
 import javax.inject.Inject
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -75,102 +74,123 @@ internal class LoggingRepositoryImpl @Inject constructor(
         val process = terminal.execute(*command) ?: throw TerminalNotSupportedException()
         Timber.d("Started process")
 
+        // A dedicated reader thread blocks inside readLine(), i.e. the kernel wakes it up the
+        // moment logcat writes a line. The previous implementation polled `ready()` every
+        // 100 ms from a coroutine: that cost ten wake-ups per second while idle and could add
+        // up to 100 ms of latency to every line. A blocking read is neither polled nor
+        // delayed, and it stays cancellable because destroying the process closes the pipe
+        // and makes readLine() return null.
+        val lines = Channel<String>(capacity = READER_BUFFER)
+
+        val readerThread = Thread({
+            try {
+                process.output.bufferedReader().use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+
+                        // Backpressure, not loss: when the consumer is behind, block here until
+                        // it catches up (which also stalls logcat through the pipe buffer)
+                        if (lines.trySend(line).isFailure) {
+                            runBlocking { lines.send(line) }
+                        }
+                    }
+                }
+            } catch (throwable: Throwable) {
+                // Pipe closed / process killed - a normal way for this thread to end
+                Timber.d("Reader thread stopped: ${throwable.message}")
+            } finally {
+                lines.close()
+            }
+        }, "logcat-reader").apply {
+            isDaemon = true
+            start()
+        }
+
         var idsCounter = startingId
         Timber.d("Starting with id $idsCounter")
 
         try {
-            Timber.d("Started scope")
+            // A record is held back until the next header line shows up, so continuation
+            // lines (stack traces, messages with newlines) can be appended to it instead
+            // of being dropped
+            var pending: LogLine? = null
 
-            process.output.bufferedReader().use { reader ->
-                Timber.d("Got reader")
+            while (true) {
+                val line: String?
 
-                // A record is held back until the next header line shows up, so continuation
-                // lines (stack traces, messages with newlines) can be appended to it instead
-                // of being dropped
-                var pending: LogLine? = null
-
-                while (true) {
-                    val line: String?
-
-                    if (pending == null) {
-                        line = withTimeoutOrNull(readLineTimeout) {
-                            reader.readLineCancellable()
-                        }
-
-                        if (line == null) {
-                            // Idle or EOF. End the flow *normally* instead of throwing: the old
-                            // `withTimeout` raised a CancellationException, which the collection
-                            // code now (correctly) treats as a real cancel - so a live logcat
-                            // that was simply idle stopped for good.
-                            break
-                        }
-                    } else {
-                        // Only hold a record for a moment: waiting the full idle timeout for a
-                        // continuation would make the last line of a quiet logcat appear 60 s late
-                        line = withTimeoutOrNull(CONTINUATION_WINDOW) {
-                            reader.readLineCancellable()
-                        }
-
-                        if (line == null) {
-                            pending?.let { emit(it) }
-                            pending = null
-
-                            continue
-                        }
+                if (pending == null) {
+                    line = withTimeoutOrNull(readLineTimeout) {
+                        lines.receiveCatching().getOrNull()
                     }
 
-                    val logLine = logLineParser.parse(
-                        id = idsCounter++,
-                        line = line,
-                    )
-
-                    if (logLine == null) {
-                        // `--------- beginning of main` and friends are separators, not content
-                        if (pending != null && !line.startsWith("---------")) {
-                            pending = pending.copy(
-                                content = pending.content + "\n" + line,
-                                originalContent = pending.originalContent + "\n" + line,
-                            )
-                        }
-
-                        continue
+                    if (line == null) {
+                        // Idle or EOF. End the flow *normally* instead of throwing: the old
+                        // `withTimeout` raised a CancellationException, which the collection
+                        // code now (correctly) treats as a real cancel - so a live logcat
+                        // that was simply idle stopped for good.
+                        break
+                    }
+                } else {
+                    // Only hold a record for a moment: waiting the full idle timeout for a
+                    // continuation would make the last line of a quiet logcat appear 60 s late
+                    line = withTimeoutOrNull(CONTINUATION_WINDOW) {
+                        lines.receiveCatching().getOrNull()
                     }
 
-                    // Drop our own diagnostic lines. logcat has no pid exclusion, so
-                    // everything LogFox writes to logcat comes right back through this
-                    // stream: a log call in render() produced a new line, which produced a
-                    // new render, and so on - a self-feeding loop that flooded the list.
-                    if (logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
+                    if (line == null) {
                         pending?.let { emit(it) }
                         pending = null
+
                         continue
                     }
-
-                    pending?.let { emit(it) }
-                    pending = logLine
                 }
 
-                // Do not lose the last record when the stream simply ends
+                val logLine = logLineParser.parse(
+                    id = idsCounter++,
+                    line = line,
+                )
+
+                if (logLine == null) {
+                    // `--------- beginning of main` and friends are separators, not content
+                    if (pending != null && !line.startsWith("---------\")) {
+                        pending = pending.copy(
+                            content = pending.content + "\n" + line,
+                            originalContent = pending.originalContent + "\n" + line,
+                        )
+                    }
+
+                    continue
+                }
+
+                // Drop our own diagnostic lines. logcat has no pid exclusion, so
+                // everything LogFox writes to logcat comes right back through this
+                // stream: a log call in render() produced a new line, which produced a
+                // new render, and so on - a self-feeding loop that flooded the list.
+                if (logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
+                    pending?.let { emit(it) }
+                    pending = null
+                    continue
+                }
+
                 pending?.let { emit(it) }
+                pending = logLine
             }
+
+            // Do not lose the last record when the stream simply ends
+            pending?.let { emit(it) }
         } finally {
             Timber.d("Destroying process")
             runCatching {
                 process.destroy()
             }
-        }
-    }
+            lines.close()
 
-    private suspend fun BufferedReader.readLineCancellable(): String? = withContext(ioDispatcher) {
-        while (true) {
-            if (ready()) {
-                return@withContext readLine()
+            // The reader thread exits on EOF once the process is gone; do not join it here -
+            // a stuck process must not hold up teardown of the flow.
+            if (!readerThread.isAlive) {
+                Timber.d("Reader thread finished")
             }
-            delay(100L)
         }
-
-        @Suppress("UNREACHABLE_CODE")
-        null
     }
 
     private fun formatTimestampForLogcat(timeMillis: Long): String {
@@ -213,6 +233,9 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
         /** Small overlap kept when the last line is too old to replay from. */
         const val SHORT_BACKFILL_WINDOW_MS = 3_000L
+
+        /** Lines buffered between the reader thread and the collector (backpressure). */
+        const val READER_BUFFER = 256
 
         /** Tags this app writes about itself; never fed back into the log list. */
         val INTERNAL_DIAGNOSTIC_TAGS = setOf(

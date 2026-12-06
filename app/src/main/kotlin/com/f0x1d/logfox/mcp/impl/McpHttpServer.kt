@@ -1,10 +1,6 @@
 package com.f0x1d.logfox.mcp.impl
 
-import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
-import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
-import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
-import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
 import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -24,7 +20,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -65,10 +60,6 @@ internal class McpHttpServer(
     private val gson: Gson,
     private val tools: Map<String, McpTool>,
     private val getLogsFlowUseCase: GetLogsFlowUseCase,
-    private val clearLogsUseCase: ClearLogsUseCase,
-    private val getQueryFlowUseCase: GetQueryFlowUseCase,
-    private val updateQueryUseCase: UpdateQueryUseCase,
-    private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
 ) {
 
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -285,19 +276,27 @@ internal class McpHttpServer(
 
             // State-changing endpoints must be POST: a bare GET is what a cross-site
             // <img>/<script> can trigger without an Origin header, which isAllowedOrigin
-            // cannot reject
-            path == "/logs/clear" && request.method == "POST" -> handleClearLogs(output)
+            // cannot reject.
+            //
+            // These are thin aliases over the tools: one implementation, one response shape
+            // ({ok, content, data}).
+            path == "/logs/clear" && request.method == "POST" -> handleToolByName("clear_logs", request.body, output)
 
-            path == "/query" -> handleGetQuery(output)
+            path == "/query" -> handleToolByName("get_query", "", output)
 
-            path == "/query/set" && request.method == "POST" -> handleSetQuery(request, output)
+            path == "/query/set" && request.method == "POST" ->
+                handleToolByName("set_query", request.body, output, wrapPlainTextAsQuery = true)
 
-            path == "/filters" -> writeJson(output, filtersJson())
+            path == "/filters" -> handleToolByName("get_filters", "", output)
 
             path == "/tools" -> writeJson(output, toolsListJson())
 
             path.startsWith("/tools/") && path.endsWith("/call") && request.method == "POST" ->
-                handleToolRest(path, request, output)
+                handleToolByName(
+                    path.removePrefix("/tools/").removeSuffix("/call"),
+                    request.body,
+                    output,
+                )
 
             else -> writeJson(
                 output,
@@ -641,7 +640,12 @@ internal class McpHttpServer(
     }
 
     private suspend fun toolResultJson(result: ToolResult): JsonObject = when (result) {
-        is ToolResult.Value -> JsonObject().apply { add("content", blocksJson(result.content)) }
+        is ToolResult.Value -> JsonObject().apply {
+            add("content", blocksJson(result.content))
+
+            // Protocol 2025-06-18: machine-readable payload alongside the text
+            result.structured?.let { add("structuredContent", it) }
+        }
 
         is ToolResult.Error -> toolErrorJson(result.message)
     }
@@ -772,81 +776,97 @@ internal class McpHttpServer(
         }
     }
 
-    private suspend fun handleClearLogs(output: OutputStream) {
-        try {
-            clearLogsUseCase()
-
-            writeJson(output, okJson("Logs cleared successfully."))
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Timber.e(e, "[MCP] /logs/clear error")
-
-            writeJson(output, JsonObject().apply { addProperty("error", e.message.orEmpty()) }, status = "500 Internal Server Error")
-        }
-    }
-
-    private suspend fun handleGetQuery(output: OutputStream) {
-        val query = runCatching { getQueryFlowUseCase().first() }.getOrNull().orEmpty()
-
-        writeJson(output, JsonObject().apply { addProperty("query", query) })
-    }
-
-    private suspend fun handleSetQuery(request: HttpRequest, output: OutputStream) {
-        val body = parseJson(request.body)
-        val query = body?.stringOrNull("query") ?: request.body.takeIf { it.isNotBlank() }
-
-        if (query == null) {
-            writeJson(
-                output,
-                JsonObject().apply { addProperty("error", "Missing query") },
-                status = "400 Bad Request",
-            )
-            return
-        }
-
-        updateQueryUseCase(query)
-
-        writeJson(output, okJson("Query set: $query"))
-    }
-
-    private suspend fun handleToolRest(path: String, request: HttpRequest, output: OutputStream) {
-        val name = path.removePrefix("/tools/").removeSuffix("/call")
-
+    /**
+     * REST alias for a tool call.
+     *
+     * The REST surface used to re-implement each tool (clear logs, get/set query, filters),
+     * so the same behaviour lived twice and could drift. Every alias now runs the tool and
+     * returns one envelope: `{"ok": true, "content": [...], "data": <structuredContent>}`
+     * or `{"ok": false, "error": "..."}`.
+     */
+    private suspend fun handleToolByName(
+        name: String,
+        body: String,
+        output: OutputStream,
+        wrapPlainTextAsQuery: Boolean = false,
+    ) {
         val tool = tools[name]
 
         if (tool == null) {
             writeJson(
                 output,
-                JsonObject().apply { addProperty("error", "Unknown tool: $name") },
+                JsonObject().apply {
+                    addProperty("ok", false)
+                    addProperty("error", "Unknown tool: $name")
+                },
                 status = "404 Not Found",
             )
             return
         }
 
-        val arguments = parseJson(request.body) ?: JsonObject()
+        val arguments = if (body.isBlank()) {
+            JsonObject()
+        } else {
+            val parsed = parseJson(body)
 
-        writeJson(output, toolResultJson(tool.call(arguments)))
-    }
+            when {
+                // Plain text body ("foo=bar") keeps working for set_query, as it did before
+                // this endpoint became a thin alias
+                wrapPlainTextAsQuery && (parsed == null || parsed.stringOrNull("query") == null) ->
+                    JsonObject().apply { addProperty("query", body) }
 
-    private suspend fun filtersJson(): JsonElement = try {
-        val filters = getAllEnabledFiltersFlowUseCase().first()
+                parsed == null -> {
+                    writeJson(
+                        output,
+                        JsonObject().apply {
+                            addProperty("ok", false)
+                            addProperty("error", "Invalid JSON body")
+                        },
+                        status = "400 Bad Request",
+                    )
+                    return
+                }
 
-        JsonArray().apply {
-            filters.forEach { filter ->
-                add(
-                    JsonObject().apply {
-                        addProperty("name", filter.name.orEmpty())
-                        addProperty("including", filter.including)
-                        addProperty("query", buildQueryFromFilter(filter))
-                    },
-                )
+                else -> parsed
             }
         }
-    } catch (e: Exception) {
-        if (e is CancellationException) throw e
-        Timber.e(e, "[MCP] Failed to load filters")
 
-        JsonArray()
+        val result = try {
+            withTimeoutOrNull(REQUEST_TIMEOUT_MS) { tool.call(arguments) }
+                ?: ToolResult.Error("Tool timed out")
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+
+            Timber.e(e, "[MCP] tool $name failed")
+
+            ToolResult.Error(e.message ?: "Tool failed")
+        }
+
+        writeRestResult(output, result)
+    }
+
+    private suspend fun writeRestResult(output: OutputStream, result: ToolResult) {
+        val json = JsonObject().apply {
+            when (result) {
+                is ToolResult.Value -> {
+                    addProperty("ok", true)
+                    add("content", blocksJson(result.content))
+                    result.structured?.let { add("data", it) }
+                }
+
+                is ToolResult.Error -> {
+                    addProperty("ok", false)
+                    addProperty("error", result.message)
+                    add("content", blocksJson(listOf(ContentBlock.text(result.message))))
+                }
+            }
+        }
+
+        writeJson(
+            output,
+            json,
+            status = if (result is ToolResult.Error) "500 Internal Server Error" else "200 OK",
+        )
     }
 
     // Tool definitions never change for the lifetime of a server instance: rebuilding the
@@ -1164,11 +1184,6 @@ internal class McpHttpServer(
         )
     }
 
-    private fun okJson(message: String): JsonObject = JsonObject().apply {
-        addProperty("status", "ok")
-        addProperty("message", message)
-    }
-
     // endregion
 
     private class McpSession(
@@ -1252,10 +1267,10 @@ internal class McpHttpServer(
             Triple("/sse", "GET", "MCP SSE transport"),
             Triple("/messages?sessionId=xxx", "POST", "MCP JSON-RPC"),
             Triple("/logs", "GET", "SSE log stream"),
-            Triple("/logs/clear", "POST", "Clear logs"),
-            Triple("/query", "GET", "Get query"),
-            Triple("/query/set", "POST", "Set query"),
-            Triple("/filters", "GET", "Get filters"),
+            Triple("/logs/clear", "POST", "Alias of tool clear_logs"),
+            Triple("/query", "GET", "Alias of tool get_query"),
+            Triple("/query/set", "POST", "Alias of tool set_query (raw body or {\"query\": ...})"),
+            Triple("/filters", "GET", "Alias of tool get_filters"),
             Triple("/tools", "GET", "List tools"),
             Triple("/tools/{name}/call", "POST", "Call tool"),
             Triple("/mcp", "POST", "Streamable HTTP JSON-RPC (Mcp-Session-Id from initialize)"),

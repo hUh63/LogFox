@@ -115,7 +115,13 @@ class ReadLogsTool(
         Timber.d("MCP read_logs: mode=$mode, count=${lines.size}")
 
         if (lines.isEmpty()) {
-            ToolResult.text("No logs found (mode=$mode).")
+            ToolResult.text(
+                "No logs found (mode=$mode).",
+                JsonObject().apply {
+                    addProperty("mode", mode)
+                    addProperty("count", 0)
+                },
+            )
         } else {
             // Building one StringBuilder beats a McpLogLine + a formatted String per line:
             // a 2000-line response used to allocate ~4000 short-lived objects
@@ -126,6 +132,14 @@ class ReadLogsTool(
 
                         McpLogLine.appendFormatted(this, line)
                     }
+                },
+                JsonObject().apply {
+                    addProperty("mode", mode)
+                    addProperty("count", lines.size)
+
+                    // Lets a client poll incrementally with since_id without parsing text
+                    addProperty("first_id", lines.first().id)
+                    addProperty("last_id", lines.last().id)
                 },
             )
         }

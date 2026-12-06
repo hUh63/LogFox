@@ -28,7 +28,7 @@ class GetQueryTool(
 
         Timber.d("MCP get_query: query='$query'")
 
-        ToolResult.text(query)
+        ToolResult.text(query, JsonObject().apply { addProperty("query", query) })
     } catch (e: Exception) {
         Timber.e(e, "MCP get_query failed")
         ToolResult.Error("Failed to get query: ${e.message}")

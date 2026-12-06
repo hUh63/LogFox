@@ -54,7 +54,7 @@ class ServerInfoTool(
             addProperty("bufferedLines", buffered)
         }
 
-        ToolResult.text(json.toString())
+        ToolResult.text(json.toString(), json)
     } catch (e: Exception) {
         Timber.e(e, "MCP server_info failed")
         ToolResult.Error("Failed to read server info: ${e.message}")

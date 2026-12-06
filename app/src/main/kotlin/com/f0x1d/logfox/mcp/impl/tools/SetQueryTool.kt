@@ -41,7 +41,10 @@ class SetQueryTool(
 
         Timber.d("MCP set_query: query='$query'")
 
-        ToolResult.text("Query set: $query")
+        ToolResult.text(
+            "Query set: $query",
+            JsonObject().apply { addProperty("query", query) },
+        )
     } catch (e: Exception) {
         Timber.e(e, "MCP set_query failed")
         ToolResult.Error("Failed to set query: ${e.message}")

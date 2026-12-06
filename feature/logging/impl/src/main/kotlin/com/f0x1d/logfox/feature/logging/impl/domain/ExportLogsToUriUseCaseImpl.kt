@@ -19,11 +19,13 @@ internal class ExportLogsToUriUseCaseImpl @Inject constructor(
     // Formatting 10 000 lines used to run on the main thread (the store dispatches effects
     // on viewModelScope = Main.immediate) and froze the UI
     override suspend fun invoke(lines: List<LogLine>, uri: Uri) = withContext(ioDispatcher) {
-        val content = lines.joinToString("\n") { line ->
-            logLineFormatterRepository.formatForExport(
-                logLine = line,
-            )
-        }
-        exportRepository.writeContentToUri(uri, content)
+        // Lazy sequence: only one formatted line exists at a time, so the export no longer
+        // allocates the entire document (and its String copy) before writing anything
+        exportRepository.writeLinesToUri(
+            uri = uri,
+            lines = lines.asSequence().map { line ->
+                logLineFormatterRepository.formatForExport(logLine = line)
+            },
+        )
     }
 }
