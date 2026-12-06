@@ -776,13 +776,18 @@ internal class LogsFragment :
         val layoutManager = logsRecycler.layoutManager as? LinearLayoutManager
         val savedState = runCatching { layoutManager?.onSaveInstanceState() }.getOrNull()
 
+        // Auto-follow only when the user was already at the bottom. The old code scrolled to
+        // the end on *every* refresh, so scrolling up to read history was fought by a
+        // stopScroll()+scrollToPosition() every few hundred milliseconds.
+        val wasAtBottom = !logsRecycler.canScrollVertically(1)
+
         // submitList(null) here made AsyncListDiffer take both "empty" fast paths, so the
         // DiffUtil callback never ran: every refresh removed and re-inserted all rows
         adapter.submitList(items) {
             try {
                 if (paused) {
                     if (savedState != null) layoutManager?.onRestoreInstanceState(savedState)
-                } else {
+                } else if (wasAtBottom) {
                     scrollLogToBottom()
                 }
             } catch (throwable: Throwable) {
