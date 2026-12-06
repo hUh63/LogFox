@@ -177,7 +177,7 @@ internal object LogLineFastParser {
         return if (index == from) null else index
     }
 
-    private fun Char.digitValue(): Long? = if (this in '0'..'9') this - '0' else null
+    private fun Char.digitValue(): Long? = if (this in '0'..'9') (this - '0').toLong() else null
 
     private fun levelOf(letter: Char): LogLevel? = when (letter) {
         'V' -> LogLevel.VERBOSE
