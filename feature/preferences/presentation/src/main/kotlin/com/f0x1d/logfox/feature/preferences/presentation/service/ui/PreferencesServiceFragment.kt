@@ -563,7 +563,6 @@ internal class PreferencesServiceFragment :
         private const val PREF_MCP_SERVER_STATUS = "pref_mcp_server_status"
         private const val PREF_MCP_SERVER_TOKEN = "pref_mcp_server_token"
         private const val PREF_MCP_SERVER_AUTH = "pref_mcp_server_auth_enabled"
-        private const val PREF_MCP_SERVER_TOKEN = "pref_mcp_server_token"
         private const val PREF_MCP_SERVER_TOKEN_REGENERATE = "pref_mcp_server_token_regenerate"
         private const val PREF_MCP_SERVER_TOKEN_CUSTOM = "pref_mcp_server_token_custom"
 
