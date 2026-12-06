@@ -373,12 +373,24 @@ internal class LogsFragment :
     override fun onResume() {
         super.onResume()
 
-        // Returning to the list heals the service side as well: a foreground service can be
-        // reaped while the activity stays in the foreground (aggressive ROMs), and the
-        // periodic buffer -> list push is the only thing that ever moves new lines in - with
-        // it gone the list and the level chips both look dead. Idempotent when healthy.
-        runCatching { loggingServiceDelegate.ensureLogging() }
-            .onFailure { Log.w(LOGS_LOG_TAG, "ensureLogging failed", it) }
+        // Returning to the list heals the pipeline. Two failure modes look identical to the
+        // user ("the list just stopped, and the level chips do nothing"):
+        //  * the foreground service / its push loop was reaped while the activity stayed in
+        //    the foreground -> ensureLogging() re-arms both (idempotent);
+        //  * logcat is still running but wedged (its pipe delivers nothing, so the blocking
+        //    reader waits forever) -> only a fresh collection recovers it, and the user is
+        //    looking at the screen right now, so one restart costs nothing.
+        runCatching {
+            val lastLineTime = viewModel.domainState.value.logs.lastOrNull()?.dateAndTime ?: 0L
+            val silentFor = System.currentTimeMillis() - lastLineTime
+
+            if (lastLineTime > 0L && silentFor > STALE_RESTART_MS) {
+                Log.w(LOGS_LOG_TAG, "log pipeline silent for ${silentFor}ms, restarting collection")
+                loggingServiceDelegate.restartLogging()
+            } else {
+                loggingServiceDelegate.ensureLogging()
+            }
+        }.onFailure { Log.w(LOGS_LOG_TAG, "healing the log pipeline failed", it) }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -929,3 +941,12 @@ private const val LOGS_LOG_TAG = "LogFoxLogs"
 
 /** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"
+
+/**
+ * How long the buffer may stay silent before returning to the screen restarts collection.
+ *
+ * logcat can wedge with its process alive: the pipe then never produces another line and a
+ * blocking reader waits forever. A quiet device also produces no lines for a while, so the
+ * threshold is generous - and the check only runs when the user comes back to the list.
+ */
+private const val STALE_RESTART_MS = 45_000L
