@@ -13,6 +13,7 @@ import android.widget.EditText
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Collections
+import java.util.UUID
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.viewModels
 import androidx.preference.Preference
@@ -57,17 +58,13 @@ internal class PreferencesServiceFragment :
             val editor = sharedPreferences.edit()
                 .putBoolean(PREF_MCP_SERVER_ENABLED_DEFAULT_V2, true)
 
-            // Only default the switch to "on" for fresh installs. Writing `true`
-            // unconditionally used to resurrect the server for users who had explicitly
-            // turned it off, because the migration flag is missing on every old install.
+            // Off for fresh installs: exposing logcat over the network is opt-in. Existing
+            // users keep the value they chose (the key already exists for them).
             if (!sharedPreferences.contains(PREF_MCP_SERVER_ENABLED)) {
-                editor.putBoolean(PREF_MCP_SERVER_ENABLED, true)
-                editor.apply()
-
-                startMcpServer()
-            } else {
-                editor.apply()
+                editor.putBoolean(PREF_MCP_SERVER_ENABLED, false)
             }
+
+            editor.apply()
         }
 
         addPreferencesFromResource(R.xml.settings_service)
@@ -94,11 +91,11 @@ internal class PreferencesServiceFragment :
             val preferences = PreferenceManager.getDefaultSharedPreferences(requireContext())
 
             if (!preferences.contains(PREF_MCP_SERVER_ENABLED)) {
-                preferences.edit().putBoolean(PREF_MCP_SERVER_ENABLED, true).apply()
+                // Off by default: the server exposes logcat over the network, so turning it
+                // on is an explicit decision, not something a fresh install does silently
+                preferences.edit().putBoolean(PREF_MCP_SERVER_ENABLED, false).apply()
 
-                isChecked = true
-
-                startMcpServer()
+                isChecked = false
             }
 
             setOnPreferenceChangeListener { _, newValue ->
@@ -122,6 +119,28 @@ internal class PreferencesServiceFragment :
 
             // The token is read when the server starts, so a restart is required
             restartMcpServer()
+
+            true
+        }
+
+        findPreference<Preference>(PREF_MCP_SERVER_TOKEN)?.setOnPreferenceClickListener {
+            if (isMcpAuthEnabled()) {
+                copyMcpText(mcpToken())
+            } else {
+                requireContext().toast(Strings.mcp_token_auth_off)
+            }
+
+            true
+        }
+
+        findPreference<Preference>(PREF_MCP_SERVER_TOKEN_REGENERATE)?.setOnPreferenceClickListener {
+            confirmRegenerateToken()
+
+            true
+        }
+
+        findPreference<Preference>(PREF_MCP_SERVER_TOKEN_CUSTOM)?.setOnPreferenceClickListener {
+            showCustomTokenDialog()
 
             true
         }
@@ -150,7 +169,7 @@ internal class PreferencesServiceFragment :
     private fun refreshMcpPreferences() {
         val preferences = PreferenceManager.getDefaultSharedPreferences(requireContext())
 
-        val enabled = preferences.getBoolean(PREF_MCP_SERVER_ENABLED, true)
+        val enabled = preferences.getBoolean(PREF_MCP_SERVER_ENABLED, false)
         val configuredPort = preferences.getInt(PREF_MCP_SERVER_PORT, MCP_DEFAULT_PORT)
 
         val running = preferences.getBoolean(PREF_MCP_SERVER_RUNNING, false)
@@ -169,14 +188,24 @@ internal class PreferencesServiceFragment :
 
         findPreference<Preference>(PREF_MCP_SERVER_PORT)?.summary = getString(Strings.default_port, configuredPort.toString())
 
-        // The server requires a token unless the user turned the check off, in which case
-        // the address must not carry a stale suffix
+        // The token lives in its own (non-backed-up) preferences file - reading it from the
+        // default file here is why the settings screen never showed one. The address no
+        // longer carries the secret: clients send `Authorization: Bearer <token>`.
         val authEnabled = preferences.getBoolean(PREF_MCP_SERVER_AUTH, true)
-        val token = if (authEnabled) preferences.getString(PREF_MCP_SERVER_TOKEN, null) else null
-        val tokenSuffix = token?.takeIf { it.isNotBlank() }?.let { "?token=$it" }.orEmpty()
 
-        val localLink = if (running) "http://127.0.0.1:$activePort$tokenSuffix" else null
-        val lanLink = if (running) lanAddress()?.let { "http://$it:$activePort$tokenSuffix" } else null
+        findPreference<Preference>(PREF_MCP_SERVER_TOKEN)?.apply {
+            summary = if (authEnabled) {
+                "${maskToken(mcpToken())}\n${getString(Strings.mcp_access_token_desc)}"
+            } else {
+                getString(Strings.mcp_token_auth_off)
+            }
+        }
+
+        findPreference<Preference>(PREF_MCP_SERVER_TOKEN_REGENERATE)?.isEnabled = authEnabled
+        findPreference<Preference>(PREF_MCP_SERVER_TOKEN_CUSTOM)?.isEnabled = authEnabled
+
+        val localLink = if (running) "http://127.0.0.1:$activePort/mcp" else null
+        val lanLink = if (running) lanAddress()?.let { "http://$it:$activePort/mcp" } else null
 
         findPreference<Preference>(PREF_MCP_SERVER_LOCAL_LINK)?.summary =
             localLink ?: getString(Strings.not_set)
@@ -194,6 +223,125 @@ internal class PreferencesServiceFragment :
             .firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
             ?.hostAddress
     }.getOrNull()
+
+    // ---- MCP access token -------------------------------------------------------------
+    // The token must NOT live in the default preferences file: that file is included in Auto
+    // Backup, and the token is the only thing guarding a server that listens on the LAN.
+    // Constants are kept in sync with McpServerManagerImpl (same file name and key).
+
+    private fun secretPreferences() =
+        requireContext().getSharedPreferences(MCP_SECRET_PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun isMcpAuthEnabled() = PreferenceManager.getDefaultSharedPreferences(requireContext())
+        .getBoolean(PREF_MCP_SERVER_AUTH, true)
+
+    /**
+     * Current token, generating one on first use so the settings screen can always show what
+     * a client has to send. Mirrors the migration the server does (older builds stored it in
+     * the default file).
+     */
+    private fun mcpToken(): String {
+        val secret = secretPreferences()
+
+        secret.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }?.let { return it }
+
+        val legacy = PreferenceManager.getDefaultSharedPreferences(requireContext())
+            .getString(PREF_MCP_SERVER_TOKEN, null)
+            ?.takeIf { it.isNotBlank() }
+
+        val token = legacy ?: UUID.randomUUID().toString().replace("-", "")
+
+        secret.edit().putString(PREF_MCP_SERVER_TOKEN, token).apply()
+
+        if (legacy != null) {
+            PreferenceManager.getDefaultSharedPreferences(requireContext())
+                .edit().remove(PREF_MCP_SERVER_TOKEN).apply()
+        }
+
+        return token
+    }
+
+    private fun storeMcpToken(token: String) {
+        secretPreferences().edit().putString(PREF_MCP_SERVER_TOKEN, token).apply()
+    }
+
+    private fun maskToken(token: String): String =
+        if (token.length <= 12) {
+            token.first() + "•".repeat(token.length - 1)
+        } else {
+            token.take(4) + "…" + token.takeLast(4)
+        }
+
+    private fun copyMcpText(value: String) {
+        val context = requireContext()
+
+        runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+            clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(Strings.mcp_access_token), value))
+
+            context.toast(context.getString(Strings.preference_copied, value))
+        }
+    }
+
+    private fun confirmRegenerateToken() = requireContext().showCallbackDialog(
+        tag = "mcp_token_regenerate_dialog",
+        configure = { context, _, builder ->
+            builder
+                .setIcon(Icons.ic_dialog_warning)
+                .setTitle(Strings.mcp_token_regenerate)
+                .setMessage(Strings.mcp_token_regenerate_confirm)
+                .setPositiveButton(Strings.yes) { _, _ ->
+                    val token = UUID.randomUUID().toString().replace("-", "")
+
+                    context.currentFragment<PreferencesServiceFragment>()?.apply {
+                        storeMcpToken(token)
+                        restartMcpServer()
+                        refreshMcpPreferencesLater()
+                        context.toast(context.getString(Strings.preference_copied, token))
+                    }
+                }
+                .setNegativeButton(Strings.no, null)
+        },
+    )
+
+    private fun showCustomTokenDialog() = requireContext().showCallbackDialog(
+        tag = "mcp_token_custom_dialog",
+        configure = { context, _, builder ->
+            val editText = EditText(context).apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                isSingleLine = true
+                setText(mcpToken())
+                setSelection(text.length)
+            }
+
+            builder
+                .setIcon(Icons.ic_dialog_terminal)
+                .setTitle(Strings.mcp_token_custom)
+                .setMessage(Strings.mcp_token_custom_desc)
+                .setView(editText)
+                .setPositiveButton(Strings.save) { _, _ ->
+                    val value = editText.text?.toString()?.trim().orEmpty()
+
+                    context.currentFragment<PreferencesServiceFragment>()?.let { fragment ->
+                        if (!TOKEN_PATTERN.matches(value)) {
+                            context.toast(Strings.mcp_token_custom_invalid)
+                            return@let
+                        }
+
+                        fragment.storeMcpToken(value)
+                        fragment.restartMcpServer()
+                        fragment.refreshMcpPreferencesLater()
+                        context.toast(Strings.mcp_token_updated)
+                    }
+                }
+                .setNegativeButton(Strings.no, null)
+        },
+    )
+
+    private fun refreshMcpPreferencesLater() {
+        runCatching { view?.postDelayed({ refreshMcpPreferences() }, MCP_REFRESH_DELAY_MS * 2) }
+    }
 
     private fun copyMcpLink(link: String?) {
         val context = requireContext()
@@ -276,7 +424,7 @@ internal class PreferencesServiceFragment :
                     host?.findPreference<Preference>(PREF_MCP_SERVER_PORT)?.summary =
                         context.getString(Strings.default_port, port.toString())
 
-                    if (preferences.getBoolean(PREF_MCP_SERVER_ENABLED, true)) {
+                    if (preferences.getBoolean(PREF_MCP_SERVER_ENABLED, false)) {
                         host?.restartMcpServer()
                     } else {
                         host?.refreshMcpPreferences()
@@ -415,6 +563,15 @@ internal class PreferencesServiceFragment :
         private const val PREF_MCP_SERVER_STATUS = "pref_mcp_server_status"
         private const val PREF_MCP_SERVER_TOKEN = "pref_mcp_server_token"
         private const val PREF_MCP_SERVER_AUTH = "pref_mcp_server_auth_enabled"
+        private const val PREF_MCP_SERVER_TOKEN = "pref_mcp_server_token"
+        private const val PREF_MCP_SERVER_TOKEN_REGENERATE = "pref_mcp_server_token_regenerate"
+        private const val PREF_MCP_SERVER_TOKEN_CUSTOM = "pref_mcp_server_token_custom"
+
+        // Must match McpServerManagerImpl.SECRET_PREFS_NAME / PREF_MCP_SERVER_TOKEN
+        private const val MCP_SECRET_PREFS_NAME = "mcp_secret"
+
+        private val TOKEN_PATTERN = Regex("[A-Za-z0-9_.-]{8,128}")
+
         private const val PREF_MCP_SERVER_LOCAL_LINK = "pref_mcp_server_local_link"
         private const val PREF_MCP_SERVER_LAN_LINK = "pref_mcp_server_lan_link"
 

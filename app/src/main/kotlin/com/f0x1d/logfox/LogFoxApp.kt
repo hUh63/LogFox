@@ -189,18 +189,19 @@ class LogFoxApp : Application(), ImageLoaderFactory {
 
         if (!preferences.contains(PREF_MCP_SERVER_ENABLED_DEFAULT_V2)) {
             preferences.edit().apply {
-                // Only fill in a default for users who never made a choice. Writing `true`
-                // unconditionally reopened the port (and its notification) for users who had
-                // explicitly turned the server off
+                // Only fill in a default for users who never made a choice. The default is
+                // OFF: an MCP server that listens on the LAN and hands out logcat to whoever
+                // finds the port must be opt-in, not something a fresh install starts.
+                // Existing users already have the key and keep whatever they chose.
                 if (!preferences.contains(McpServerService.PREF_MCP_SERVER_ENABLED)) {
-                    putBoolean(McpServerService.PREF_MCP_SERVER_ENABLED, true)
+                    putBoolean(McpServerService.PREF_MCP_SERVER_ENABLED, false)
                 }
 
                 putBoolean(PREF_MCP_SERVER_ENABLED_DEFAULT_V2, true)
             }.apply()
         }
 
-        val enabled = preferences.getBoolean(McpServerService.PREF_MCP_SERVER_ENABLED, true)
+        val enabled = preferences.getBoolean(McpServerService.PREF_MCP_SERVER_ENABLED, false)
 
         if (!enabled) {
             return

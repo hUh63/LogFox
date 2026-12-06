@@ -262,6 +262,17 @@
     <string name="view_log_dump">View full log dump</string>
     <string name="mcp_server_auth">Require access token</string>
     <string name="mcp_server_auth_desc">Off: any device on the same network can read and clear your logs. Restart the server after changing this.</string>
+    <string name="mcp_access_token">Access token</string>
+    <string name="mcp_access_token_desc">Sent as Authorization: Bearer <token>. Tap to copy the full token.</string>
+    <string name="mcp_token_regenerate">Regenerate token</string>
+    <string name="mcp_token_regenerate_desc">The previous token stops working right away.</string>
+    <string name="mcp_token_regenerate_confirm">Generate a new token? Devices using the old one will be disconnected.</string>
+    <string name="mcp_token_custom">Set a custom token</string>
+    <string name="mcp_token_custom_desc">8–128 characters: letters, digits, - _ .</string>
+    <string name="mcp_token_custom_invalid">Invalid token: use 8–128 letters, digits, - _ .</string>
+    <string name="mcp_token_auth_off">Authentication is off</string>
+    <string name="mcp_token_updated">Token updated</string>
+    <string name="mcp_link_hint">Use the token above as an Authorization: Bearer header.</string>
     <string name="overlay_logs">Floating logs</string>
     <string name="dmesg">Kernel logs</string>
     <string name="log_notes">Log notes</string>

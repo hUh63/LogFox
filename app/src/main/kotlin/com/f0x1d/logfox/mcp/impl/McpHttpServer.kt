@@ -79,6 +79,9 @@ internal class McpHttpServer(
     // start then failed with "port already in use" until the process died
     private val stopped = AtomicBoolean(false)
     private val sessions = ConcurrentHashMap<String, McpSession>()
+
+    // Streamable HTTP (2025-06-18) sessions created by initialize and ended by DELETE
+    private val httpSessionIds = ConcurrentHashMap.newKeySet<String>()
     private val clientSemaphore = Semaphore(MAX_CLIENTS)
 
     // Connection count alone was not enough: one client could fire hundreds of concurrent
@@ -127,6 +130,7 @@ internal class McpHttpServer(
 
         sessions.values.forEach { session -> runCatching { session.channel.close() } }
         sessions.clear()
+        httpSessionIds.clear()
 
         // cancelChildren() left the scope active, so work started after stop() (or by a
         // restarted instance sharing the same scope) was never cancelled
@@ -270,7 +274,11 @@ internal class McpHttpServer(
 
             path == "/messages" || path == "/mcp/messages" -> handleMessagePost(request, output)
 
-            path == "/mcp" -> handleMcpPost(request, output)
+            path == "/mcp" && request.method == "POST" -> handleMcpPost(request, output)
+
+            path == "/mcp" && request.method == "GET" -> handleMcpGet(request, output)
+
+            path == "/mcp" && request.method == "DELETE" -> handleMcpDelete(request, output)
 
             path == "/logs" -> handleLogsSse(output)
 
@@ -411,7 +419,37 @@ internal class McpHttpServer(
         }
     }
 
+    /**
+     * Streamable HTTP endpoint (protocol 2025-06-18).
+     *
+     * One endpoint handles every JSON-RPC message. `initialize` opens a session and returns
+     * it in the `Mcp-Session-Id` header; later requests may echo it (an unknown id is a 404,
+     * as the spec requires). Responses are plain JSON here - the spec lets a server choose
+     * JSON or an SSE stream for a POST, and JSON is what every client accepts.
+     */
     private suspend fun handleMcpPost(request: HttpRequest, output: OutputStream) {
+        if (!acceptsMcpResponse(request)) {
+            writeJson(
+                output,
+                JsonObject().apply {
+                    addProperty("error", "Not Acceptable: send Accept: application/json or text/event-stream")
+                },
+                status = "406 Not Acceptable",
+            )
+            return
+        }
+
+        // 2025-06-18 removed JSON-RPC batching from the protocol. Parsing an array as a
+        // single object used to produce a confusing "invalid request"; say what happened.
+        if (request.body.trimStart().startsWith("[")) {
+            writeJson(
+                output,
+                errorResponse(null, -32600, "JSON-RPC batches are not supported by protocol $PROTOCOL_VERSION"),
+                status = "400 Bad Request",
+            )
+            return
+        }
+
         val message = parseJson(request.body)
 
         if (message == null) {
@@ -423,6 +461,27 @@ internal class McpHttpServer(
             return
         }
 
+        val method = message.stringOrNull("method")
+        val isInitialize = method == METHOD_INITIALIZE
+        val providedSession = request.headers[HEADER_SESSION_ID.lowercase()]
+
+        // A client that sends a session id we do not know must be told so, otherwise it keeps
+        // retrying against a server that pretends everything is fine
+        if (!isInitialize && providedSession != null && providedSession !in httpSessionIds) {
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Unknown session") },
+                status = "404 Not Found",
+            )
+            return
+        }
+
+        val newSessionId = if (isInitialize) {
+            UUID.randomUUID().toString().also { httpSessionIds.add(it) }
+        } else {
+            null
+        }
+
         val response = try {
             withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
                 ?: errorResponse(message.get("id"), -32603, "Request timed out")
@@ -432,11 +491,61 @@ internal class McpHttpServer(
             errorResponse(message.get("id"), -32603, "Internal error: ${e.message}")
         }
 
+        val extraHeaders = if (newSessionId != null) mapOf(HEADER_SESSION_ID to newSessionId) else emptyMap()
+
         if (response == null) {
-            writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, ByteArray(0))
+            writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, ByteArray(0), extraHeaders)
         } else {
-            writeJson(output, response)
+            writeJson(output, response, extraHeaders = extraHeaders)
         }
+    }
+
+    /**
+     * Optional server -> client stream. This server has nothing to push on its own, so the
+     * stream only keeps the connection alive; that is enough for clients that always open it.
+     */
+    private suspend fun handleMcpGet(request: HttpRequest, output: OutputStream) {
+        val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
+
+        if (sessionId == null || sessionId !in httpSessionIds) {
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Unknown or missing Mcp-Session-Id") },
+                status = "400 Bad Request",
+            )
+            return
+        }
+
+        writeSseHeaders(output)
+
+        try {
+            while (running.get()) {
+                output.write(": keepalive\n\n".toByteArray())
+                output.flush()
+
+                delay(SSE_KEEPALIVE_MS)
+            }
+        } catch (throwable: Throwable) {
+            if (throwable is CancellationException) throw throwable
+
+            Timber.d("[MCP] /mcp GET stream closed: ${throwable.message}")
+        }
+    }
+
+    private fun handleMcpDelete(request: HttpRequest, output: OutputStream) {
+        val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
+
+        if (sessionId != null) httpSessionIds.remove(sessionId)
+
+        writeResponse(output, "204 No Content", CONTENT_TYPE_TEXT, ByteArray(0))
+    }
+
+    private fun acceptsMcpResponse(request: HttpRequest): Boolean {
+        val accept = request.headers["accept"] ?: return true
+
+        return accept.contains("application/json", ignoreCase = true) ||
+            accept.contains("text/event-stream", ignoreCase = true) ||
+            accept.contains("*/*")
     }
 
     private suspend fun handleJsonRpc(message: JsonObject): JsonObject? {
@@ -455,7 +564,10 @@ internal class McpHttpServer(
         }
 
         return when (method) {
-            METHOD_INITIALIZE -> successResponse(id, initializeResult())
+            METHOD_INITIALIZE -> successResponse(
+                id,
+                initializeResult(message.objOrNull("params")?.stringOrNull("protocolVersion")),
+            )
             METHOD_PING -> successResponse(id, JsonObject())
             METHOD_TOOLS_LIST -> successResponse(id, toolsListJson())
             METHOD_TOOLS_CALL -> successResponse(id, callTool(message.objOrNull("params")))
@@ -464,8 +576,8 @@ internal class McpHttpServer(
         }
     }
 
-    private fun initializeResult(): JsonObject = JsonObject().apply {
-        addProperty("protocolVersion", PROTOCOL_VERSION)
+    private fun initializeResult(requestedVersion: String? = null): JsonObject = JsonObject().apply {
+        addProperty("protocolVersion", negotiateProtocolVersion(requestedVersion))
 
         add(
             "capabilities",
@@ -716,6 +828,13 @@ internal class McpHttpServer(
     // whole schema tree on every tools/list call (clients poll it) was pure allocation
     private val cachedToolsList: JsonObject by lazy { buildToolsListJson() }
 
+    /**
+     * Answers with the client's revision when we speak it, otherwise with our newest one -
+     * that is how the spec expects an unsupported/absent version to be resolved.
+     */
+    private fun negotiateProtocolVersion(requested: String?): String =
+        SUPPORTED_PROTOCOL_VERSIONS.firstOrNull { it == requested } ?: PROTOCOL_VERSION
+
     private fun toolsListJson(): JsonObject = cachedToolsList
 
     private fun buildToolsListJson(): JsonObject = JsonObject().apply {
@@ -745,9 +864,15 @@ internal class McpHttpServer(
         add(
             "mcp_transport",
             JsonObject().apply {
-                addProperty("sse_endpoint", "GET /sse")
-                addProperty("message_endpoint", "POST /messages?sessionId=<id>")
+                addProperty("streamable_http_endpoint", "POST /mcp")
+                addProperty("streamable_http_session_header", HEADER_SESSION_ID)
+                addProperty("sse_endpoint", "GET /sse (legacy)")
+                addProperty("message_endpoint", "POST /messages?sessionId=<id> (legacy)")
                 addProperty("protocol_version", PROTOCOL_VERSION)
+                add(
+                    "supported_protocol_versions",
+                    JsonArray().apply { SUPPORTED_PROTOCOL_VERSIONS.forEach { add(it) } },
+                )
             },
         )
 
@@ -922,11 +1047,18 @@ internal class McpHttpServer(
         status: String,
         contentType: String,
         body: ByteArray,
+        extraHeaders: Map<String, String> = emptyMap(),
     ) {
         val header = buildString {
             append("HTTP/1.1 ").append(status).append("\r\n")
             append("Content-Type: ").append(contentType).append("\r\n")
             append("Content-Length: ").append(body.size).append("\r\n")
+
+            // e.g. Mcp-Session-Id on initialize
+            extraHeaders.forEach { (name, value) ->
+                append(name).append(": ").append(value).append("\r\n")
+            }
+
             append("Connection: close\r\n")
             // No Access-Control-Allow-Origin: a wildcard let any web page opened on the
             // device read the whole logcat stream (and clear it) via fetch(). Native MCP
@@ -945,6 +1077,7 @@ internal class McpHttpServer(
         output: OutputStream,
         value: JsonElement,
         status: String = "200 OK",
+        extraHeaders: Map<String, String> = emptyMap(),
     ) {
         // gson.toJson(value) builds the whole response as a String and .toByteArray() then
         // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
@@ -953,7 +1086,7 @@ internal class McpHttpServer(
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
-        writeResponse(output, status, CONTENT_TYPE_JSON, buffer.toByteArray())
+        writeResponse(output, status, CONTENT_TYPE_JSON, buffer.toByteArray(), extraHeaders)
     }
 
     private fun writeSseHeaders(output: OutputStream) {
@@ -1033,9 +1166,17 @@ internal class McpHttpServer(
             """(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})""",
         )
 
-        const val PROTOCOL_VERSION = "2024-11-05"
+        /** Newest protocol revision this server speaks (Streamable HTTP transport). */
+        const val PROTOCOL_VERSION = "2025-06-18"
+
+        /** Revisions we can answer during initialize, newest first. */
+        val SUPPORTED_PROTOCOL_VERSIONS = listOf("2025-06-18", "2025-03-26", "2024-11-05")
+
+        /** Streamable HTTP session header, echoed on initialize and required afterwards. */
+        const val HEADER_SESSION_ID = "Mcp-Session-Id"
+
         const val SERVER_NAME = "LogFox"
-        const val SERVER_VERSION = "1.0"
+        const val SERVER_VERSION = "2.0"
 
         private const val METHOD_OPTIONS = "OPTIONS"
 
@@ -1080,7 +1221,9 @@ internal class McpHttpServer(
             Triple("/filters", "GET", "Get filters"),
             Triple("/tools", "GET", "List tools"),
             Triple("/tools/{name}/call", "POST", "Call tool"),
-            Triple("/mcp", "POST", "JSON-RPC entry"),
+            Triple("/mcp", "POST", "Streamable HTTP JSON-RPC (Mcp-Session-Id from initialize)"),
+            Triple("/mcp", "GET", "Optional server -> client SSE stream"),
+            Triple("/mcp", "DELETE", "End the Streamable HTTP session"),
             Triple("/health", "GET", "Health check"),
             Triple("/help", "GET", "This help"),
         )

@@ -6,6 +6,7 @@ import com.f0x1d.logfox.core.tea.PersistedSideEffect
 import com.f0x1d.logfox.core.tea.SideEffectPersistence
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 /**
  * Keeps the reliable side effects that survived a process death.
@@ -13,6 +14,11 @@ import org.json.JSONObject
  * One SharedPreferences entry per screen (namespace = ViewModel class name), because Android
  * applies writes asynchronously and a single big entry would make every screen rewrite the
  * whole file.
+ *
+ * Serialisation and the write itself happen on a private single-thread executor: `replaceAll`
+ * is called from `Store.send()` (the UI thread) on every queued effect, and building JSON +
+ * committing there was a small but recurring main-thread disk touch. Snapshots are coalesced -
+ * only the newest one is written, so a burst of effects costs one write.
  */
 class SharedPreferencesSideEffectPersistence(
     context: Context,
@@ -52,11 +58,30 @@ class SharedPreferencesSideEffectPersistence(
     }
 
     override fun replaceAll(items: List<PersistedSideEffect>) {
-        if (items.isEmpty()) {
-            preferences.edit().remove(preferenceKey).apply()
-            return
+        // The queue is tiny (at most a handful), so the JSON is built eagerly; the write is
+        // what moves off the caller's thread
+        val json = if (items.isEmpty()) {
+            null
+        } else {
+            runCatching { buildJson(items) }.getOrNull() ?: return
         }
 
+        pendingJson = json
+
+        runCatching {
+            writer.execute {
+                val snapshot = pendingJson
+
+                if (snapshot == null) {
+                    preferences.edit().remove(preferenceKey).apply()
+                } else {
+                    preferences.edit().putString(preferenceKey, snapshot).apply()
+                }
+            }
+        }
+    }
+
+    private fun buildJson(items: List<PersistedSideEffect>): String {
         val array = JSONArray()
 
         items.forEach { effect ->
@@ -73,13 +98,22 @@ class SharedPreferencesSideEffectPersistence(
             )
         }
 
-        preferences.edit().putString(preferenceKey, array.toString()).apply()
+        return array.toString()
     }
+
+    /** Latest snapshot to persist; null = nothing pending (the entry is removed). */
+    @Volatile
+    private var pendingJson: String? = null
 
     private companion object {
         const val FILE_NAME = "pending_side_effects"
         const val KEY_KEY = "key"
         const val KEY_ARGS = "args"
         const val KEY_SAVED_AT = "savedAt"
+
+        /** Daemon so a pending write can never keep the process alive. */
+        val writer = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "side-effect-persist").apply { isDaemon = true }
+        }
     }
 }

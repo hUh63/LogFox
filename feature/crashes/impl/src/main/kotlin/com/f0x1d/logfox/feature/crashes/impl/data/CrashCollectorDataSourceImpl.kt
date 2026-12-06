@@ -143,9 +143,39 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
 
                 null
             } else {
+                pruneDumps(dumpFile)
+
                 dumpFile
             }
         }.onFailure { Timber.w(it, "Failed to write crash log dump") }.getOrNull()
+    }
+
+    /**
+     * Keeps the dump directory bounded.
+     *
+     * Each dump can be tens of megabytes and a device that crashes in a loop used to leave
+     * every one of them behind, filling the app's data directory. Newest dumps win; the file
+     * that was just written is never removed.
+     */
+    private fun pruneDumps(current: File) {
+        runCatching {
+            val dumps = logsDir.listFiles { file -> file.name.endsWith("-dump.log") }
+                ?.sortedByDescending { it.lastModified() }
+                ?: return
+
+            var totalBytes = 0L
+
+            dumps.forEachIndexed { index, file ->
+                totalBytes += file.length()
+
+                val overCount = index >= MAX_DUMP_FILES
+                val overSize = totalBytes > MAX_DUMP_TOTAL_BYTES
+
+                if ((overCount || overSize) && file != current) {
+                    runCatching { file.delete() }
+                }
+            }
+        }.onFailure { Timber.w(it, "Failed to prune crash dumps") }
     }
 
     private companion object {
@@ -161,5 +191,9 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
         } else {
             32L * 1024 * 1024
         }
+
+        /** Hard cap for the whole dump directory: ~4 dumps on a small-heap device. */
+        const val MAX_DUMP_TOTAL_BYTES = 128L * 1024 * 1024
+        const val MAX_DUMP_FILES = 20
     }
 }

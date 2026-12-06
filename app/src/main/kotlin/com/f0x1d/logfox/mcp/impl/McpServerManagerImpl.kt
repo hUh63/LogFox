@@ -23,6 +23,7 @@ import com.f0x1d.logfox.mcp.impl.tools.ListLogNotesTool
 import com.f0x1d.logfox.mcp.impl.tools.GetLogLineTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.GetFiltersTool
 import com.f0x1d.logfox.mcp.impl.tools.GetQueryTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
@@ -252,6 +253,10 @@ class McpServerManagerImpl @Inject constructor(
                 saveNoteUseCase = saveNoteUseCase,
             ),
             DeleteNoteTool(deleteNoteByIdUseCase = deleteNoteByIdUseCase),
+            ServerInfoTool(
+                context = context,
+                getLogsSnapshotUseCase = getLogsSnapshotUseCase,
+            ),
         ).forEach { tool ->
             result[tool.name] = tool
 

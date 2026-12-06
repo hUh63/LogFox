@@ -239,6 +239,17 @@
     <string name="file_too_large_to_render">文件过大，仅显示开头部分</string>
     <string name="mcp_server_auth">需要访问令牌</string>
     <string name="mcp_server_auth_desc">关闭后，同一网络下的任何设备都能读取和清空你的日志。修改后需重启服务器生效。</string>
+    <string name="mcp_access_token">访问令牌</string>
+    <string name="mcp_access_token_desc">以 Authorization: Bearer <token> 发送，点击可复制完整令牌。</string>
+    <string name="mcp_token_regenerate">刷新令牌</string>
+    <string name="mcp_token_regenerate_desc">旧令牌会立即失效。</string>
+    <string name="mcp_token_regenerate_confirm">生成新令牌？正在使用旧令牌的设备将无法继续连接。</string>
+    <string name="mcp_token_custom">自定义令牌</string>
+    <string name="mcp_token_custom_desc">8–128 位，仅限字母、数字与 - _ .</string>
+    <string name="mcp_token_custom_invalid">令牌无效：请使用 8–128 位字母、数字与 - _ .</string>
+    <string name="mcp_token_auth_off">鉴权已关闭</string>
+    <string name="mcp_token_updated">令牌已更新</string>
+    <string name="mcp_link_hint">请把上方令牌作为 Authorization: Bearer 头使用。</string>
     <string name="overlay_logs">悬浮窗日志</string>
     <string name="dmesg">内核日志</string>
     <string name="log_notes">日志备注</string>

@@ -100,7 +100,7 @@
             android:title="@string/enable_mcp_server"
             android:summary="@string/enable_mcp_server_desc"
             android:key="pref_mcp_server_enabled"
-            android:defaultValue="true"
+            android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
             app:iconSpaceReserved="false" />
@@ -126,6 +126,27 @@
             app:iconSpaceReserved="false" />
 
         <Preference
+            android:title="@string/mcp_access_token"
+            android:summary="@string/mcp_access_token_desc"
+            android:key="pref_mcp_server_token"
+            android:selectable="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            android:title="@string/mcp_token_regenerate"
+            android:summary="@string/mcp_token_regenerate_desc"
+            android:key="pref_mcp_server_token_regenerate"
+            android:selectable="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            android:title="@string/mcp_token_custom"
+            android:summary="@string/mcp_token_custom_desc"
+            android:key="pref_mcp_server_token_custom"
+            android:selectable="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
             android:title="@string/local_link"
             android:key="pref_mcp_server_local_link"
             android:selectable="true"
@@ -135,6 +156,12 @@
             android:title="@string/lan_link"
             android:key="pref_mcp_server_lan_link"
             android:selectable="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            android:title="@string/mcp_link_hint"
+            android:key="pref_mcp_server_link_hint"
+            android:selectable="false"
             app:iconSpaceReserved="false" />
 
         <Preference
