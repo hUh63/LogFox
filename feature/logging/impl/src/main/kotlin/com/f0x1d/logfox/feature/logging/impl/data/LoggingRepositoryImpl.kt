@@ -152,7 +152,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
                 if (logLine == null) {
                     // `--------- beginning of main` and friends are separators, not content
-                    if (pending != null && !line.startsWith("---------\")) {
+                    if (pending != null && !line.startsWith("---------")) {
                         pending = pending.copy(
                             content = pending.content + "\n" + line,
                             originalContent = pending.originalContent + "\n" + line,
