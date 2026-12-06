@@ -212,7 +212,7 @@
     <string name="lines_count">%1$d 行</string>
     <string name="overlay_permission_required">請先授予 LogFox「顯示在其他應用程式上層」權限才能顯示懸浮視窗</string>
     <string name="mcp_access_token">存取權杖</string>
-    <string name="mcp_access_token_desc">以 Authorization: Bearer <token> 傳送，點擊可複製完整權杖。</string>
+    <string name="mcp_access_token_desc">以 Authorization: Bearer &lt;token&gt; 傳送，點擊可複製完整權杖。</string>
     <string name="mcp_token_regenerate">重新產生權杖</string>
     <string name="mcp_token_regenerate_desc">舊權杖會立即失效。</string>
     <string name="mcp_token_regenerate_confirm">產生新權杖？正在使用舊權杖的裝置將無法繼續連線。</string>

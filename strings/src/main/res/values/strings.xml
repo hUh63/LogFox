@@ -263,7 +263,7 @@
     <string name="mcp_server_auth">Require access token</string>
     <string name="mcp_server_auth_desc">Off: any device on the same network can read and clear your logs. Restart the server after changing this.</string>
     <string name="mcp_access_token">Access token</string>
-    <string name="mcp_access_token_desc">Sent as Authorization: Bearer <token>. Tap to copy the full token.</string>
+    <string name="mcp_access_token_desc">Sent as Authorization: Bearer &lt;token&gt;. Tap to copy the full token.</string>
     <string name="mcp_token_regenerate">Regenerate token</string>
     <string name="mcp_token_regenerate_desc">The previous token stops working right away.</string>
     <string name="mcp_token_regenerate_confirm">Generate a new token? Devices using the old one will be disconnected.</string>

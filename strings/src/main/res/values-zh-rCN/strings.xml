@@ -240,7 +240,7 @@
     <string name="mcp_server_auth">需要访问令牌</string>
     <string name="mcp_server_auth_desc">关闭后，同一网络下的任何设备都能读取和清空你的日志。修改后需重启服务器生效。</string>
     <string name="mcp_access_token">访问令牌</string>
-    <string name="mcp_access_token_desc">以 Authorization: Bearer <token> 发送，点击可复制完整令牌。</string>
+    <string name="mcp_access_token_desc">以 Authorization: Bearer &lt;token&gt; 发送，点击可复制完整令牌。</string>
     <string name="mcp_token_regenerate">刷新令牌</string>
     <string name="mcp_token_regenerate_desc">旧令牌会立即失效。</string>
     <string name="mcp_token_regenerate_confirm">生成新令牌？正在使用旧令牌的设备将无法继续连接。</string>
