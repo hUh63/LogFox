@@ -29,6 +29,7 @@ import com.f0x1d.logfox.mcp.impl.tools.GetQueryTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.SetQueryTool
 import com.f0x1d.logfox.mcp.impl.tools.StoredLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.WaitForLogsTool
 import androidx.preference.PreferenceManager
 import com.google.gson.Gson
 import dagger.hilt.android.qualifiers.ApplicationContext
