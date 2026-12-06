@@ -446,9 +446,12 @@ internal class LogsFragment :
         }
 
         step("rows") {
+            // Read the store's synchronous state: the mapped one lags behind by a full mapping
+            // pass, and during a fast drag that made the list jump back to the bottom while
+            // the finger was still moving.
             binding.updateLogsList(
                 items = items,
-                paused = state.paused,
+                paused = viewModel.domainState.value.paused,
             )
         }
         step("query_and_filters") {
@@ -463,12 +466,33 @@ internal class LogsFragment :
             // Counted over the rows that are actually on screen: since the level filter moved
             // into this fragment, the view state's count still includes rows the user cannot
             // see, and the toolbar claimed "N selected" for invisible lines.
+            //
+            // Without a level filter the view state's count is already exact, so the two full
+            // scans of `items` (10k rows on the main thread) are only needed when a level is
+            // narrowing the list.
+            val selecting: Boolean
+            val selectedCount: Int
+
+            if (state.levelFilters.isEmpty()) {
+                selecting = state.selecting
+                selectedCount = state.selectedCount
+            } else {
+                var count = 0
+
+                for (item in items) {
+                    if (item.selected) count++
+                }
+
+                selecting = count > 0
+                selectedCount = count
+            }
+
             binding.processSelectedItems(
-                selecting = items.any { item -> item.selected },
-                selectedCount = items.count { item -> item.selected },
+                selecting = selecting,
+                selectedCount = selectedCount,
             )
         }
-        step("paused") { binding.processPaused(paused = state.paused) }
+        step("paused") { binding.processPaused(paused = viewModel.domainState.value.paused) }
         step("level_presets") {
             // render() is not a FragmentLogsBinding extension (only onViewCreated is), so the
             // chip views have to be reached through binding here

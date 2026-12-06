@@ -1128,9 +1128,17 @@ internal class McpHttpServer(
     }
 
     private fun writeEvent(output: OutputStream, event: String, data: String) {
-        val payload = "event: $event\ndata: $data\n\n"
+        // The log stream calls this once per line: building "event: X\ndata: $data\n\n" as one
+        // String copied the (already serialized) data a second time. Write the pieces instead.
+        val prefix = if (event == EVENT_MESSAGE) {
+            MESSAGE_PREFIX_BYTES
+        } else {
+            "event: $event\ndata: ".toByteArray()
+        }
 
-        output.write(payload.toByteArray())
+        output.write(prefix)
+        output.write(data.toByteArray())
+        output.write(SSE_END_BYTES)
         output.flush()
     }
 
@@ -1218,6 +1226,9 @@ internal class McpHttpServer(
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
 
         private const val SSE_KEEPALIVE_MS = 15_000L
+
+        private val MESSAGE_PREFIX_BYTES = "event: message\ndata: ".toByteArray()
+        private val SSE_END_BYTES = "\n\n".toByteArray()
         private const val MAX_CONCURRENT_STREAMS = 4
 
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */

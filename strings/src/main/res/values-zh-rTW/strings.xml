@@ -211,6 +211,9 @@
     <string name="dmesg_empty">核心日誌為空（dmesg 沒有任何輸出）</string>
     <string name="lines_count">%1$d 行</string>
     <string name="overlay_permission_required">請先授予 LogFox「顯示在其他應用程式上層」權限才能顯示懸浮視窗</string>
+    <string name="mcp_copy_client_config">複製用戶端設定（JSON）</string>
+    <string name="mcp_client_config_desc">可直接貼到 Claude Desktop、Cursor 等 MCP 用戶端，含權杖。</string>
+    <string name="mcp_config_copied">用戶端設定已複製</string>
     <string name="mcp_access_token">存取權杖</string>
     <string name="mcp_access_token_desc">以 Authorization: Bearer &lt;token&gt; 傳送，點擊可複製完整權杖。</string>
     <string name="mcp_token_regenerate">重新產生權杖</string>

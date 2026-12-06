@@ -24,39 +24,64 @@ internal class LogLineParserImpl @Inject constructor(
     private val uidRegex = UID_REGEX.toRegex()
     private val uidsCache = LruCache<String, String>(CACHE_SIZE)
 
-    override fun parse(id: Long, line: String): LogLine? = runCatching {
+    override fun parse(id: Long, line: String): LogLine? {
         val trimmed = line.trim()
 
-        val matchResult = logRegex.find(trimmed) ?: relaxedLogRegex.find(trimmed)
+        if (trimmed.isEmpty()) return null
 
-        if (matchResult == null) {
-            // No log here: a line that cannot be parsed comes back through logcat on every
-            // refresh, so logging it feeds the collector with its own output.
-            return@runCatching null
+        return try {
+            // Fast path for the format this app actually requests (-v uid -v epoch): one
+            // linear scan instead of two regular expressions plus a groupValues list per line
+            val fast = LogLineFastParser.parse(trimmed)
+
+            if (fast != null) {
+                LogLine(
+                    id = id,
+                    dateAndTime = fast.dateAndTime,
+                    uid = fast.uid,
+                    pid = fast.pid,
+                    tid = fast.tid,
+                    packageName = resolvePackageName(fast.uid),
+                    level = fast.level,
+                    tag = fast.tag,
+                    content = fast.content,
+                    originalContent = trimmed,
+                )
+            } else {
+                parseWithRegex(id, trimmed)
+            }
+        } catch (throwable: Throwable) {
+            Timber.e(throwable, "Error while parsing log line")
+
+            null
         }
+    }
+
+    /**
+     * Fallback for formats [LogLineFastParser] does not recognise (older threadtime output,
+     * ragged lines). Unchanged semantics: a line that cannot be parsed returns null, because
+     * logging it would feed the collector with its own output.
+     */
+    private fun parseWithRegex(id: Long, trimmed: String): LogLine? {
+        val matchResult = logRegex.find(trimmed) ?: relaxedLogRegex.find(trimmed) ?: return null
 
         val groups = matchResult.groupValues
 
         val uid = groups[UID_GROUP].trim()
-        val packageName = resolvePackageName(uid)
-        val time = parseTime(groups[TIME_GROUP])
-        val level = parseLevel(groups[LEVEL_GROUP])
 
-        LogLine(
+        return LogLine(
             id = id,
-            dateAndTime = time,
+            dateAndTime = parseTime(groups[TIME_GROUP]),
             uid = uid,
             pid = groups[PID_GROUP].trim(),
             tid = groups[TID_GROUP].trim(),
-            packageName = packageName,
-            level = level,
+            packageName = resolvePackageName(uid),
+            level = parseLevel(groups[LEVEL_GROUP]),
             tag = groups[TAG_GROUP].trim(),
             content = groups[CONTENT_GROUP],
             originalContent = groups[ORIGINAL_CONTENT_GROUP],
         )
-    }.onFailure { throwable ->
-        Timber.e(throwable, "Error while parsing log line")
-    }.getOrNull()
+    }
 
     private fun resolvePackageName(uid: String): String? {
         uidsCache[uid]?.let { return it }
@@ -128,12 +153,20 @@ internal class LogLineParserImpl @Inject constructor(
         return seconds * 1000 + milliseconds
     }
 
-    private fun parseLevel(level: String): LogLevel =
-        LogLevel.entries.find { it.letter == level }
-            // `A` (ASSERT, Log.wtf / native __android_log_assert) has no enum entry.
-            // Throwing here made the whole line null and discarded it together with its
-            // crash context; treat it as the highest severity instead
-            ?: LogLevel.FATAL
+    private fun parseLevel(level: String): LogLevel = when (level) {
+        "V" -> LogLevel.VERBOSE
+        "D" -> LogLevel.DEBUG
+        "I" -> LogLevel.INFO
+        "W" -> LogLevel.WARNING
+        "E" -> LogLevel.ERROR
+        "F" -> LogLevel.FATAL
+        "S" -> LogLevel.SILENT
+
+        // `A` (ASSERT, Log.wtf / native __android_log_assert) has no enum entry.
+        // Throwing here made the whole line null and discarded it together with its crash
+        // context; treat it as the highest severity instead
+        else -> LogLevel.FATAL
+    }
 
     private companion object {
         // Format: time, uid, pid, tid, level, tag, message

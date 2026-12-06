@@ -159,6 +159,13 @@
             app:iconSpaceReserved="false" />
 
         <Preference
+            android:title="@string/mcp_copy_client_config"
+            android:summary="@string/mcp_client_config_desc"
+            android:key="pref_mcp_server_copy_config"
+            android:selectable="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
             android:title="@string/mcp_link_hint"
             android:key="pref_mcp_server_link_hint"
             android:selectable="false"

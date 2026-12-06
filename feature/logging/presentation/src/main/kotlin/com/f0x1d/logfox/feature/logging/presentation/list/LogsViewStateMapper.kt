@@ -51,9 +51,15 @@ internal class LogsViewStateMapper @Inject constructor(
 
         val logs = ArrayList<LogLineItem>(filteredLogs.size)
 
+        // Counted in the same pass that builds the rows: `any {}` + `count {}` walked the
+        // whole filtered list twice more on every tick
+        var selectedCount = 0
+
         for (line in filteredLogs) {
             val expanded = overrides.getOrElse(line.id) { expandedDefault }
             val selected = line.id in selectedIds
+
+            if (selected) selectedCount++
 
             // dateAndTime is part of the signature because line ids restart from 0 after
             // "clear logs" + "restart logging" (the buffer is empty, so the next session starts
@@ -101,8 +107,8 @@ internal class LogsViewStateMapper @Inject constructor(
             // Count only selected lines that survived the current query/filters. The toolbar
             // used to claim "N selected" while far fewer rows were highlighted, and
             // copy/export included lines the user could not see
-            selecting = filteredLogs.any { it.id in selectedIds },
-            selectedCount = filteredLogs.count { it.id in selectedIds },
+            selecting = selectedCount > 0,
+            selectedCount = selectedCount,
             resumeLoggingWithBottomTouch = state.resumeLoggingWithBottomTouch,
             listRevision = state.listRevision,
         )

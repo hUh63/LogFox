@@ -239,6 +239,9 @@
     <string name="file_too_large_to_render">文件过大，仅显示开头部分</string>
     <string name="mcp_server_auth">需要访问令牌</string>
     <string name="mcp_server_auth_desc">关闭后，同一网络下的任何设备都能读取和清空你的日志。修改后需重启服务器生效。</string>
+    <string name="mcp_copy_client_config">复制客户端配置（JSON）</string>
+    <string name="mcp_client_config_desc">可直接粘贴到 Claude Desktop、Cursor 等 MCP 客户端，含令牌。</string>
+    <string name="mcp_config_copied">客户端配置已复制</string>
     <string name="mcp_access_token">访问令牌</string>
     <string name="mcp_access_token_desc">以 Authorization: Bearer &lt;token&gt; 发送，点击可复制完整令牌。</string>
     <string name="mcp_token_regenerate">刷新令牌</string>

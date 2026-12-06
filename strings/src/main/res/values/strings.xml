@@ -262,6 +262,9 @@
     <string name="view_log_dump">View full log dump</string>
     <string name="mcp_server_auth">Require access token</string>
     <string name="mcp_server_auth_desc">Off: any device on the same network can read and clear your logs. Restart the server after changing this.</string>
+    <string name="mcp_copy_client_config">Copy client config (JSON)</string>
+    <string name="mcp_client_config_desc">Paste into Claude Desktop, Cursor or any MCP client. Includes the token.</string>
+    <string name="mcp_config_copied">Client config copied</string>
     <string name="mcp_access_token">Access token</string>
     <string name="mcp_access_token_desc">Sent as Authorization: Bearer &lt;token&gt;. Tap to copy the full token.</string>
     <string name="mcp_token_regenerate">Regenerate token</string>

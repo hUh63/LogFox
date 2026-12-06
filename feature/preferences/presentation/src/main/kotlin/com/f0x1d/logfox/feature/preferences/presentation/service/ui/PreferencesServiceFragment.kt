@@ -163,6 +163,12 @@ internal class PreferencesServiceFragment :
             true
         }
 
+        findPreference<Preference>(PREF_MCP_SERVER_COPY_CONFIG)?.setOnPreferenceClickListener {
+            copyMcpClientConfig()
+
+            true
+        }
+
         refreshMcpPreferences()
     }
 
@@ -353,6 +359,40 @@ internal class PreferencesServiceFragment :
                     if (isAdded && this.view === view) refreshMcpPreferences()
                 }, delayMs)
             }
+        }
+    }
+
+    /**
+     * Builds a ready-to-paste `mcpServers` entry for the current backend, token included.
+     *
+     * Handing the user a working snippet removes the usual failure mode (URL without /mcp,
+     * token in the wrong place) that looks like "the server does not work".
+     */
+    private fun copyMcpClientConfig() {
+        val context = requireContext()
+        val preferences = PreferenceManager.getDefaultSharedPreferences(context)
+
+        val port = preferences.getInt(PREF_MCP_SERVER_ACTIVE_PORT, MCP_DEFAULT_PORT)
+        val host = lanAddress() ?: "127.0.0.1"
+        val token = if (isMcpAuthEnabled()) mcpToken() else null
+
+        val json = buildString {
+            append("{\"mcpServers\":{\"logfox\":{\"type\":\"http\",\"url\":\"http://")
+            append(host).append(':').append(port).append("/mcp\"")
+
+            if (token != null) {
+                append(",\"headers\":{\"Authorization\":\"Bearer ").append(token).append("\"}")
+            }
+
+            append("}}}")
+        }
+
+        runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+            clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(Strings.mcp_server), json))
+
+            context.toast(Strings.mcp_config_copied)
         }
     }
 
@@ -583,6 +623,8 @@ internal class PreferencesServiceFragment :
         private const val MCP_SECRET_PREFS_NAME = "mcp_secret"
 
         private val TOKEN_PATTERN = Regex("[A-Za-z0-9_.-]{8,128}")
+
+        private const val PREF_MCP_SERVER_COPY_CONFIG = "pref_mcp_server_copy_config"
 
         private const val PREF_MCP_SERVER_LOCAL_LINK = "pref_mcp_server_local_link"
         private const val PREF_MCP_SERVER_LAN_LINK = "pref_mcp_server_lan_link"
