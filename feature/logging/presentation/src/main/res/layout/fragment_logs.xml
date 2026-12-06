@@ -190,6 +190,23 @@
         app:layout_anchorGravity="bottom|end"
         tools:targetApi="o" />
 
+    <!-- While the user reads history the list no longer follows the tail (nor gets yanked
+         back). This chip is how they still learn that new lines arrived, and how many: one tap
+         returns to the live tail. Sits left of the FAB, which stays the pure "go to bottom". -->
+    <com.google.android.material.chip.Chip
+        android:id="@+id/new_logs_chip"
+        style="@style/Widget.Material3.Chip.Assist"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="74dp"
+        android:layout_marginBottom="18dp"
+        android:checkable="false"
+        android:visibility="gone"
+        app:chipMinHeight="32dp"
+        app:layout_anchor="@id/logs_recycler"
+        app:layout_anchorGravity="bottom|end"
+        tools:text="12 new lines" />
+
     <!-- Bottom action bar for the selection mode: the overflow menu was two taps away and on
          a tall list the top-left corner is the least reachable place on the screen -->
     <com.google.android.material.card.MaterialCardView

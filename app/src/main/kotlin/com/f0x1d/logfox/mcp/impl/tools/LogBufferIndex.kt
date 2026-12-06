@@ -20,3 +20,22 @@ internal fun List<LogLine>.indexOfLogId(id: Long): Int {
 
     return if (low < size && this[low].id == id) low else -1
 }
+
+/**
+ * Index of the first line with `id > [sinceId]`, assuming strictly increasing ids.
+ *
+ * Returns `size` when nothing is newer - the same O(log n) lookup `read_logs` uses for
+ * `since_id`, shared so `wait_for_logs` does not copy the buffer to filter it.
+ */
+internal fun List<LogLine>.firstIndexAfter(sinceId: Long): Int {
+    var low = 0
+    var high = size
+
+    while (low < high) {
+        val middle = (low + high) ushr 1
+
+        if (this[middle].id <= sinceId) low = middle + 1 else high = middle
+    }
+
+    return low
+}

@@ -1,0 +1,80 @@
+package com.f0x1d.logfox.mcp.impl.tools
+
+import com.google.gson.JsonObject
+
+/**
+ * Builders for the `outputSchema` advertised by [com.f0x1d.logfox.mcp.api.McpTool].
+ *
+ * Protocol 2025-06-18 lets a tool describe its `structuredContent`. Clients then parse a
+ * stable, typed payload instead of scraping the text answer - which is both cheaper and
+ * removes a whole class of "the model misread its own tool output" bugs.
+ *
+ * The schemas here deliberately stay shallow (type-level): they are documentation for the
+ * client, not a validator that must be kept in sync with every nested field.
+ */
+internal fun prop(type: String): JsonObject = JsonObject().apply {
+    addProperty("type", type)
+}
+
+internal fun arraySchema(itemsType: String = "object"): JsonObject = JsonObject().apply {
+    addProperty("type", "array")
+    add("items", prop(itemsType))
+}
+
+internal fun objectSchema(vararg fields: Pair<String, JsonObject>): JsonObject = JsonObject().apply {
+    addProperty("type", "object")
+    add(
+        "properties",
+        JsonObject().apply {
+            fields.forEach { (name, schema) -> add(name, schema) }
+        },
+    )
+}
+
+/** `read_logs` / `wait_for_logs`: the incremental id window plus the wait outcome. */
+internal val logWindowOutputSchema: JsonObject = objectSchema(
+    "mode" to prop("string"),
+    "count" to prop("integer"),
+    "first_id" to prop("integer"),
+    "last_id" to prop("integer"),
+    "timed_out" to prop("boolean"),
+    "waited_ms" to prop("integer"),
+)
+
+internal val searchOutputSchema: JsonObject = objectSchema(
+    "scanned" to prop("integer"),
+    "matched" to prop("integer"),
+    "returned" to prop("integer"),
+)
+
+internal val logLineOutputSchema: JsonObject = objectSchema(
+    "found" to prop("boolean"),
+    "id" to prop("integer"),
+    "from_id" to prop("integer"),
+    "to_id" to prop("integer"),
+    "count" to prop("integer"),
+)
+
+internal val filtersOutputSchema: JsonObject = objectSchema(
+    "filters" to arraySchema(),
+)
+
+internal val queryOutputSchema: JsonObject = objectSchema(
+    "query" to prop("string"),
+)
+
+internal val clearedOutputSchema: JsonObject = objectSchema(
+    "cleared" to prop("boolean"),
+)
+
+internal val statsOutputSchema: JsonObject = objectSchema(
+    "total" to prop("integer"),
+    "newest_id" to prop("integer"),
+    "oldest_id" to prop("integer"),
+    "levels" to prop("object"),
+    "top_tags" to arraySchema(),
+    "top_packages" to arraySchema(),
+    "recent_errors" to prop("string"),
+)
+
+internal val serverInfoOutputSchema: JsonObject = objectSchema()

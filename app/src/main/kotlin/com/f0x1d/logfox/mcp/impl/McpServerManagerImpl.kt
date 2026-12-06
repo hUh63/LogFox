@@ -239,6 +239,10 @@ class McpServerManagerImpl @Inject constructor(
             GetFiltersTool(getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase),
             StoredLogsTool(context = context),
             SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
+            WaitForLogsTool(
+                getLogsSnapshotUseCase = getLogsSnapshotUseCase,
+                getLogsFlowUseCase = getLogsFlowUseCase,
+            ),
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             GetLogLineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             ListLogNotesTool(logNotesFlowUseCase = logNotesFlowUseCase),

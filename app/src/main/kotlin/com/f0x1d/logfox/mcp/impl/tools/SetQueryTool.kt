@@ -34,6 +34,8 @@ class SetQueryTool(
         )
     }
 
+    override val outputSchema: JsonObject = queryOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val query = params.stringOrNull("query").orEmpty()
 

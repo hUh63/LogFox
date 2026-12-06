@@ -83,6 +83,8 @@ class ReadLogsTool(
         )
     }
 
+    override val outputSchema: JsonObject = logWindowOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val mode = params.stringOrNull("mode") ?: MODE_SNAPSHOT
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
@@ -101,7 +103,7 @@ class ReadLogsTool(
                 if (sinceId == null) {
                     snapshot.takeLast(count)
                 } else {
-                    val start = firstIndexAfter(snapshot, sinceId)
+                    val start = snapshot.firstIndexAfter(sinceId)
 
                     if (start >= snapshot.size) {
                         emptyList()
@@ -146,24 +148,6 @@ class ReadLogsTool(
     } catch (e: Exception) {
         Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
         ToolResult.Error("Failed to read logs: ${e.message}")
-    }
-
-    /**
-     * Index of the first line with `id > [sinceId]`, assuming strictly increasing ids.
-     *
-     * Returns `lines.size` when nothing is newer.
-     */
-    private fun firstIndexAfter(lines: List<LogLine>, sinceId: Long): Int {
-        var low = 0
-        var high = lines.size
-
-        while (low < high) {
-            val middle = (low + high) ushr 1
-
-            if (lines[middle].id <= sinceId) low = middle + 1 else high = middle
-        }
-
-        return low
     }
 
     /**

@@ -72,6 +72,14 @@ internal class LogsFragment :
 
     private var lastLevelFilters: Set<LogLevel>? = null
 
+    /**
+     * Newest log id that was on screen while the list was following the tail.
+     *
+     * Used to count the lines that arrived since the user scrolled up, so the "N new lines"
+     * chip can tell them how much they are missing instead of silently holding it back.
+     */
+    private var followedLogId: Long = -1L
+
     /** Bottom padding the list had before the selection bar existed (-1 = not measured yet) */
     private var recyclerBaseBottomPadding = -1
 
@@ -313,8 +321,27 @@ internal class LogsFragment :
                         }
                     }
                 }
+
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    // Back at the tail means everything on screen has been read: drop the
+                    // "N new lines" counter and re-anchor the follow position
+                    if (!recyclerView.canScrollVertically(1)) {
+                        binding.newLogsChip.isVisible = false
+                        adapter.currentList.lastOrNull()?.let { followedLogId = it.logLineId }
+                    }
+                }
             },
         )
+
+        binding.newLogsChip.setOnClickListener {
+            binding.newLogsChip.isVisible = false
+
+            if (viewModel.domainState.value.resumeLoggingWithBottomTouch) {
+                send(LogsCommand.Resume)
+            } else {
+                binding.scrollLogToBottom()
+            }
+        }
 
         scrollFab.setOnClickListener {
             if (viewModel.domainState.value.resumeLoggingWithBottomTouch) {
@@ -795,7 +822,53 @@ internal class LogsFragment :
                 // an exception here escapes the render guard entirely
                 Log.w(LOGS_LOG_TAG, "scroll after submit failed", throwable)
             }
+
+            try {
+                // The chip is how the user learns about lines while reading history; while
+                // the tail is visible there is nothing to miss
+                if (wasAtBottom) {
+                    items.lastOrNull()?.let { followedLogId = it.logLineId }
+                    updateNewLogsChip(0)
+                } else {
+                    updateNewLogsChip(countNewerThanFollowed(items))
+                }
+            } catch (throwable: Throwable) {
+                Log.w(LOGS_LOG_TAG, "unread counter update failed", throwable)
+            }
         }
+    }
+
+    /**
+     * How many rendered lines arrived after [followedLogId].
+     *
+     * Ids increase monotonically with the buffer order, so this is a binary search instead of
+     * a scan over every visible row on every refresh.
+     */
+    private fun countNewerThanFollowed(items: List<LogLineItem>): Int {
+        val anchor = followedLogId
+
+        if (anchor < 0 || items.isEmpty()) return 0
+
+        var low = 0
+        var high = items.size
+
+        while (low < high) {
+            val middle = (low + high) ushr 1
+
+            if (items[middle].logLineId <= anchor) low = middle + 1 else high = middle
+        }
+
+        return items.size - low
+    }
+
+    private fun FragmentLogsBinding.updateNewLogsChip(count: Int) {
+        if (count <= 0) {
+            newLogsChip.isVisible = false
+            return
+        }
+
+        newLogsChip.text = context.getString(Strings.new_logs_chip, count)
+        newLogsChip.isVisible = true
     }
 
     private fun FragmentLogsBinding.scrollLogToBottom() {

@@ -52,6 +52,8 @@ class GetLogLineTool(
         add("required", JsonArray().apply { add("id") })
     }
 
+    override val outputSchema: JsonObject = logLineOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
 
@@ -65,7 +67,13 @@ class GetLogLineTool(
         val index = lines.indexOfLogId(id)
 
         if (index < 0) {
-            ToolResult.text("No log line with id=$id in the current buffer (it may have been evicted).")
+            ToolResult.text(
+                "No log line with id=$id in the current buffer (it may have been evicted).",
+                JsonObject().apply {
+                    addProperty("found", false)
+                    addProperty("id", id)
+                },
+            )
         } else {
             val from = (index - contextLines).coerceAtLeast(0)
             val to = (index + contextLines).coerceAtMost(lines.lastIndex)
@@ -78,6 +86,13 @@ class GetLogLineTool(
 
                         McpLogLine.appendFormatted(this, lines[position])
                     }
+                },
+                JsonObject().apply {
+                    addProperty("found", true)
+                    addProperty("id", id)
+                    addProperty("from_id", lines[from].id)
+                    addProperty("to_id", lines[to].id)
+                    addProperty("count", to - from + 1)
                 },
             )
         }

@@ -80,6 +80,8 @@ class SearchLogsTool(
         add("required", JsonArray().apply { add("query") })
     }
 
+    override val outputSchema: JsonObject = searchOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val query = params.stringOrNull("query").orEmpty()
         val levelText = params.stringOrNull("level")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }

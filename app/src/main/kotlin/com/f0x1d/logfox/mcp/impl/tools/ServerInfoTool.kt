@@ -34,6 +34,8 @@ class ServerInfoTool(
         add("properties", JsonObject())
     }
 
+    override val outputSchema: JsonObject = serverInfoOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val preferences = PreferenceManager.getDefaultSharedPreferences(context)
 

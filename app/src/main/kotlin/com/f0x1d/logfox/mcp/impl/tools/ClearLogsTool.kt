@@ -22,6 +22,8 @@ class ClearLogsTool(
         add("properties", JsonObject())
     }
 
+    override val outputSchema: JsonObject = clearedOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         clearLogsUseCase()
 

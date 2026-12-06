@@ -25,6 +25,8 @@ class GetFiltersTool(
         add("properties", JsonObject())
     }
 
+    override val outputSchema: JsonObject = filtersOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val filters = getAllEnabledFiltersFlowUseCase().first()
 

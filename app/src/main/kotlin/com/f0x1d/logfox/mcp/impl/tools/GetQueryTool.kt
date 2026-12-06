@@ -23,6 +23,8 @@ class GetQueryTool(
         add("properties", JsonObject())
     }
 
+    override val outputSchema: JsonObject = queryOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val query = getQueryFlowUseCase().first().orEmpty()
 

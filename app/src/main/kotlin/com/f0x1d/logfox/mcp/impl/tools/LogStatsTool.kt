@@ -59,6 +59,8 @@ class LogStatsTool(
         )
     }
 
+    override val outputSchema: JsonObject = statsOutputSchema
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val top = (params.intOrNull("top") ?: DEFAULT_TOP).coerceIn(1, MAX_TOP)
         val errors = (params.intOrNull("errors") ?: DEFAULT_ERRORS).coerceIn(0, MAX_ERRORS)

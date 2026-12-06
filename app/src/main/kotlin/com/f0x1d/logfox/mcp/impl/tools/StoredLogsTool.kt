@@ -3,13 +3,21 @@ package com.f0x1d.logfox.mcp.impl.tools
 import android.content.Context
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import timber.log.Timber
 import java.io.File
 
 /**
- * `get_stored_logs` tool: reads LogFox stored crash logs and recording logs
- * from the app private files directory.
+ * `get_stored_logs` tool: lists or reads LogFox stored crash logs and recording logs
+ * (`files/crashes`, `files/recordings`).
+ *
+ * Reading everything at once produced a 400 KB answer for a device with a dozen recordings,
+ * most of which the caller did not need. `list_only` returns just the inventory (a few
+ * hundred bytes) and `path` reads exactly one file, so a normal session costs one small
+ * request instead of one huge one.
  */
 class StoredLogsTool(
     private val context: Context,
@@ -18,29 +26,170 @@ class StoredLogsTool(
     override val name: String = "get_stored_logs"
 
     override val description: String =
-        "Read LogFox stored crash logs and recording logs from app private files for AI analysis. " +
-            "Returns files under files/crashes and files/recordings."
+        "Inspect LogFox stored logs (crash dumps and recordings under files/crashes and " +
+            "files/recordings). Call with list_only=true to get the file inventory, then call " +
+            "again with path=<file> to read one file. Without arguments it returns everything " +
+            "(capped), which is rarely what you want."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
-        add("properties", JsonObject())
+
+        add(
+            "properties",
+            JsonObject().apply {
+                add(
+                    "list_only",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty("description", "Only list files (path + size), do not read contents")
+                    },
+                )
+                add(
+                    "path",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "Read this one file. Use the path exactly as returned by list_only " +
+                                "(e.g. crashes/startup_crash_123.txt)",
+                        )
+                    },
+                )
+                add(
+                    "max_chars",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "Character budget for the returned text (default: $DEFAULT_MAX_CHARS)")
+                    },
+                )
+            },
+        )
     }
 
+    override val outputSchema: JsonObject = objectSchema(
+        "count" to prop("integer"),
+        "files" to arraySchema(),
+        "path" to prop("string"),
+        "size" to prop("integer"),
+        "truncated" to prop("boolean"),
+    )
+
     override suspend fun call(params: JsonObject): ToolResult = try {
-        val builder = StringBuilder()
+        val maxChars = (params.intOrNull("max_chars") ?: DEFAULT_MAX_CHARS).coerceIn(1_000, MAX_TOTAL_CHARS)
+        val requestedPath = params.stringOrNull("path")?.takeIf { it.isNotBlank() }
 
-        appendDir(builder, File(context.filesDir, "crashes"), "crashes")
-        appendDir(builder, File(context.filesDir, "recordings"), "recordings")
-
-        Timber.d("MCP get_stored_logs: ${builder.length} chars")
-
-        ToolResult.text(builder.toString())
+        when {
+            requestedPath != null -> readOne(requestedPath, maxChars)
+            params.get("list_only")?.asBoolean == true -> listFiles()
+            else -> readAll(maxChars)
+        }
     } catch (e: Exception) {
         Timber.e(e, "MCP get_stored_logs failed")
         ToolResult.Error("Failed to read stored logs: ${e.message}")
     }
 
-    private fun appendDir(builder: StringBuilder, dir: File, title: String) {
+    private fun roots(): List<File> = listOf(
+        File(context.filesDir, "crashes"),
+        File(context.filesDir, "recordings"),
+    )
+
+    /**
+     * Only files inside [roots] may be read: a `path` like `../../shared_prefs/x.xml` must
+     * never turn this tool into an arbitrary-file reader.
+     */
+    private fun resolve(path: String): File? {
+        val candidate = runCatching { File(context.filesDir, path).canonicalFile }.getOrNull() ?: return null
+
+        if (!candidate.isFile) return null
+
+        val allowed = roots()
+            .mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
+            .any { root -> candidate.path.startsWith(root.path + File.separator) }
+
+        return candidate.takeIf { allowed }
+    }
+
+    private fun listFiles(): ToolResult {
+        val files = JsonArray()
+        val builder = StringBuilder()
+
+        var count = 0
+
+        roots().forEach { root ->
+            if (!root.exists()) return@forEach
+
+            root.walkTopDown()
+                .filter { it.isFile }
+                .sortedBy { it.path }
+                .forEach { file ->
+                    if (count >= MAX_LISTED_FILES) return@forEach
+
+                    val relative = file.relativeTo(context.filesDir).path
+
+                    files.add(
+                        JsonObject().apply {
+                            addProperty("path", relative)
+                            addProperty("size", file.length())
+                        },
+                    )
+
+                    builder.append(relative).append(" (").append(file.length()).append(" B)\n")
+                    count++
+                }
+        }
+
+        val structured = JsonObject().apply {
+            addProperty("count", count)
+            add("files", files)
+        }
+
+        return ToolResult.text(
+            if (count == 0) "No stored logs." else builder.toString().trimEnd('\n'),
+            structured,
+        )
+    }
+
+    private fun readOne(path: String, maxChars: Int): ToolResult {
+        val file = resolve(path)
+            ?: return ToolResult.Error(
+                "No such file: $path. Call with list_only=true to see the available files.",
+            )
+
+        val text = readLimited(file, maxChars)
+
+        return ToolResult.text(
+            text,
+            JsonObject().apply {
+                addProperty("path", file.relativeTo(context.filesDir).path)
+                addProperty("size", file.length())
+                addProperty("truncated", text.length >= maxChars)
+            },
+        )
+    }
+
+    private fun readAll(maxChars: Int): ToolResult {
+        val builder = StringBuilder()
+        val files = JsonArray()
+
+        roots().forEach { root -> appendDir(builder, root, root.name, files, maxChars) }
+
+        val structured = JsonObject().apply {
+            addProperty("count", files.size())
+            add("files", files)
+        }
+
+        Timber.d("MCP get_stored_logs: ${builder.length} chars, ${files.size()} files")
+
+        return ToolResult.text(builder.toString(), structured)
+    }
+
+    private fun appendDir(
+        builder: StringBuilder,
+        dir: File,
+        title: String,
+        files: JsonArray,
+        maxChars: Int,
+    ) {
         builder.append("\n## ").append(title)
         builder.append("\npath=").append(dir.absolutePath).append("\n")
 
@@ -49,28 +198,35 @@ class StoredLogsTool(
             return
         }
 
-        val files = dir.listFiles()
+        val children = dir.listFiles()
 
-        if (files.isNullOrEmpty()) {
+        if (children.isNullOrEmpty()) {
             builder.append("No files.\n")
             return
         }
 
-        files.sortedBy { it.name }.forEach { file ->
-            if (builder.length >= MAX_TOTAL_CHARS) {
-                builder.append("\n[output truncated at $MAX_TOTAL_CHARS chars]\n")
+        children.sortedBy { it.name }.forEach { file ->
+            if (builder.length >= maxChars) {
+                builder.append("\n[output truncated at $maxChars chars]\n")
 
                 return
             }
 
             if (file.isDirectory) {
-                appendDir(builder, file, file.name)
+                appendDir(builder, file, file.name, files, maxChars)
             } else {
+                files.add(
+                    JsonObject().apply {
+                        addProperty("path", file.relativeTo(context.filesDir).path)
+                        addProperty("size", file.length())
+                    },
+                )
+
                 builder.append("\n### FILE ").append(file.name).append(" size=").append(file.length()).append("\n")
                 builder.append("```log\n")
 
                 try {
-                    builder.append(readLimited(file))
+                    builder.append(readLimited(file, minOf(MAX_FILE_CHARS, maxChars)))
                 } catch (e: Exception) {
                     builder.append("[read error] ").append(e.message)
                 }
@@ -81,13 +237,13 @@ class StoredLogsTool(
     }
 
     /**
-     * Reads at most [MAX_FILE_CHARS] characters so that huge logs can not blow up
-     * the heap (files are still read through a small buffer).
+     * Reads at most [limit] characters so that huge logs can not blow up the heap
+     * (files are still read through a small buffer).
      */
-    private fun readLimited(file: File): String = file.bufferedReader().use { reader ->
-        // Size-aware: the old code allocated MAX_FILE_CHARS (4M chars, 8 MB) for a 2 KB crash
-        // log, once per file
-        val capacity = minOf(MAX_FILE_CHARS, (file.length() + 1).coerceAtLeast(1)).toInt()
+    private fun readLimited(file: File, limit: Int): String = file.bufferedReader().use { reader ->
+        // Size-aware: allocating a fixed 4M-char buffer for a 2 KB crash log, once per file,
+        // was pure waste
+        val capacity = minOf(limit.toLong(), (file.length() + 1).coerceAtLeast(1)).toInt()
         val buffer = CharArray(capacity)
         var total = 0
 
@@ -102,13 +258,14 @@ class StoredLogsTool(
         }
 
         val text = String(buffer, 0, total)
-        val truncated = reader.read() >= 0
 
-        if (truncated) "$text\n[TRUNCATED at $MAX_FILE_CHARS chars]\n" else text
+        if (reader.read() >= 0) "$text\n[TRUNCATED at $capacity chars]\n" else text
     }
 
-    companion object {
-        private const val MAX_FILE_CHARS = 1_000_000L
-        private const val MAX_TOTAL_CHARS = 400_000
+    private companion object {
+        const val MAX_FILE_CHARS = 1_000_000
+        const val MAX_TOTAL_CHARS = 400_000
+        const val DEFAULT_MAX_CHARS = 200_000
+        const val MAX_LISTED_FILES = 500
     }
 }

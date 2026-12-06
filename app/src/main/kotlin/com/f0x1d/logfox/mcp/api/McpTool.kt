@@ -13,5 +13,14 @@ interface McpTool {
 
     val inputSchema: JsonObject
 
+    /**
+     * Optional JSON Schema for the `structuredContent` payload (protocol 2025-06-18).
+     *
+     * Advertised in `tools/list` so a client knows the shape of the machine-readable result
+     * and never has to guess by parsing the human-readable text back into data.
+     */
+    val outputSchema: JsonObject?
+        get() = null
+
     suspend fun call(params: JsonObject): ToolResult
 }

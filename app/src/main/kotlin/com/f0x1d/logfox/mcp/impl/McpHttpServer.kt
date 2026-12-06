@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.OutputStreamWriter
 import java.io.OutputStream
@@ -704,7 +705,11 @@ internal class McpHttpServer(
     // region REST endpoints
 
     private suspend fun handleLogsSse(output: OutputStream) {
-        writeSseHeaders(output)
+        // A raw socket stream made every write() a syscall, and one log line is three writes.
+        // A 16 KB buffer turns a burst of lines into a handful of syscalls.
+        val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
+
+        writeSseHeaders(buffered)
 
         Timber.d("[MCP] GET /logs")
 
@@ -755,15 +760,32 @@ internal class McpHttpServer(
             }
         }
 
+        // Batched flushing: per-line flush meant one flush per buffered line on top of the
+        // syscalls. Lines now leave the process at most SSE_FLUSH_INTERVAL_MS late (or in
+        // batches of SSE_BATCH_MAX_EVENTS), which no log consumer can notice.
+        var pendingEvents = 0
+
         try {
             while (running.get()) {
-                val line = withTimeoutOrNull(SSE_KEEPALIVE_MS) { lines.receive() }
+                val wait = if (pendingEvents > 0) SSE_FLUSH_INTERVAL_MS else SSE_KEEPALIVE_MS
+                val line = withTimeoutOrNull(wait) { lines.receive() }
 
                 if (line == null) {
-                    output.write(": keepalive  \n\n".toByteArray())
-                    output.flush()
+                    if (pendingEvents > 0) {
+                        buffered.flush()
+                        pendingEvents = 0
+                    } else {
+                        buffered.write(": keepalive  \n\n".toByteArray())
+                        buffered.flush()
+                    }
                 } else {
-                    writeEvent(output, EVENT_MESSAGE, gson.toJson(line))
+                    writeEvent(buffered, EVENT_MESSAGE, gson.toJson(line), flush = false)
+                    pendingEvents++
+
+                    if (pendingEvents >= SSE_BATCH_MAX_EVENTS) {
+                        buffered.flush()
+                        pendingEvents = 0
+                    }
                 }
             }
         } catch (throwable: Throwable) {
@@ -771,6 +793,7 @@ internal class McpHttpServer(
 
             Timber.d("[MCP] /logs stream closed: ${throwable.message}")
         } finally {
+            runCatching { buffered.flush() }
             collecting.cancel()
             lines.close()
         }
@@ -892,6 +915,9 @@ internal class McpHttpServer(
                             addProperty("name", tool.name)
                             addProperty("description", tool.description)
                             add("inputSchema", tool.inputSchema)
+
+                            // Protocol 2025-06-18: describe the machine-readable result too
+                            tool.outputSchema?.let { add("outputSchema", it) }
                         },
                     )
                 }
@@ -1094,10 +1120,25 @@ internal class McpHttpServer(
         body: ByteArray,
         extraHeaders: Map<String, String> = emptyMap(),
     ) {
+        writeHead(output, status, contentType, body.size, extraHeaders)
+
+        output.write(body)
+        output.flush()
+
+        runCatching { output.close() }
+    }
+
+    private fun writeHead(
+        output: OutputStream,
+        status: String,
+        contentType: String,
+        contentLength: Int,
+        extraHeaders: Map<String, String>,
+    ) {
         val header = buildString {
             append("HTTP/1.1 ").append(status).append("\r\n")
             append("Content-Type: ").append(contentType).append("\r\n")
-            append("Content-Length: ").append(body.size).append("\r\n")
+            append("Content-Length: ").append(contentLength).append("\r\n")
 
             // e.g. Mcp-Session-Id on initialize
             extraHeaders.forEach { (name, value) ->
@@ -1112,10 +1153,6 @@ internal class McpHttpServer(
         }
 
         output.write(header.toByteArray())
-        output.write(body)
-        output.flush()
-
-        runCatching { output.close() }
     }
 
     private fun writeJson(
@@ -1126,12 +1163,17 @@ internal class McpHttpServer(
     ) {
         // gson.toJson(value) builds the whole response as a String and .toByteArray() then
         // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
-        // request. Gson can serialise straight into the byte buffer instead.
+        // request. Gson can serialise straight into the byte buffer instead - and the buffer
+        // is then written to the socket as-is (no second copy for Content-Length).
         val buffer = ByteArrayOutputStream(1024)
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
-        writeResponse(output, status, CONTENT_TYPE_JSON, buffer.toByteArray(), extraHeaders)
+        writeHead(output, status, CONTENT_TYPE_JSON, buffer.size(), extraHeaders)
+        buffer.writeTo(output)
+        output.flush()
+
+        runCatching { output.close() }
     }
 
     private fun writeSseHeaders(output: OutputStream) {
@@ -1147,7 +1189,12 @@ internal class McpHttpServer(
         output.flush()
     }
 
-    private fun writeEvent(output: OutputStream, event: String, data: String) {
+    /**
+     * @param flush `false` lets the caller batch many events into one socket write. The log
+     *    stream writes one event per line, and flushing per line meant one `write`+`flush`
+     *    syscall pair per buffered line (hundreds to thousands per second on a busy device).
+     */
+    private fun writeEvent(output: OutputStream, event: String, data: String, flush: Boolean = true) {
         // The log stream calls this once per line: building "event: X\ndata: $data\n\n" as one
         // String copied the (already serialized) data a second time. Write the pieces instead.
         val prefix = if (event == EVENT_MESSAGE) {
@@ -1159,7 +1206,8 @@ internal class McpHttpServer(
         output.write(prefix)
         output.write(data.toByteArray())
         output.write(SSE_END_BYTES)
-        output.flush()
+
+        if (flush) output.flush()
     }
 
     private fun parseJson(body: String): JsonObject? = runCatching {
@@ -1241,6 +1289,14 @@ internal class McpHttpServer(
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
 
         private const val SSE_KEEPALIVE_MS = 15_000L
+
+        /** Longest a buffered log event may sit before being flushed. */
+        private const val SSE_FLUSH_INTERVAL_MS = 100L
+
+        /** Flush immediately after this many events, so huge bursts never fill the whole buffer. */
+        private const val SSE_BATCH_MAX_EVENTS = 128
+
+        private const val SSE_BUFFER_BYTES = 16 * 1024
 
         private val MESSAGE_PREFIX_BYTES = "event: message\ndata: ".toByteArray()
         private val SSE_END_BYTES = "\n\n".toByteArray()
