@@ -107,9 +107,10 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
 
         // The head may only move forward (eviction) and the tail only forward (appends).
         // Anything else is a different list, not the same list shifted.
-        val oldStart = lowerBound(newItems[0])
+        val newFirstKey = keyOf(newItems[0])
+        val oldStart = lowerBound(newFirstKey)
 
-        if (oldStart >= oldSize || keyOf(items[oldStart]) != keyOf(newItems[0])) {
+        if (oldStart >= oldSize || keyOf(items[oldStart]) != newFirstKey) {
             reset(newItems)
             return
         }
