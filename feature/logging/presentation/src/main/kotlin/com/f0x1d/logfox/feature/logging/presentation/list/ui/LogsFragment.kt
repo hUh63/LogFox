@@ -325,6 +325,16 @@ internal class LogsFragment :
         logsRecycler.itemAnimator = null
         logsRecycler.recycledViewPool.setMaxRecycledViews(0, 50)
         logsRecycler.adapter = adapter
+
+        // The adapter survives a view recreation (it is a field of the fragment), so a
+        // recreated RecyclerView starts at position 0 of a list that may hold thousands of
+        // rows: the newest lines are off-screen at the bottom, `wasAtBottom` is false, and
+        // auto-follow never resumes. To the user that is "the log list stopped" while the
+        // summary keeps counting. Anchor the recreated view at the tail instead.
+        if (adapter.itemCount > 0) {
+            logsRecycler.scrollToPosition(adapter.itemCount - 1)
+            followedLogId = adapter.currentList.lastOrNull()?.logLineId ?: followedLogId
+        }
         logsRecycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -529,15 +539,32 @@ internal class LogsFragment :
         // Compute once, use everywhere: the summary, the toast and the adapter must all
         // describe the same rows. Computing them separately is how the summary could say
         // "only ID" while the adapter kept every line.
-        val items = if (state.levelFilters.isEmpty()) {
-            state.logs
+        //
+        // The selected count is collected in the same pass: it used to walk the filtered list
+        // a second time (10k rows on the main thread) on every refresh tick.
+        val levelFilters = state.levelFilters
+        val items: List<LogLineItem>
+        var selectedVisible = 0
+
+        if (levelFilters.isEmpty()) {
+            items = state.logs
         } else {
-            state.logs.filter { item -> item.level in state.levelFilters }
+            val filtered = ArrayList<LogLineItem>(state.logs.size)
+
+            for (item in state.logs) {
+                if (item.level in levelFilters) {
+                    filtered.add(item)
+
+                    if (item.selected) selectedVisible++
+                }
+            }
+
+            items = filtered
         }
 
         val previousLevels = lastLevelFilters
-        val levelsChanged = previousLevels != null && state.levelFilters != previousLevels
-        lastLevelFilters = state.levelFilters
+        val levelsChanged = previousLevels != null && levelFilters != previousLevels
+        lastLevelFilters = levelFilters
 
         // The toast must never depend on the widgets below succeeding
         if (levelsChanged) {
@@ -560,13 +587,14 @@ internal class LogsFragment :
             binding.updateLogsList(
                 items = items,
                 paused = viewModel.domainState.value.paused,
+                levelsChanged = levelsChanged,
             )
         }
         step("query_and_filters") {
             binding.processQueryAndFilters(
                 query = state.query,
                 filters = state.filters,
-                levels = state.levelFilters,
+                levels = levelFilters,
                 visibleCount = items.size,
             )
         }
@@ -575,24 +603,17 @@ internal class LogsFragment :
             // into this fragment, the view state's count still includes rows the user cannot
             // see, and the toolbar claimed "N selected" for invisible lines.
             //
-            // Without a level filter the view state's count is already exact, so the two full
-            // scans of `items` (10k rows on the main thread) are only needed when a level is
-            // narrowing the list.
+            // Without a level filter the view state's count is already exact; with one, the
+            // count was collected in the same pass that built `items`
             val selecting: Boolean
             val selectedCount: Int
 
-            if (state.levelFilters.isEmpty()) {
+            if (levelFilters.isEmpty()) {
                 selecting = state.selecting
                 selectedCount = state.selectedCount
             } else {
-                var count = 0
-
-                for (item in items) {
-                    if (item.selected) count++
-                }
-
-                selecting = count > 0
-                selectedCount = count
+                selecting = selectedVisible > 0
+                selectedCount = selectedVisible
             }
 
             binding.processSelectedItems(
@@ -881,6 +902,7 @@ internal class LogsFragment :
     private fun FragmentLogsBinding.updateLogsList(
         items: List<LogLineItem>,
         paused: Boolean,
+        levelsChanged: Boolean,
     ) {
         try {
             placeholderLayout.root.apply {
@@ -922,14 +944,23 @@ internal class LogsFragment :
         // stopScroll()+scrollToPosition() every few hundred milliseconds.
         val wasAtBottom = !logsRecycler.canScrollVertically(1)
 
-        // submitList(null) here made AsyncListDiffer take both "empty" fast paths, so the
-        // DiffUtil callback never ran: every refresh removed and re-inserted all rows
+        // The list adapter applies row changes incrementally (append/evict), so comparing the
+        // count before the submit tells us whether scrolling is needed at all
+        val countBefore = adapter.itemCount
+
         adapter.submitList(items) {
             try {
                 if (paused) {
                     if (savedState != null) layoutManager?.onRestoreInstanceState(savedState)
                 } else if (wasAtBottom) {
-                    scrollLogToBottom()
+                    // Only when rows actually appeared: scrolling a list that is already at the
+                    // bottom costs a layout pass per refresh tick
+                    if (adapter.itemCount != countBefore || levelsChanged) scrollLogToBottom()
+                } else if (levelsChanged) {
+                    // A different level set means a different list. Keeping the old scroll
+                    // anchor made a 40-row "only E" result open at its *end* (the offset is
+                    // clamped to the new size), which reads as "the level filter did nothing"
+                    logsRecycler.scrollToPosition(0)
                 }
             } catch (throwable: Throwable) {
                 // The commit callback runs on the main thread after render() returned, so

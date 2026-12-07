@@ -43,13 +43,16 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 // when nothing arrived. Bumping listRevision for those re-filtered,
                 // re-formatted and re-diffed the whole list (up to 10k rows) several times a
                 // second, which showed up as jank, GC churn and battery drain
+                //
+                // The last row is compared as a whole, not just its content: a continuation
+                // line can change the tag/level/time as well, and ids are reused after a
+                // "clear + restart", so id equality alone would freeze the list on the very
+                // first tick of the new session
                 val logsUnchanged = !paramsChanged && (
                     state.logs === command.logs ||
                         (state.logs.size == command.logs.size &&
                             state.logs.firstOrNull()?.id == command.logs.firstOrNull()?.id &&
-                            state.logs.lastOrNull()?.id == command.logs.lastOrNull()?.id &&
-                            // a continuation line updates the content of the last record
-                            state.logs.lastOrNull()?.content == command.logs.lastOrNull()?.content)
+                            state.logs.lastOrNull() == command.logs.lastOrNull())
                     )
 
                 if (logsUnchanged) return@reduce state.noSideEffects()

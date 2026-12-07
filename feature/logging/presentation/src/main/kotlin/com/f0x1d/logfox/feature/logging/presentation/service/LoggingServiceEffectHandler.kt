@@ -13,6 +13,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetLastLogUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.StartLoggingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateLogsUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsUpdateIntervalUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.terminal.ShouldFallbackToDefaultTerminalUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.NotifyLoggingStoppedUseCase
@@ -64,6 +65,12 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
     /** Consecutive sessions that ended without delivering a single line, used for back-off. */
     private var emptySessions = 0
+
+    /**
+     * Last snapshot handed to the UI. The buffer returns the very same instance while nothing
+     * arrived, so an identity check skips the whole update path on an idle tick.
+     */
+    private var lastPushedSnapshot: List<LogLine>? = null
 
     override suspend fun handle(
         effect: LoggingServiceSideEffect,
@@ -386,7 +393,14 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                     // pid exclusion, so a line written here is collected right back,
                     // updates the list, and produces another line - a self-feeding
                     // loop that floods the log list and starves the UI.
-                    updateLogsUseCase(logs)
+                    //
+                    // The buffer hands out the same instance while nothing changed (its
+                    // cached snapshot), so this identity check turns an idle tick into no
+                    // work at all: no StateFlow write, no main-thread hop, no reducer pass
+                    if (logs !== lastPushedSnapshot) {
+                        lastPushedSnapshot = logs
+                        updateLogsUseCase(logs)
+                    }
                 }
 
                 // A crash whose process died and nothing else logged stayed
