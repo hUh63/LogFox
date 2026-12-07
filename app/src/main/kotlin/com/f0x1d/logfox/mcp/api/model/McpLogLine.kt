@@ -89,11 +89,11 @@ data class McpLogLine(
             builder.append(",\"tid\":")
             appendJsonString(builder, logLine.tid)
 
-            builder.append(",\"packageName\":")
+            // Gson omits null fields by default; keep the exact same wire shape so a client
+            // with a strict schema never sees a new "packageName": null it did not expect
             val packageName = logLine.packageName
-            if (packageName == null) {
-                builder.append("null")
-            } else {
+            if (packageName != null) {
+                builder.append(",\"packageName\":")
                 appendJsonString(builder, packageName)
             }
 

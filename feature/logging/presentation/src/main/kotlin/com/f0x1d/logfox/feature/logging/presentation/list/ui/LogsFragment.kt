@@ -87,6 +87,10 @@ internal class LogsFragment :
     /** Last count rendered into the "N new lines" chip (-1 = nothing rendered yet). */
     private var lastNewLogsCount: Int = -1
 
+    /** Inputs of the last rendered level-filter summary; see processQueryAndFilters. */
+    private var lastSummaryLevels: Set<LogLevel>? = null
+    private var lastSummaryCount: Int = -1
+
     /** Bottom padding the list had before the selection bar existed (-1 = not measured yet) */
     private var recyclerBaseBottomPadding = -1
 
@@ -688,14 +692,22 @@ internal class LogsFragment :
         // The row count makes the applied filter verifiable at a glance: if the summary says
         // "ID · 412" but the list still shows thousands of rows, the filter reached the
         // summary and not the adapter.
-        val levelSummary = if (levels.isEmpty()) {
-            null
-        } else {
-            getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
-                " · $visibleCount"
-        }
+        // Refresh runs every few hundred milliseconds: only touch the TextView when the
+        // rendered summary would actually change (setText with the same text still walks
+        // the layout machinery)
+        if (levels != lastSummaryLevels || visibleCount != lastSummaryCount) {
+            lastSummaryLevels = levels
+            lastSummaryCount = visibleCount
 
-        levelFilterSummary.text = levelSummary
+            val levelSummary = if (levels.isEmpty()) {
+                null
+            } else {
+                getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
+                    " · $visibleCount"
+            }
+
+            levelFilterSummary.text = levelSummary
+        }
         levelFilterSummary.visibility = if (levelSummary == null) View.GONE else View.VISIBLE
 
         val subtitle = buildString {

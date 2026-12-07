@@ -144,7 +144,10 @@ class SearchLogsTool(
             val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
 
             var matched = 0
-            val builder = StringBuilder()
+
+            // Pre-size: a match line is ~100-150 chars, so this avoids most of the
+            // reallocations a growing builder would do on a 2000-line answer
+            val builder = StringBuilder(minOf(count * 120, MAX_OUTPUT_CHARS_GUESS))
 
             for (position in start until lines.size) {
                 val line = lines[position]
@@ -207,5 +210,8 @@ class SearchLogsTool(
         const val DEFAULT_COUNT = 100
         const val MAX_COUNT = 2_000
         const val MAX_REGEX_LENGTH = 512
+
+        /** Upper bound for the pre-sized output builder (chars). */
+        const val MAX_OUTPUT_CHARS_GUESS = 256 * 1024
     }
 }
