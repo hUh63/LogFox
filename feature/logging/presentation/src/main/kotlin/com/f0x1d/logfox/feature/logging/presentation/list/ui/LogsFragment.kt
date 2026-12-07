@@ -91,6 +91,11 @@ internal class LogsFragment :
     private var lastSummaryLevels: Set<LogLevel>? = null
     private var lastSummaryCount: Int = -1
 
+    /** Inputs of the last rendered toolbar subtitle and placeholder text. */
+    private var lastSubtitleQuery: String? = null
+    private var lastSubtitleFiltersSize: Int = -1
+    private var lastPlaceholderText: Int = 0
+
     /** Bottom padding the list had before the selection bar existed (-1 = not measured yet) */
     private var recyclerBaseBottomPadding = -1
 
@@ -170,6 +175,9 @@ internal class LogsFragment :
         lastSummaryCount = -1
         lastNewLogsCount = -1
         followedLogId = -1L
+        lastSubtitleQuery = null
+        lastSubtitleFiltersSize = -1
+        lastPlaceholderText = 0
 
         // Measured again against this view: the previous baseline belonged to a dead one
         recyclerBaseBottomPadding = -1
@@ -718,32 +726,44 @@ internal class LogsFragment :
             }
 
             levelFilterSummary.text = levelSummary
+            levelFilterSummary.visibility = if (levelSummary == null) View.GONE else View.VISIBLE
         }
-        levelFilterSummary.visibility = if (levelSummary == null) View.GONE else View.VISIBLE
 
-        val subtitle = buildString {
-            if (query != null) {
-                append(query)
+        // Read from the cache so the per-tick path does not re-format the string just to
+        // test whether a level summary is active
+        val hasLevelSummary = lastSummaryLevels?.isNotEmpty() == true
+        val hasSubtitle = query != null || filters.isNotEmpty()
+
+        if (query != lastSubtitleQuery || filters.size != lastSubtitleFiltersSize) {
+            lastSubtitleQuery = query
+            lastSubtitleFiltersSize = filters.size
+
+            toolbar.subtitle = buildString {
+                if (query != null) {
+                    append(query)
+
+                    if (filters.isNotEmpty()) {
+                        append(", ")
+                    }
+                }
 
                 if (filters.isNotEmpty()) {
-                    append(", ")
+                    append(
+                        resources.getQuantityString(Plurals.filters_count, filters.size, filters.size),
+                    )
                 }
-            }
-
-            if (filters.isNotEmpty()) {
-                append(
-                    resources.getQuantityString(Plurals.filters_count, filters.size, filters.size),
-                )
-            }
+            }.ifEmpty { null }
         }
 
-        toolbar.subtitle = subtitle.ifEmpty { null }
-        placeholderLayout.placeholderText.setText(
-            when {
-                subtitle.isNotEmpty() || levelSummary != null -> Strings.all_logs_were_filtered_out
-                else -> Strings.waiting_for_logs
-            },
-        )
+        val placeholderText = when {
+            hasSubtitle || hasLevelSummary -> Strings.all_logs_were_filtered_out
+            else -> Strings.waiting_for_logs
+        }
+
+        if (placeholderText != lastPlaceholderText) {
+            lastPlaceholderText = placeholderText
+            placeholderLayout.placeholderText.setText(placeholderText)
+        }
     }
 
     private fun FragmentLogsBinding.processSelectedItems(
