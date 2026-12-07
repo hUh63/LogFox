@@ -395,20 +395,10 @@ internal class LogsFragment :
             binding.newLogsChip.isVisible = false
             lastNewLogsCount = 0
 
-            if (viewModel.domainState.value.resumeLoggingWithBottomTouch) {
-                send(LogsCommand.Resume)
-            } else {
-                binding.scrollLogToBottom()
-            }
+            jumpToTail()
         }
 
-        scrollFab.setOnClickListener {
-            if (viewModel.domainState.value.resumeLoggingWithBottomTouch) {
-                send(LogsCommand.Resume)
-            } else {
-                scrollLogToBottom()
-            }
-        }
+        scrollFab.setOnClickListener { jumpToTail() }
 
         requireActivity().onBackPressedDispatcher.apply {
             addCallback(viewLifecycleOwner, clearSelectionOnBackPressedCallback)
@@ -468,6 +458,21 @@ internal class LogsFragment :
         if (viewModel.domainState.value.paused) {
             send(LogsCommand.Resume)
         }
+    }
+
+    /**
+     * "Show me the newest lines".
+     *
+     * Tapping the "N new lines" chip or the scroll button used to only send Resume while
+     * `resumeLoggingWithBottomTouch` was on (the default) - the stream resumed but the list
+     * stayed exactly where it was, so the tap looked like it did nothing. Both now resume the
+     * tail-follow and actually scroll there.
+     */
+    private fun jumpToTail() {
+        resumeIfPaused()
+
+        followTail = true
+        binding.scrollLogToBottom()
     }
 
     /**
@@ -946,19 +951,11 @@ internal class LogsFragment :
             Log.w(LOGS_LOG_TAG, "placeholder update failed", throwable)
         }
 
-        // A hard cast to LinearLayoutManager used to throw for the whole duration of a
-        // layout pass, and the list never got the new rows: the summary said "only E"
-        // while the adapter still showed D/I/W.
-        val layoutManager = logsRecycler.layoutManager as? LinearLayoutManager
-
-        // Only a paused list needs its scroll position restored; snapshotting it on every
-        // 300 ms refresh (the RecyclerView state is a Parcelable) was pure allocation
-        val savedState = if (paused) {
-            runCatching { layoutManager?.onSaveInstanceState() }.getOrNull()
-        } else {
-            null
-        }
-
+        // Rows are replaced with exact range notifications now, so RecyclerView keeps the
+        // reading position on its own (it offsets the visible holders when rows are evicted
+        // above them). Saving and restoring the LayoutManager state on every refresh tick only
+        // allocated a Parcelable three times a second.
+        //
         // Follow only while the user is at the tail. Tracked as explicit state (see followTail):
         // inferring it from canScrollVertically() made the result depend on whether the first
         // render of a recreated view ran before or after its first layout pass.
@@ -971,7 +968,8 @@ internal class LogsFragment :
         adapter.submitList(items) {
             try {
                 if (paused) {
-                    if (savedState != null) layoutManager?.onRestoreInstanceState(savedState)
+                    // "Paused" only means "do not follow the tail": the rows themselves stay
+                    // live, so the reading position must not be touched either
                 } else if (wasAtBottom) {
                     // Only when rows actually appeared: scrolling a list that is already at the
                     // bottom costs a layout pass per refresh tick

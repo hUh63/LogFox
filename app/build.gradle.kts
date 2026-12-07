@@ -18,10 +18,10 @@ android {
             .environmentVariable("VERSION_CODE")
             .orNull
             ?.toIntOrNull()
-            ?: 159
+            ?: 160
         versionName = providers
             .environmentVariable("VERSION_NAME")
-            .getOrElse("2.1.10-hUh63-1.79")
+            .getOrElse("2.1.10-hUh63-1.80")
     }
 
     buildFeatures {

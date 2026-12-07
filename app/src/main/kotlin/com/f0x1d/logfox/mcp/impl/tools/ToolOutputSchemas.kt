@@ -45,6 +45,7 @@ internal val searchOutputSchema: JsonObject = objectSchema(
     "scanned" to prop("integer"),
     "matched" to prop("integer"),
     "returned" to prop("integer"),
+    "context" to prop("integer"),
 )
 
 internal val logLineOutputSchema: JsonObject = objectSchema(

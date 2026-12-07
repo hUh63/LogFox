@@ -35,6 +35,8 @@ class ReadLogsTool(
             "(pass the highest #id back as since_id to poll incrementally). " +
             "To wait for new output, prefer wait_for_logs: it long-polls server-side, so one " +
             "request replaces a polling loop. " +
+            "With since_id, a backlog larger than count is returned from its oldest unseen line, " +
+            "so repeated polls see every line in order (use the returned last_id as the next since_id). " +
             "Line format: #id UID PID TID Package Level/Tag: Content"
 
     override val inputSchema: JsonObject = JsonObject().apply {
@@ -99,9 +101,14 @@ class ReadLogsTool(
                 val snapshot = getLogsSnapshotUseCase()
 
                 // Incremental polling: ids are strictly increasing, so a caller can pass the
-                // last id it saw and only get what arrived since - no duplicate lines, and the
-                // takeLast(count) window no longer hides new rows behind old ones. A binary
-                // search keeps the cost at O(log n) instead of filtering (copying) the buffer
+                // last id it saw and only get what arrived since. A binary search keeps the
+                // cost at O(log n) instead of filtering (copying) the buffer.
+                //
+                // A backlog larger than `count` is delivered from its *beginning*
+                // (`start until start + count`). Taking the tail of the unseen window - what
+                // takeLast did here - silently skipped everything in the middle whenever more
+                // than `count` lines arrived between two polls, so a polling client lost logs
+                // and could never catch up.
                 if (sinceId == null) {
                     snapshot.takeLast(count)
                 } else {
@@ -110,7 +117,7 @@ class ReadLogsTool(
                     if (start >= snapshot.size) {
                         emptyList()
                     } else {
-                        snapshot.subList(start, snapshot.size).takeLast(count)
+                        snapshot.subList(start, minOf(start + count, snapshot.size))
                     }
                 }
             }
@@ -172,7 +179,12 @@ class ReadLogsTool(
 
                     emptyList()
                 } else {
-                    val fresh = lines.takeLastWhile { it.id > last }
+                    // A clear + restart resets ids to 0, so "id > last" would never match again
+                    // and a live read would silently return nothing for its whole window
+                    if (lines.isNotEmpty() && lines.last().id < last) lastId = lines.first().id - 1
+
+                    val floor = lastId ?: last
+                    val fresh = lines.takeLastWhile { it.id > floor }
 
                     if (fresh.isNotEmpty()) lastId = fresh.last().id
 

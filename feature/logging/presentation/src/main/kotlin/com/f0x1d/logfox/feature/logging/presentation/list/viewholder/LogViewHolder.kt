@@ -66,9 +66,23 @@ class LogViewHolder(
         }
     }
 
+    /**
+     * Text size last applied, in the same unit [bindTo] receives it (sp).
+     *
+     * `TextView.setTextSize` re-runs the layout pass even when the value did not change, and a
+     * scrolling list rebinds a row on every frame - so the size is only pushed when it actually
+     * differs. Comparing [ItemLogBinding.logText]'s `textSize` (px) against the item (sp) would
+     * never be equal, hence the tracked value.
+     */
+    private var appliedTextSize: Float = -1f
+
     override fun ItemLogBinding.bindTo(data: LogLineItem) {
-        logText.textSize = data.textSize
-        levelView.textSize = data.textSize
+        if (appliedTextSize != data.textSize) {
+            appliedTextSize = data.textSize
+
+            logText.textSize = data.textSize
+            levelView.textSize = data.textSize
+        }
 
         logText.text = data.displayText
 

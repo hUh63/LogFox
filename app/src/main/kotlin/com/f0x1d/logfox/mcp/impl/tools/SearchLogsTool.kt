@@ -2,6 +2,7 @@ package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
+import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
@@ -12,6 +13,7 @@ import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.util.TreeSet
 
 /**
  * `search_logs`: filters the in-memory buffer by text / level / tag and returns only matches.
@@ -29,6 +31,8 @@ class SearchLogsTool(
         "Search the buffered logs. Filters by case-insensitive substring (or regex when regex=true), " +
             "optionally by exact level (V/D/I/W/E/F/S) and by tag substring. " +
             "Pass since_id to search only lines newer than what you have already seen. " +
+            "Pass context=1..3 to include the lines surrounding each match (indented, so a " +
+            "single call is enough to see what led up to an error instead of get_log_line per row). " +
             "Returns matching lines (each prefixed with #id, usable with get_log_line) plus how " +
             "many lines were scanned and how many matched."
 
@@ -86,6 +90,18 @@ class SearchLogsTool(
                         )
                     },
                 )
+                add(
+                    "context",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "Lines of context around each match (0-3, default 0). Context lines " +
+                                "are indented by two spaces; matches are not.",
+                        )
+                        addProperty("default", 0)
+                    },
+                )
             },
         )
 
@@ -101,6 +117,7 @@ class SearchLogsTool(
         val regex = runCatching { params.get("regex")?.asBoolean }.getOrNull() ?: false
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val contextLines = (params.intOrNull("context") ?: 0).coerceIn(0, MAX_CONTEXT)
 
         if (query.isBlank() && levelText == null && tagQuery == null) {
             return ToolResult.Error("Provide at least one of query, level or tag")
@@ -145,9 +162,14 @@ class SearchLogsTool(
 
             var matched = 0
 
-            // Pre-size: a match line is ~100-150 chars, so this avoids most of the
-            // reallocations a growing builder would do on a 2000-line answer
-            val builder = StringBuilder(minOf(count * 120, MAX_OUTPUT_CHARS_GUESS))
+            // Grows on demand: pre-sizing to count * 120 allocated ~240 KB for a request that
+            // ends up matching three lines, and search_logs is polled in loops
+            val builder = StringBuilder(minOf(count * 120, OUTPUT_PRESIZE_CHARS))
+
+            // With context the rows must come out in buffer order and without duplicates, so
+            // positions are collected and emitted afterwards instead of appending inline
+            val picked: TreeSet<Int>? = if (contextLines > 0) TreeSet() else null
+            val matchIds: HashSet<Long>? = if (contextLines > 0) HashSet() else null
 
             for (position in start until lines.size) {
                 val line = lines[position]
@@ -159,11 +181,27 @@ class SearchLogsTool(
                 matched++
 
                 if (matched <= count) {
-                    McpLogLine.appendId(builder, line.id)
-                    builder.append('[').append(line.level.letter).append("] ")
-                    builder.append(line.tag)
-                    appendSep(builder)
-                    builder.append(line.content).append('\n')
+                    if (picked == null) {
+                        appendLine(builder, line)
+                    } else {
+                        matchIds?.add(line.id)
+
+                        val from = (position - contextLines).coerceAtLeast(start)
+                        val to = (position + contextLines).coerceAtMost(lines.lastIndex)
+
+                        for (index in from..to) picked.add(index)
+                    }
+                }
+            }
+
+            if (picked != null) {
+                for (position in picked) {
+                    val line = lines[position]
+
+                    // The indent is the only difference between a match and its surroundings
+                    if (matchIds?.contains(line.id) != true) builder.append(CONTEXT_INDENT)
+
+                    appendLine(builder, line)
                 }
             }
 
@@ -181,6 +219,7 @@ class SearchLogsTool(
             addProperty("matched", matched)
             addProperty("returned", returned)
             sinceId?.let { addProperty("since_id", it) }
+            if (contextLines > 0) addProperty("context", contextLines)
         }
 
         if (matched == 0) {
@@ -202,16 +241,25 @@ class SearchLogsTool(
         ToolResult.Error("Failed to search logs: ${e.message}")
     }
 
-    private fun appendSep(builder: StringBuilder) {
-        if (builder.isNotEmpty()) builder.append(": ")
+    private fun appendLine(builder: StringBuilder, line: LogLine) {
+        McpLogLine.appendId(builder, line.id)
+        builder.append('[').append(line.level.letter).append("] ")
+
+        if (line.tag.isNotEmpty()) {
+            builder.append(line.tag).append(": ")
+        }
+
+        builder.append(line.content).append('\n')
     }
 
     private companion object {
         const val DEFAULT_COUNT = 100
         const val MAX_COUNT = 2_000
         const val MAX_REGEX_LENGTH = 512
+        const val MAX_CONTEXT = 3
+        const val CONTEXT_INDENT = "  "
 
-        /** Upper bound for the pre-sized output builder (chars). */
-        const val MAX_OUTPUT_CHARS_GUESS = 256 * 1024
+        /** Start of the output builder; it grows only when the answer is actually large. */
+        const val OUTPUT_PRESIZE_CHARS = 8 * 1024
     }
 }

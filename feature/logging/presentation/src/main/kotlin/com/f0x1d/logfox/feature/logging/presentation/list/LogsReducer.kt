@@ -15,92 +15,77 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         command: LogsCommand,
     ): ReduceResult<LogsState, LogsSideEffect> = when (command) {
         is LogsCommand.LogsLoaded -> {
-            if (state.paused) {
-                val paramsChanged = command.query != state.query ||
-                    command.filters != state.filters ||
-                    command.caseSensitive != state.caseSensitive ||
-                    command.showLogValues != state.showLogValues
+            val paramsChanged = command.query != state.query ||
+                command.filters != state.filters ||
+                command.caseSensitive != state.caseSensitive ||
+                command.showLogValues != state.showLogValues
 
-                if (paramsChanged) {
-                    state.copy(
-                        query = command.query,
-                        caseSensitive = command.caseSensitive,
-                        filters = command.filters,
-                        showLogValues = command.showLogValues,
-                        logsChanged = true,
-                        listRevision = state.listRevision + 1,
-                    ).noSideEffects()
-                } else {
-                    state.noSideEffects()
-                }
-            } else {
-                val paramsChanged = command.query != state.query ||
-                    command.filters != state.filters ||
-                    command.caseSensitive != state.caseSensitive ||
-                    command.showLogValues != state.showLogValues
-
-                // The service pushes a buffer snapshot every few hundred milliseconds even
-                // when nothing arrived. Bumping listRevision for those re-filtered,
-                // re-formatted and re-diffed the whole list (up to 10k rows) several times a
-                // second, which showed up as jank, GC churn and battery drain
-                //
-                // The last row is compared as a whole, not just its content: a continuation
-                // line can change the tag/level/time as well, and ids are reused after a
-                // "clear + restart", so id equality alone would freeze the list on the very
-                // first tick of the new session
-                val logsUnchanged = !paramsChanged && (
-                    state.logs === command.logs ||
-                        (state.logs.size == command.logs.size &&
-                            state.logs.firstOrNull()?.id == command.logs.firstOrNull()?.id &&
-                            state.logs.lastOrNull() == command.logs.lastOrNull())
-                    )
-
-                if (logsUnchanged) return@reduce state.noSideEffects()
-
-                // Drop expand overrides of lines that were already evicted from the buffer:
-                // the map was only ever added to, so it grew for the whole session (and ids
-                // are reused after a clear, leaking stale expand state into new lines).
-                // Building the id set is only needed when there is something to prune.
-                val needsPruning = state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty()
-
-                val visibleIds = if (needsPruning) {
-                    command.logs.mapTo(HashSet(command.logs.size)) { it.id }
-                } else {
-                    null
-                }
-
-                // Selection must follow the buffer as well. Keeping ids that no longer
-                // exist left the toolbar stuck in selection mode with a count larger than
-                // the visible rows, and "copy/export selected" silently produced nothing
-                val selectedIds = if (visibleIds == null) {
-                    state.selectedIds
-                } else {
-                    state.selectedIds.filterTo(HashSet()) { it in visibleIds }
-                }
-
-                val newState = state.copy(
-                    logs = command.logs,
-                    query = command.query,
-                    caseSensitive = command.caseSensitive,
-                    filters = command.filters,
-                    showLogValues = command.showLogValues,
-                    expandedOverrides = if (visibleIds == null) {
-                        state.expandedOverrides
-                    } else {
-                        state.expandedOverrides.filterKeys { it in visibleIds }
-                    },
-                    selectedIds = selectedIds,
-                    logsChanged = true,
-                    listRevision = state.listRevision + 1,
+            // The service pushes a buffer snapshot every few hundred milliseconds even
+            // when nothing arrived. Bumping listRevision for those re-filtered,
+            // re-formatted and re-diffed the whole list (up to 10k rows) several times a
+            // second, which showed up as jank, GC churn and battery drain
+            //
+            // The last row is compared as a whole, not just its content: a continuation
+            // line can change the tag/level/time as well, and ids are reused after a
+            // "clear + restart", so id equality alone would freeze the list on the very
+            // first tick of the new session
+            val logsUnchanged = !paramsChanged && (
+                state.logs === command.logs ||
+                    (state.logs.size == command.logs.size &&
+                        state.logs.firstOrNull()?.id == command.logs.firstOrNull()?.id &&
+                        state.logs.lastOrNull() == command.logs.lastOrNull())
                 )
 
-                if (selectedIds.size != state.selectedIds.size) {
-                    newState.withSideEffects(
-                        LogsSideEffect.SyncSelectedLines(newState.logsByIds(selectedIds)),
-                    )
+            if (logsUnchanged) return@reduce state.noSideEffects()
+
+            // "Paused" means "do not follow the tail", not "stop receiving rows". Freezing
+            // the buffer as well made a list the user had merely scrolled through stop
+            // updating for good - indistinguishable from a broken logging pipeline - and the
+            // unread counter could never grow while it was frozen.
+
+            // Drop expand overrides of lines that were already evicted from the buffer:
+            // the map was only ever added to, so it grew for the whole session (and ids
+            // are reused after a clear, leaking stale expand state into new lines).
+            // Building the id set is only needed when there is something to prune.
+            val needsPruning = state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty()
+
+            val visibleIds = if (needsPruning) {
+                command.logs.mapTo(HashSet(command.logs.size)) { it.id }
+            } else {
+                null
+            }
+
+            // Selection must follow the buffer as well. Keeping ids that no longer
+            // exist left the toolbar stuck in selection mode with a count larger than
+            // the visible rows, and "copy/export selected" silently produced nothing
+            val selectedIds = if (visibleIds == null) {
+                state.selectedIds
+            } else {
+                state.selectedIds.filterTo(HashSet()) { it in visibleIds }
+            }
+
+            val newState = state.copy(
+                logs = command.logs,
+                query = command.query,
+                caseSensitive = command.caseSensitive,
+                filters = command.filters,
+                showLogValues = command.showLogValues,
+                expandedOverrides = if (visibleIds == null) {
+                    state.expandedOverrides
                 } else {
-                    newState.noSideEffects()
-                }
+                    state.expandedOverrides.filterKeys { it in visibleIds }
+                },
+                selectedIds = selectedIds,
+                logsChanged = true,
+                listRevision = state.listRevision + 1,
+            )
+
+            if (selectedIds.size != state.selectedIds.size) {
+                newState.withSideEffects(
+                    LogsSideEffect.SyncSelectedLines(newState.logsByIds(selectedIds)),
+                )
+            } else {
+                newState.noSideEffects()
             }
         }
 

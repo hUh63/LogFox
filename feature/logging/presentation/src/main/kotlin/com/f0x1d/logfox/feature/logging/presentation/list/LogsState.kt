@@ -8,6 +8,13 @@ import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
 
 internal data class LogsState(
     val logs: List<LogLine>,
+    /**
+     * "Do not follow the tail while new rows arrive" - *not* "stop receiving rows".
+     *
+     * The rows keep updating in the background; the list simply stops scrolling to the end,
+     * so reading history is not disturbed by an auto-scroll. Freezing the buffer itself made
+     * a list the user had scrolled through look permanently broken.
+     */
     val paused: Boolean,
     val query: String?,
     val levelFilters: Set<LogLevel>,
