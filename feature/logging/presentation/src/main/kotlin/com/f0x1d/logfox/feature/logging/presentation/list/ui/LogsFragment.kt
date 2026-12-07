@@ -53,6 +53,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import java.util.Locale
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -75,6 +76,17 @@ internal class LogsFragment :
     internal lateinit var loggingServiceDelegate: LoggingServiceDelegate
 
     private var lastLevelFilters: Set<LogLevel>? = null
+
+    /**
+     * Whether the list should follow new rows.
+     *
+     * Tracked explicitly instead of asking `canScrollVertically(1)` on every refresh tick: the
+     * answer of a view that has not been laid out yet ("this list cannot scroll") depends on
+     * whether the first render happens before or after the first layout pass, so the follow
+     * state was inferred from timing. The flag lives on the fragment and therefore survives the
+     * recreation of the view, which is exactly when it matters.
+     */
+    private var followTail: Boolean = true
 
     /**
      * Newest log id that was on screen while the list was following the tail.
@@ -164,8 +176,9 @@ internal class LogsFragment :
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = FragmentLogsBinding.inflate(inflater, container, false)
 
     override fun FragmentLogsBinding.onViewCreated(view: View, savedInstanceState: Bundle?) {
-        // A re-created view gets a brand new RecyclerView: force the next render to submit
-        // the list again, otherwise the screen came back empty after switching backends
+        // A re-created view must not replay the "levels applied" toast that belonged to the
+        // previous view: forgetting the last rendered level set makes the first render a no-op
+        // for the change checks (the summary/chips are still rendered unconditionally)
         lastLevelFilters = null
 
         // A new view also has empty summary/chip widgets: reset the "already rendered"
@@ -334,6 +347,7 @@ internal class LogsFragment :
         if (adapter.itemCount > 0) {
             logsRecycler.scrollToPosition(adapter.itemCount - 1)
             followedLogId = adapter.currentList.lastOrNull()?.logLineId ?: followedLogId
+            followTail = true
         }
         logsRecycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
@@ -365,7 +379,9 @@ internal class LogsFragment :
                 override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                     // Back at the tail means everything on screen has been read: drop the
                     // "N new lines" counter and re-anchor the follow position
-                    if (!recyclerView.canScrollVertically(1)) {
+                    followTail = !recyclerView.canScrollVertically(1)
+
+                    if (followTail) {
                         if (binding.newLogsChip.isVisible) binding.newLogsChip.isVisible = false
 
                         lastNewLogsCount = 0
@@ -743,7 +759,7 @@ internal class LogsFragment :
                 null
             } else {
                 getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
-                    " · $visibleCount"
+                    " · " + formatCount(visibleCount)
             }
 
             levelFilterSummary.text = levelSummary
@@ -786,6 +802,10 @@ internal class LogsFragment :
             placeholderLayout.placeholderText.setText(placeholderText)
         }
     }
+
+    /** 12345 -> "12,345": the applied-row count stays readable once the buffer is large. */
+    private fun formatCount(count: Int): String =
+        if (count < 1000) count.toString() else String.format(Locale.getDefault(), "%,d", count)
 
     private fun FragmentLogsBinding.processSelectedItems(
         selecting: Boolean,
@@ -939,10 +959,10 @@ internal class LogsFragment :
             null
         }
 
-        // Auto-follow only when the user was already at the bottom. The old code scrolled to
-        // the end on *every* refresh, so scrolling up to read history was fought by a
-        // stopScroll()+scrollToPosition() every few hundred milliseconds.
-        val wasAtBottom = !logsRecycler.canScrollVertically(1)
+        // Follow only while the user is at the tail. Tracked as explicit state (see followTail):
+        // inferring it from canScrollVertically() made the result depend on whether the first
+        // render of a recreated view ran before or after its first layout pass.
+        val wasAtBottom = followTail
 
         // The list adapter applies row changes incrementally (append/evict), so comparing the
         // count before the submit tells us whether scrolling is needed at all
