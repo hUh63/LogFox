@@ -163,6 +163,17 @@ internal class LogsFragment :
         // the list again, otherwise the screen came back empty after switching backends
         lastLevelFilters = null
 
+        // A new view also has empty summary/chip widgets: reset the "already rendered"
+        // bookkeeping, otherwise the idempotence checks would skip the first render and the
+        // level summary / unread chip would stay blank
+        lastSummaryLevels = null
+        lastSummaryCount = -1
+        lastNewLogsCount = -1
+        followedLogId = -1L
+
+        // Measured again against this view: the previous baseline belonged to a dead one
+        recyclerBaseBottomPadding = -1
+
         requireContext().isHorizontalOrientation.also { horizontalOrientation ->
             logsRecycler.applyInsetter {
                 type(navigationBars = true) {
