@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.mcp.impl
 
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpProtocol
@@ -274,7 +275,28 @@ internal class McpHttpServer(
 
             path == "/mcp" && request.method == "DELETE" -> handleMcpDelete(request, output)
 
-            path == "/logs" -> handleLogsSse(output)
+            path == "/logs" -> {
+                // Optional server-side filters: a client that only cares about errors stops
+                // receiving (and paying for) every debug line at the source.
+                val levelText = request.query["level"]?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+                val level = levelText?.let { text ->
+                    LogLevel.entries.firstOrNull { it.letter == text || it.name == text }
+                }
+
+                if (levelText != null && level == null) {
+                    writeJson(
+                        output,
+                        JsonObject().apply { addProperty("error", "Unknown level: $levelText (V/D/I/W/E/F/S)") },
+                        status = "400 Bad Request",
+                    )
+                } else {
+                    handleLogsSse(
+                        output = output,
+                        level = level,
+                        tagFilter = request.query["tag"]?.trim()?.takeIf { it.isNotEmpty() },
+                    )
+                }
+            }
 
             // State-changing endpoints must be POST: a bare GET is what a cross-site
             // <img>/<script> can trigger without an Origin header, which isAllowedOrigin
@@ -705,7 +727,11 @@ internal class McpHttpServer(
 
     // region REST endpoints
 
-    private suspend fun handleLogsSse(output: OutputStream) {
+    private suspend fun handleLogsSse(
+        output: OutputStream,
+        level: LogLevel? = null,
+        tagFilter: String? = null,
+    ) {
         // A raw socket stream made every write() a syscall, and one log line is three writes.
         // A 16 KB buffer turns a burst of lines into a handful of syscalls.
         val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
@@ -750,7 +776,12 @@ internal class McpHttpServer(
                     }
 
                     for (position in start until batch.size) {
-                        lines.send(batch[position])
+                        val line = batch[position]
+
+                        if (level != null && line.level != level) continue
+                        if (tagFilter != null && !line.tag.contains(tagFilter, ignoreCase = true)) continue
+
+                        lines.send(line)
                     }
                 }
             } catch (throwable: Throwable) {
@@ -1371,7 +1402,7 @@ internal class McpHttpServer(
         private val ENDPOINTS = listOf(
             Triple("/sse", "GET", "MCP SSE transport"),
             Triple("/messages?sessionId=xxx", "POST", "MCP JSON-RPC"),
-            Triple("/logs", "GET", "SSE log stream"),
+            Triple("/logs", "GET", "SSE log stream (optional level=, tag= filters)"),
             Triple("/logs/clear", "POST", "Alias of tool clear_logs"),
             Triple("/query", "GET", "Alias of tool get_query"),
             Triple("/query/set", "POST", "Alias of tool set_query (raw body or {\"query\": ...})"),
