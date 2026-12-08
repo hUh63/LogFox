@@ -28,6 +28,15 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
 
     private val items = ArrayList<T>()
 
+    /**
+     * The exact list object handed over last time.
+     *
+     * The mapper returns the very same (immutable) row list while nothing changed, which makes an
+     * idle refresh tick a reference comparison instead of a full copy of every row plus the
+     * overlap scan below. Callers must pass immutable lists - view state lists are.
+     */
+    private var lastSubmitted: List<T>? = null
+
     final override val currentList: List<T> get() = items
 
     final override fun getItemCount(): Int = items.size
@@ -69,10 +78,12 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
      * falls back to a full reset, which is a one-off user action and needs no diff either.
      */
     fun submitList(newItems: List<T>, commitCallback: (() -> Unit)? = null) {
-        if (newItems === items) {
+        if (newItems === items || newItems === lastSubmitted) {
             commitCallback?.invoke()
             return
         }
+
+        lastSubmitted = newItems
 
         try {
             sync(newItems)

@@ -199,12 +199,21 @@ internal class LogsViewStateMapper @Inject constructor(
         }
 
         // Once lines get evicted from the buffer their entries would stay behind forever (a
-        // new line every few ms). Sweeping only when the cache has clearly outgrown the list
-        // keeps the hot path free of per-tick bookkeeping. The rows are the filtered lines, so
-        // their ids are all that is alive.
+        // new line every few ms). Sweeping only when the cache has clearly outgrown the rows
+        // keeps the hot path free of per-tick bookkeeping. Ids only increase inside a session,
+        // so dropping everything below the first visible id is enough - and it allocates
+        // nothing, unlike the old build-a-set-then-retainAll sweep that walked the whole cache.
         if (itemCache.size > logs.size + 1_024) {
-            val alive = logs.mapTo(HashSet(logs.size)) { it.logLineId }
-            itemCache.keys.retainAll(alive)
+            val oldestVisible = logs.firstOrNull()?.logLineId
+            if (oldestVisible == null) {
+                // Every line was cleared; nothing in the cache can be reused by the next session
+                // anyway (ids restart from 0, and the signature includes the timestamp)
+                itemCache.clear()
+            } else {
+                itemCache.keys.removeAll { it < oldestVisible }
+                // Ids restart from 0 after a clear, leaving entries above the new head behind
+                if (itemCache.size > logs.size + 1_024) itemCache.clear()
+            }
         }
 
         last = Snapshot(
