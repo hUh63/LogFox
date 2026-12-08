@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.logging.presentation.list.ui
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.LayoutInflater
@@ -102,6 +103,9 @@ internal class LogsFragment :
     /** Inputs of the last rendered level-filter summary; see processQueryAndFilters. */
     private var lastSummaryLevels: Set<LogLevel>? = null
     private var lastSummaryCount: Int = -1
+
+    /** When the count-only part of the summary was last refreshed (throttled, see above). */
+    private var lastSummaryUpdateAt: Long = 0L
 
     /** Inputs of the last rendered toolbar subtitle and placeholder text. */
     private var lastSubtitleQuery: String? = null
@@ -756,19 +760,29 @@ internal class LogsFragment :
         // Refresh runs every few hundred milliseconds: only touch the TextView when the
         // rendered summary would actually change (setText with the same text still walks
         // the layout machinery)
-        if (levels != lastSummaryLevels || visibleCount != lastSummaryCount) {
-            lastSummaryLevels = levels
-            lastSummaryCount = visibleCount
+        val summaryLevelsChanged = levels != lastSummaryLevels
 
-            val levelSummary = if (levels.isEmpty()) {
-                null
-            } else {
-                getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
-                    " · " + formatCount(visibleCount)
+        if (summaryLevelsChanged || visibleCount != lastSummaryCount) {
+            // The count moves on every refresh tick (new rows arrive), but 3 Hz text relayouts
+            // are pure churn: a different level set is applied immediately, a count-only change
+            // at most every SUMMARY_MIN_INTERVAL_MS
+            val now = SystemClock.uptimeMillis()
+
+            if (summaryLevelsChanged || now - lastSummaryUpdateAt >= SUMMARY_MIN_INTERVAL_MS) {
+                lastSummaryLevels = levels
+                lastSummaryCount = visibleCount
+                lastSummaryUpdateAt = now
+
+                val levelSummary = if (levels.isEmpty()) {
+                    null
+                } else {
+                    getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
+                        " · " + formatCount(visibleCount)
+                }
+
+                levelFilterSummary.text = levelSummary
+                levelFilterSummary.visibility = if (levelSummary == null) View.GONE else View.VISIBLE
             }
-
-            levelFilterSummary.text = levelSummary
-            levelFilterSummary.visibility = if (levelSummary == null) View.GONE else View.VISIBLE
         }
 
         // Read from the cache so the per-tick path does not re-format the string just to
@@ -967,18 +981,19 @@ internal class LogsFragment :
 
         adapter.submitList(items) {
             try {
-                if (paused) {
-                    // "Paused" only means "do not follow the tail": the rows themselves stay
-                    // live, so the reading position must not be touched either
-                } else if (wasAtBottom) {
-                    // Only when rows actually appeared: scrolling a list that is already at the
-                    // bottom costs a layout pass per refresh tick
-                    if (adapter.itemCount != countBefore || levelsChanged) scrollLogToBottom()
-                } else if (levelsChanged) {
-                    // A different level set means a different list. Keeping the old scroll
-                    // anchor made a 40-row "only E" result open at its *end* (the offset is
-                    // clamped to the new size), which reads as "the level filter did nothing"
-                    logsRecycler.scrollToPosition(0)
+                // A paused list only means "do not follow the tail": its rows stay live, so
+                // nothing may touch the reading position either
+                if (!paused) {
+                    if (wasAtBottom) {
+                        // Only when rows actually appeared: scrolling a list that is already at
+                        // the bottom costs a layout pass per refresh tick
+                        if (adapter.itemCount != countBefore || levelsChanged) scrollLogToBottom()
+                    } else if (levelsChanged) {
+                        // A different level set means a different list. Keeping the old scroll
+                        // anchor made a 40-row "only E" result open at its *end* (the offset is
+                        // clamped to the new size), which reads as "the level filter did nothing"
+                        logsRecycler.scrollToPosition(0)
+                    }
                 }
             } catch (throwable: Throwable) {
                 // The commit callback runs on the main thread after render() returned, so
@@ -1070,3 +1085,6 @@ private const val KEY_LEVEL_FILTERS = "logfox_level_filters"
  * threshold is generous - and the check only runs when the user comes back to the list.
  */
 private const val STALE_RESTART_MS = 45_000L
+
+/** Count-only summary updates are throttled to this interval; a level change applies at once. */
+private const val SUMMARY_MIN_INTERVAL_MS = 500L
