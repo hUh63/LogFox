@@ -1,6 +1,8 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
+import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
@@ -97,17 +99,19 @@ class LogStatsTool(
 
             val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
 
-            val levels = LinkedHashMap<String, Int>()
+            // One IntArray slot per level instead of a String-keyed map with boxed counters:
+            // a 60k-line pass used to do 60k map lookups and (above 127) 60k boxed increments
+            val levelCounts = IntArray(LogLevel.entries.size)
             val tags = HashMap<String, Int>()
             val packages = HashMap<String, Int>()
-            val errorLines = ArrayDeque<com.f0x1d.logfox.feature.logging.api.model.LogLine>(errors)
+            val errorLines = ArrayDeque<LogLine>(errors)
 
             for (position in start until lines.size) {
                 val line = lines[position]
 
                 if (levelFilter != null && line.level != levelFilter) continue
 
-                levels.merge(line.level.letter, 1, Int::plus)
+                levelCounts[line.level.ordinal]++
                 if (line.tag.isNotEmpty()) tags.merge(line.tag, 1, Int::plus)
 
                 val packageName = line.packageName
@@ -124,7 +128,7 @@ class LogStatsTool(
                 buffered = lines.size,
                 newestId = lines.lastOrNull()?.id,
                 oldestId = if (start < lines.size) lines[start].id else null,
-                levels = levels,
+                levels = buildLevelCounts(levelCounts),
                 tags = tags.entries.sortedByDescending { it.value }.take(top),
                 packages = packages.entries.sortedByDescending { it.value }.take(top),
                 errors = errorLines.toList(),
@@ -187,6 +191,17 @@ class LogStatsTool(
         ToolResult.Error("Failed to build log stats: ${e.message}")
     }
 
+    private fun buildLevelCounts(counts: IntArray): Map<String, Int> {
+        val levels = LinkedHashMap<String, Int>(LogLevel.entries.size)
+
+        for (level in LogLevel.entries) {
+            val count = counts[level.ordinal]
+            if (count > 0) levels[level.letter] = count
+        }
+
+        return levels
+    }
+
     private class Stats(
         val total: Int,
         val buffered: Int,
@@ -195,7 +210,7 @@ class LogStatsTool(
         val levels: Map<String, Int>,
         val tags: List<Map.Entry<String, Int>>,
         val packages: List<Map.Entry<String, Int>>,
-        val errors: List<com.f0x1d.logfox.feature.logging.api.model.LogLine>,
+        val errors: List<LogLine>,
     )
 
     private companion object {
@@ -207,5 +222,4 @@ class LogStatsTool(
 }
 
 /** Levels that deserve to be surfaced by default: errors and fatals. */
-private fun com.f0x1d.logfox.feature.logging.api.model.LogLevel.isProblem(): Boolean =
-    name == "ERROR" || name == "FATAL" || letter == "E" || letter == "F"
+private fun LogLevel.isProblem(): Boolean = this == LogLevel.ERROR || this == LogLevel.FATAL
