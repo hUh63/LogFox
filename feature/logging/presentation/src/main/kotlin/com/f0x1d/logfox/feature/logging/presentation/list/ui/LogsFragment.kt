@@ -356,26 +356,23 @@ internal class LogsFragment :
         logsRecycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
-                    // Only a real finger drag may pause the flow. Resizing the window
-                    // (split screen / freeform), a data set change and our own
-                    // scrollToPosition() all end in SCROLL_STATE_IDLE, and pausing on those
-                    // froze the list right after every refresh - which is why the log
-                    // "stopped" as soon as the app was put into a small window.
-                    when (newState) {
-                        RecyclerView.SCROLL_STATE_DRAGGING -> send(LogsCommand.Pause)
+                    // Scrolling never pauses the stream. Rows keep arriving while the list
+                    // keeps its reading position (the adapter reports exact range changes, so
+                    // RecyclerView offsets the visible holders instead of jumping), and
+                    // followTail alone decides whether the view sticks to the tail. Pausing on
+                    // a drag made "I scrolled once" and "logging is broken" look identical.
+                    //
+                    // The one thing still handled here: an *explicitly* paused list resumes
+                    // when the user reaches the bottom (if the preference allows it).
+                    if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                        // Read the store's synchronous state: the mapped one lags behind
+                        val domain = viewModel.domainState.value
 
-                        RecyclerView.SCROLL_STATE_IDLE -> {
-                            // Read the store's synchronous state: the mapped one lags behind,
-                            // so a fast drag followed by a quick release saw paused == false and
-                            // never resumed, leaving the list frozen on the old rows.
-                            val domain = viewModel.domainState.value
-
-                            if (domain.paused &&
-                                domain.resumeLoggingWithBottomTouch &&
-                                !recyclerView.canScrollVertically(1)
-                            ) {
-                                send(LogsCommand.Resume)
-                            }
+                        if (domain.paused &&
+                            domain.resumeLoggingWithBottomTouch &&
+                            !recyclerView.canScrollVertically(1)
+                        ) {
+                            send(LogsCommand.Resume)
                         }
                     }
                 }
