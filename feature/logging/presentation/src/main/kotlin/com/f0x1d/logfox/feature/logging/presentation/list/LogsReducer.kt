@@ -43,11 +43,18 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             // updating for good - indistinguishable from a broken logging pipeline - and the
             // unread counter could never grow while it was frozen.
 
-            // Drop expand overrides of lines that were already evicted from the buffer:
-            // the map was only ever added to, so it grew for the whole session (and ids
-            // are reused after a clear, leaking stale expand state into new lines).
-            // Building the id set is only needed when there is something to prune.
-            val needsPruning = state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty()
+            // Drop selection/expand entries of lines that were already evicted from the
+            // buffer: the sets were only ever added to, so they grew for the whole session (and
+            // ids are reused after a clear, leaking stale expand state into new lines).
+            //
+            // The buffer only evicts from its head, so when the new snapshot still starts with
+            // the very same line nothing was lost and neither set has to be rebuilt - which also
+            // keeps their identity stable, letting the view state mapper reuse the previous rows
+            // instead of mapping the whole buffer again.
+            val headMoved = state.logs.firstOrNull()?.id != command.logs.firstOrNull()?.id
+
+            val needsPruning = headMoved &&
+                (state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty())
 
             val visibleIds = if (needsPruning) {
                 command.logs.mapTo(HashSet(command.logs.size)) { it.id }
@@ -57,11 +64,20 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             // Selection must follow the buffer as well. Keeping ids that no longer
             // exist left the toolbar stuck in selection mode with a count larger than
-            // the visible rows, and "copy/export selected" silently produced nothing
+            // the visible rows, and "copy/export selected" silently produced nothing.
+            // When nothing was dropped the previous instance is kept on purpose.
             val selectedIds = if (visibleIds == null) {
                 state.selectedIds
             } else {
-                state.selectedIds.filterTo(HashSet()) { it in visibleIds }
+                val pruned = state.selectedIds.filterTo(HashSet()) { it in visibleIds }
+                if (pruned.size == state.selectedIds.size) state.selectedIds else pruned
+            }
+
+            val expandedOverrides = if (visibleIds == null) {
+                state.expandedOverrides
+            } else {
+                val pruned = state.expandedOverrides.filterKeys { it in visibleIds }
+                if (pruned.size == state.expandedOverrides.size) state.expandedOverrides else pruned
             }
 
             val newState = state.copy(
@@ -70,11 +86,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 caseSensitive = command.caseSensitive,
                 filters = command.filters,
                 showLogValues = command.showLogValues,
-                expandedOverrides = if (visibleIds == null) {
-                    state.expandedOverrides
-                } else {
-                    state.expandedOverrides.filterKeys { it in visibleIds }
-                },
+                expandedOverrides = expandedOverrides,
                 selectedIds = selectedIds,
                 logsChanged = true,
                 listRevision = state.listRevision + 1,
