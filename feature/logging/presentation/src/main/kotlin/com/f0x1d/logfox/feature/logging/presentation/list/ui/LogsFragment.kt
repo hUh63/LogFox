@@ -121,7 +121,15 @@ internal class LogsFragment :
      * `by lazy` list would keep pointing at the destroyed views, so the buttons the user
      * actually sees had no click listener and could not be selected anymore.
      */
-    private fun levelButtons() = listOf(
+    /**
+     * The level chips, resolved once per view.
+     *
+     * render() walks them on every refresh tick; building the list (and the seven pairs) each
+     * time was pure allocation.
+     */
+    private var levelButtonsCache: List<Pair<Chip, LogLevel>>? = null
+
+    private fun levelButtons(): List<Pair<Chip, LogLevel>> = levelButtonsCache ?: listOf(
         binding.levelV to LogLevel.VERBOSE,
         binding.levelD to LogLevel.DEBUG,
         binding.levelI to LogLevel.INFO,
@@ -129,7 +137,7 @@ internal class LogsFragment :
         binding.levelE to LogLevel.ERROR,
         binding.levelF to LogLevel.FATAL,
         binding.levelS to LogLevel.SILENT,
-    )
+    ).also { levelButtonsCache = it }
 
     /**
      * "Errors+" preset: everything that is worth looking at when something went wrong.
@@ -198,6 +206,9 @@ internal class LogsFragment :
 
         // Measured again against this view: the previous baseline belonged to a dead one
         recyclerBaseBottomPadding = -1
+
+        // The chips belong to the previous, destroyed view
+        levelButtonsCache = null
 
         requireContext().isHorizontalOrientation.also { horizontalOrientation ->
             logsRecycler.applyInsetter {
@@ -436,9 +447,9 @@ internal class LogsFragment :
             val lastLineTime = domain.logs.lastOrNull()?.dateAndTime ?: 0L
             val silentFor = System.currentTimeMillis() - lastLineTime
 
-            // A paused list is paused because the user asked for it: never restart behind
-            // their back, just make sure the service is alive
-            if (!domain.paused && lastLineTime > 0L && silentFor > STALE_RESTART_MS) {
+            // "Paused" only means "do not follow the tail" now - it is not a request to stop
+            // collecting, so a silently wedged pipeline is healed regardless of it
+            if (lastLineTime > 0L && silentFor > STALE_RESTART_MS) {
                 Log.w(LOGS_LOG_TAG, "log pipeline silent for ${silentFor}ms, restarting collection")
                 loggingServiceDelegate.restartLogging()
             } else {
@@ -565,6 +576,9 @@ internal class LogsFragment :
     }
 
     override fun render(state: LogsViewState) {
+        // Read the store's synchronous state once: it is used by three render steps, and the
+        // mapped state lags behind it during a fast drag
+        val domain = viewModel.domainState.value
         // Compute once, use everywhere: the summary, the toast and the adapter must all
         // describe the same rows. Computing them separately is how the summary could say
         // "only ID" while the adapter kept every line.
@@ -615,7 +629,7 @@ internal class LogsFragment :
             // the finger was still moving.
             binding.updateLogsList(
                 items = items,
-                paused = viewModel.domainState.value.paused,
+                paused = domain.paused,
                 levelsChanged = levelsChanged,
             )
         }
@@ -650,7 +664,7 @@ internal class LogsFragment :
                 selectedCount = selectedCount,
             )
         }
-        step("paused") { binding.processPaused(paused = viewModel.domainState.value.paused) }
+        step("paused") { binding.processPaused(paused = domain.paused) }
         step("level_presets") {
             // render() is not a FragmentLogsBinding extension (only onViewCreated is), so the
             // chip views have to be reached through binding here
