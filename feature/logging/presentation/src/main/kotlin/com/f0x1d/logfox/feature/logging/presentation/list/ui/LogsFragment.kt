@@ -343,15 +343,20 @@ internal class LogsFragment :
         logsRecycler.recycledViewPool.setMaxRecycledViews(0, 50)
         logsRecycler.adapter = adapter
 
+        // Whether the list was following the tail is part of the screen state, not of the
+        // view: a rotation must not pull a user who was reading history back to the newest
+        // line (and must not drop a user who was following it into the middle of the list).
+        followTail = savedInstanceState?.getBoolean(KEY_FOLLOW_TAIL, true) ?: true
+
         // The adapter survives a view recreation (it is a field of the fragment), so a
         // recreated RecyclerView starts at position 0 of a list that may hold thousands of
         // rows: the newest lines are off-screen at the bottom, `wasAtBottom` is false, and
         // auto-follow never resumes. To the user that is "the log list stopped" while the
-        // summary keeps counting. Anchor the recreated view at the tail instead.
-        if (adapter.itemCount > 0) {
+        // summary keeps counting. Anchor a following view at the tail instead - a view that
+        // was not following keeps the RecyclerView's own restored scroll position.
+        if (adapter.itemCount > 0 && followTail) {
             logsRecycler.scrollToPosition(adapter.itemCount - 1)
             followedLogId = adapter.currentList.lastOrNull()?.logLineId ?: followedLogId
-            followTail = true
         }
         logsRecycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
@@ -444,6 +449,8 @@ internal class LogsFragment :
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+
+        outState.putBoolean(KEY_FOLLOW_TAIL, followTail)
 
         runCatching {
             val levels = viewModel.domainState.value.levelFilters
@@ -1073,6 +1080,7 @@ private const val LOGS_LOG_TAG = "LogFoxLogs"
 
 /** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"
+private const val KEY_FOLLOW_TAIL = "logfox_follow_tail"
 
 /**
  * How long the buffer may stay silent before returning to the screen restarts collection.
