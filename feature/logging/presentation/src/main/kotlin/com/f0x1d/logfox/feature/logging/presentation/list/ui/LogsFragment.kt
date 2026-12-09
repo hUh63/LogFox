@@ -129,6 +129,18 @@ internal class LogsFragment :
      */
     private var levelButtonsCache: List<Pair<Chip, LogLevel>>? = null
 
+    /**
+     * Last values applied to the toolbar/selection widgets.
+     *
+     * render() runs a few times per second, and setting the same menu title, icon or visibility
+     * again still walks the toolbar's layout/invalidation path. They are only re-applied when the
+     * rendered state actually differs. Nullable so the first render after a view is (re)created
+     * always applies it - the menu and the FAB belong to that view.
+     */
+    private var lastRenderedPaused: Boolean? = null
+    private var lastRenderedSelecting: Boolean? = null
+    private var lastRenderedSelectedCount: Int = -1
+
     private fun levelButtons(): List<Pair<Chip, LogLevel>> = levelButtonsCache ?: listOf(
         binding.levelV to LogLevel.VERBOSE,
         binding.levelD to LogLevel.DEBUG,
@@ -207,8 +219,11 @@ internal class LogsFragment :
         // Measured again against this view: the previous baseline belonged to a dead one
         recyclerBaseBottomPadding = -1
 
-        // The chips belong to the previous, destroyed view
+        // The chips, the menu and the FAB belong to the previous, destroyed view
         levelButtonsCache = null
+        lastRenderedPaused = null
+        lastRenderedSelecting = null
+        lastRenderedSelectedCount = -1
 
         requireContext().isHorizontalOrientation.also { horizontalOrientation ->
             logsRecycler.applyInsetter {
@@ -659,12 +674,24 @@ internal class LogsFragment :
                 selectedCount = selectedVisible
             }
 
-            binding.processSelectedItems(
-                selecting = selecting,
-                selectedCount = selectedCount,
-            )
+            if (selecting != lastRenderedSelecting || selectedCount != lastRenderedSelectedCount) {
+                lastRenderedSelecting = selecting
+                lastRenderedSelectedCount = selectedCount
+
+                binding.processSelectedItems(
+                    selecting = selecting,
+                    selectedCount = selectedCount,
+                )
+            }
         }
-        step("paused") { binding.processPaused(paused = domain.paused) }
+        step("paused") {
+            val paused = domain.paused
+
+            if (paused != lastRenderedPaused) {
+                lastRenderedPaused = paused
+                binding.processPaused(paused = paused)
+            }
+        }
         step("level_presets") {
             // render() is not a FragmentLogsBinding extension (only onViewCreated is), so the
             // chip views have to be reached through binding here

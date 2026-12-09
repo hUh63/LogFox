@@ -51,7 +51,13 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             // the very same line nothing was lost and neither set has to be rebuilt - which also
             // keeps their identity stable, letting the view state mapper reuse the previous rows
             // instead of mapping the whole buffer again.
-            val headMoved = state.logs.firstOrNull()?.id != command.logs.firstOrNull()?.id
+            // The head moving covers eviction and "clear" from the UI. Ids also go backwards when
+            // the service restarts with an empty buffer behind the reducer's back (the new
+            // session's first line can even share its id with the old head), so a shrinking tail
+            // id counts as a reset as well - otherwise selection/expansion from the dead session
+            // would stick to unrelated new lines.
+            val headMoved = state.logs.firstOrNull()?.id != command.logs.firstOrNull()?.id ||
+                (command.logs.lastOrNull()?.id ?: -1L) < (state.logs.lastOrNull()?.id ?: -1L)
 
             val needsPruning = headMoved &&
                 (state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty())
