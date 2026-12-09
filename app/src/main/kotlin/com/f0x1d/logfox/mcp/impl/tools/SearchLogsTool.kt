@@ -205,14 +205,20 @@ class SearchLogsTool(
                 }
             }
 
-            Triple(lines.size - start, matched, builder)
+            // With context the text holds every picked position, which can be several times
+            // `count`; reporting `count` there made the structured payload disagree with the
+            // text (and with any token estimate derived from it)
+            SearchResult(
+                scanned = lines.size - start,
+                matched = matched,
+                returned = picked?.size ?: minOf(matched, count),
+                builder = builder,
+            )
         }
 
-        val (scanned, matched, builder) = result
+        val (scanned, matched, returned, builder) = result
 
-        Timber.d("MCP search_logs: scanned=$scanned matched=$matched")
-
-        val returned = minOf(matched, count)
+        Timber.d("MCP search_logs: scanned=$scanned matched=$matched returned=$returned")
 
         val structured = JsonObject().apply {
             addProperty("scanned", scanned)
@@ -240,6 +246,13 @@ class SearchLogsTool(
         Timber.e(e, "MCP search_logs failed")
         ToolResult.Error("Failed to search logs: ${e.message}")
     }
+
+    private class SearchResult(
+        val scanned: Int,
+        val matched: Int,
+        val returned: Int,
+        val builder: StringBuilder,
+    )
 
     private fun appendLine(builder: StringBuilder, line: LogLine) {
         McpLogLine.appendId(builder, line.id)

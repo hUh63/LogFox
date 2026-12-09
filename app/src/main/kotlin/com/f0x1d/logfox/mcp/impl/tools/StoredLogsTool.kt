@@ -207,7 +207,11 @@ class StoredLogsTool(
         }
 
         children.sortedBy { it.name }.forEach { file ->
-            if (builder.length >= maxChars) {
+            // The budget is shared by every file: checking "is the budget used up" only at the
+            // start of a file let the last one push the output far past maxChars
+            val remaining = maxChars - builder.length
+
+            if (remaining <= 0) {
                 builder.append("\n[output truncated at $maxChars chars]\n")
 
                 return
@@ -228,7 +232,7 @@ class StoredLogsTool(
                 builder.append("```log\n")
 
                 try {
-                    builder.append(readLimited(file, minOf(MAX_FILE_CHARS, maxChars)))
+                    builder.append(readLimited(file, minOf(MAX_FILE_CHARS, remaining)))
                 } catch (e: Exception) {
                     builder.append("[read error] ").append(e.message)
                 }

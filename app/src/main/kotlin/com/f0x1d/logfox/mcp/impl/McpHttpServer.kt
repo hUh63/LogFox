@@ -39,6 +39,7 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -85,7 +86,10 @@ internal class McpHttpServer(
     private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
 
     // Streamable HTTP (2025-06-18) sessions created by initialize and ended by DELETE
-    private val httpSessionIds = ConcurrentHashMap.newKeySet<String>()
+    // Session id -> last used (ms). Streamable HTTP clients may re-initialize; keeping the
+    // timestamp lets the eviction below drop the *least recently used* session instead of an
+    // arbitrary one that another client is still using.
+    private val httpSessionIds = ConcurrentHashMap<String, Long>()
     private val clientSemaphore = Semaphore(MAX_CLIENTS)
 
     // Connection count alone was not enough: one client could fire hundreds of concurrent
@@ -107,8 +111,15 @@ internal class McpHttpServer(
         }
 
         val socket = ServerSocket()
-        socket.reuseAddress = true
-        socket.bind(InetSocketAddress(HOST, port))
+
+        try {
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(HOST, port))
+        } catch (e: Exception) {
+            // A failed bind used to leave the unbound socket to the garbage collector
+            runCatching { socket.close() }
+            throw e
+        }
 
         // stop() landed while binding: close what we just bound instead of leaving an
         // unowned listening socket behind
@@ -165,14 +176,24 @@ internal class McpHttpServer(
             } ?: continue
 
             // Bounded concurrency: every accepted connection used to get its own coroutine on
-            // the shared Dispatchers.IO pool, so enough idle clients starved the whole app
-            clientSemaphore.acquire()
-
+            // the shared Dispatchers.IO pool, so enough idle clients starved the whole app.
+            // The permit is taken inside the coroutine so a cancellation either never takes it
+            // or runs the finally - otherwise a cancelled accept leaked the socket and the slot.
             scope.launch {
+                var acquired = false
+
                 try {
+                    clientSemaphore.acquire()
+                    acquired = true
+
                     handleClient(client)
                 } finally {
-                    clientSemaphore.release()
+                    if (acquired) {
+                        clientSemaphore.release()
+                    } else {
+                        // Cancelled before the slot was taken: the socket is nobody's now
+                        runCatching { client.close() }
+                    }
                 }
             }
         }
@@ -199,22 +220,48 @@ internal class McpHttpServer(
             //
             // Only requests whose body was fully consumed may be followed by another one:
             // readRequest closes the connection itself for oversized or unauthorized bodies.
-            while (running.get() && served < MAX_REQUESTS_PER_CONNECTION) {
+            while (running.get()) {
                 val request = readRequest(input) ?: break
 
-                served++
                 requestsServed.incrementAndGet()
 
+                val streaming = isStreamingPath(request)
                 val startedAt = System.nanoTime()
 
-                route(request, output)
+                if (streaming) {
+                    // Streams own the socket until the client leaves; they are bounded by
+                    // MAX_CONCURRENT_STREAMS, not by the request budget
+                    route(request, output)
+                } else {
+                    val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
+                        requestSemaphore.acquire()
+                    } != null
+
+                    if (!admitted) {
+                        writeJson(
+                            output,
+                            JsonObject().apply { addProperty("error", "Server busy, retry later") },
+                            status = "503 Service Unavailable",
+                            extraHeaders = mapOf("Connection" to "close"),
+                        )
+
+                        break
+                    }
+
+                    try {
+                        route(request, output)
+                    } finally {
+                        requestSemaphore.release()
+                    }
+                }
+
                 output.flush()
 
                 responseNanos.addAndGet(System.nanoTime() - startedAt)
 
                 // A stream lives until the client goes away, so nothing follows it on this
                 // socket; a client that asked to close does not expect a second request either
-                if (!request.keepAlive || isStreamingPath(request)) break
+                if (!request.keepAlive || streaming) break
             }
         } catch (timeout: java.net.SocketTimeoutException) {
             // An idle keep-alive connection simply expired - not an error worth logging
@@ -240,11 +287,25 @@ internal class McpHttpServer(
     private fun isAuthorized(request: HttpRequest): Boolean {
         if (token.isEmpty()) return true
 
+        // MessageDigest.isEqual does not short-circuit, so the comparison time does not reveal
+        // how many leading characters matched. The token itself is matched exactly: folding
+        // case (as the old equals(ignoreCase = true) did) would halve the entropy of a hex token.
+        val expected = token.toByteArray()
+
         val header = request.headers["authorization"]
 
-        if (header != null && header.equals("Bearer $token", ignoreCase = true)) return true
+        if (header != null &&
+            header.length > BEARER_PREFIX.length &&
+            header.regionMatches(0, BEARER_PREFIX, 0, BEARER_PREFIX.length, ignoreCase = true)
+        ) {
+            val presented = header.substring(BEARER_PREFIX.length).trim()
 
-        return request.query["token"] == token
+            if (MessageDigest.isEqual(presented.toByteArray(), expected)) return true
+        }
+
+        val queryToken = request.query["token"]
+
+        return queryToken != null && MessageDigest.isEqual(queryToken.toByteArray(), expected)
     }
 
     private fun isAllowedOrigin(request: HttpRequest): Boolean {
@@ -472,19 +533,17 @@ internal class McpHttpServer(
         writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, "Accepted".toByteArray())
 
         scope.launch {
-            val response = requestSemaphore.withPermit {
-                try {
-                    // A tool that never returns (a hung terminal, a blocking file read) used
-                    // to hold a request permit forever: after MAX_CONCURRENT_REQUESTS such
-                    // calls every client hung with no error at all. Bound the whole request,
-                    // not just the tool's own waits.
-                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
-                        ?: errorResponse(message.get("id"), -32603, "Request timed out")
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    Timber.e(e, "[MCP] Failed to process message for $sessionId")
-                    null
-                }
+            // The request budget is acquired by handleClient for the HTTP request itself, so
+            // this coroutine must not take it a second time (that halved the real limit)
+            val response = try {
+                // A tool that never returns (a hung terminal, a blocking file read) used to
+                // hold a permit forever. Bound the work itself, not the HTTP hop.
+                withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
+                    ?: errorResponse(message.get("id"), -32603, "Request timed out")
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Timber.e(e, "[MCP] Failed to process message for $sessionId")
+                null
             }
 
             // Outside the permit: with a bounded (blocking) channel a client that never
@@ -550,7 +609,7 @@ internal class McpHttpServer(
 
         // A client that sends a session id we do not know must be told so, otherwise it keeps
         // retrying against a server that pretends everything is fine
-        if (!isInitialize && providedSession != null && providedSession !in httpSessionIds) {
+        if (!isInitialize && providedSession != null && !httpSessionIds.containsKey(providedSession)) {
             writeJson(
                 output,
                 JsonObject().apply { addProperty("error", "Unknown session") },
@@ -559,15 +618,23 @@ internal class McpHttpServer(
             return
         }
 
+        // Known session: record the use so eviction drops the least recently used one. This
+        // must happen only after the lookup above - touching first would insert an unknown id
+        // and turn every request into a valid session.
+        if (!isInitialize && providedSession != null) {
+            httpSessionIds[providedSession] = System.currentTimeMillis()
+        }
+
         val newSessionId = if (isInitialize) {
             // Bounded: a client looping on initialize must not grow this set forever. The cap
             // is far above any real client count; the oldest sessions are simply forgotten
             // and their next request gets the normal "unknown session" 404.
             if (httpSessionIds.size >= McpProtocol.MAX_SESSIONS) {
-                httpSessionIds.firstOrNull()?.let { httpSessionIds.remove(it) }
+                // Least recently used, not "whatever the set happened to return first"
+                httpSessionIds.entries.minByOrNull { it.value }?.let { httpSessionIds.remove(it.key) }
             }
 
-            UUID.randomUUID().toString().also { httpSessionIds.add(it) }
+            UUID.randomUUID().toString().also { httpSessionIds[it] = System.currentTimeMillis() }
         } else {
             null
         }
@@ -578,7 +645,9 @@ internal class McpHttpServer(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Timber.e(e, "[MCP] /mcp error")
-            errorResponse(message.get("id"), -32603, "Internal error: ${e.message}")
+            // The exception text can contain absolute paths and SQL fragments; the class name
+            // is enough for a client to tell "my request is wrong" from "the device failed"
+            errorResponse(message.get("id"), -32603, "Internal error (${e::class.java.simpleName})")
         }
 
         val extraHeaders = if (newSessionId != null) mapOf(HEADER_SESSION_ID to newSessionId) else emptyMap()
@@ -599,7 +668,7 @@ internal class McpHttpServer(
     private suspend fun handleMcpGet(request: HttpRequest, output: OutputStream) {
         val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
 
-        if (sessionId == null || sessionId !in httpSessionIds) {
+        if (sessionId == null || !httpSessionIds.containsKey(sessionId)) {
             writeJson(
                 output,
                 JsonObject().apply { addProperty("error", "Unknown or missing Mcp-Session-Id") },
@@ -1363,8 +1432,8 @@ internal class McpHttpServer(
 
         val body = when {
             parsed != null -> parsed
-            raw.isNotBlank() -> JsonObject().apply { addProperty("query", raw) }
-            else -> JsonObject()
+            // An empty body still means "clear the query", which needs an explicit empty string
+            else -> JsonObject().apply { addProperty("query", raw) }
         }
 
         body.addProperty("action", "set")
@@ -1441,6 +1510,8 @@ internal class McpHttpServer(
         /** Body of the `/query` REST alias: the tool reads unless it is told to set. */
         private const val QUERY_GET_BODY = "{\"action\":\"get\"}"
 
+        private const val BEARER_PREFIX = "Bearer "
+
         private const val METHOD_OPTIONS = "OPTIONS"
 
         private const val METHOD_INITIALIZE = "initialize"
@@ -1474,6 +1545,9 @@ internal class McpHttpServer(
         private const val SSE_KEEPALIVE_TEXT = ": keepalive  \n\n"
         private const val MAX_CONCURRENT_STREAMS = 4
 
+        /** Longest a request may wait for a free execution slot before it is rejected. */
+        private const val QUEUE_TIMEOUT_MS = 15_000L
+
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */
         private const val REQUEST_TIMEOUT_MS = 30_000L
 
@@ -1494,7 +1568,6 @@ internal class McpHttpServer(
          * Keeps a single client from pinning a socket (and the coroutine behind it) forever while
          * still covering the realistic polling bursts an assistant generates.
          */
-        private const val MAX_REQUESTS_PER_CONNECTION = 128
         private const val MAX_CLIENTS = 32
         private const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L

@@ -68,6 +68,17 @@ class QueryTool(
             }
 
             ACTION_SET -> {
+                // A missing 'query' used to be treated as "" and silently wiped the app's filter
+                // while the response claimed success. Clearing is still possible - by sending an
+                // explicit empty string.
+                val element = params.get("query")
+
+                if (element == null || element.isJsonNull) {
+                    return ToolResult.Error(
+                        "'query' is required for action=set (send an empty string to clear it).",
+                    )
+                }
+
                 val query = params.stringOrNull("query").orEmpty()
 
                 updateQueryUseCase(query)

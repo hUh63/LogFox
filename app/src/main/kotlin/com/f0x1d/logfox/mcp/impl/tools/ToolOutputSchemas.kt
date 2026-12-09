@@ -39,6 +39,11 @@ internal val logWindowOutputSchema: JsonObject = objectSchema(
     "last_id" to prop("integer"),
     "timed_out" to prop("boolean"),
     "waited_ms" to prop("integer"),
+    // read_logs(id=...) returns this shape instead of the window fields above
+    "found" to prop("boolean"),
+    "id" to prop("integer"),
+    "from_id" to prop("integer"),
+    "to_id" to prop("integer"),
 )
 
 internal val searchOutputSchema: JsonObject = objectSchema(

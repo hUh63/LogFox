@@ -29,7 +29,10 @@ import com.f0x1d.logfox.mcp.impl.tools.WaitForLogsTool
 import androidx.preference.PreferenceManager
 import com.google.gson.Gson
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -67,6 +70,10 @@ class McpServerManagerImpl @Inject constructor(
     // port and the loser reported "port N is already in use" while the server was running
     private val lifecycleMutex = Mutex()
 
+    // stopNow() is not suspend (it runs from onDestroy), but writing preferences must not happen
+    // on the main thread: the first access loads a file from disk
+    private val publishScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override var port: Int = McpServerManager.DEFAULT_PORT
         private set
 
@@ -102,11 +109,15 @@ class McpServerManagerImpl @Inject constructor(
         }
 
         return try {
+            // Building the tool map constructs every input/output schema; keeping it on the
+            // caller's (main) thread made the first start visibly janky
+            val preparedTools = withContext(Dispatchers.IO) { tools }
+
             val instance = McpHttpServer(
                 port = port,
                 token = ensureToken(),
                 gson = gson,
-                tools = tools,
+                tools = preparedTools,
                 getLogsFlowUseCase = getLogsFlowUseCase,
             )
 
@@ -139,7 +150,7 @@ class McpServerManagerImpl @Inject constructor(
      * screen, otherwise any device on the same network (or a web page via CSRF) could read
      * the whole logcat and clear it.
      */
-    private fun ensureToken(): String {
+    private suspend fun ensureToken(): String = withContext(Dispatchers.IO) {
         val preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
         // Stored in its own file and excluded from Auto Backup / device transfer: the token
@@ -160,9 +171,9 @@ class McpServerManagerImpl @Inject constructor(
 
         // The toggle exists so LAN access can be used without a token when the user accepts
         // the risk; an empty token disables the check in McpHttpServer
-        if (!preferences.getBoolean(PREF_MCP_SERVER_AUTH_ENABLED, true)) return ""
+        if (!preferences.getBoolean(PREF_MCP_SERVER_AUTH_ENABLED, true)) return@withContext ""
 
-        if (migrated != null) return migrated
+        if (migrated != null) return@withContext migrated
 
         val generated = UUID.randomUUID().toString().replace("-", "")
 
@@ -170,7 +181,7 @@ class McpServerManagerImpl @Inject constructor(
             secret.edit().putString(PREF_MCP_SERVER_TOKEN, generated).apply()
         }
 
-        return generated
+        generated
     }
 
     override suspend fun stop() {
@@ -201,7 +212,8 @@ class McpServerManagerImpl @Inject constructor(
 
         server = null
 
-        publishState(error = null)
+        // onDestroy must not block on a preferences disk read
+        publishScope.launch { publishState(error = null) }
 
         Timber.d("[MCP] Server stopped successfully")
     }
@@ -210,7 +222,11 @@ class McpServerManagerImpl @Inject constructor(
      * Mirrors the current server state into default shared preferences so that the
      * settings screen (which lives in another Gradle module) can render it.
      */
-    private fun publishState(error: String?) {
+    private suspend fun publishState(error: String?) = withContext(Dispatchers.IO) {
+        publishStateInternal(error)
+    }
+
+    private fun publishStateInternal(error: String?) {
         runCatching {
             PreferenceManager.getDefaultSharedPreferences(context)
                 .edit()
