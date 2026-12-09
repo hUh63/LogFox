@@ -16,7 +16,15 @@ class LogViewHolder(
     private val onAddNoteClick: (LogLineItem) -> Unit,
 ) : BaseViewHolder<LogLineItem, ItemLogBinding>(binding) {
 
-    private val popupMenu: PopupMenu = PopupMenu(
+    /**
+     * Built on the first long press.
+     *
+     * Inflating the menu (and its icons) in the constructor ran on the UI thread for every row
+     * that scrolled into view, while the vast majority of rows are never long-pressed.
+     */
+    private var popupMenu: PopupMenu? = null
+
+    private fun obtainPopupMenu(): PopupMenu = popupMenu ?: PopupMenu(
         binding.root.context,
         binding.root,
         Gravity.END,
@@ -51,7 +59,7 @@ class LogViewHolder(
                 else -> false
             }
         }
-    }
+    }.also { popupMenu = it }
 
     init {
         binding.apply {
@@ -60,7 +68,7 @@ class LogViewHolder(
                 onClick(item)
             }
             root.setOnLongClickListener {
-                popupMenu.show()
+                obtainPopupMenu().show()
                 return@setOnLongClickListener true
             }
         }
@@ -93,6 +101,6 @@ class LogViewHolder(
     }
 
     override fun ItemLogBinding.detach() {
-        popupMenu.dismiss()
+        popupMenu?.dismiss()
     }
 }

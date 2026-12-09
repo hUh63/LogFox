@@ -224,15 +224,30 @@ internal class PreferencesServiceFragment :
             lanLink ?: getString(Strings.not_set)
     }
 
-    private fun lanAddress(): String? = runCatching {
-        Collections.list(NetworkInterface.getNetworkInterfaces())
-            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
-            .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
-            .flatMap { Collections.list(it.inetAddresses) }
-            .filterIsInstance<Inet4Address>()
-            .firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
-            ?.hostAddress
-    }.getOrNull()
+    // Enumerating interfaces is a binder/kernel walk (tens of milliseconds on a device with
+    // many interfaces), and one screen refresh used to ask for it up to four times. A short TTL
+    // keeps the shown address correct while collapsing those calls into one.
+    private var lanAddressCache: String? = null
+    private var lanAddressFetchedAt = 0L
+
+    private fun lanAddress(): String? {
+        val now = System.currentTimeMillis()
+
+        if (now - lanAddressFetchedAt < LAN_ADDRESS_TTL_MS) return lanAddressCache
+
+        lanAddressFetchedAt = now
+        lanAddressCache = runCatching {
+            Collections.list(NetworkInterface.getNetworkInterfaces())
+                .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+                .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
+                .flatMap { Collections.list(it.inetAddresses) }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
+                ?.hostAddress
+        }.getOrNull()
+
+        return lanAddressCache
+    }
 
     // ---- MCP access token -------------------------------------------------------------
     // The token must NOT live in the default preferences file: that file is included in Auto
@@ -646,5 +661,8 @@ internal class PreferencesServiceFragment :
         private const val MCP_MAX_PORT = 65535
 
         private const val MCP_REFRESH_DELAY_MS = 700L
+
+        /** How long a resolved LAN address is reused before the interfaces are enumerated again. */
+        private const val LAN_ADDRESS_TTL_MS = 5_000L
     }
 }

@@ -62,27 +62,27 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             val needsPruning = headMoved &&
                 (state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty())
 
-            val visibleIds = if (needsPruning) {
-                command.logs.mapTo(HashSet(command.logs.size)) { it.id }
-            } else {
-                null
-            }
+            // Ids increase monotonically and eviction only happens at the head, so the lines
+            // still in the buffer are exactly the ids in [headId, tailId]. Testing a range is
+            // O(k) over the (small) selection sets; the old code built a HashSet of *every*
+            // buffered id - tens of thousands of boxed longs, three times a second, on the main
+            // thread - only to drop a handful of entries.
+            val headId = command.logs.firstOrNull()?.id
+            val tailId = command.logs.lastOrNull()?.id
 
-            // Selection must follow the buffer as well. Keeping ids that no longer
-            // exist left the toolbar stuck in selection mode with a count larger than
-            // the visible rows, and "copy/export selected" silently produced nothing.
-            // When nothing was dropped the previous instance is kept on purpose.
-            val selectedIds = if (visibleIds == null) {
+            val prunable = needsPruning && headId != null && tailId != null
+
+            val selectedIds = if (!prunable) {
                 state.selectedIds
             } else {
-                val pruned = state.selectedIds.filterTo(HashSet()) { it in visibleIds }
+                val pruned = state.selectedIds.filterTo(HashSet()) { it in headId!!..tailId!! }
                 if (pruned.size == state.selectedIds.size) state.selectedIds else pruned
             }
 
-            val expandedOverrides = if (visibleIds == null) {
+            val expandedOverrides = if (!prunable) {
                 state.expandedOverrides
             } else {
-                val pruned = state.expandedOverrides.filterKeys { it in visibleIds }
+                val pruned = state.expandedOverrides.filterKeys { it in headId!!..tailId!! }
                 if (pruned.size == state.expandedOverrides.size) state.expandedOverrides else pruned
             }
 
@@ -375,7 +375,9 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         ).let { lines -> if (levelFilters.isEmpty()) lines else lines.filter { it.level in levelFilters } }
 
     private fun LogsState.logsByIds(ids: Set<Long>): List<LogLine> =
-        visibleLogs().filter { line -> line.id in ids }.sortedBy { it.dateAndTime }
+        // The buffer is already in time order and filtering keeps that order, so the previous
+        // sortedBy here was an O(n log n) copy on every checkbox tap
+        visibleLogs().filter { line -> line.id in ids }
 
     private fun Set<Long>.toggle(id: Long): Set<Long> =
         if (id in this) this - id else this + id

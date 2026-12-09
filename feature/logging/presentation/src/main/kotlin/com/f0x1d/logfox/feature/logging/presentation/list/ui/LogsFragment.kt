@@ -137,6 +137,20 @@ internal class LogsFragment :
      * rendered state actually differs. Nullable so the first render after a view is (re)created
      * always applies it - the menu and the FAB belong to that view.
      */
+    /**
+     * Last level-filtered row list, reused while its three inputs are unchanged.
+     *
+     * With a level chip active, every refresh tick used to rebuild the whole table on the main
+     * thread and hand the adapter a *new* list instance - which defeated the adapter's identity
+     * fast path and added a full copy plus an overlap scan on top. Indexed by the source list, the
+     * level set and the selection, which is everything the result depends on.
+     */
+    private var levelFilteredSource: List<LogLineItem>? = null
+    private var levelFilteredLevels: Set<LogLevel>? = null
+    private var levelFilteredSelection: Set<Long>? = null
+    private var levelFilteredItems: List<LogLineItem>? = null
+    private var levelFilteredSelectedCount = 0
+
     private var lastRenderedPaused: Boolean? = null
     private var lastRenderedSelecting: Boolean? = null
     private var lastRenderedSelectedCount: Int = -1
@@ -221,6 +235,11 @@ internal class LogsFragment :
 
         // The chips, the menu and the FAB belong to the previous, destroyed view
         levelButtonsCache = null
+        levelFilteredSource = null
+        levelFilteredLevels = null
+        levelFilteredSelection = null
+        levelFilteredItems = null
+        levelFilteredSelectedCount = 0
         lastRenderedPaused = null
         lastRenderedSelecting = null
         lastRenderedSelectedCount = -1
@@ -373,6 +392,7 @@ internal class LogsFragment :
         // view: a rotation must not pull a user who was reading history back to the newest
         // line (and must not drop a user who was following it into the middle of the list).
         followTail = savedInstanceState?.getBoolean(KEY_FOLLOW_TAIL, true) ?: true
+        followedLogId = savedInstanceState?.getLong(KEY_FOLLOWED_LOG_ID, -1L) ?: -1L
 
         // The adapter survives a view recreation (it is a field of the fragment), so a
         // recreated RecyclerView starts at position 0 of a list that may hold thousands of
@@ -477,6 +497,10 @@ internal class LogsFragment :
         super.onSaveInstanceState(outState)
 
         outState.putBoolean(KEY_FOLLOW_TAIL, followTail)
+
+        // Without the anchor a recreated view reported "0 new lines" forever after the user had
+        // scrolled up: countNewerThanFollowed bails out on a negative id
+        outState.putLong(KEY_FOLLOWED_LOG_ID, followedLogId)
 
         runCatching {
             val levels = viewModel.domainState.value.levelFilters
@@ -607,17 +631,37 @@ internal class LogsFragment :
         if (levelFilters.isEmpty()) {
             items = state.logs
         } else {
-            val filtered = ArrayList<LogLineItem>(state.logs.size)
+            val source = state.logs
+            val cached = levelFilteredItems
 
-            for (item in state.logs) {
-                if (item.level in levelFilters) {
-                    filtered.add(item)
+            if (cached != null &&
+                levelFilteredSource === source &&
+                levelFilteredLevels == levelFilters &&
+                levelFilteredSelection === domain.selectedIds
+            ) {
+                // Nothing the filtered table depends on has changed: hand over the same list so
+                // the adapter sees identical data instead of a full reset
+                items = cached
+                selectedVisible = levelFilteredSelectedCount
+            } else {
+                val filtered = ArrayList<LogLineItem>(source.size)
 
-                    if (item.selected) selectedVisible++
+                for (item in source) {
+                    if (item.level in levelFilters) {
+                        filtered.add(item)
+
+                        if (item.selected) selectedVisible++
+                    }
                 }
-            }
 
-            items = filtered
+                items = filtered
+
+                levelFilteredSource = source
+                levelFilteredLevels = levelFilters
+                levelFilteredSelection = domain.selectedIds
+                levelFilteredItems = filtered
+                levelFilteredSelectedCount = selectedVisible
+            }
         }
 
         val previousLevels = lastLevelFilters
@@ -1122,6 +1166,7 @@ private const val LOGS_LOG_TAG = "LogFoxLogs"
 /** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"
 private const val KEY_FOLLOW_TAIL = "logfox_follow_tail"
+private const val KEY_FOLLOWED_LOG_ID = "logfox_followed_log_id"
 
 /**
  * How long the buffer may stay silent before returning to the screen restarts collection.
