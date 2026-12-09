@@ -60,6 +60,24 @@ data class McpLogLine(
                 .append(logLine.content)
         }
 
+        /**
+         * Compact form: `#id [L] tag: content`.
+         *
+         * The full form repeats uid/pid/tid/package on every row, which is a third of the
+         * payload for a request that only wanted to know what was logged - and an assistant
+         * pays for those tokens twice (request and reply). The structured rows still carry
+         * every field, so nothing is lost.
+         */
+        fun appendCompact(builder: StringBuilder, logLine: LogLine) {
+            appendId(builder, logLine.id)
+
+            builder.append('[').append(logLine.level.letter).append("] ")
+
+            if (logLine.tag.isNotEmpty()) builder.append(logLine.tag).append(": ")
+
+            builder.append(logLine.content)
+        }
+
         /** `#123 ` prefix shared by every textual representation of a line. */
         fun appendId(builder: StringBuilder, id: Long) {
             builder.append('#').append(id).append(' ')

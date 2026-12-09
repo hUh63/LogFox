@@ -6,7 +6,11 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.takeLastMatching
+import com.f0x1d.logfox.mcp.impl.takeMatchingAfter
+import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -83,6 +87,47 @@ class ReadLogsTool(
                         )
                     },
                 )
+                add(
+                    "level",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only return this severity (letter V/D/I/W/E/F/S or the name)")
+                    },
+                )
+                add(
+                    "tag",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only return lines whose tag contains this text (case-insensitive)")
+                    },
+                )
+                add(
+                    "contains",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only return lines whose message contains this text (case-insensitive)")
+                    },
+                )
+                add(
+                    "regex",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only return lines whose message matches this regex (case-insensitive)")
+                    },
+                )
+                add(
+                    "compact",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "Omit uid/pid/tid/package from the text output (structured rows keep " +
+                                "every field). Cuts the response size by roughly a third when only " +
+                                "tag and message matter.",
+                        )
+                        addProperty("default", false)
+                    },
+                )
             },
         )
     }
@@ -93,10 +138,12 @@ class ReadLogsTool(
         val mode = params.stringOrNull("mode") ?: MODE_SNAPSHOT
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val spec = params.toLogQuerySpec()
+        val compact = params.get("compact")?.let { runCatching { it.asBoolean }.getOrNull() } ?: false
 
         val lines = when (mode) {
-            MODE_LIVE -> readLive(count)
-            MODE_DUMP -> listOfNotNull(getLogsSnapshotUseCase().lastOrNull())
+            MODE_LIVE -> readLive(count, spec)
+            MODE_DUMP -> getLogsSnapshotUseCase().takeLastMatching(1, spec)
             else -> {
                 val snapshot = getLogsSnapshotUseCase()
 
@@ -109,16 +156,14 @@ class ReadLogsTool(
                 // takeLast did here - silently skipped everything in the middle whenever more
                 // than `count` lines arrived between two polls, so a polling client lost logs
                 // and could never catch up.
+                // Both directions walk only the rows they return: newest-first from the tail
+                // for a plain read, and from the unseen start for a poll. Filtering (level/tag/
+                // message) happens inside the same pass, so a "only errors" request never
+                // materialises the lines it rejects.
                 if (sinceId == null) {
-                    snapshot.takeLast(count)
+                    snapshot.takeLastMatching(count, spec)
                 } else {
-                    val start = snapshot.firstIndexAfter(sinceId)
-
-                    if (start >= snapshot.size) {
-                        emptyList()
-                    } else {
-                        snapshot.subList(start, minOf(start + count, snapshot.size))
-                    }
+                    snapshot.takeMatchingAfter(sinceId, count, spec)
                 }
             }
         }
@@ -141,11 +186,16 @@ class ReadLogsTool(
                     lines.forEachIndexed { index, line ->
                         if (index > 0) append('\n')
 
-                        McpLogLine.appendFormatted(this, line)
+                        if (compact) {
+                            McpLogLine.appendCompact(this, line)
+                        } else {
+                            McpLogLine.appendFormatted(this, line)
+                        }
                     }
                 },
                 JsonObject().apply {
                     addProperty("mode", mode)
+                    addProperty("filter", spec.describe())
                     addProperty("count", lines.size)
 
                     // Lets a client poll incrementally with since_id without parsing text
@@ -164,7 +214,7 @@ class ReadLogsTool(
      * shared with the app. Starting another terminal/logcat process here would
      * duplicate the logging session, so only new lines are observed.
      */
-    private suspend fun readLive(count: Int): List<LogLine> = withTimeoutOrNull(LIVE_TIMEOUT_MS) {
+    private suspend fun readLive(count: Int, spec: LogQuerySpec): List<LogLine> = withTimeoutOrNull(LIVE_TIMEOUT_MS) {
         // Line ids are strictly increasing, so "new" means "id > the last id we saw". The
         // previous implementation built a Set of every id on every tick (tens of thousands of
         // longs, several times per second while a live read is open); walking the tail is O(new).
@@ -192,7 +242,9 @@ class ReadLogsTool(
                 }
             }
             .filter { it.isNotEmpty() }
-            .transform { lines -> lines.forEach { emit(it) } }
+            .transform { lines ->
+                lines.forEach { line -> if (spec.matches(line)) emit(line) }
+            }
             .take(count)
             .toList()
     } ?: emptyList()

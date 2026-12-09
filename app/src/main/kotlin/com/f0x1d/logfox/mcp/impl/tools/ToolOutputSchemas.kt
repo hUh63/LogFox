@@ -78,4 +78,13 @@ internal val statsOutputSchema: JsonObject = objectSchema(
     "recent_errors" to prop("string"),
 )
 
+internal val timelineOutputSchema: JsonObject = objectSchema(
+    "from_ms" to prop("integer"),
+    "to_ms" to prop("integer"),
+    "bucket_ms" to prop("integer"),
+    "total" to prop("integer"),
+    "scanned" to prop("integer"),
+    "buckets" to arraySchema(),
+)
+
 internal val serverInfoOutputSchema: JsonObject = objectSchema()

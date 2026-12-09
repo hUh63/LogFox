@@ -68,12 +68,21 @@ internal class McpHttpServer(
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = AtomicBoolean(false)
 
+    /** Cheap observability: exposed by /health and the server_info tool. */
+    private val requestsServed = java.util.concurrent.atomic.AtomicLong()
+    private val connectionsServed = java.util.concurrent.atomic.AtomicLong()
+    private val responseNanos = java.util.concurrent.atomic.AtomicLong()
+
     // start() switches to an IO thread to bind. If the service is destroyed inside that
     // window, stop() sees serverSocket == null, so the freshly bound socket used to stay
     // open with nobody owning it while the manager reported "not running" - every later
     // start then failed with "port already in use" until the process died
     private val stopped = AtomicBoolean(false)
     private val sessions = ConcurrentHashMap<String, McpSession>()
+
+    // Keep-alive connections outlive a single request, so stop() has to close them itself
+    // instead of waiting for the socket read timeout to expire
+    private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
 
     // Streamable HTTP (2025-06-18) sessions created by initialize and ended by DELETE
     private val httpSessionIds = ConcurrentHashMap.newKeySet<String>()
@@ -123,6 +132,9 @@ internal class McpHttpServer(
         runCatching { serverSocket?.close() }
         serverSocket = null
 
+        activeClients.forEach { client -> runCatching { client.close() } }
+        activeClients.clear()
+
         sessions.values.forEach { session -> runCatching { session.channel.close() } }
         sessions.clear()
         httpSessionIds.clear()
@@ -167,19 +179,45 @@ internal class McpHttpServer(
     }
 
     private suspend fun handleClient(client: Socket) {
+        connectionsServed.incrementAndGet()
+        activeClients.add(client)
+
         try {
             // A client that connects and never sends anything used to hold an IO thread
             // forever (slowloris); the socket read timeout closes it
             client.soTimeout = SOCKET_TIMEOUT_MS
 
+            val input = BufferedInputStream(client.getInputStream())
             val output = client.getOutputStream()
-            val request = readRequest(BufferedInputStream(client.getInputStream()))
 
-            if (request == null) {
-                return
+            var served = 0
+
+            // HTTP/1.1 keep-alive. Every tool call used to cost a TCP handshake, a fresh
+            // coroutine and a fresh set of buffered streams - and an assistant that polls
+            // (read_logs once a second, or search -> stats -> read chains) does that dozens of
+            // times per session. Serving several requests on one socket removes all of it.
+            //
+            // Only requests whose body was fully consumed may be followed by another one:
+            // readRequest closes the connection itself for oversized or unauthorized bodies.
+            while (running.get() && served < MAX_REQUESTS_PER_CONNECTION) {
+                val request = readRequest(input) ?: break
+
+                served++
+                requestsServed.incrementAndGet()
+
+                val startedAt = System.nanoTime()
+
+                route(request, output)
+                output.flush()
+
+                responseNanos.addAndGet(System.nanoTime() - startedAt)
+
+                // A stream lives until the client goes away, so nothing follows it on this
+                // socket; a client that asked to close does not expect a second request either
+                if (!request.keepAlive || isStreamingPath(request)) break
             }
-
-            route(request, output)
+        } catch (timeout: java.net.SocketTimeoutException) {
+            // An idle keep-alive connection simply expired - not an error worth logging
         } catch (throwable: Throwable) {
             if (throwable is CancellationException) throw throwable
 
@@ -187,9 +225,17 @@ internal class McpHttpServer(
             // used to let escape and kill the whole app process
             Timber.e(throwable, "[MCP] Failed to handle connection")
         } finally {
+            activeClients.remove(client)
             runCatching { client.close() }
         }
     }
+
+    /** Requests that switch the socket into a long-lived stream and cannot be reused. */
+    private fun isStreamingPath(request: HttpRequest): Boolean =
+        request.path == "/sse" ||
+            request.path == "/mcp/sse" ||
+            request.path == "/logs" ||
+            (request.path == "/mcp" && request.method == "GET")
 
     private fun isAuthorized(request: HttpRequest): Boolean {
         if (token.isEmpty()) return true
@@ -262,6 +308,16 @@ internal class McpHttpServer(
                     addProperty("server", SERVER_NAME)
                     addProperty("port", port)
                     addProperty("tools", tools.size)
+
+                    // Lets a client (or the user) tell whether the server is actually being
+                    // exercised, and whether responses are getting slow
+                    val served = requestsServed.get()
+                    addProperty("requests", served)
+                    addProperty("connections", connectionsServed.get())
+                    addProperty(
+                        "avg_response_ms",
+                        if (served == 0L) 0L else responseNanos.get() / served / 1_000_000,
+                    )
                 },
             )
 
@@ -1078,6 +1134,8 @@ internal class McpHttpServer(
         val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
 
         if (contentLength > MAX_BODY_BYTES) {
+            // The body was not drained, so the remaining bytes would be parsed as the next
+            // request line: this connection must not be reused
             return HttpRequest(
                 method = method,
                 path = target.substringBefore('?'),
@@ -1085,6 +1143,7 @@ internal class McpHttpServer(
                 body = "",
                 oversized = true,
                 headers = headers,
+                keepAlive = false,
             )
         }
 
@@ -1106,12 +1165,21 @@ internal class McpHttpServer(
             }.toMap()
         }
 
+        // HTTP/1.1 defaults to keep-alive; HTTP/1.0 only when it asked for it explicitly
+        val connectionHeader = headers["connection"]?.lowercase().orEmpty()
+        val keepAlive = when {
+            connectionHeader.contains("close") -> false
+            (parts.getOrNull(2) ?: "HTTP/1.1") == "HTTP/1.0" -> connectionHeader.contains("keep-alive")
+            else -> true
+        }
+
         val unread = HttpRequest(
             method = method,
             path = path,
             query = query,
             body = "",
             headers = headers,
+            keepAlive = keepAlive,
         )
 
         // Authorize BEFORE allocating the body. Allocating ByteArray(contentLength) first
@@ -1119,7 +1187,9 @@ internal class McpHttpServer(
         // MAX_BODY_BYTES per connection - 32 concurrent ones were enough to OOM the process.
         // The body is never read for a request that is going to be rejected anyway.
         if (!isAuthorized(unread) || !isAllowedOrigin(unread)) {
-            return unread
+            // Rejected before the body was read: the leftover bytes must not be parsed as a
+            // follow-up request on this socket
+            return unread.copy(keepAlive = false)
         }
 
         return unread.copy(body = readBody(input, contentLength))
@@ -1185,8 +1255,6 @@ internal class McpHttpServer(
 
         output.write(body)
         output.flush()
-
-        runCatching { output.close() }
     }
 
     private fun writeHead(
@@ -1206,7 +1274,9 @@ internal class McpHttpServer(
                 append(name).append(": ").append(value).append("\r\n")
             }
 
-            append("Connection: close\r\n")
+            // The connection is reused by handleClient until the client closes it, the idle
+            // timeout fires, or the per-connection request cap is reached
+            append("Connection: keep-alive\r\n")
             // No Access-Control-Allow-Origin: a wildcard let any web page opened on the
             // device read the whole logcat stream (and clear it) via fetch(). Native MCP
             // clients do not need CORS, browsers must not get through.
@@ -1233,8 +1303,6 @@ internal class McpHttpServer(
         writeHead(output, status, CONTENT_TYPE_JSON, buffer.size(), extraHeaders)
         buffer.writeTo(output)
         output.flush()
-
-        runCatching { output.close() }
     }
 
     private fun writeRawJson(
@@ -1247,8 +1315,6 @@ internal class McpHttpServer(
 
         output.write(body)
         output.flush()
-
-        runCatching { output.close() }
     }
 
     private fun writeSseHeaders(output: OutputStream) {
@@ -1326,6 +1392,8 @@ internal class McpHttpServer(
         val body: String,
         val oversized: Boolean = false,
         val headers: Map<String, String> = emptyMap(),
+        /** Whether another request may follow this one on the same socket. */
+        val keepAlive: Boolean = true,
     )
 
     companion object {
@@ -1395,6 +1463,14 @@ internal class McpHttpServer(
         private const val MAX_HEADERS = 100
         private const val MAX_LINE_BYTES = 8 * 1024
         private const val SOCKET_TIMEOUT_MS = 15_000
+
+        /**
+         * Requests served on one keep-alive connection before it is dropped.
+         *
+         * Keeps a single client from pinning a socket (and the coroutine behind it) forever while
+         * still covering the realistic polling bursts an assistant generates.
+         */
+        private const val MAX_REQUESTS_PER_CONNECTION = 128
         private const val MAX_CLIENTS = 32
         private const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L
