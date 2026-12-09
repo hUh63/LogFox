@@ -247,7 +247,7 @@ class SearchLogsTool(
         ToolResult.Error("Failed to search logs: ${e.message}")
     }
 
-    private class SearchResult(
+    private data class SearchResult(
         val scanned: Int,
         val matched: Int,
         val returned: Int,
