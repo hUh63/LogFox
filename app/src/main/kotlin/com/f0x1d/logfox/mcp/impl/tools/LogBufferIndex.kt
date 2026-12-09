@@ -5,7 +5,7 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 /**
  * Log line ids increase strictly in the buffer, so a lookup is a binary search.
  *
- * `get_log_line` used `indexOfFirst`, which walked the whole buffer (up to 100k rows) for
+ * Reading a single line by id used `indexOfFirst`, which walked the whole buffer for
  * every call - and models call it right after `search_logs`.
  */
 internal fun List<LogLine>.indexOfLogId(id: Long): Int {

@@ -40,7 +40,7 @@ data class McpLogLine(
          * 2000-line response did that 4000 times for nothing.
          *
          * The line starts with `#id`: without it a caller can neither pass `since_id` back to
-         * read_logs nor ask get_log_line for a line it just saw.
+         * read_logs nor ask it to read a single line by id.
          */
         fun appendFormatted(builder: StringBuilder, logLine: LogLine) {
             appendId(builder, logLine.id)

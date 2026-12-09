@@ -16,20 +16,14 @@ import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
-import com.f0x1d.logfox.mcp.impl.tools.CreateNoteTool
-import com.f0x1d.logfox.mcp.impl.tools.DeleteNoteTool
-import com.f0x1d.logfox.mcp.impl.tools.GetNotesTool
-import com.f0x1d.logfox.mcp.impl.tools.UpdateNoteTool
-import com.f0x1d.logfox.mcp.impl.tools.ListLogNotesTool
-import com.f0x1d.logfox.mcp.impl.tools.GetLogLineTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogTimelineTool
+import com.f0x1d.logfox.mcp.impl.tools.NotesTool
+import com.f0x1d.logfox.mcp.impl.tools.QueryTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.GetFiltersTool
-import com.f0x1d.logfox.mcp.impl.tools.GetQueryTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
-import com.f0x1d.logfox.mcp.impl.tools.SetQueryTool
 import com.f0x1d.logfox.mcp.impl.tools.StoredLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.WaitForLogsTool
 import androidx.preference.PreferenceManager
@@ -240,8 +234,10 @@ class McpServerManagerImpl @Inject constructor(
                 getLogsSnapshotUseCase = getLogsSnapshotUseCase,
                 getLogsFlowUseCase = getLogsFlowUseCase,
             ),
-            SetQueryTool(updateQueryUseCase = updateQueryUseCase),
-            GetQueryTool(getQueryFlowUseCase = getQueryFlowUseCase),
+            QueryTool(
+                getQueryFlowUseCase = getQueryFlowUseCase,
+                updateQueryUseCase = updateQueryUseCase,
+            ),
             ClearLogsTool(clearLogsUseCase = clearLogsUseCase),
             GetFiltersTool(getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase),
             StoredLogsTool(context = context),
@@ -252,15 +248,13 @@ class McpServerManagerImpl @Inject constructor(
             ),
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogTimelineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
-            GetLogLineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
-            ListLogNotesTool(logNotesFlowUseCase = logNotesFlowUseCase),
-            CreateNoteTool(saveNoteUseCase = saveNoteUseCase),
-            GetNotesTool(notesFlowUseCase = notesFlowUseCase),
-            UpdateNoteTool(
-                getNoteOnceUseCase = getNoteOnceUseCase,
+            NotesTool(
+                notesFlowUseCase = notesFlowUseCase,
+                logNotesFlowUseCase = logNotesFlowUseCase,
                 saveNoteUseCase = saveNoteUseCase,
+                getNoteOnceUseCase = getNoteOnceUseCase,
+                deleteNoteByIdUseCase = deleteNoteByIdUseCase,
             ),
-            DeleteNoteTool(deleteNoteByIdUseCase = deleteNoteByIdUseCase),
             ServerInfoTool(
                 context = context,
                 getBufferedLogsCountUseCase = getBufferedLogsCountUseCase,

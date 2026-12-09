@@ -268,6 +268,7 @@ internal class McpHttpServer(
                 output,
                 JsonObject().apply { addProperty("error", "Request body too large") },
                 status = "413 Payload Too Large",
+                extraHeaders = mapOf("Connection" to "close"),
             )
 
             return
@@ -278,6 +279,7 @@ internal class McpHttpServer(
                 output,
                 JsonObject().apply { addProperty("error", "Unauthorized") },
                 status = "401 Unauthorized",
+                extraHeaders = mapOf("Connection" to "close"),
             )
 
             return
@@ -291,6 +293,7 @@ internal class McpHttpServer(
                 output,
                 JsonObject().apply { addProperty("error", "Forbidden origin") },
                 status = "403 Forbidden",
+                extraHeaders = mapOf("Connection" to "close"),
             )
 
             return
@@ -362,10 +365,10 @@ internal class McpHttpServer(
             // ({ok, content, data}).
             path == "/logs/clear" && request.method == "POST" -> handleToolByName("clear_logs", request.body, output)
 
-            path == "/query" -> handleToolByName("get_query", "", output)
+            path == "/query" -> handleToolByName("query", QUERY_GET_BODY, output)
 
             path == "/query/set" && request.method == "POST" ->
-                handleToolByName("set_query", request.body, output, wrapPlainTextAsQuery = true)
+                handleToolByName("query", querySetBody(request.body), output)
 
             path == "/filters" -> handleToolByName("get_filters", "", output)
 
@@ -906,8 +909,8 @@ internal class McpHttpServer(
     /**
      * REST alias for a tool call.
      *
-     * The REST surface used to re-implement each tool (clear logs, get/set query, filters),
-     * so the same behaviour lived twice and could drift. Every alias now runs the tool and
+     * The REST surface used to re-implement each tool (clear logs, query, filters), so the same
+     * behaviour lived twice and could drift. Every alias now runs the tool and
      * returns one envelope: `{"ok": true, "content": [...], "data": <structuredContent>}`
      * or `{"ok": false, "error": "..."}`.
      */
@@ -915,7 +918,6 @@ internal class McpHttpServer(
         name: String,
         body: String,
         output: OutputStream,
-        wrapPlainTextAsQuery: Boolean = false,
     ) {
         val tool = tools[name]
 
@@ -937,11 +939,6 @@ internal class McpHttpServer(
             val parsed = parseJson(body)
 
             when {
-                // Plain text body ("foo=bar") keeps working for set_query, as it did before
-                // this endpoint became a thin alias
-                wrapPlainTextAsQuery && (parsed == null || parsed.stringOrNull("query") == null) ->
-                    JsonObject().apply { addProperty("query", body) }
-
                 parsed == null -> {
                     writeJson(
                         output,
@@ -1167,7 +1164,12 @@ internal class McpHttpServer(
 
         // HTTP/1.1 defaults to keep-alive; HTTP/1.0 only when it asked for it explicitly
         val connectionHeader = headers["connection"]?.lowercase().orEmpty()
+        // A chunked body is not parsed (these endpoints only receive Content-Length bodies), so
+        // the socket still holds unread bytes and must not be reused for another request
+        val chunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+
         val keepAlive = when {
+            chunked -> false
             connectionHeader.contains("close") -> false
             (parts.getOrNull(2) ?: "HTTP/1.1") == "HTTP/1.0" -> connectionHeader.contains("keep-alive")
             else -> true
@@ -1275,8 +1277,12 @@ internal class McpHttpServer(
             }
 
             // The connection is reused by handleClient until the client closes it, the idle
-            // timeout fires, or the per-connection request cap is reached
-            append("Connection: keep-alive\r\n")
+            // timeout fires, or the per-connection request cap is reached. A caller that needs
+            // to close it right away (rejected body, bad request) passes Connection: close in
+            // extraHeaders and wins over this default.
+            if (extraHeaders.keys.none { it.equals("connection", ignoreCase = true) }) {
+                append("Connection: keep-alive\r\n")
+            }
             // No Access-Control-Allow-Origin: a wildcard let any web page opened on the
             // device read the whole logcat stream (and clear it) via fetch(). Native MCP
             // clients do not need CORS, browsers must not get through.
@@ -1351,6 +1357,21 @@ internal class McpHttpServer(
         if (flush) output.flush()
     }
 
+    /** `/query/set` takes JSON or a raw string body; both become `{"action":"set", ...}`. */
+    private fun querySetBody(raw: String): String {
+        val parsed = parseJson(raw)
+
+        val body = when {
+            parsed != null -> parsed
+            raw.isNotBlank() -> JsonObject().apply { addProperty("query", raw) }
+            else -> JsonObject()
+        }
+
+        body.addProperty("action", "set")
+
+        return body.toString()
+    }
+
     private fun parseJson(body: String): JsonObject? = runCatching {
         JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
     }.getOrNull()
@@ -1417,6 +1438,9 @@ internal class McpHttpServer(
         const val SERVER_NAME = "LogFox"
         const val SERVER_VERSION = "2.0"
 
+        /** Body of the `/query` REST alias: the tool reads unless it is told to set. */
+        private const val QUERY_GET_BODY = "{\"action\":\"get\"}"
+
         private const val METHOD_OPTIONS = "OPTIONS"
 
         private const val METHOD_INITIALIZE = "initialize"
@@ -1480,8 +1504,8 @@ internal class McpHttpServer(
             Triple("/messages?sessionId=xxx", "POST", "MCP JSON-RPC"),
             Triple("/logs", "GET", "SSE log stream (optional level=, tag= filters)"),
             Triple("/logs/clear", "POST", "Alias of tool clear_logs"),
-            Triple("/query", "GET", "Alias of tool get_query"),
-            Triple("/query/set", "POST", "Alias of tool set_query (raw body or {\"query\": ...})"),
+            Triple("/query", "GET", "Alias of tool query {action:get}"),
+            Triple("/query/set", "POST", "Alias of tool query {action:set} (raw body or {\"query\": ...})"),
             Triple("/filters", "GET", "Alias of tool get_filters"),
             Triple("/tools", "GET", "List tools"),
             Triple("/tools/{name}/call", "POST", "Call tool"),

@@ -32,8 +32,8 @@ class SearchLogsTool(
             "optionally by exact level (V/D/I/W/E/F/S) and by tag substring. " +
             "Pass since_id to search only lines newer than what you have already seen. " +
             "Pass context=1..3 to include the lines surrounding each match (indented, so a " +
-            "single call is enough to see what led up to an error instead of get_log_line per row). " +
-            "Returns matching lines (each prefixed with #id, usable with get_log_line) plus how " +
+            "single call is enough to see what led up to an error instead of reading line by line). " +
+            "Returns matching lines (each prefixed with #id, usable with read_logs id=) plus how " +
             "many lines were scanned and how many matched."
 
     override val inputSchema: JsonObject = JsonObject().apply {

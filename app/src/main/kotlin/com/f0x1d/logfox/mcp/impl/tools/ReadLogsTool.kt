@@ -41,6 +41,8 @@ class ReadLogsTool(
             "request replaces a polling loop. " +
             "With since_id, a backlog larger than count is returned from its oldest unseen line, " +
             "so repeated polls see every line in order (use the returned last_id as the next since_id). " +
+            "Pass id (+context) to read one specific line with its surroundings instead of a window. " +
+            "level/tag/contains/regex filter server-side; compact drops uid/pid/tid/package from the text. " +
             "Line format: #id UID PID TID Package Level/Tag: Content"
 
     override val inputSchema: JsonObject = JsonObject().apply {
@@ -116,6 +118,26 @@ class ReadLogsTool(
                     },
                 )
                 add(
+                    "id",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "Read one specific line by id (with 'context' lines on each side, the " +
+                                "line itself prefixed with '>') instead of a window. Ids come from " +
+                                "read_logs, search_logs or notes.",
+                        )
+                    },
+                )
+                add(
+                    "context",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "Lines of context around 'id' (default $DEFAULT_CONTEXT, max $MAX_CONTEXT)")
+                        addProperty("default", DEFAULT_CONTEXT)
+                    },
+                )
+                add(
                     "compact",
                     JsonObject().apply {
                         addProperty("type", "boolean")
@@ -140,6 +162,18 @@ class ReadLogsTool(
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val spec = params.toLogQuerySpec()
         val compact = params.get("compact")?.let { runCatching { it.asBoolean }.getOrNull() } ?: false
+
+        // One line + context: what get_log_line used to be. Same snapshot, same formatting, so
+        // keeping it here removes a tool without removing any capability.
+        val lineId = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
+
+        if (lineId != null) {
+            return readById(
+                id = lineId,
+                contextLines = (params.intOrNull("context") ?: DEFAULT_CONTEXT).coerceIn(0, MAX_CONTEXT),
+                compact = compact,
+            )
+        }
 
         val lines = when (mode) {
             MODE_LIVE -> readLive(count, spec)
@@ -249,7 +283,51 @@ class ReadLogsTool(
             .toList()
     } ?: emptyList()
 
+    /** One buffered line plus [contextLines] around it, the target marked with `>`. */
+    private fun readById(id: Long, contextLines: Int, compact: Boolean): ToolResult {
+        val lines = getLogsSnapshotUseCase()
+        val index = lines.indexOfLogId(id)
+
+        if (index < 0) {
+            return ToolResult.text(
+                "No log line with id=$id in the current buffer (it may have been evicted).",
+                JsonObject().apply {
+                    addProperty("found", false)
+                    addProperty("id", id)
+                },
+            )
+        }
+
+        val from = (index - contextLines).coerceAtLeast(0)
+        val to = (index + contextLines).coerceAtMost(lines.lastIndex)
+
+        return ToolResult.text(
+            buildString {
+                for (position in from..to) {
+                    if (position > from) append('\n')
+                    if (position == index) append("> ")
+
+                    if (compact) {
+                        McpLogLine.appendCompact(this, lines[position])
+                    } else {
+                        McpLogLine.appendFormatted(this, lines[position])
+                    }
+                }
+            },
+            JsonObject().apply {
+                addProperty("found", true)
+                addProperty("id", id)
+                addProperty("from_id", lines[from].id)
+                addProperty("to_id", lines[to].id)
+                addProperty("count", to - from + 1)
+            },
+        )
+    }
+
     companion object {
+        private const val DEFAULT_CONTEXT = 5
+        private const val MAX_CONTEXT = 50
+
         private const val MODE_SNAPSHOT = "snapshot"
         private const val MODE_LIVE = "live"
         private const val MODE_DUMP = "dump"

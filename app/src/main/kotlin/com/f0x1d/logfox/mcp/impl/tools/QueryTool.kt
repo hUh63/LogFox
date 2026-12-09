@@ -1,0 +1,94 @@
+package com.f0x1d.logfox.mcp.impl.tools
+
+import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
+import com.f0x1d.logfox.mcp.api.McpTool
+import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import kotlinx.coroutines.flow.first
+import timber.log.Timber
+
+/**
+ * `query`: the app's log filter query.
+ *
+ * Replaces `get_query` + `set_query`, which were two tools with the same output schema and the
+ * same subject - only the direction differed. One tool with an action removes a schema from every
+ * `tools/list` response and the "which of the two do I call" decision from the model.
+ */
+class QueryTool(
+    private val getQueryFlowUseCase: GetQueryFlowUseCase,
+    private val updateQueryUseCase: UpdateQueryUseCase,
+) : McpTool {
+
+    override val name: String = "query"
+
+    override val description: String =
+        "Read or set the log filter query the app is using. action=get (default) returns it, " +
+            "action=set applies the 'query' argument. Setting it changes what the app shows too."
+
+    override val inputSchema: JsonObject = JsonObject().apply {
+        addProperty("type", "object")
+
+        add(
+            "properties",
+            JsonObject().apply {
+                add(
+                    "action",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "get (default) or set")
+                        addProperty("default", ACTION_GET)
+                    },
+                )
+                add(
+                    "query",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Filter query string, required for action=set")
+                    },
+                )
+            },
+        )
+
+        add("required", JsonArray().apply { add("action") })
+    }
+
+    override val outputSchema: JsonObject = queryOutputSchema
+
+    override suspend fun call(params: JsonObject): ToolResult = try {
+        when (val action = params.stringOrNull("action")?.trim()?.lowercase() ?: ACTION_GET) {
+            ACTION_GET -> {
+                val query = getQueryFlowUseCase().first().orEmpty()
+
+                Timber.d("MCP query/get: query='$query'")
+
+                ToolResult.text(query, JsonObject().apply { addProperty("query", query) })
+            }
+
+            ACTION_SET -> {
+                val query = params.stringOrNull("query").orEmpty()
+
+                updateQueryUseCase(query)
+
+                Timber.d("MCP query/set: query='$query'")
+
+                ToolResult.text(
+                    "Query set: $query",
+                    JsonObject().apply { addProperty("query", query) },
+                )
+            }
+
+            else -> ToolResult.Error("Unknown action '$action'. Use get or set.")
+        }
+    } catch (e: Exception) {
+        Timber.e(e, "MCP query failed")
+        ToolResult.Error("Failed to access the query: ${e.message}")
+    }
+
+    private companion object {
+        const val ACTION_GET = "get"
+        const val ACTION_SET = "set"
+    }
+}

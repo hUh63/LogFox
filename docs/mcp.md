@@ -46,18 +46,28 @@ Release builds are signed with the fixed key in `app/keystore` — see
 | `/health` | GET | Health check |
 | `/help` | GET | Endpoint and tool listing |
 
-Protocol version: `2024-11-05`.
+Protocol version: `2025-06-18` (clients asking for `2025-03-26` or `2024-11-05` are answered in
+their revision). Connections are HTTP/1.1 keep-alive: several requests are served on one socket
+(up to 128), so polling tools do not pay a TCP handshake per call.
 
 ## Tools
 
 | Tool | Description |
 | --- | --- |
-| `read_logs` | Read logcat. `mode=snapshot` (default) / `live` / `dump`, `count` 1..500 |
-| `get_stored_logs` | Read stored crash (`files/crashes`) and recording (`files/recordings`) logs |
-| `set_query` | Set the log filter query |
-| `get_query` | Get the current log filter query |
+| `read_logs` | Read logcat: `mode=snapshot` (default) / `live` / `dump`; `count`, `since_id`, `id`+`context` for a single line, `level`/`tag`/`contains`/`regex` filters, `compact` output |
+| `search_logs` | Search the buffer with a substring or regex, with `context` lines and `since_id` |
+| `wait_for_logs` | Long-poll for new lines (one request instead of a polling loop); `level`/`tag`/`contains`/`regex` wait for a *matching* line |
+| `log_stats` | One pass over the buffer: level histogram, top tags/packages, newest errors |
+| `log_timeline` | Aggregate into adaptive time buckets: when did a burst start, level split per bucket |
+| `query` | `action=get` / `action=set` the app's filter query |
+| `notes` | `action=list` / `list_lines` / `get` / `create` / `update` / `delete` |
 | `clear_logs` | Clear all logcat buffers |
-| `get_filters` | Get all enabled log filters |
+| `get_filters` | Enabled log filters with their query representation |
+| `get_stored_logs` | Read stored crash and recording logs |
+| `server_info` | Protocol, transport, port, buffer size, and request statistics |
+
+Every tool that filters lines accepts the same arguments (`level` as a letter or a name, `tag`
+and `contains` case-insensitive, optional `regex`), because they all run the same predicate.
 
 ## Client configuration
 

@@ -1,0 +1,321 @@
+package com.f0x1d.logfox.mcp.impl.tools
+
+import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
+import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
+import com.f0x1d.logfox.mcp.api.McpTool
+import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import timber.log.Timber
+
+/**
+ * `notes`: every note operation behind one tool.
+ *
+ * This used to be five tools (`list_log_notes`, `get_notes`, `create_note`, `update_note`,
+ * `delete_note`) with five near-identical descriptions, five argument parsers and five copies of
+ * the same id validation - all of which are sent to every client on every `tools/list`. One tool
+ * with an `action` keeps the same capabilities and drops four schemas worth of noise.
+ *
+ * Two different things live here on purpose, because the model treats them as one concept:
+ * - `list` / `get` / `create` / `update` / `delete` work on free-form notes
+ * - `list_lines` returns the notes the *user* attached to specific log lines
+ */
+class NotesTool(
+    private val notesFlowUseCase: NotesFlowUseCase,
+    private val logNotesFlowUseCase: LogNotesFlowUseCase,
+    private val saveNoteUseCase: SaveNoteUseCase,
+    private val getNoteOnceUseCase: GetNoteOnceUseCase,
+    private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
+) : McpTool {
+
+    override val name: String = "notes"
+
+    override val description: String =
+        "Read and write notes. action=list|get|create|update|delete for free-form notes " +
+            "(get_notes/create_note/update_note/delete_note), and action=list_lines for the " +
+            "notes a human attached to specific log lines (the best starting point for an " +
+            "investigation). list/get return ids usable with update/delete."
+
+    override val inputSchema: JsonObject = JsonObject().apply {
+        addProperty("type", "object")
+
+        add(
+            "properties",
+            JsonObject().apply {
+                add(
+                    "action",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "list (free-form notes, newest first) | list_lines (notes attached to " +
+                                "log lines) | get | create | update | delete",
+                        )
+                        addProperty("default", ACTION_LIST)
+                    },
+                )
+                add(
+                    "count",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "Maximum number of items for list/list_lines (default $DEFAULT_COUNT, max $MAX_COUNT)")
+                        addProperty("default", DEFAULT_COUNT)
+                    },
+                )
+                add(
+                    "id",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "Note id, required for get/update/delete")
+                    },
+                )
+                add(
+                    "title",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Title for create/update (optional on update: keeps the current one)")
+                    },
+                )
+                add(
+                    "body",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Body for create/update (optional on update: keeps the current one)")
+                    },
+                )
+            },
+        )
+
+        add("required", JsonArray().apply { add("action") })
+    }
+
+    override suspend fun call(params: JsonObject): ToolResult = try {
+        when (val action = params.stringOrNull("action")?.trim()?.lowercase() ?: ACTION_LIST) {
+            ACTION_LIST -> list(params)
+            ACTION_LIST_LINES -> listLogNotes(params)
+            ACTION_GET -> get(params)
+            ACTION_CREATE -> create(params)
+            ACTION_UPDATE -> update(params)
+            ACTION_DELETE -> delete(params)
+            else -> ToolResult.Error("Unknown action '$action'. Use list, list_lines, get, create, update or delete.")
+        }
+    } catch (e: Exception) {
+        Timber.e(e, "MCP notes failed")
+        ToolResult.Error("Notes operation failed: ${e.message}")
+    }
+
+    private suspend fun list(params: JsonObject): ToolResult {
+        val count = count(params)
+        val notes = notesFlowUseCase().first().take(count)
+
+        Timber.d("MCP notes/list: ${notes.size}")
+
+        val array = JsonArray().apply {
+            notes.forEach { note ->
+                add(
+                    JsonObject().apply {
+                        addProperty("id", note.id)
+                        addProperty("title", note.title)
+                        addProperty("body", note.body)
+                        addProperty("created_at", note.createdAt)
+                        addProperty("updated_at", note.updatedAt)
+                    },
+                )
+            }
+        }
+
+        val text = if (notes.isEmpty()) {
+            "No notes yet."
+        } else {
+            buildString {
+                notes.forEachIndexed { index, note ->
+                    if (index > 0) append('\n')
+
+                    append('#').append(note.id).append(' ')
+
+                    if (note.title.isNotEmpty()) append(note.title).append(": ")
+
+                    append(note.body)
+                }
+            }
+        }
+
+        return ToolResult.text(
+            text,
+            JsonObject().apply {
+                addProperty("action", ACTION_LIST)
+                addProperty("count", notes.size)
+                add("notes", array)
+            },
+        )
+    }
+
+    private suspend fun listLogNotes(params: JsonObject): ToolResult {
+        val count = count(params)
+        val notes = logNotesFlowUseCase().first().take(count)
+
+        Timber.d("MCP notes/list_lines: ${notes.size}")
+
+        if (notes.isEmpty()) return ToolResult.text("No log notes yet.")
+
+        val text = notes.joinToString("\n") { note ->
+            buildString {
+                // #id is the id of the log line the note was taken from, so it can be passed
+                // straight to read_logs(id=...) for the surrounding context
+                append('#').append(note.logId).append(' ')
+                append('[').append(note.level.letter).append("] ")
+
+                if (note.tag.isNotEmpty()) append(note.tag).append(": ")
+
+                append(note.content)
+                append("\n    note: ").append(note.note)
+            }
+        }
+
+        val array = JsonArray().apply {
+            notes.forEach { note ->
+                add(
+                    JsonObject().apply {
+                        addProperty("log_id", note.logId)
+                        addProperty("level", note.level.letter)
+                        addProperty("tag", note.tag)
+                        addProperty("content", note.content)
+                        addProperty("note", note.note)
+                        addProperty("created_at", note.createdAt)
+                    },
+                )
+            }
+        }
+
+        return ToolResult.text(
+            text,
+            JsonObject().apply {
+                addProperty("action", ACTION_LIST_LINES)
+                addProperty("count", notes.size)
+                add("notes", array)
+            },
+        )
+    }
+
+    private suspend fun get(params: JsonObject): ToolResult {
+        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
+            ?: return ToolResult.Error("'id' is required for action=get.")
+
+        val note = withContext(Dispatchers.IO) { getNoteOnceUseCase(id) }
+            ?: return ToolResult.text(
+                "No note with id=$id.",
+                JsonObject().apply {
+                    addProperty("action", ACTION_GET)
+                    addProperty("found", false)
+                    addProperty("id", id)
+                },
+            )
+
+        return ToolResult.text(
+            buildString {
+                append('#').append(note.id).append(' ')
+
+                if (note.title.isNotEmpty()) append(note.title).append(": ")
+
+                append(note.body)
+            },
+            JsonObject().apply {
+                addProperty("action", ACTION_GET)
+                addProperty("found", true)
+                addProperty("id", note.id)
+                addProperty("title", note.title)
+                addProperty("body", note.body)
+                addProperty("created_at", note.createdAt)
+                addProperty("updated_at", note.updatedAt)
+            },
+        )
+    }
+
+    private suspend fun create(params: JsonObject): ToolResult {
+        val title = params.stringOrNull("title").orEmpty().trim()
+        val body = params.stringOrNull("body").orEmpty()
+
+        if (title.isEmpty() && body.isBlank()) {
+            return ToolResult.Error("title or body is required for action=create.")
+        }
+
+        val id = withContext(Dispatchers.IO) {
+            saveNoteUseCase(id = null, title = title, body = body)
+        }
+
+        Timber.d("MCP notes/create: id=$id")
+
+        return ToolResult.text(
+            "Note created (id=$id).",
+            JsonObject().apply {
+                addProperty("action", ACTION_CREATE)
+                addProperty("id", id)
+            },
+        )
+    }
+
+    private suspend fun update(params: JsonObject): ToolResult {
+        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
+            ?: return ToolResult.Error("'id' is required for action=update.")
+
+        val existing = withContext(Dispatchers.IO) { getNoteOnceUseCase(id) }
+            ?: return ToolResult.Error("No note with id=$id")
+
+        // Missing fields keep their current value, so a caller can replace just the body without
+        // resending the title
+        val title = params.stringOrNull("title") ?: existing.title
+        val body = params.stringOrNull("body") ?: existing.body
+
+        withContext(Dispatchers.IO) { saveNoteUseCase(id, title, body) }
+
+        Timber.d("MCP notes/update: id=$id")
+
+        return ToolResult.text(
+            "Note $id updated.",
+            JsonObject().apply {
+                addProperty("action", ACTION_UPDATE)
+                addProperty("id", id)
+            },
+        )
+    }
+
+    private suspend fun delete(params: JsonObject): ToolResult {
+        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
+            ?: return ToolResult.Error("'id' is required for action=delete.")
+
+        withContext(Dispatchers.IO) { deleteNoteByIdUseCase(id) }
+
+        Timber.d("MCP notes/delete: id=$id")
+
+        return ToolResult.text(
+            "Note $id deleted.",
+            JsonObject().apply {
+                addProperty("action", ACTION_DELETE)
+                addProperty("id", id)
+            },
+        )
+    }
+
+    private fun count(params: JsonObject): Int =
+        (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
+
+    private companion object {
+        const val ACTION_LIST = "list"
+        const val ACTION_LIST_LINES = "list_lines"
+        const val ACTION_GET = "get"
+        const val ACTION_CREATE = "create"
+        const val ACTION_UPDATE = "update"
+        const val ACTION_DELETE = "delete"
+
+        const val DEFAULT_COUNT = 50
+        const val MAX_COUNT = 500
+    }
+}
