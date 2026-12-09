@@ -284,7 +284,7 @@ class ReadLogsTool(
     } ?: emptyList()
 
     /** One buffered line plus [contextLines] around it, the target marked with `>`. */
-    private fun readById(id: Long, contextLines: Int, compact: Boolean): ToolResult {
+    private suspend fun readById(id: Long, contextLines: Int, compact: Boolean): ToolResult {
         val lines = getLogsSnapshotUseCase()
         val index = lines.indexOfLogId(id)
 

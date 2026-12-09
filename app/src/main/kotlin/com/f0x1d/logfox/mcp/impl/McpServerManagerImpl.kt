@@ -218,8 +218,9 @@ class McpServerManagerImpl @Inject constructor(
                 .putInt(PREF_MCP_SERVER_ACTIVE_PORT, port)
                 .putString(PREF_MCP_SERVER_ERROR, error)
                 // The settings screen lives in another module and cannot see the tool map;
-                // publishing the names lets it show what the server actually offers.
-                .putString(PREF_MCP_TOOL_NAMES, tools.keys.joinToString(", "))
+                // publishing the names lets it show what the server actually offers. Sorted so
+                // the list reads the same on every start instead of following registration order.
+                .putString(PREF_MCP_TOOL_NAMES, tools.keys.sorted().joinToString(", "))
                 .apply()
         }
     }
