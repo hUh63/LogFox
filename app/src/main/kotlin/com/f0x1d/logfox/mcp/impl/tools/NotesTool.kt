@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetLogNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
@@ -34,6 +35,7 @@ import timber.log.Timber
 class NotesTool(
     private val getNoteSummariesUseCase: GetNoteSummariesUseCase,
     private val getLogNoteSummariesUseCase: GetLogNoteSummariesUseCase,
+    private val getLogNoteOnceUseCase: GetLogNoteOnceUseCase,
     private val saveNoteUseCase: SaveNoteUseCase,
     private val getNoteOnceUseCase: GetNoteOnceUseCase,
     private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
@@ -45,8 +47,8 @@ class NotesTool(
         "Read and write notes. action=list|get|create|update|delete for free-form notes, and " +
             "action=list_lines for the notes a human attached to specific log lines (the best " +
             "starting point for an investigation). list/list_lines return one page of previews " +
-            "plus the real body length; call get for the full text. Ids are usable with " +
-            "update/delete."
+            "plus the real body length; call get (or get_line) for the full text. Note ids are " +
+            "usable with update/delete."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -61,7 +63,7 @@ class NotesTool(
                         addProperty(
                             "description",
                             "list (free-form notes, newest first) | list_lines (notes attached to " +
-                                "log lines) | get | create | update | delete",
+                                "log lines) | get | get_line | create | update | delete",
                         )
                         addProperty("default", ACTION_LIST)
                     },
@@ -86,7 +88,11 @@ class NotesTool(
                     "id",
                     JsonObject().apply {
                         addProperty("type", "integer")
-                        addProperty("description", "Note id, required for get/update/delete")
+                        addProperty(
+                            "description",
+                            "Note id: the note id from list (get/update/delete), or the log note " +
+                                "id from list_lines (get_line)",
+                        )
                     },
                 )
                 add(
@@ -114,10 +120,13 @@ class NotesTool(
             ACTION_LIST -> list(params)
             ACTION_LIST_LINES -> listLogNotes(params)
             ACTION_GET -> get(params)
+            ACTION_GET_LINE -> getLine(params)
             ACTION_CREATE -> create(params)
             ACTION_UPDATE -> update(params)
             ACTION_DELETE -> delete(params)
-            else -> ToolResult.Error("Unknown action '$action'. Use list, list_lines, get, create, update or delete.")
+            else -> ToolResult.Error(
+                "Unknown action '$action'. Use list, list_lines, get, get_line, create, update or delete.",
+            )
         }
     } catch (e: Exception) {
         Timber.e(e, "MCP notes failed")
@@ -203,8 +212,9 @@ class NotesTool(
                 if (index > 0) append('\n')
 
                 buildString {
-                    // #id is the id of the log line the note was taken from, so it can be passed
-                    // straight to read_logs(id=...) for the surrounding context
+                    // #logId is the id of the log line the note was taken from, so it can be
+                    // passed straight to read_logs(id=...) for the surrounding context;
+                    // note #id is what get_line needs for the full text
                     append('#').append(note.logId).append(' ')
                     append('[').append(note.level.letter).append("] ")
 
@@ -212,7 +222,7 @@ class NotesTool(
 
                     append(note.contentPreview)
                     appendTruncationMark(note.contentLength, note.contentPreview.length)
-                    append("\n    note: ").append(note.notePreview)
+                    append("\n    note #").append(note.id).append(": ").append(note.notePreview)
                     appendTruncationMark(note.noteLength, note.notePreview.length)
                 }.also { line -> append(line) }
             }
@@ -228,6 +238,7 @@ class NotesTool(
             notes.forEach { note ->
                 add(
                     JsonObject().apply {
+                        addProperty("note_id", note.id)
                         addProperty("log_id", note.logId)
                         addProperty("level", note.level.letter)
                         addProperty("tag", note.tag)
@@ -282,6 +293,46 @@ class NotesTool(
                 addProperty("body", note.body)
                 addProperty("created_at", note.createdAt)
                 addProperty("updated_at", note.updatedAt)
+            },
+        )
+    }
+
+    private suspend fun getLine(params: JsonObject): ToolResult {
+        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
+            ?: return ToolResult.Error("'id' is required for action=get_line (the note id from list_lines).")
+
+        val note = withContext(Dispatchers.IO) { getLogNoteOnceUseCase(id) }
+            ?: return ToolResult.text(
+                "No log note with id=$id.",
+                JsonObject().apply {
+                    addProperty("action", ACTION_GET_LINE)
+                    addProperty("found", false)
+                    addProperty("id", id)
+                },
+            )
+
+        return ToolResult.text(
+            buildString {
+                append('#').append(note.logId).append(' ')
+
+                // Same convention as read_logs, so the line can be located again
+                append('[').append(note.level.letter).append("] ")
+
+                if (note.tag.isNotEmpty()) append(note.tag).append(": ")
+
+                append(note.content)
+                append("\nnote: ").append(note.note)
+            },
+            JsonObject().apply {
+                addProperty("action", ACTION_GET_LINE)
+                addProperty("found", true)
+                addProperty("id", note.id)
+                addProperty("log_id", note.logId)
+                addProperty("level", note.level.letter)
+                addProperty("tag", note.tag)
+                addProperty("content", note.content)
+                addProperty("note", note.note)
+                addProperty("created_at", note.createdAt)
             },
         )
     }
@@ -367,6 +418,7 @@ class NotesTool(
         private const val ACTION_LIST = "list"
         private const val ACTION_LIST_LINES = "list_lines"
         private const val ACTION_GET = "get"
+        private const val ACTION_GET_LINE = "get_line"
         private const val ACTION_CREATE = "create"
         private const val ACTION_UPDATE = "update"
         private const val ACTION_DELETE = "delete"

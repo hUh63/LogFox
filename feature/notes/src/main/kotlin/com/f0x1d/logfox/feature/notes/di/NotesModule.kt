@@ -10,6 +10,8 @@ import com.f0x1d.logfox.feature.notes.domain.DeleteNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.GetLogNoteOnceUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetLogNoteOnceUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
@@ -46,6 +48,9 @@ internal interface NotesModule {
     fun bindGetLogNoteSummariesUseCase(
         impl: GetLogNoteSummariesUseCaseImpl,
     ): GetLogNoteSummariesUseCase
+
+    @Binds
+    fun bindGetLogNoteOnceUseCase(impl: GetLogNoteOnceUseCaseImpl): GetLogNoteOnceUseCase
 
     @Binds
     fun bindGetNoteSummariesUseCase(impl: GetNoteSummariesUseCaseImpl): GetNoteSummariesUseCase

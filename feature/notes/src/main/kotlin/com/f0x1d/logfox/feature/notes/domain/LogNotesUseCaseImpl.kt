@@ -99,3 +99,9 @@ internal class GetLogNoteSummariesUseCaseImpl @Inject constructor(
             )
         }
 }
+
+internal class GetLogNoteOnceUseCaseImpl @Inject constructor(
+    private val dataSource: LogNoteDataSource,
+) : GetLogNoteOnceUseCase {
+    override suspend fun invoke(id: Long): LogNote? = dataSource.getById(id)?.toModel()
+}

@@ -53,3 +53,13 @@ interface ClearLogNotesUseCase {
 interface GetLogNoteSummariesUseCase {
     suspend operator fun invoke(limit: Int, offset: Int, previewLength: Int): List<LogNoteSummary>
 }
+
+/**
+ * One log note with its full content and note text.
+ *
+ * The listings return previews (the content of a log note is a whole log line), so this is how a
+ * caller reads the full text of the one it picked.
+ */
+interface GetLogNoteOnceUseCase {
+    suspend operator fun invoke(id: Long): LogNote?
+}
