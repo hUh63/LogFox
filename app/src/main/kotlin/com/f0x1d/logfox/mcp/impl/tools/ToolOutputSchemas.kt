@@ -31,7 +31,7 @@ internal fun objectSchema(vararg fields: Pair<String, JsonObject>): JsonObject =
     )
 }
 
-/** `read_logs` / `wait_for_logs`: the incremental id window plus the wait outcome. */
+/** `read_logs`: the incremental id window (used by plain reads and by `wait_ms` polls). */
 internal val logWindowOutputSchema: JsonObject = objectSchema(
     "mode" to prop("string"),
     "count" to prop("integer"),

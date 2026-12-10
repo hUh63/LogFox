@@ -9,7 +9,7 @@ import com.google.gson.JsonObject
 /**
  * One line predicate shared by every tool that filters logs.
  *
- * `read_logs`, `search_logs`, `wait_for_logs`, `log_stats` and `log_timeline` each used to parse
+ * `read_logs`, `search_logs`, `log_stats` and `log_timeline` each used to parse
  * `level`/`tag` on their own, with slightly different rules: one compared the letter, another the
  * name, one trimmed the tag and another did not, one ignored case and another did not. That is
  * both duplicated work per request and a source of "the same filter returns different rows

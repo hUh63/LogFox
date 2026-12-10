@@ -37,8 +37,8 @@ class ReadLogsTool(
             "mode='live' to capture new logs for a few seconds, or mode='dump' for the last single log line. " +
             "Returns formatted log lines as text, one per line, each starting with #id " +
             "(pass the highest #id back as since_id to poll incrementally). " +
-            "To wait for new output, prefer wait_for_logs: it long-polls server-side, so one " +
-            "request replaces a polling loop. " +
+            "To wait for new output, pass since_id together with wait_ms: the call long-polls " +
+            "server-side, so one request replaces a polling loop. " +
             "With since_id, a backlog larger than count is returned from its oldest unseen line, " +
             "so repeated polls see every line in order (use the returned last_id as the next since_id). " +
             "Pass id (+context) to read one specific line with its surroundings instead of a window. " +
@@ -94,6 +94,19 @@ class ReadLogsTool(
                     JsonObject().apply {
                         addProperty("type", "string")
                         addProperty("description", "Only return this severity (letter V/D/I/W/E/F/S or the name)")
+                    },
+                )
+                add(
+                    "wait_ms",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "With since_id: long-poll server-side until a line newer than since_id " +
+                                "appears (max $MAX_WAIT_MS ms). Replaces polling loops and the old " +
+                                "wait_for_logs tool.",
+                        )
+                        addProperty("default", 0)
                     },
                 )
                 add(
@@ -162,6 +175,7 @@ class ReadLogsTool(
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val spec = params.toLogQuerySpec()
         val compact = params.get("compact")?.let { runCatching { it.asBoolean }.getOrNull() } ?: false
+        val waitMs = (params.intOrNull("wait_ms") ?: 0).coerceIn(0, MAX_WAIT_MS)
 
         // One line + context: what get_log_line used to be. Same snapshot, same formatting, so
         // keeping it here removes a tool without removing any capability.
@@ -196,6 +210,10 @@ class ReadLogsTool(
                 // materialises the lines it rejects.
                 if (sinceId == null) {
                     snapshot.takeLastMatching(count, spec)
+                } else if (waitMs > 0) {
+                    // Long poll: answer immediately when a backlog already matches, otherwise
+                    // block on the buffer flow until a matching line arrives or the wait expires
+                    awaitAfter(sinceId, count, spec, waitMs)
                 } else {
                     snapshot.takeMatchingAfter(sinceId, count, spec)
                 }
@@ -241,6 +259,46 @@ class ReadLogsTool(
     } catch (e: Exception) {
         Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
         ToolResult.Error("Failed to read logs: ${e.message}")
+    }
+
+    /**
+     * Waits up to [waitMs] for a line newer than [sinceId] that matches [spec], then returns the
+     * matching window from there.
+     *
+     * This is the old `wait_for_logs` tool folded into `read_logs`: same buffer, same id lookup,
+     * same filter, one code path and one schema instead of two.
+     */
+    private suspend fun awaitAfter(
+        sinceId: Long,
+        count: Int,
+        spec: LogQuerySpec,
+        waitMs: Int,
+    ): List<LogLine> {
+        val batch = withTimeoutOrNull(waitMs.toLong()) {
+            // The flow is the same snapshot stream the UI uses, so this resolves on the next
+            // buffer update instead of polling on a timer. firstOrNull (not first) so an
+            // upstream that ends quietly is reported as a timeout rather than an error.
+            getLogsFlowUseCase().firstOrNull { lines ->
+                if (lines.isEmpty()) return@firstOrNull false
+                if (lines.last().id <= sinceId) return@firstOrNull false
+
+                val start = lines.firstIndexAfter(sinceId)
+
+                // A huge backlog is answered immediately instead of scanning it here: the
+                // caller asked for "what happened after #id", and holding the request would only
+                // make the answer older
+                if (lines.size - start > MAX_SCAN_PER_WAIT) return@firstOrNull true
+                if (spec.isEmpty) return@firstOrNull true
+
+                for (position in start until lines.size) {
+                    if (spec.matches(lines[position])) return@firstOrNull true
+                }
+
+                false
+            }
+        } ?: return emptyList()
+
+        return batch.takeMatchingAfter(sinceId, count, spec)
     }
 
     /**
@@ -336,5 +394,11 @@ class ReadLogsTool(
         private const val MAX_COUNT = 2_000
 
         private const val LIVE_TIMEOUT_MS = 5000L
+
+        /** Upper bound for wait_ms: a tool call must not outlive the client's own timeout. */
+        private const val MAX_WAIT_MS = 20_000
+
+        /** Upper bound on backlog inspected inside a wait before answering immediately. */
+        private const val MAX_SCAN_PER_WAIT = 20_000
     }
 }

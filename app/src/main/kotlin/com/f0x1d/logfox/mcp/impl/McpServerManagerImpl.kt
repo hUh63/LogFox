@@ -25,7 +25,6 @@ import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.GetFiltersTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.StoredLogsTool
-import com.f0x1d.logfox.mcp.impl.tools.WaitForLogsTool
 import androidx.preference.PreferenceManager
 import com.google.gson.Gson
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -259,10 +258,6 @@ class McpServerManagerImpl @Inject constructor(
             GetFiltersTool(getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase),
             StoredLogsTool(context = context),
             SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
-            WaitForLogsTool(
-                getLogsSnapshotUseCase = getLogsSnapshotUseCase,
-                getLogsFlowUseCase = getLogsFlowUseCase,
-            ),
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogTimelineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             NotesTool(

@@ -54,9 +54,8 @@ their revision). Connections are HTTP/1.1 keep-alive: several requests are serve
 
 | Tool | Description |
 | --- | --- |
-| `read_logs` | Read logcat: `mode=snapshot` (default) / `live` / `dump`; `count`, `since_id`, `id`+`context` for a single line, `level`/`tag`/`contains`/`regex` filters, `compact` output |
+| `read_logs` | Read logcat: `mode=snapshot` (default) / `live` / `dump`; `count`, `since_id`, `wait_ms` (long-poll for new lines, one request instead of a polling loop), `id`+`context` for a single line, `level`/`tag`/`contains`/`regex` filters, `compact` output |
 | `search_logs` | Search the buffer with a substring or regex, with `context` lines and `since_id` |
-| `wait_for_logs` | Long-poll for new lines (one request instead of a polling loop); `level`/`tag`/`contains`/`regex` wait for a *matching* line |
 | `log_stats` | One pass over the buffer: level histogram, top tags/packages, newest errors |
 | `log_timeline` | Aggregate into adaptive time buckets: when did a burst start, level split per bucket |
 | `query` | `action=get` / `action=set` the app's filter query |
