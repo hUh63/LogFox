@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.database.impl.data
 
 import com.f0x1d.logfox.feature.database.api.data.NoteDataSource
 import com.f0x1d.logfox.feature.database.api.entity.NoteEntity
+import com.f0x1d.logfox.feature.database.api.entity.NoteSummaryEntity
 import com.f0x1d.logfox.feature.database.impl.data.dao.NoteDao
 import com.f0x1d.logfox.feature.database.impl.mapper.toEntity
 import com.f0x1d.logfox.feature.database.impl.mapper.toRoomEntity
@@ -18,6 +19,12 @@ internal class NoteDataSourceImpl @Inject constructor(
 
     override fun searchAsFlow(query: String): Flow<List<NoteEntity>> =
         noteDao.searchAsFlow(query).map { notes -> notes.map { it.toEntity() } }
+
+    override suspend fun getSummaries(
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+    ): List<NoteSummaryEntity> = noteDao.getSummaries(limit, offset, previewLength)
 
     override suspend fun getById(id: Long): NoteEntity? = noteDao.getById(id)?.toEntity()
 

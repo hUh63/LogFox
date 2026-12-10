@@ -2,11 +2,14 @@ package com.f0x1d.logfox.feature.logging.presentation.list
 
 import com.f0x1d.logfox.core.tea.ViewStateMapper
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
+import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
-import com.f0x1d.logfox.feature.filters.api.model.filterAndSearch
+import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
 import com.f0x1d.logfox.feature.logging.presentation.list.model.LogLineItem
+import com.f0x1d.logfox.feature.logging.presentation.list.model.LogRows
 import com.f0x1d.logfox.feature.logging.presentation.list.model.toPresentationModel
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -15,27 +18,29 @@ import javax.inject.Inject
  * Maps the log state to what the list renders.
  *
  * Every tick used to rebuild the whole list: [LogLine.formatOriginal] (a new string per line,
- * plus one or two formatted dates) and a fresh [LogLineItem] for *every* buffered line. With a
- * 10k-row buffer and a 300 ms update interval that was ~33k strings and objects per second, and
- * with the buffer limit now scaling with the heap it would have been far worse - while the vast
- * majority of those items were identical to the ones from the previous tick.
+ * plus one or two formatted dates) and a fresh [LogLineItem] for *every* buffered line, handed
+ * over as a new `ArrayList` - and the adapter then copied that list once more into its own array.
+ * With a 10k-row buffer at a 300 ms tick that was ~33k strings and objects plus 2 x 10k copied
+ * references per second, and with the buffer limit scaling with the heap it would have been worse.
  *
- * Two layers of reuse fix that:
+ * Three layers of reuse fix that:
  *
  * 1. Items are cached per log line id and reused until one of their real inputs changes (shown
  *    values, text size, expanded state, selected state). A cache miss simply re-formats a line,
  *    so a concurrent read can never produce wrong output.
  * 2. The pass itself is incremental. The buffer only appends at the tail and evicts from the
- *    head, so the previous snapshot is normally a *slice* of the new one - shifted by a few
- *    lines at most. When that slice can be proven identical (the tail line is found by id and is
- *    the same object, the head line, the length and the middle line line up as well), only the
- *    freshly appended lines are filtered and mapped, and the rows still alive are reused as-is.
+ *    head, so the previous snapshot is normally a *slice* of the new one. When that slice can be
+ *    proven identical (the tail line is found by id and is the same object, the head line, the
+ *    length and the middle line line up as well), only the freshly appended lines are filtered
+ *    and mapped, and the rows still alive are reused as-is.
+ * 3. The rendered rows are a [LogRows] - a chunked immutable list that appends and evicts
+ *    without copying the rows that stay, and that reports the change it applied so the adapter
+ *    moves only the delta instead of copying the whole window.
  *
- * The second layer is deliberately conservative: anything that could make a reused row wrong
- * (a different query/filter, another text size, another selection or expansion, a cleared or
- * reordered buffer) makes the pass fall back to a full mapping. Its only fast path is the one
- * that the shape of the buffer guarantees, so a wrong reuse cannot slip through - the worst case
- * is doing exactly the work of the old full pass.
+ * The incremental path is deliberately conservative: anything that could make a reused row wrong
+ * (a different query/filter/level/format/selection, a cleared or reordered buffer) falls back to
+ * a full mapping. Its only fast path is the one the shape of the buffer guarantees, so a wrong
+ * reuse cannot slip through - the worst case is doing exactly the work of the old full pass.
  */
 internal class LogsViewStateMapper @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
@@ -43,7 +48,52 @@ internal class LogsViewStateMapper @Inject constructor(
 
     private class CacheEntry(val signature: Int, val item: LogLineItem)
 
-    private val itemCache = ConcurrentHashMap<Long, CacheEntry>(512)
+    /**
+     * The filter/query/level predicate, compiled once per change instead of once per pass.
+     *
+     * Compiling the matcher means walking every user filter and resolving its (cached) regex - not
+     * huge, but it ran on every refresh tick for every appended line batch.
+     */
+    private class Visibility(
+        val filters: List<UserFilter>,
+        val query: String?,
+        val caseSensitive: Boolean,
+        val levels: Set<LogLevel>,
+        private val matcher: LogFilterMatcher,
+    ) {
+        fun isFor(state: LogsState): Boolean =
+            (filters === state.filters || filters == state.filters) &&
+                query == state.query &&
+                caseSensitive == state.caseSensitive &&
+                (levels === state.levelFilters || levels == state.levelFilters)
+
+        fun matches(logLine: LogLine): Boolean {
+            // Level filtering used to happen in the fragment, which rebuilt the whole visible
+            // list (an O(n) copy plus a 10k-iteration loop) on every tick whenever a level chip
+            // was active. Letting the incremental pass know about it costs one comparison per
+            // appended line and removes that pass entirely.
+            if (levels.isNotEmpty() && logLine.level !in levels) return false
+
+            if (!matcher.matches(logLine)) return false
+
+            if (query == null) return true
+
+            val ignoreCase = !caseSensitive
+
+            return logLine.tag.contains(query, ignoreCase = ignoreCase) ||
+                logLine.content.contains(query, ignoreCase = ignoreCase)
+        }
+
+        companion object {
+            fun create(state: LogsState) = Visibility(
+                filters = state.filters,
+                query = state.query,
+                caseSensitive = state.caseSensitive,
+                levels = state.levelFilters,
+                matcher = state.filters.compileMatcher(),
+            )
+        }
+    }
 
     /**
      * Everything the previous pass was built from, so the next pass can extend it.
@@ -56,23 +106,14 @@ internal class LogsViewStateMapper @Inject constructor(
      */
     private class Snapshot(
         val input: List<LogLine>,
-        val filters: List<UserFilter>,
-        val query: String?,
-        val caseSensitive: Boolean,
+        val visibility: Visibility,
         val showLogValues: ShowLogValues,
         val textSize: Int,
         val logsExpanded: Boolean,
         val selectedIds: Set<Long>,
         val expandedOverrides: Map<Long, Boolean>,
-        val items: List<LogLineItem>,
         val selectedCount: Int,
     ) {
-        /** True when the visible set of lines cannot have changed (same query and filters). */
-        fun sameFilter(state: LogsState): Boolean =
-            (filters === state.filters || filters == state.filters) &&
-                query == state.query &&
-                caseSensitive == state.caseSensitive
-
         /** True when every row would format to the same text it did in the previous pass. */
         fun sameFormat(state: LogsState): Boolean =
             (showLogValues === state.showLogValues || showLogValues == state.showLogValues) &&
@@ -80,18 +121,29 @@ internal class LogsViewStateMapper @Inject constructor(
                 logsExpanded == state.logsExpanded
     }
 
+    private val itemCache = ConcurrentHashMap<Long, CacheEntry>(512)
+
+    private var visibility: Visibility? = null
+
+    /**
+     * The rows handed to the adapter. Replaced (never mutated) by every pass, which is what lets
+     * the mapper run off the main thread while the adapter reads them on it.
+     */
+    private var rows: LogRows = LogRows.empty()
+
     @Volatile
     private var last: Snapshot? = null
 
     override fun map(state: LogsState): LogsViewState {
         val input = state.logs
         val prev = last
+        val currentVisibility = visibilityFor(state)
 
         // Selection and expansion live per row, so a change to them invalidates every reused item
         // even though the buffers are unchanged. They are user-driven and rare; a full pass is
         // both correct and cheap in that case.
         val reusable = if (prev != null &&
-            prev.sameFilter(state) &&
+            prev.visibility === currentVisibility &&
             prev.sameFormat(state) &&
             prev.selectedIds === state.selectedIds &&
             prev.expandedOverrides === state.expandedOverrides
@@ -102,21 +154,22 @@ internal class LogsViewStateMapper @Inject constructor(
         }
 
         // The buffer hands out the very same snapshot instance when nothing was appended, so
-        // this is the common idle tick: no work at all, and the adapter gets an identical list.
+        // this is the common idle tick: no work at all, and the adapter gets the same rows.
         if (reusable != null && reusable.input === input) {
-            return viewState(state, reusable.items, reusable.selectedCount)
+            return viewState(state, rows, reusable.selectedCount)
         }
 
-        // The part of the previous pass that is still inside the new snapshot, if any.
-        var baseItems: List<LogLineItem>? = null
-        var baseSelectedCount = 0
+        var incremental = false
         var appendedFrom = 0
+        var evictedRows = 0
+        var selectedCount = 0
 
-        if (reusable != null && reusable.input.isNotEmpty() && input.isNotEmpty()) {
+        if (reusable != null && reusable.input.isNotEmpty() && input.isNotEmpty() && rows.size > 0) {
             val previousInput = reusable.input
 
             // Ids increase with time, so the previous tail can be located by binary search.
             val endIndex = indexOfId(input, previousInput.last().id)
+
             if (endIndex >= 0 && input[endIndex] === previousInput.last()) {
                 // Lines evicted from the buffer's head are the ones before the new head's id.
                 val keptFrom = firstIndexAtLeastId(previousInput, input[0].id)
@@ -129,73 +182,41 @@ internal class LogsViewStateMapper @Inject constructor(
                     input[0] === previousInput[keptFrom] &&
                     input[middle] === previousInput[keptFrom + middle]
                 ) {
-                    // Every filtered row before the surviving head has been evicted as well.
-                    // Rows map one to one onto the filtered lines, so the row ids can be searched.
-                    val firstAlive = firstIndexAtLeastItemId(reusable.items, input[0].id)
-                    baseItems = reusable.items.subList(firstAlive, reusable.items.size)
-                    baseSelectedCount = reusable.selectedCount - countSelected(reusable.items, firstAlive)
+                    // Rows whose line was evicted from the buffer leave the window as well
+                    evictedRows = rows.firstIndexAtLeastId(input[0].id)
+                    selectedCount = reusable.selectedCount - rows.selectedCountBefore(evictedRows)
                     appendedFrom = endIndex + 1
+                    incremental = true
                 }
             }
         }
 
-        // Only the lines appended since the previous pass are filtered and mapped. With no base
-        // this is the whole buffer, i.e. the old full pass.
-        val appendedLines = if (appendedFrom < input.size) input.subList(appendedFrom, input.size) else emptyList()
-        val appendedFiltered = appendedLines.filterAndSearch(
-            filters = state.filters,
-            query = state.query,
-            caseSensitive = state.caseSensitive,
-        )
+        val lines = if (incremental) {
+            if (appendedFrom < input.size) input.subList(appendedFrom, input.size) else emptyList()
+        } else {
+            input
+        }
 
-        // Everything that affects the *formatted* text, hashed once per pass instead of
-        // being compared field by field for every row
+        val mapped = ArrayList<LogLineItem>(lines.size)
+        // One hash for the whole pass: it was recomputed per line inside the cache signature
         val formatSignature = state.showLogValues.hashCode() * 31 + state.textSize
-        val expandedDefault = state.logsExpanded
-        val selectedIds = state.selectedIds
-        val overrides = state.expandedOverrides
 
-        val totalFiltered = (baseItems?.size ?: 0) + appendedFiltered.size
-        val logs = ArrayList<LogLineItem>(totalFiltered)
-        if (baseItems != null) logs.addAll(baseItems)
+        for (line in lines) {
+            if (!currentVisibility.matches(line)) continue
 
-        // Counted in the same pass that builds the rows: `any {}` + `count {}` walked the
-        // whole filtered list twice more on every tick. Reused rows keep the count they had,
-        // minus the ones that were evicted.
-        var selectedCount = baseSelectedCount
+            val item = mapLine(line, state, formatSignature)
 
-        for (line in appendedFiltered) {
-            val expanded = overrides.getOrElse(line.id) { expandedDefault }
-            val selected = line.id in selectedIds
+            mapped.add(item)
 
-            if (selected) selectedCount++
+            if (item.selected) selectedCount++
+        }
 
-            // dateAndTime is part of the signature because line ids restart from 0 after
-            // "clear logs" + "restart logging" (the buffer is empty, so the next session starts
-            // at id 0). Without it a cached item for the *old* id 0 would be reused for a brand
-            // new line and the list would show stale text under fresh rows.
-            var signature = line.dateAndTime.hashCode() * 31 + formatSignature
-            signature = signature * 31 + if (expanded) 1 else 0
-            signature = signature * 31 + if (selected) 1 else 0
+        rows = if (incremental) {
+            val trimmed = if (evictedRows > 0) rows.removeHead(evictedRows) else rows
 
-            val cached = itemCache[line.id]
-            val item = if (cached != null && cached.signature == signature) {
-                cached.item
-            } else {
-                line.toPresentationModel(
-                    displayText = line.formatOriginal(
-                        values = state.showLogValues,
-                        formatDate = dateTimeFormatter::formatDate,
-                        formatTime = dateTimeFormatter::formatTime,
-                    ),
-                    expanded = expanded,
-                    selected = selected,
-                    // Guards against a 0 saved by an older build: 0 sp renders invisible rows
-                    textSize = state.textSize.coerceIn(6, 40).toFloat(),
-                ).also { itemCache[line.id] = CacheEntry(signature, it) }
-            }
-
-            logs.add(item)
+            if (mapped.isEmpty()) trimmed else trimmed.append(mapped)
+        } else {
+            rows.replace(mapped)
         }
 
         // Once lines get evicted from the buffer their entries would stay behind forever (a
@@ -203,34 +224,71 @@ internal class LogsViewStateMapper @Inject constructor(
         // keeps the hot path free of per-tick bookkeeping. Ids only increase inside a session,
         // so dropping everything below the first visible id is enough - and it allocates
         // nothing, unlike the old build-a-set-then-retainAll sweep that walked the whole cache.
-        if (itemCache.size > logs.size + 1_024) {
-            val oldestVisible = logs.firstOrNull()?.logLineId
-            if (oldestVisible == null) {
+        if (itemCache.size > rows.size + 1_024) {
+            val oldestVisible = rows.firstLineId()
+
+            if (oldestVisible < 0) {
                 // Every line was cleared; nothing in the cache can be reused by the next session
                 // anyway (ids restart from 0, and the signature includes the timestamp)
                 itemCache.clear()
             } else {
                 itemCache.keys.removeAll { it < oldestVisible }
                 // Ids restart from 0 after a clear, leaving entries above the new head behind
-                if (itemCache.size > logs.size + 1_024) itemCache.clear()
+                if (itemCache.size > rows.size + 1_024) itemCache.clear()
             }
         }
 
         last = Snapshot(
             input = input,
-            filters = state.filters,
-            query = state.query,
-            caseSensitive = state.caseSensitive,
+            visibility = currentVisibility,
             showLogValues = state.showLogValues,
             textSize = state.textSize,
             logsExpanded = state.logsExpanded,
-            selectedIds = selectedIds,
-            expandedOverrides = overrides,
-            items = logs,
+            selectedIds = state.selectedIds,
+            expandedOverrides = state.expandedOverrides,
             selectedCount = selectedCount,
         )
 
-        return viewState(state, logs, selectedCount)
+        return viewState(state, rows, selectedCount)
+    }
+
+    /** Formats one line, reusing the cached item when nothing it depends on changed. */
+    private fun mapLine(line: LogLine, state: LogsState, formatSignature: Int): LogLineItem {
+        val expanded = state.expandedOverrides.getOrElse(line.id) { state.logsExpanded }
+        val selected = line.id in state.selectedIds
+
+        // dateAndTime is part of the signature because line ids restart from 0 after
+        // "clear logs" + "restart logging" (the buffer is empty, so the next session starts
+        // at id 0). Without it a cached item for the *old* id 0 would be reused for a brand
+        // new line and the list would show stale text under fresh rows.
+        var signature = line.dateAndTime.hashCode() * 31 + formatSignature
+        signature = signature * 31 + if (expanded) 1 else 0
+        signature = signature * 31 + if (selected) 1 else 0
+
+        val cached = itemCache[line.id]
+
+        if (cached != null && cached.signature == signature) return cached.item
+
+        return line.toPresentationModel(
+            displayText = line.formatOriginal(
+                values = state.showLogValues,
+                formatDate = dateTimeFormatter::formatDate,
+                formatTime = dateTimeFormatter::formatTime,
+            ),
+            expanded = expanded,
+            selected = selected,
+            // Guards against a 0 saved by an older build: 0 sp renders invisible rows
+            textSize = state.textSize.coerceIn(6, 40).toFloat(),
+        ).also { item -> itemCache[line.id] = CacheEntry(signature, item) }
+    }
+
+    /** The compiled predicate for [state], reused while its inputs are unchanged. */
+    private fun visibilityFor(state: LogsState): Visibility {
+        val current = visibility
+
+        if (current != null && current.isFor(state)) return current
+
+        return Visibility.create(state).also { visibility = it }
     }
 
     private fun viewState(
@@ -244,9 +302,9 @@ internal class LogsViewStateMapper @Inject constructor(
         query = state.query,
         levelFilters = state.levelFilters,
         filters = state.filters,
-        // Count only selected lines that survived the current query/filters. The toolbar
-        // used to claim "N selected" while far fewer rows were highlighted, and
-        // copy/export included lines the user could not see
+        // Count only selected lines that survived the current query/filters/levels. The toolbar
+        // used to claim "N selected" while far fewer rows were highlighted, and copy/export
+        // included lines the user could not see
         selecting = selectedCount > 0,
         selectedCount = selectedCount,
         resumeLoggingWithBottomTouch = state.resumeLoggingWithBottomTouch,
@@ -257,15 +315,18 @@ internal class LogsViewStateMapper @Inject constructor(
     private fun indexOfId(list: List<LogLine>, id: Long): Int {
         var low = 0
         var high = list.size - 1
+
         while (low <= high) {
             val middle = (low + high) ushr 1
             val middleId = list[middle].id
+
             when {
                 middleId < id -> low = middle + 1
                 middleId > id -> high = middle - 1
                 else -> return middle
             }
         }
+
         return -1
     }
 
@@ -273,29 +334,13 @@ internal class LogsViewStateMapper @Inject constructor(
     private fun firstIndexAtLeastId(list: List<LogLine>, id: Long): Int {
         var low = 0
         var high = list.size
+
         while (low < high) {
             val middle = (low + high) ushr 1
+
             if (list[middle].id < id) low = middle + 1 else high = middle
         }
-        return low
-    }
 
-    /** Same as [firstIndexAtLeastId], over the rendered rows (which keep the line order). */
-    private fun firstIndexAtLeastItemId(items: List<LogLineItem>, id: Long): Int {
-        var low = 0
-        var high = items.size
-        while (low < high) {
-            val middle = (low + high) ushr 1
-            if (items[middle].logLineId < id) low = middle + 1 else high = middle
-        }
         return low
-    }
-
-    private fun countSelected(items: List<LogLineItem>, end: Int): Int {
-        var count = 0
-        for (index in 0 until end) {
-            if (items[index].selected) count++
-        }
-        return count
     }
 }

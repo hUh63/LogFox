@@ -10,8 +10,12 @@ import com.f0x1d.logfox.feature.notes.domain.DeleteNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.GetNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCase
@@ -37,6 +41,14 @@ internal interface NotesModule {
 
     @Binds
     fun bindLogNotesFlowUseCase(impl: LogNotesFlowUseCaseImpl): LogNotesFlowUseCase
+
+    @Binds
+    fun bindGetLogNoteSummariesUseCase(
+        impl: GetLogNoteSummariesUseCaseImpl,
+    ): GetLogNoteSummariesUseCase
+
+    @Binds
+    fun bindGetNoteSummariesUseCase(impl: GetNoteSummariesUseCaseImpl): GetNoteSummariesUseCase
 
     @Binds
     fun bindSearchLogNotesUseCase(impl: SearchLogNotesUseCaseImpl): SearchLogNotesUseCase

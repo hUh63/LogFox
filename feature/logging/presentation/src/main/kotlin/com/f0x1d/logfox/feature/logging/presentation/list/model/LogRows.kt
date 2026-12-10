@@ -1,0 +1,285 @@
+package com.f0x1d.logfox.feature.logging.presentation.list.model
+
+import com.f0x1d.logfox.core.recycler.adapter.IncrementalRows
+import com.f0x1d.logfox.core.recycler.adapter.RowsChange
+
+/**
+ * The rendered rows, as an immutable append/evict window.
+ *
+ * The old mapper built a fresh `ArrayList` of every visible row on every refresh (and the adapter
+ * then copied it again into its own array). With a 10k-row buffer and a ~300 ms refresh that is
+ * ~2 x 80 KB of pure reference copying per tick, on the thread that also formats dates, and it
+ * grows with the buffer size.
+ *
+ * This is a chunked immutable list instead: rows are stored in fixed-size blocks, appending only
+ * touches the (unfull) tail block and the block-pointer array, and evicting only moves a logical
+ * head offset (whole blocks are dropped with one pointer copy). A refresh therefore copies
+ * O(delta + size / [BLOCK]) instead of O(size) - for a 10k buffer that is a few hundred
+ * references instead of ten thousand, and it does not grow with the number of buffered lines the
+ * way a full copy does.
+ *
+ * Blocks are shared between consecutive instances, and each instance also carries the change it
+ * applied relative to its predecessor, so [com.f0x1d.logfox.core.recycler.adapter.BaseIncrementalAdapter]
+ * can move exactly the rows that changed instead of rebuilding the list.
+ */
+internal class LogRows private constructor(
+    /**
+     * Fixed-size row blocks. Every block but the last one holds exactly [BLOCK] rows; only the
+     * tail may be partially filled, which is what makes [get] a division instead of a scan.
+     */
+    private val blocks: List<List<LogLineItem>>,
+    /** Logical start inside the first block; whole evicted blocks are dropped, not kept. */
+    private val headSkip: Int,
+    override val size: Int,
+    override val revision: Long,
+    /** Net change relative to [previous], or null when the next reader has to rebuild. */
+    private val change: RowsChange?,
+    private val previous: LogRows?,
+) : AbstractList<LogLineItem>(), IncrementalRows<LogLineItem> {
+
+    override fun get(index: Int): LogLineItem {
+        if (index < 0 || index >= size) throw IndexOutOfBoundsException("index=$index, size=$size")
+
+        val position = headSkip + index
+        val blockIndex = position / BLOCK
+
+        return blocks[blockIndex][position - blockIndex * BLOCK]
+    }
+
+    fun firstLineId(): Long = if (size == 0) -1L else this[0].logLineId
+
+    fun lastLineId(): Long = if (size == 0) -1L else this[size - 1].logLineId
+
+    /** Index of the first row whose line id is at least [id]; [size] when there is none. */
+    fun firstIndexAtLeastId(id: Long): Int {
+        var low = 0
+        var high = size
+
+        while (low < high) {
+            val middle = (low + high) ushr 1
+
+            if (this[middle].logLineId < id) low = middle + 1 else high = middle
+        }
+
+        return low
+    }
+
+    /** How many of the first [end] rows are selected. */
+    fun selectedCountBefore(end: Int): Int {
+        var count = 0
+
+        for (index in 0 until end) if (this[index].selected) count++
+
+        return count
+    }
+
+    /** How many of all rows are selected. */
+    fun selectedCount(): Int = selectedCountBefore(size)
+
+    fun append(added: List<LogLineItem>): LogRows {
+        if (added.isEmpty()) return this
+
+        val newBlocks = ArrayList<List<LogLineItem>>(blocks.size + 1)
+        newBlocks.addAll(blocks)
+
+        var index = 0
+        val tail = newBlocks.lastOrNull()
+
+        if (tail != null && tail.size < BLOCK) {
+            // Grow the tail block only: the other blocks are shared with the previous instance
+            val merged = ArrayList<LogLineItem>(tail.size + added.size)
+            merged.addAll(tail)
+            merged.addAll(added)
+
+            newBlocks.removeAt(newBlocks.size - 1)
+
+            while (index < merged.size) {
+                val end = minOf(index + BLOCK, merged.size)
+
+                newBlocks.add(merged.subList(index, end).toList())
+                index = end
+            }
+        } else {
+            while (index < added.size) {
+                val end = minOf(index + BLOCK, added.size)
+
+                newBlocks.add(added.subList(index, end).toList())
+                index = end
+            }
+        }
+
+        return LogRows(
+            blocks = newBlocks,
+            headSkip = headSkip,
+            size = size + added.size,
+            revision = revision + 1,
+            change = RowsChange(removedHead = 0, removedTail = 0, insertedTail = added.size),
+            previous = this,
+        )
+    }
+
+    fun removeHead(count: Int): LogRows {
+        if (count <= 0) return this
+
+        if (count >= size) {
+            return LogRows(
+                blocks = emptyList(),
+                headSkip = 0,
+                size = 0,
+                revision = revision + 1,
+                change = RowsChange(removedHead = size, removedTail = 0, insertedTail = 0),
+                previous = this,
+            )
+        }
+
+        var skip = headSkip + count
+        var start = 0
+
+        // Whole blocks before the new head are dropped by moving the start index. Every block but
+        // the last one is full, so this is at most one block per BLOCK evicted rows
+        while (start < blocks.size - 1 && skip >= blocks[start].size) {
+            skip -= blocks[start].size
+            start++
+        }
+
+        val newBlocks = if (start == 0) blocks else blocks.subList(start, blocks.size).toList()
+
+        return LogRows(
+            blocks = newBlocks,
+            headSkip = skip,
+            size = size - count,
+            revision = revision + 1,
+            change = RowsChange(removedHead = count, removedTail = 0, insertedTail = 0),
+            previous = this,
+        )
+    }
+
+    fun replace(rows: List<LogLineItem>): LogRows = LogRows(
+        blocks = buildBlocks(rows),
+        headSkip = 0,
+        size = rows.size,
+        revision = revision + 1,
+        // A replacement cannot be described as head/tail movement, so readers rebuild
+        change = null,
+        previous = this,
+    )
+
+    override fun changeSince(fromRevision: Long): RowsChange? {
+        if (fromRevision == revision) return EMPTY_CHANGE
+
+        // Walk back to [fromRevision], collecting the steps (newest first) and the window size
+        // each step started from
+        val steps = ArrayList<RowsChange>(4)
+        val baseSizes = ArrayList<Int>(4)
+        var node: LogRows? = this
+        var depth = 0
+
+        while (node != null && node.revision != fromRevision) {
+            // A replacement (or a link that moved out of the history) makes it unknowable
+            val step = node.change ?: return null
+
+            steps.add(step)
+            baseSizes.add(node.previous?.size ?: 0)
+            node = node.previous
+            depth++
+
+            // Bounded history: a reader that fell further behind rebuilds, which is correct and
+            // only happens when the UI thread was blocked for several refresh intervals
+            if (depth > MAX_CHAIN) return null
+        }
+
+        if (node == null) return null
+
+        // Replay from the earliest step to the newest: every step is relative to what the
+        // previous one produced
+        var merged: RowsChange? = null
+        var baseSize = 0
+
+        for (index in steps.indices.reversed()) {
+            val step = steps[index]
+
+            if (merged == null) {
+                merged = step
+                baseSize = baseSizes[index]
+            } else {
+                merged = merge(baseSize, merged, step)
+            }
+        }
+
+        return merged ?: EMPTY_CHANGE
+    }
+
+    /**
+     * Collapses two consecutive changes into one.
+     *
+     * A plain addition is wrong: rows appended by the first change can be evicted by the second
+     * one, and asking the adapter to remove rows that never existed in its window would make it
+     * remove real rows (or throw). This replays the second change over the window the first one
+     * produced: head removals eat base rows first and appended rows afterwards, tail removals eat
+     * appended rows first and base rows afterwards.
+     */
+    private fun merge(baseSize: Int, first: RowsChange, second: RowsChange): RowsChange {
+        var head = first.removedHead
+        var tail = first.removedTail
+        var appended = first.insertedTail
+
+        val baseKept = maxOf(baseSize - first.removedHead - first.removedTail, 0)
+
+        var fromHead = second.removedHead
+        val headFromBase = minOf(fromHead, baseKept)
+
+        head += headFromBase
+        fromHead -= headFromBase
+        appended -= minOf(fromHead, appended)
+
+        var fromTail = second.removedTail
+        val tailFromAppended = minOf(fromTail, appended)
+
+        appended -= tailFromAppended
+        fromTail -= tailFromAppended
+        tail += minOf(fromTail, maxOf(baseSize - head - tail, 0))
+
+        return RowsChange(head, tail, appended + second.insertedTail)
+    }
+
+    /**
+     * Identity equality on purpose: these instances are mutated-in-place *logically* (a new
+     * instance per revision) but the list is huge, so the `List.equals` contract - an O(n) walk
+     * that also has to be re-run for every view-state comparison - is not something any caller
+     * here wants. Two different instances always differ (their revision does).
+     */
+    override fun equals(other: Any?): Boolean = this === other
+
+    override fun hashCode(): Int = System.identityHashCode(this)
+
+    companion object {
+        /** Rows per block. Larger blocks copy more on append, smaller ones make more blocks. */
+        private const val BLOCK = 256
+
+        /** How many revisions of history a reader may lag behind and still get a change. */
+        private const val MAX_CHAIN = 8
+
+        private val EMPTY_CHANGE = RowsChange(0, 0, 0)
+
+        fun empty(): LogRows = LogRows(emptyList(), 0, 0, 0L, null, null)
+
+        fun of(rows: List<LogLineItem>): LogRows =
+            LogRows(buildBlocks(rows), 0, rows.size, 0L, null, null)
+
+        private fun buildBlocks(rows: List<LogLineItem>): List<List<LogLineItem>> {
+            if (rows.isEmpty()) return emptyList()
+
+            val blocks = ArrayList<List<LogLineItem>>((rows.size + BLOCK - 1) / BLOCK)
+            var index = 0
+
+            while (index < rows.size) {
+                val end = minOf(index + BLOCK, rows.size)
+
+                blocks.add(rows.subList(index, end).toList())
+                index = end
+            }
+
+            return blocks
+        }
+    }
+}

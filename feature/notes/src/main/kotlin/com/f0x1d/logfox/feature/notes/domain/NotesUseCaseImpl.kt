@@ -4,6 +4,7 @@ import com.f0x1d.logfox.feature.database.api.data.NoteDataSource
 import com.f0x1d.logfox.feature.database.api.entity.NoteEntity
 import com.f0x1d.logfox.feature.notes.data.toModel
 import com.f0x1d.logfox.feature.notes.model.Note
+import com.f0x1d.logfox.feature.notes.model.NoteSummary
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
@@ -81,4 +82,20 @@ internal class DeleteNoteUseCaseImpl @Inject constructor(
             updatedAt = note.updatedAt,
         ),
     )
+}
+
+internal class GetNoteSummariesUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : GetNoteSummariesUseCase {
+    override suspend fun invoke(limit: Int, offset: Int, previewLength: Int): List<NoteSummary> =
+        dataSource.getSummaries(limit, offset, previewLength).map { summary ->
+            NoteSummary(
+                id = summary.id,
+                title = summary.title,
+                preview = summary.preview,
+                bodyLength = summary.bodyLength,
+                createdAt = summary.createdAt,
+                updatedAt = summary.updatedAt,
+            )
+        }
 }

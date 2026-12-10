@@ -5,6 +5,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Update
+import com.f0x1d.logfox.feature.database.api.entity.NoteSummaryEntity
 import com.f0x1d.logfox.feature.database.impl.entity.NoteRoomEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -22,8 +23,36 @@ internal interface NoteDao {
     )
     fun searchAsFlow(query: String): Flow<List<NoteRoomEntity>>
 
+    /**
+     * Paged, body-truncated read. `substr` runs in SQLite, so a large body is never materialised
+     * in the JVM just to be cut down here, and `LIMIT` keeps the row count off the table size.
+     */
+    @Query(
+        "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
+            "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
+            "FROM Note ORDER BY updated_at DESC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<NoteSummaryEntity>
+
+    @Query("SELECT COUNT(*) FROM Note")
+    suspend fun count(): Int
+
     @Query("SELECT * FROM Note WHERE id = :id")
     suspend fun getById(id: Long): NoteRoomEntity?
+
+    /**
+     * Paged, body-truncated read. `substr` runs in SQLite, so a large body is never materialised
+     * in the JVM just to be cut down here, and `LIMIT` keeps the row count off the table size.
+     */
+    @Query(
+        "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
+            "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
+            "FROM Note ORDER BY updated_at DESC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<NoteSummaryEntity>
+
+    @Query("SELECT COUNT(*) FROM Note")
+    suspend fun count(): Int
 
     @Query("SELECT * FROM Note WHERE id = :id")
     fun getByIdAsFlow(id: Long): Flow<NoteRoomEntity?>

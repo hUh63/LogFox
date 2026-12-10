@@ -19,25 +19,35 @@ import com.f0x1d.logfox.core.recycler.viewholder.BaseViewHolder
  * list that stopped (and level buttons that do nothing) while the summary counters keep moving.
  *
  * Rows are assumed to be strictly ordered by [keyOf]. That is exactly what a log buffer is: new
- * lines append at the tail, the oldest are evicted from the head, so the common update becomes
- * one range removal plus one range insertion with no diff pass at all.
+ * lines append at the tail, the oldest are evicted from the head, so the common update is one
+ * range removal plus one range insertion.
+ *
+ * When the submitted list implements [IncrementalRows] (the log list does) the change it reports
+ * is applied directly, i.e. a tick that appends three rows moves three rows instead of copying the
+ * whole window. Everything else falls back to comparing keys, which is what this adapter did
+ * before and stays correct for arbitrary list shapes.
  */
 abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
     RecyclerView.Adapter<BaseViewHolder<T, D>>(),
     ItemsProvider<T> {
 
-    private val items = ArrayList<T>()
-
     /**
-     * The exact list object handed over last time.
-     *
-     * The mapper returns the very same (immutable) row list while nothing changed, which makes an
-     * idle refresh tick a reference comparison instead of a full copy of every row plus the
-     * overlap scan below. Callers must pass immutable lists - view state lists are.
+     * The rows, as a deque: evicting from the head and appending at the tail are O(1) and move
+     * no other element, unlike `ArrayList.removeRange` (a memmove of the whole tail) or the
+     * `clear() + addAll()` this adapter used to do on every tick.
      */
+    private val items = ArrayDeque<T>()
+
+    /** Stable [List] view of [items]; the same instance for the adapter's whole lifetime. */
+    private val itemsView: List<T> = DequeListView(items)
+
+    /** Revision of [IncrementalRows] currently applied, or -1 when rows came from a plain list. */
+    private var lastRevision = -1L
+
+    /** The exact list object handed over last time (used by the identity fast path). */
     private var lastSubmitted: List<T>? = null
 
-    final override val currentList: List<T> get() = items
+    final override val currentList: List<T> get() = itemsView
 
     final override fun getItemCount(): Int = items.size
 
@@ -78,12 +88,32 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
      * falls back to a full reset, which is a one-off user action and needs no diff either.
      */
     fun submitList(newItems: List<T>, commitCallback: (() -> Unit)? = null) {
-        if (newItems === items || newItems === lastSubmitted) {
+        if (newItems is IncrementalRows<*>) {
+            @Suppress("UNCHECKED_CAST")
+            val incremental = newItems as IncrementalRows<T>
+
+            try {
+                if (applyIncremental(incremental, newItems)) {
+                    commitCallback?.invoke()
+                    return
+                }
+            } catch (throwable: Throwable) {
+                if (throwable is java.util.concurrent.CancellationException) throw throwable
+
+                // A failed incremental step must never leave the adapter out of sync: fall
+                // through to the full rebuild below, which is always correct
+                android.util.Log.w("LogFoxRows", "incremental row update failed", throwable)
+                lastRevision = -1L
+            }
+        }
+
+        if (newItems === itemsView || newItems === lastSubmitted) {
             commitCallback?.invoke()
             return
         }
 
         lastSubmitted = newItems
+        lastRevision = -1L
 
         try {
             sync(newItems)
@@ -96,7 +126,60 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
             reset(newItems)
         }
 
+        if (newItems is IncrementalRows<*>) {
+            @Suppress("UNCHECKED_CAST")
+            lastRevision = (newItems as IncrementalRows<T>).revision
+        }
+
         commitCallback?.invoke()
+    }
+
+    /**
+     * Applies the change the rows report. Returns false when it cannot be trusted, in which case
+     * the caller rebuilds from scratch.
+     */
+    private fun applyIncremental(rows: IncrementalRows<T>, source: List<T>): Boolean {
+        val change = if (lastRevision < 0) null else rows.changeSince(lastRevision)
+
+        if (change == null) return false
+
+        // The caller's window must match what the change describes - otherwise the rows are from
+        // a different source (a rebuilt view, a filter change) and a rebuild is required
+        val expected = items.size - change.removedHead - change.removedTail + change.insertedTail
+
+        if (expected != rows.size || rows.size != source.size) return false
+
+        if (change.isEmpty) {
+            lastSubmitted = source
+            lastRevision = rows.revision
+            return true
+        }
+
+        // Notify as the rows are moved, each range in the coordinates of the dataset at that
+        // moment - RecyclerView applies notifications in order, so they stay consistent
+        if (change.removedTail > 0) {
+            val start = items.size - change.removedTail
+
+            repeat(change.removedTail) { items.removeLast() }
+            notifyItemRangeRemoved(start, change.removedTail)
+        }
+
+        if (change.removedHead > 0) {
+            repeat(change.removedHead) { items.removeFirst() }
+            notifyItemRangeRemoved(0, change.removedHead)
+        }
+
+        if (change.insertedTail > 0) {
+            val start = items.size
+
+            for (index in start until start + change.insertedTail) items.addLast(rows[index])
+
+            notifyItemRangeInserted(start, change.insertedTail)
+        }
+
+        lastSubmitted = source
+        lastRevision = rows.revision
+        return true
     }
 
     private fun sync(newItems: List<T>) {
@@ -167,10 +250,19 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
             return
         }
 
-        // Apply the new rows in one go, then dispatch the change like DiffUtil does:
-        // removals use the old coordinates, changes and insertions the new ones
-        items.clear()
-        items.addAll(newItems)
+        // Move the surviving and new rows into place. Only the delta is touched: rows that stay
+        // in the list are not copied or re-added.
+        repeat(tailRemoved) { items.removeLast() }
+
+        repeat(headRemoved) { items.removeFirst() }
+
+        for (index in overlap until newItems.size) items.addLast(newItems[index])
+
+        for (range in changed) {
+            for (offset in 0 until range[1]) {
+                items[range[0] + offset] = newItems[range[0] + offset]
+            }
+        }
 
         if (tailRemoved > 0) notifyItemRangeRemoved(headRemoved + overlap, tailRemoved)
         if (headRemoved > 0) notifyItemRangeRemoved(0, headRemoved)
@@ -202,4 +294,11 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
 
         return low
     }
+}
+
+/** Read-only [List] over a [ArrayDeque]; index access is O(1) on both ends. */
+private class DequeListView<T>(private val rows: ArrayDeque<T>) : AbstractList<T>(), RandomAccess {
+    override val size: Int get() = rows.size
+
+    override fun get(index: Int): T = rows[index]
 }

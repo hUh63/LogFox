@@ -5,6 +5,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Update
+import com.f0x1d.logfox.feature.database.api.entity.LogNoteSummaryEntity
 import com.f0x1d.logfox.feature.database.impl.entity.LogNoteRoomEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -27,6 +28,22 @@ internal interface LogNoteDao {
             "ORDER BY created_at DESC",
     )
     fun searchAsFlow(query: String): Flow<List<LogNoteRoomEntity>>
+
+    /**
+     * Paged read with both long columns truncated in SQLite: the content is a whole log line and
+     * the note is free text, so reading them full-length for a listing is pure waste.
+     */
+    @Query(
+        "SELECT id, log_id AS logId, date_and_time AS dateAndTime, level, tag, " +
+            "substr(content, 1, :previewLength) AS contentPreview, length(content) AS contentLength, " +
+            "substr(note, 1, :previewLength) AS notePreview, length(note) AS noteLength, " +
+            "created_at AS createdAt " +
+            "FROM LogNote ORDER BY created_at DESC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<LogNoteSummaryEntity>
+
+    @Query("SELECT COUNT(*) FROM LogNote")
+    suspend fun count(): Int
 
     @Query("SELECT * FROM LogNote WHERE id = :id")
     suspend fun getById(id: Long): LogNoteRoomEntity?

@@ -4,6 +4,8 @@ import com.f0x1d.logfox.feature.database.api.data.LogNoteDataSource
 import com.f0x1d.logfox.feature.database.api.entity.LogNoteEntity
 import com.f0x1d.logfox.feature.notes.data.toModel
 import com.f0x1d.logfox.feature.notes.model.LogNote
+import com.f0x1d.logfox.feature.notes.model.LogNoteSummary
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
@@ -76,4 +78,24 @@ internal class ClearLogNotesUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,
 ) : ClearLogNotesUseCase {
     override suspend fun invoke() = dataSource.deleteAll()
+}
+
+internal class GetLogNoteSummariesUseCaseImpl @Inject constructor(
+    private val dataSource: LogNoteDataSource,
+) : GetLogNoteSummariesUseCase {
+    override suspend fun invoke(limit: Int, offset: Int, previewLength: Int): List<LogNoteSummary> =
+        dataSource.getSummaries(limit, offset, previewLength).map { summary ->
+            LogNoteSummary(
+                id = summary.id,
+                logId = summary.logId,
+                dateAndTime = summary.dateAndTime,
+                level = runCatching { LogLevel.valueOf(summary.level) }.getOrDefault(LogLevel.INFO),
+                tag = summary.tag,
+                contentPreview = summary.contentPreview,
+                contentLength = summary.contentLength,
+                notePreview = summary.notePreview,
+                noteLength = summary.noteLength,
+                createdAt = summary.createdAt,
+            )
+        }
 }

@@ -10,8 +10,8 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
-import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCase
-import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -52,8 +52,8 @@ class McpServerManagerImpl @Inject constructor(
     private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
     private val getLogsSnapshotUseCase: GetLogsSnapshotUseCase,
     private val getBufferedLogsCountUseCase: GetBufferedLogsCountUseCase,
-    private val logNotesFlowUseCase: LogNotesFlowUseCase,
-    private val notesFlowUseCase: NotesFlowUseCase,
+    private val getLogNoteSummariesUseCase: GetLogNoteSummariesUseCase,
+    private val getNoteSummariesUseCase: GetNoteSummariesUseCase,
     private val saveNoteUseCase: SaveNoteUseCase,
     private val getNoteOnceUseCase: GetNoteOnceUseCase,
     private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
@@ -266,8 +266,8 @@ class McpServerManagerImpl @Inject constructor(
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogTimelineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             NotesTool(
-                notesFlowUseCase = notesFlowUseCase,
-                logNotesFlowUseCase = logNotesFlowUseCase,
+                getNoteSummariesUseCase = getNoteSummariesUseCase,
+                getLogNoteSummariesUseCase = getLogNoteSummariesUseCase,
                 saveNoteUseCase = saveNoteUseCase,
                 getNoteOnceUseCase = getNoteOnceUseCase,
                 deleteNoteByIdUseCase = deleteNoteByIdUseCase,

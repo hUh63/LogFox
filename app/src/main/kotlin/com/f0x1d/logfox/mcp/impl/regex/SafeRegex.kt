@@ -1,0 +1,265 @@
+package com.f0x1d.logfox.mcp.impl.regex
+
+/**
+ * A compiled regular expression that cannot run for an unbounded time.
+ *
+ * Patterns arrive from MCP clients (an LLM typing a search), so they are untrusted input. A
+ * backtracking engine such as `java.util.regex` has a category of patterns - nested quantifiers
+ * like `(a+)+`, an alternation under a quantifier like `(a|aa)+` - whose run time is exponential
+ * in the input length. A log line is allowed to be a few thousand characters, which is more than
+ * enough for such a pattern to burn minutes of CPU, and the search tools call the pattern once per
+ * buffered line.
+ *
+ * The usual "fix" (cap the number of scanned lines, truncate the line) does not remove the
+ * problem, it only bounds the damage by refusing to work on real data. The actual fix is to make
+ * the *engine* linear: a pattern whose shape can backtrack exponentially is compiled with
+ * [LinearRegex] instead, which simulates an NFA (one state set per character) and therefore runs in
+ * O(length x states) for every input. Fast, non-pathological patterns keep using the JDK engine,
+ * which is much faster on ordinary input, so this costs nothing in the common case.
+ *
+ * The only constructs the linear engine cannot express are backreferences (`\1`) and lookaround
+ * (`(?=...)`); those are rejected with a clear message rather than run unbounded, because no
+ * engine can evaluate them in guaranteed linear time.
+ */
+internal class SafeRegex private constructor(
+    /** The pattern as written, for messages. */
+    val source: String,
+    private val fast: Regex?,
+    private val linear: LinearRegex?,
+) {
+
+    fun containsMatchIn(text: String): Boolean =
+        fast?.containsMatchIn(text) ?: linear!!.containsMatchIn(text)
+
+    companion object {
+        /**
+         * Compilation is cached: the same filter is applied to every line, and the tools are
+         * polled in loops, so rebuilding the engine per call would be wasteful.
+         */
+        private const val CACHE_SIZE = 64
+
+        private val cache = object : LinkedHashMap<String, SafeRegex>(CACHE_SIZE, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SafeRegex>?) =
+                size > CACHE_SIZE
+        }
+
+        /**
+         * @throws IllegalArgumentException when the pattern is invalid, or when it needs a
+         * construct that cannot be evaluated in bounded time.
+         */
+        @Synchronized
+        fun compile(pattern: String, ignoreCase: Boolean = true): SafeRegex {
+            val key = if (ignoreCase) pattern else "!$pattern"
+
+            cache[key]?.let { return it }
+
+            val compiled = when (val verdict = RegexSafety.analyze(pattern)) {
+                RegexSafety.Verdict.Safe -> SafeRegex(
+                    source = pattern,
+                    fast = Regex(
+                        pattern,
+                        if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet<RegexOption>(),
+                    ),
+                    linear = null,
+                )
+
+                is RegexSafety.Verdict.NeedsLinearEngine -> SafeRegex(
+                    source = pattern,
+                    fast = null,
+                    linear = LinearRegex(pattern, ignoreCase),
+                )
+
+                is RegexSafety.Verdict.Unsupported -> throw IllegalArgumentException(verdict.message)
+            }
+
+            cache[key] = compiled
+
+            return compiled
+        }
+    }
+}
+
+/**
+ * Structural analysis of a pattern: does its *shape* make a backtracking engine explore an
+ * exponential number of paths?
+ *
+ * This is about shapes, not about any particular input, so the answer does not depend on how long
+ * a line is. A pattern is only ever routed to the linear engine when its shape is known to be
+ * dangerous; everything else keeps the fast JDK engine.
+ */
+internal object RegexSafety {
+
+    sealed interface Verdict {
+        data object Safe : Verdict
+
+        /** Exponential shape, expressible by [LinearRegex]. */
+        data class NeedsLinearEngine(val reason: String) : Verdict
+
+        /** Needs backtracking to be correct at all (backreference/lookaround). */
+        data class Unsupported(val message: String) : Verdict
+    }
+
+    fun analyze(pattern: String): Verdict {
+        var index = 0
+
+        /** Per open group: does it contain a quantifier / an alternation? */
+        val groupHasQuantifier = ArrayList<Boolean>()
+        val groupHasAlternation = ArrayList<Boolean>()
+
+        var reason: String? = null
+        var lastWasQuantifier = false
+
+        fun markQuantifier() {
+            if (groupHasQuantifier.isEmpty()) {
+                // A quantifier at the top level is harmless on its own; nested ones are not
+            } else {
+                groupHasQuantifier[groupHasQuantifier.size - 1] = true
+            }
+        }
+
+        while (index < pattern.length) {
+            val char = pattern[index]
+
+            when {
+                char == '\\' -> {
+                    val next = pattern.getOrNull(index + 1) ?: return Verdict.Unsupported(
+                        "the pattern ends with a backslash",
+                    )
+
+                    if (next.isDigit() && next != '0') {
+                        return Verdict.Unsupported(
+                            "backreference \\$next needs a backtracking engine, which cannot run " +
+                                "in bounded time; rewrite the pattern without it",
+                        )
+                    }
+
+                    index += 2
+                    lastWasQuantifier = false
+                }
+
+                char == '[' -> {
+                    index = skipClass(pattern, index)
+                    lastWasQuantifier = false
+                }
+
+                char == '(' -> {
+                    val modifier = pattern.getOrNull(index + 1)
+
+                    if (modifier == '?') {
+                        val kind = pattern.getOrNull(index + 2)
+
+                        if (kind == '=' || kind == '!' || kind == '<') {
+                            return Verdict.Unsupported(
+                                "lookaround (${pattern.substring(index, minOf(index + 4, pattern.length))}) " +
+                                    "needs a backtracking engine, which cannot run in bounded time",
+                            )
+                        }
+
+                        if (kind == ':') {
+                            index += 3
+                        } else {
+                            return Verdict.Unsupported("group modifier (?$kind")
+                        }
+                    } else {
+                        index += 1
+                    }
+
+                    groupHasQuantifier.add(false)
+                    groupHasAlternation.add(false)
+                    lastWasQuantifier = false
+                }
+
+                char == ')' -> {
+                    index++
+
+                    val hadQuantifier = popLast(groupHasQuantifier)
+                    val hadAlternation = popLast(groupHasAlternation)
+
+                    // A quantifier applied to this group: exponential when the group itself can
+                    // match variable-length text or alternates
+                    if (isQuantifierAt(pattern, index)) {
+                        if (hadQuantifier) reason = "a quantified group that contains a quantifier"
+                        else if (hadAlternation) reason = "a quantified group that alternates"
+                    }
+
+                    lastWasQuantifier = isQuantifierAt(pattern, index)
+                }
+
+                char == '|' -> {
+                    if (groupHasAlternation.isEmpty()) {
+                        // top-level alternation: harmless unless under a quantifier, and there is
+                        // no group to quantify here
+                    } else {
+                        groupHasAlternation[groupHasAlternation.size - 1] = true
+                    }
+
+                    index++
+                    lastWasQuantifier = false
+                }
+
+                char == '*' || char == '+' || char == '?' -> {
+                    // `?` right after a quantifier is a lazy marker, not a second quantifier
+                    if (!(char == '?' && lastWasQuantifier)) markQuantifier()
+
+                    index++
+                    lastWasQuantifier = true
+                }
+
+                char == '{' -> {
+                    index = skipBraces(pattern, index)
+                    markQuantifier()
+                    lastWasQuantifier = true
+                }
+
+                else -> {
+                    index++
+                    lastWasQuantifier = false
+                }
+            }
+        }
+
+        val found = reason
+
+        return if (found != null) Verdict.NeedsLinearEngine(found) else Verdict.Safe
+    }
+
+    /** `MutableList.removeLastOrNull` is shadowed by the API 35 `List` method on some builds. */
+    private fun popLast(values: ArrayList<Boolean>): Boolean =
+        if (values.isEmpty()) false else values.removeAt(values.size - 1)
+
+    private fun isQuantifierAt(pattern: String, index: Int): Boolean {
+        val char = pattern.getOrNull(index) ?: return false
+
+        return char == '*' || char == '+' || char == '?' || char == '{'
+    }
+
+    /** Skips a `[...]` class and returns the index right after it. */
+    private fun skipClass(pattern: String, start: Int): Int {
+        var index = start + 1
+        var first = true
+
+        while (index < pattern.length) {
+            val char = pattern[index]
+
+            if (char == '\\') {
+                index += 2
+                first = false
+                continue
+            }
+
+            if (char == ']' && !first) return index + 1
+
+            first = false
+            index++
+        }
+
+        return pattern.length
+    }
+
+    /** Skips a `{...}` bound and returns the index right after it. */
+    private fun skipBraces(pattern: String, start: Int): Int {
+        val close = pattern.indexOf('}', start)
+
+        return if (close < 0) pattern.length else close + 1
+    }
+}

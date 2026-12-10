@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.notes.domain
 
 import com.f0x1d.logfox.feature.notes.model.Note
+import com.f0x1d.logfox.feature.notes.model.NoteSummary
 import kotlinx.coroutines.flow.Flow
 
 interface NotesFlowUseCase {
@@ -26,6 +27,15 @@ interface SaveNoteUseCase {
 
 interface DeleteNoteUseCase {
     suspend operator fun invoke(note: Note)
+}
+
+/**
+ * One page of notes, with the body already truncated by SQLite.
+ *
+ * Listing used to read the whole table (bodies included) and then drop all but a page in memory.
+ */
+interface GetNoteSummariesUseCase {
+    suspend operator fun invoke(limit: Int, offset: Int, previewLength: Int): List<NoteSummary>
 }
 
 /** One-shot read for callers that are not collecting the list (e.g. the MCP server). */

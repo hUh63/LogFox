@@ -7,6 +7,7 @@ import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -140,7 +141,7 @@ class SearchLogsTool(
 
             // compile() throws on a bad pattern: turn a broken request into a readable error
             // instead of a failed tool call
-            val compiled = runCatching { Regex(query, RegexOption.IGNORE_CASE) }.getOrElse { error ->
+            val compiled = runCatching { SafeRegex.compile(query, ignoreCase = true) }.getOrElse { error ->
                 return ToolResult.Error("Invalid regex: ${error.message}")
             }
 

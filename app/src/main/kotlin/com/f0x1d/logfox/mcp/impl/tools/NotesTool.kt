@@ -1,9 +1,9 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
-import com.f0x1d.logfox.feature.notes.domain.LogNotesFlowUseCase
-import com.f0x1d.logfox.feature.notes.domain.NotesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
@@ -12,7 +12,6 @@ import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 
@@ -27,10 +26,14 @@ import timber.log.Timber
  * Two different things live here on purpose, because the model treats them as one concept:
  * - `list` / `get` / `create` / `update` / `delete` work on free-form notes
  * - `list_lines` returns the notes the *user* attached to specific log lines
+ *
+ * Both listings are paged and body-truncated by SQLite: the previous version read every row -
+ * bodies, and for log notes the whole log line - and dropped everything past the page size in
+ * memory, which made `list` cost grow with the amount of text the user had ever written.
  */
 class NotesTool(
-    private val notesFlowUseCase: NotesFlowUseCase,
-    private val logNotesFlowUseCase: LogNotesFlowUseCase,
+    private val getNoteSummariesUseCase: GetNoteSummariesUseCase,
+    private val getLogNoteSummariesUseCase: GetLogNoteSummariesUseCase,
     private val saveNoteUseCase: SaveNoteUseCase,
     private val getNoteOnceUseCase: GetNoteOnceUseCase,
     private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
@@ -39,10 +42,11 @@ class NotesTool(
     override val name: String = "notes"
 
     override val description: String =
-        "Read and write notes. action=list|get|create|update|delete for free-form notes " +
-            "(get_notes/create_note/update_note/delete_note), and action=list_lines for the " +
-            "notes a human attached to specific log lines (the best starting point for an " +
-            "investigation). list/get return ids usable with update/delete."
+        "Read and write notes. action=list|get|create|update|delete for free-form notes, and " +
+            "action=list_lines for the notes a human attached to specific log lines (the best " +
+            "starting point for an investigation). list/list_lines return one page of previews " +
+            "plus the real body length; call get for the full text. Ids are usable with " +
+            "update/delete."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -66,8 +70,16 @@ class NotesTool(
                     "count",
                     JsonObject().apply {
                         addProperty("type", "integer")
-                        addProperty("description", "Maximum number of items for list/list_lines (default $DEFAULT_COUNT, max $MAX_COUNT)")
+                        addProperty("description", "Page size for list/list_lines (default $DEFAULT_COUNT, max $MAX_COUNT)")
                         addProperty("default", DEFAULT_COUNT)
+                    },
+                )
+                add(
+                    "offset",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "Rows to skip for list/list_lines, for paging (default 0)")
+                        addProperty("default", 0)
                     },
                 )
                 add(
@@ -114,9 +126,13 @@ class NotesTool(
 
     private suspend fun list(params: JsonObject): ToolResult {
         val count = count(params)
-        val notes = notesFlowUseCase().first().take(count)
+        val offset = offset(params)
 
-        Timber.d("MCP notes/list: ${notes.size}")
+        val notes = withContext(Dispatchers.IO) {
+            getNoteSummariesUseCase(count, offset, PREVIEW_LENGTH)
+        }
+
+        Timber.d("MCP notes/list: ${notes.size} (offset=$offset)")
 
         val array = JsonArray().apply {
             notes.forEach { note ->
@@ -124,7 +140,8 @@ class NotesTool(
                     JsonObject().apply {
                         addProperty("id", note.id)
                         addProperty("title", note.title)
-                        addProperty("body", note.body)
+                        addProperty("preview", note.preview)
+                        addProperty("body_length", note.bodyLength)
                         addProperty("created_at", note.createdAt)
                         addProperty("updated_at", note.updatedAt)
                     },
@@ -133,7 +150,7 @@ class NotesTool(
         }
 
         val text = if (notes.isEmpty()) {
-            "No notes yet."
+            if (offset > 0) "No more notes (offset=$offset)." else "No notes yet."
         } else {
             buildString {
                 notes.forEachIndexed { index, note ->
@@ -143,7 +160,15 @@ class NotesTool(
 
                     if (note.title.isNotEmpty()) append(note.title).append(": ")
 
-                    append(note.body)
+                    append(note.preview)
+
+                    appendTruncationMark(note.bodyLength, note.preview.length)
+                }
+
+                if (notes.size == count) {
+                    append("\n\n(more notes may follow: call notes action=list offset=")
+                        .append(offset + notes.size)
+                        .append(')')
                 }
             }
         }
@@ -153,6 +178,7 @@ class NotesTool(
             JsonObject().apply {
                 addProperty("action", ACTION_LIST)
                 addProperty("count", notes.size)
+                addProperty("offset", offset)
                 add("notes", array)
             },
         )
@@ -160,23 +186,41 @@ class NotesTool(
 
     private suspend fun listLogNotes(params: JsonObject): ToolResult {
         val count = count(params)
-        val notes = logNotesFlowUseCase().first().take(count)
+        val offset = offset(params)
 
-        Timber.d("MCP notes/list_lines: ${notes.size}")
+        val notes = withContext(Dispatchers.IO) {
+            getLogNoteSummariesUseCase(count, offset, PREVIEW_LENGTH)
+        }
 
-        if (notes.isEmpty()) return ToolResult.text("No log notes yet.")
+        Timber.d("MCP notes/list_lines: ${notes.size} (offset=$offset)")
 
-        val text = notes.joinToString("\n") { note ->
-            buildString {
-                // #id is the id of the log line the note was taken from, so it can be passed
-                // straight to read_logs(id=...) for the surrounding context
-                append('#').append(note.logId).append(' ')
-                append('[').append(note.level.letter).append("] ")
+        if (notes.isEmpty()) {
+            return ToolResult.text(if (offset > 0) "No more log notes (offset=$offset)." else "No log notes yet.")
+        }
 
-                if (note.tag.isNotEmpty()) append(note.tag).append(": ")
+        val text = buildString {
+            notes.forEachIndexed { index, note ->
+                if (index > 0) append('\n')
 
-                append(note.content)
-                append("\n    note: ").append(note.note)
+                buildString {
+                    // #id is the id of the log line the note was taken from, so it can be passed
+                    // straight to read_logs(id=...) for the surrounding context
+                    append('#').append(note.logId).append(' ')
+                    append('[').append(note.level.letter).append("] ")
+
+                    if (note.tag.isNotEmpty()) append(note.tag).append(": ")
+
+                    append(note.contentPreview)
+                    appendTruncationMark(note.contentLength, note.contentPreview.length)
+                    append("\n    note: ").append(note.notePreview)
+                    appendTruncationMark(note.noteLength, note.notePreview.length)
+                }.also { line -> append(line) }
+            }
+
+            if (notes.size == count) {
+                append("\n\n(more log notes may follow: call notes action=list_lines offset=")
+                    .append(offset + notes.size)
+                    .append(')')
             }
         }
 
@@ -187,8 +231,10 @@ class NotesTool(
                         addProperty("log_id", note.logId)
                         addProperty("level", note.level.letter)
                         addProperty("tag", note.tag)
-                        addProperty("content", note.content)
-                        addProperty("note", note.note)
+                        addProperty("content_preview", note.contentPreview)
+                        addProperty("content_length", note.contentLength)
+                        addProperty("note_preview", note.notePreview)
+                        addProperty("note_length", note.noteLength)
                         addProperty("created_at", note.createdAt)
                     },
                 )
@@ -200,6 +246,7 @@ class NotesTool(
             JsonObject().apply {
                 addProperty("action", ACTION_LIST_LINES)
                 addProperty("count", notes.size)
+                addProperty("offset", offset)
                 add("notes", array)
             },
         )
@@ -307,15 +354,31 @@ class NotesTool(
     private fun count(params: JsonObject): Int =
         (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
 
-    private companion object {
-        const val ACTION_LIST = "list"
-        const val ACTION_LIST_LINES = "list_lines"
-        const val ACTION_GET = "get"
-        const val ACTION_CREATE = "create"
-        const val ACTION_UPDATE = "update"
-        const val ACTION_DELETE = "delete"
+    private fun offset(params: JsonObject): Int =
+        (params.intOrNull("offset") ?: 0).coerceAtLeast(0)
 
-        const val DEFAULT_COUNT = 50
-        const val MAX_COUNT = 500
+    companion object {
+        /**
+         * Characters of each long field returned by the listings. The model rarely needs more to
+         * decide which note to open, and `get` returns the full text.
+         */
+        const val PREVIEW_LENGTH = 160
+
+        private const val ACTION_LIST = "list"
+        private const val ACTION_LIST_LINES = "list_lines"
+        private const val ACTION_GET = "get"
+        private const val ACTION_CREATE = "create"
+        private const val ACTION_UPDATE = "update"
+        private const val ACTION_DELETE = "delete"
+
+        private const val DEFAULT_COUNT = 50
+        private const val MAX_COUNT = 500
+    }
+}
+
+/** Marks a preview that was cut short, so the model knows `get` has more text. */
+internal fun StringBuilder.appendTruncationMark(fullLength: Int, previewLength: Int) {
+    if (fullLength > previewLength) {
+        append("… (+").append(fullLength - previewLength).append(" chars)")
     }
 }

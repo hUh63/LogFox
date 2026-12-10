@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.database.api.data
 
 import com.f0x1d.logfox.feature.database.api.entity.NoteEntity
+import com.f0x1d.logfox.feature.database.api.entity.NoteSummaryEntity
 import kotlinx.coroutines.flow.Flow
 
 interface NoteDataSource {
@@ -8,6 +9,13 @@ interface NoteDataSource {
     fun getAllAsFlow(): Flow<List<NoteEntity>>
 
     fun searchAsFlow(query: String): Flow<List<NoteEntity>>
+
+    /**
+     * One page of notes with the body cut to [previewLength] characters *inside SQLite*.
+     *
+     * Listing used to read every note (bodies included) and slice the result in memory.
+     */
+    suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<NoteSummaryEntity>
 
     suspend fun getById(id: Long): NoteEntity?
 

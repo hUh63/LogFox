@@ -145,12 +145,6 @@ internal class LogsFragment :
      * fast path and added a full copy plus an overlap scan on top. Indexed by the source list, the
      * level set and the selection, which is everything the result depends on.
      */
-    private var levelFilteredSource: List<LogLineItem>? = null
-    private var levelFilteredLevels: Set<LogLevel>? = null
-    private var levelFilteredSelection: Set<Long>? = null
-    private var levelFilteredItems: List<LogLineItem>? = null
-    private var levelFilteredSelectedCount = 0
-
     private var lastRenderedPaused: Boolean? = null
     private var lastRenderedSelecting: Boolean? = null
     private var lastRenderedSelectedCount: Int = -1
@@ -235,11 +229,6 @@ internal class LogsFragment :
 
         // The chips, the menu and the FAB belong to the previous, destroyed view
         levelButtonsCache = null
-        levelFilteredSource = null
-        levelFilteredLevels = null
-        levelFilteredSelection = null
-        levelFilteredItems = null
-        levelFilteredSelectedCount = 0
         lastRenderedPaused = null
         lastRenderedSelecting = null
         lastRenderedSelectedCount = -1
@@ -625,44 +614,11 @@ internal class LogsFragment :
         // The selected count is collected in the same pass: it used to walk the filtered list
         // a second time (10k rows on the main thread) on every refresh tick.
         val levelFilters = state.levelFilters
-        val items: List<LogLineItem>
-        var selectedVisible = 0
-
-        if (levelFilters.isEmpty()) {
-            items = state.logs
-        } else {
-            val source = state.logs
-            val cached = levelFilteredItems
-
-            if (cached != null &&
-                levelFilteredSource === source &&
-                levelFilteredLevels == levelFilters &&
-                levelFilteredSelection === domain.selectedIds
-            ) {
-                // Nothing the filtered table depends on has changed: hand over the same list so
-                // the adapter sees identical data instead of a full reset
-                items = cached
-                selectedVisible = levelFilteredSelectedCount
-            } else {
-                val filtered = ArrayList<LogLineItem>(source.size)
-
-                for (item in source) {
-                    if (item.level in levelFilters) {
-                        filtered.add(item)
-
-                        if (item.selected) selectedVisible++
-                    }
-                }
-
-                items = filtered
-
-                levelFilteredSource = source
-                levelFilteredLevels = levelFilters
-                levelFilteredSelection = domain.selectedIds
-                levelFilteredItems = filtered
-                levelFilteredSelectedCount = selectedVisible
-            }
-        }
+        // The level filter is applied by the mapper now: it runs inside the same incremental
+        // pass that handles new lines, whereas this fragment used to walk (and copy) the whole
+        // visible list on every refresh tick whenever a level chip was on.
+        val items = state.logs
+        val selectedVisible = state.selectedCount
 
         val previousLevels = lastLevelFilters
         val levelsChanged = previousLevels != null && levelFilters != previousLevels
@@ -701,22 +657,10 @@ internal class LogsFragment :
             )
         }
         step("selected_items") {
-            // Counted over the rows that are actually on screen: since the level filter moved
-            // into this fragment, the view state's count still includes rows the user cannot
-            // see, and the toolbar claimed "N selected" for invisible lines.
-            //
-            // Without a level filter the view state's count is already exact; with one, the
-            // count was collected in the same pass that built `items`
-            val selecting: Boolean
-            val selectedCount: Int
-
-            if (levelFilters.isEmpty()) {
-                selecting = state.selecting
-                selectedCount = state.selectedCount
-            } else {
-                selecting = selectedVisible > 0
-                selectedCount = selectedVisible
-            }
+            // The view state counts selected lines that survived the query, filters and levels -
+            // the same rows the adapter shows - so no second pass over the list is needed here.
+            val selecting = state.selecting
+            val selectedCount = selectedVisible
 
             if (selecting != lastRenderedSelecting || selectedCount != lastRenderedSelectedCount) {
                 lastRenderedSelecting = selecting

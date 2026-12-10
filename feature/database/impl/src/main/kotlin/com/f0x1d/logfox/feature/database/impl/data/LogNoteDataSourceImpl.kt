@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.database.impl.data
 
 import com.f0x1d.logfox.feature.database.api.data.LogNoteDataSource
 import com.f0x1d.logfox.feature.database.api.entity.LogNoteEntity
+import com.f0x1d.logfox.feature.database.api.entity.LogNoteSummaryEntity
 import com.f0x1d.logfox.feature.database.impl.data.dao.LogNoteDao
 import com.f0x1d.logfox.feature.database.impl.mapper.toEntity
 import com.f0x1d.logfox.feature.database.impl.mapper.toRoomEntity
@@ -21,6 +22,12 @@ internal class LogNoteDataSourceImpl @Inject constructor(
 
     override suspend fun getAll(): List<LogNoteEntity> =
         logNoteDao.getAll().map { it.toEntity() }
+
+    override suspend fun getSummaries(
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+    ): List<LogNoteSummaryEntity> = logNoteDao.getSummaries(limit, offset, previewLength)
 
     override suspend fun getById(id: Long): LogNoteEntity? = logNoteDao.getById(id)?.toEntity()
 

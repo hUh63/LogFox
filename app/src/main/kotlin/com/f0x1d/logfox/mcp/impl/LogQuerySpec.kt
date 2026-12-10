@@ -2,6 +2,7 @@ package com.f0x1d.logfox.mcp.impl
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.tools.firstIndexAfter
 import com.google.gson.JsonObject
 
@@ -21,7 +22,7 @@ internal class LogQuerySpec(
     val level: LogLevel? = null,
     val tag: String? = null,
     val contains: String? = null,
-    val regex: Regex? = null,
+    val regex: SafeRegex? = null,
 ) {
 
     /** True when [matches] can reject a line for a reason other than its level. */
@@ -52,7 +53,7 @@ internal class LogQuerySpec(
         level?.let { parts.add("level=${it.letter}") }
         tag?.let { parts.add("tag~\"$it\"") }
         contains?.let { parts.add("contains~\"$it\"") }
-        regex?.let { parts.add("regex~/${it.pattern}/") }
+        regex?.let { parts.add("regex~/${it.source}/") }
 
         return parts.joinToString(", ")
     }
@@ -80,7 +81,9 @@ internal fun JsonObject.toLogQuerySpec(): LogQuerySpec {
 
     val regex = pattern?.let {
         require(it.length <= MAX_REGEX_LENGTH) { "regex is limited to $MAX_REGEX_LENGTH characters" }
-        Regex(it, RegexOption.IGNORE_CASE)
+        // SafeRegex picks a linear engine for shapes that would make the JDK engine backtrack
+        // exponentially, so no line count or line length has to be capped
+        SafeRegex.compile(it, ignoreCase = true)
     }
 
     return LogQuerySpec(

@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.notes.domain
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.notes.model.LogNote
+import com.f0x1d.logfox.feature.notes.model.LogNoteSummary
 import kotlinx.coroutines.flow.Flow
 
 interface LogNotesFlowUseCase {
@@ -41,4 +42,14 @@ interface DeleteLogNoteUseCase {
 
 interface ClearLogNotesUseCase {
     suspend operator fun invoke()
+}
+
+/**
+ * One page of log notes, with both long fields already truncated by SQLite.
+ *
+ * The content of a log note is a whole log line, so reading them full-length for a listing (and
+ * then throwing most of it away) was the expensive part of this call.
+ */
+interface GetLogNoteSummariesUseCase {
+    suspend operator fun invoke(limit: Int, offset: Int, previewLength: Int): List<LogNoteSummary>
 }
