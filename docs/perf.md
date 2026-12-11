@@ -9,8 +9,8 @@ and the MCP server scans that buffer on request.
 Two scripts do the measuring, so a change can be compared before/after on the same device:
 
 ```bash
-scripts/perf/startup.sh     # cold start, 5 runs, prints min/median/max TotalTime
-scripts/perf/frames.sh      # resets gfxinfo, scrolls 12 times, prints jank + percentiles
+bash scripts/perf/startup.sh     # cold start, 5 runs, prints min/median/max TotalTime
+bash scripts/perf/frames.sh      # resets gfxinfo, scrolls 12 times, prints jank + percentiles
 ```
 
 Rules that make the numbers mean something:
