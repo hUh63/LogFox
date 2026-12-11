@@ -10,22 +10,25 @@ internal class DmesgViewStateMapper @Inject constructor() :
     override fun map(state: DmesgState): DmesgViewState {
         val levels = state.levels
 
-        val visible = if (levels.isEmpty()) {
-            state.lines
-        } else {
-            state.lines.filter { it.level in levels }
-        }
+        // One pass, no intermediate list: the previous version filtered into an ArrayList and
+        // then walked it again to build the text - two full traversals of a dump that can hold
+        // tens of thousands of lines, on every refresh/level change
+        var visible = 0
+        var text: String? = null
 
-        val text = if (visible.isEmpty()) {
-            null
-        } else {
-            // One StringBuilder for the whole dump instead of joinToString's intermediate list
-            buildString(visible.size * 64) {
-                visible.forEachIndexed { index, line ->
-                    if (index > 0) append('\n')
-                    append(line.originalContent)
-                }
+        if (state.lines.isNotEmpty()) {
+            val builder = StringBuilder(state.lines.size * 48)
+
+            for (line in state.lines) {
+                if (levels.isNotEmpty() && line.level !in levels) continue
+
+                if (visible > 0) builder.append('\n')
+
+                builder.append(line.originalContent)
+                visible++
             }
+
+            if (visible > 0) text = builder.toString()
         }
 
         return DmesgViewState(
@@ -34,7 +37,7 @@ internal class DmesgViewStateMapper @Inject constructor() :
             error = state.error,
             levels = levels,
             autoRefresh = state.autoRefresh,
-            totalLines = visible.size,
+            totalLines = visible,
         )
     }
 }

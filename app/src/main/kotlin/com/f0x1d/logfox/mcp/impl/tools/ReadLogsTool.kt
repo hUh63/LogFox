@@ -230,11 +230,13 @@ class ReadLogsTool(
         Timber.d("MCP read_logs: mode=$mode, count=${lines.size}")
 
         if (lines.isEmpty()) {
+            val anchorId = sinceId?.toString() ?: "-"
+
             val what = when {
                 timedOut -> {
                     val filtered = if (spec.isEmpty) "No new log lines" else "No line matching ${spec.describe()}"
 
-                    "$filtered after #${sinceId()} within ${waitedMs}ms."
+                    "$filtered after #$anchorId within ${waitedMs}ms."
                 }
 
                 else -> "No logs found (mode=$mode)."
@@ -290,8 +292,6 @@ class ReadLogsTool(
      * This is the old `wait_for_logs` tool folded into `read_logs`: same buffer, same id lookup,
      * same filter, one code path and one schema instead of two.
      */
-    private fun sinceId(): String = "-"
-
     private class AwaitResult(
         val lines: List<LogLine>,
         val timedOut: Boolean,
