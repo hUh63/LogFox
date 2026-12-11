@@ -61,7 +61,7 @@ internal sealed interface LogsSideEffect {
      * backend tears the activity down - brought back "all levels", which reads as "my filter was
      * cleared for no reason".
      */
-    data class PersistLevelFilters(var levels: Set<com.f0x1d.logfox.feature.logging.api.model.LogLevel>) :
+    data class PersistLevelFilters(val levels: Set<LogLevel>) :
         LogsSideEffect
 
     data object RestartLogging : LogsSideEffect
