@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.logging.api.exception.DmesgUnavailableException
 import com.f0x1d.logfox.feature.logging.api.exception.DmesgUnavailableReason
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.impl.dmesg.DmesgParser
+import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -55,12 +56,19 @@ internal class DmesgRepositoryImpl @Inject constructor(
         }
 
         if (!result.isSuccessful) {
-            Timber.d("dmesg failed through %s: %s", terminal.type.key, errorText)
+            // A plain app shell cannot read the kernel ring buffer. The failure does not always
+            // say "denied" (some toybox builds print "klogctl: EPERM", others print nothing at
+            // all), and reporting it as OTHER showed a red "OTHER" banner with no actionable
+            // hint - the user had no way to learn that the backend needs root/Shizuku.
+            val reason = if (terminal.type == TerminalType.Default) {
+                DmesgUnavailableReason.PERMISSION
+            } else {
+                DmesgUnavailableReason.OTHER
+            }
 
-            throw DmesgUnavailableException(
-                DmesgUnavailableReason.OTHER,
-                errorText.takeIf { it.isNotEmpty() },
-            )
+            Timber.d("dmesg failed through %s (%s): %s", terminal.type.key, reason, errorText)
+
+            throw DmesgUnavailableException(reason, errorText.takeIf { it.isNotEmpty() })
         }
 
         if (result.output.isBlank()) {

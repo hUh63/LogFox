@@ -8,7 +8,41 @@
     <include app:graph="@navigation/crashes" />
     <include app:graph="@navigation/recordings" />
     <include app:graph="@navigation/settings" />
-    <include app:graph="@navigation/notes" />
+    <!--
+        The notes screens are declared here instead of in an included graph.
+
+        A global action can only resolve destinations that are direct children of the graph it
+        is declared on; `navigate(action_global_notesFragment)` from the logs screen threw
+        "Navigation destination ... cannot be found" (a crash on every tap of 笔记 / 日志备注)
+        because both destinations lived one level down inside an included graph.
+    -->
+    <fragment
+        android:id="@+id/notesFragment"
+        android:name="com.f0x1d.logfox.feature.notes.ui.notes.NotesFragment"
+        android:label="NotesFragment" />
+
+    <fragment
+        android:id="@+id/logNotesFragment"
+        android:name="com.f0x1d.logfox.feature.notes.ui.lognotes.LogNotesFragment"
+        android:label="LogNotesFragment" />
+
+    <fragment
+        android:id="@+id/noteEditFragment"
+        android:name="com.f0x1d.logfox.feature.notes.ui.notes.NoteEditFragment"
+        android:label="NoteEditFragment">
+        <argument
+            android:name="noteId"
+            android:defaultValue="-1L"
+            app:argType="long" />
+    </fragment>
+
+    <action
+        android:id="@+id/action_notesFragment_to_noteEditFragment"
+        app:destination="@id/noteEditFragment"
+        app:enterAnim="@anim/nav_default_enter_anim"
+        app:exitAnim="@anim/nav_default_exit_anim"
+        app:popEnterAnim="@anim/nav_default_pop_enter_anim"
+        app:popExitAnim="@anim/nav_default_pop_exit_anim" />
 
     <fragment
         android:id="@+id/setupFragment"

@@ -52,6 +52,16 @@ internal class DmesgEffectHandler @Inject constructor(
             throwable.reason == DmesgUnavailableReason.EMPTY ->
             context.getString(Strings.dmesg_empty)
 
+        // Never show the raw reason enum ("OTHER"/"EMPTY") or a bare shell string: it looks
+        // like an app bug and gives the user nothing to act on
+        throwable is DmesgUnavailableException -> {
+            val detail = throwable.message
+                ?.takeIf { it.isNotBlank() && it != throwable.reason.name }
+                ?: "failed"
+
+            context.getString(Strings.dmesg_failed, detail)
+        }
+
         else -> throwable.localizedMessage ?: throwable.javaClass.simpleName
     }
 }

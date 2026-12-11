@@ -314,6 +314,8 @@
     <string name="dmesg_no_matches">Nothing matches the selected levels</string>
     <string name="dmesg_permission_denied">Kernel logs can only be read with root or Shizuku. Switch the backend in Settings → Terminal, then refresh.</string>
     <string name="dmesg_empty">The kernel log is empty (dmesg printed nothing)</string>
+    <!-- %1$s is the raw dmesg error (e.g. "klogctl: EPERM") -->
+    <string name="dmesg_failed">Could not read the kernel log (dmesg: %1$s). Kernel logs usually need root or Shizuku - pick that backend in Settings → Terminal, then refresh.</string>
     <string name="lines_count">%1$d lines</string>
     <string name="overlay_permission_required">Grant the Display over other apps permission to LogFox to show the floating window</string>
     <string name="startup_safe_mode">Last launch failed (%1$s). Safe mode is on - some features are disabled for this session.</string>

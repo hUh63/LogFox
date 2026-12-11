@@ -190,6 +190,9 @@ class ReadLogsTool(
             )
         }
 
+        var timedOut = false
+        var waitedMs = 0L
+
         val lines = when (mode) {
             MODE_LIVE -> readLive(count, spec)
             MODE_DUMP -> getLogsSnapshotUseCase().takeLastMatching(1, spec)
@@ -214,7 +217,10 @@ class ReadLogsTool(
                 } else if (waitMs > 0) {
                     // Long poll: answer immediately when a backlog already matches, otherwise
                     // block on the buffer flow until a matching line arrives or the wait expires
-                    awaitAfter(sinceId, count, spec, waitMs)
+                    awaitAfter(sinceId, count, spec, waitMs).also { awaited ->
+                        timedOut = awaited.timedOut
+                        waitedMs = awaited.waitedMs
+                    }.lines
                 } else {
                     snapshot.takeMatchingAfter(sinceId, count, spec)
                 }
@@ -224,11 +230,26 @@ class ReadLogsTool(
         Timber.d("MCP read_logs: mode=$mode, count=${lines.size}")
 
         if (lines.isEmpty()) {
+            val what = when {
+                timedOut -> {
+                    val filtered = if (spec.isEmpty) "No new log lines" else "No line matching ${spec.describe()}"
+
+                    "$filtered after #${sinceId()} within ${waitedMs}ms."
+                }
+
+                else -> "No logs found (mode=$mode)."
+            }
+
             ToolResult.text(
-                "No logs found (mode=$mode).",
+                what,
                 JsonObject().apply {
                     addProperty("mode", mode)
                     addProperty("count", 0)
+
+                    if (waitMs > 0) {
+                        addProperty("timed_out", timedOut)
+                        addProperty("waited_ms", waitedMs)
+                    }
                 },
             )
         } else {
@@ -269,12 +290,22 @@ class ReadLogsTool(
      * This is the old `wait_for_logs` tool folded into `read_logs`: same buffer, same id lookup,
      * same filter, one code path and one schema instead of two.
      */
+    private fun sinceId(): String = "-"
+
+    private class AwaitResult(
+        val lines: List<LogLine>,
+        val timedOut: Boolean,
+        val waitedMs: Long,
+    )
+
     private suspend fun awaitAfter(
         sinceId: Long,
         count: Int,
         spec: LogQuerySpec,
         waitMs: Int,
-    ): List<LogLine> {
+    ): AwaitResult {
+        val startedAt = System.currentTimeMillis()
+
         val batch = withTimeoutOrNull(waitMs.toLong()) {
             // The flow is the same snapshot stream the UI uses, so this resolves on the next
             // buffer update instead of polling on a timer. firstOrNull (not first) so an
@@ -297,9 +328,19 @@ class ReadLogsTool(
 
                 false
             }
-        } ?: return emptyList()
+        }
 
-        return batch.takeMatchingAfter(sinceId, count, spec)
+        val waitedMs = System.currentTimeMillis() - startedAt
+
+        // A timeout must stay distinguishable from "nothing new exists": a client that polls
+        // with wait_ms otherwise cannot tell a quiet app from a wait that ran out
+        if (batch == null) return AwaitResult(emptyList(), timedOut = true, waitedMs = waitedMs)
+
+        return AwaitResult(
+            lines = batch.takeMatchingAfter(sinceId, count, spec),
+            timedOut = false,
+            waitedMs = waitedMs,
+        )
     }
 
     /**
