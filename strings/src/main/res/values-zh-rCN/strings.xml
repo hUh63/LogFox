@@ -291,6 +291,7 @@
     <string name="dmesg_no_matches">当前过滤条件下没有内容</string>
     <string name="dmesg_permission_denied">内核日志需要 root 或 Shizuku 权限才能读取。请在「设置 → 终端」中切换后端后刷新。</string>
     <string name="dmesg_empty">内核日志为空（dmesg 没有任何输出）</string>
+    <string name="dmesg_failed">无法读取内核日志（dmesg：%1$s）。内核日志通常需要 Root 或 Shizuku 权限，请在「设置 → 终端」中切换后端后刷新。</string>
     <string name="lines_count">%1$d 行</string>
     <string name="overlay_permission_required">请先授予 LogFox「显示在其他应用上层」权限才能显示悬浮窗</string>
     <string name="file_saved">已保存</string>

@@ -431,7 +431,9 @@ internal class McpHttpServer(
             path == "/query/set" && request.method == "POST" ->
                 handleToolByName("query", querySetBody(request.body), output)
 
-            path == "/filters" -> handleToolByName("get_filters", "", output)
+            // get_filters was folded into server_info (the environment report); the alias keeps
+            // the endpoint (its `data.filters` field is the old response)
+            path == "/filters" -> handleToolByName("server_info", "", output)
 
             path == "/tools" -> writeRawJson(output, toolsListBytes())
 
@@ -1066,9 +1068,9 @@ internal class McpHttpServer(
     // whole schema tree on every tools/list call (clients poll it) was pure allocation
     private val cachedToolsList: JsonObject by lazy { buildToolsListJson() }
 
-    // Discovery endpoints are pure, immutable data and clients poll them: re-serialising the
-    // 16 tool schemas (and the whole help document, which embeds them as strings) on every
-    // request was pure waste.
+    // Discovery endpoints are pure, immutable data and clients poll them: re-serialising every
+    // tool schema (and the whole help document, which embeds them as strings) on every request
+    // was pure waste.
     private val cachedToolsListBytes: ByteArray by lazy {
         gson.toJson(cachedToolsList).toByteArray(Charsets.UTF_8)
     }
@@ -1579,7 +1581,7 @@ internal class McpHttpServer(
             Triple("/logs/clear", "POST", "Alias of tool clear_logs"),
             Triple("/query", "GET", "Alias of tool query {action:get}"),
             Triple("/query/set", "POST", "Alias of tool query {action:set} (raw body or {\"query\": ...})"),
-            Triple("/filters", "GET", "Alias of tool get_filters"),
+            Triple("/filters", "GET", "Alias of tool server_info (its filters field is the old get_filters answer)"),
             Triple("/tools", "GET", "List tools"),
             Triple("/tools/{name}/call", "POST", "Call tool"),
             Triple("/mcp", "POST", "Streamable HTTP JSON-RPC (Mcp-Session-Id from initialize)"),

@@ -24,7 +24,6 @@ import com.f0x1d.logfox.mcp.impl.tools.NotesTool
 import com.f0x1d.logfox.mcp.impl.tools.QueryTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
-import com.f0x1d.logfox.mcp.impl.tools.GetFiltersTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.StoredLogsTool
 import androidx.preference.PreferenceManager
@@ -259,7 +258,6 @@ class McpServerManagerImpl @Inject constructor(
                 updateQueryUseCase = updateQueryUseCase,
             ),
             ClearLogsTool(clearLogsUseCase = clearLogsUseCase),
-            GetFiltersTool(getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase),
             StoredLogsTool(context = context),
             SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
@@ -276,6 +274,7 @@ class McpServerManagerImpl @Inject constructor(
             ServerInfoTool(
                 context = context,
                 getBufferedLogsCountUseCase = getBufferedLogsCountUseCase,
+                getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase,
             ),
         ).forEach { tool ->
             result[tool.name] = tool

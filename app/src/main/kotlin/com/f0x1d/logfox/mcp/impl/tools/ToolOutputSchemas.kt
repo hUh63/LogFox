@@ -61,10 +61,6 @@ internal val logLineOutputSchema: JsonObject = objectSchema(
     "count" to prop("integer"),
 )
 
-internal val filtersOutputSchema: JsonObject = objectSchema(
-    "filters" to arraySchema(),
-)
-
 internal val queryOutputSchema: JsonObject = objectSchema(
     "query" to prop("string"),
 )
@@ -92,4 +88,12 @@ internal val timelineOutputSchema: JsonObject = objectSchema(
     "buckets" to arraySchema(),
 )
 
-internal val serverInfoOutputSchema: JsonObject = objectSchema()
+internal val serverInfoOutputSchema: JsonObject = objectSchema(
+    "name" to prop("string"),
+    "protocolVersion" to prop("string"),
+    "running" to prop("boolean"),
+    "port" to prop("integer"),
+    "bufferedLines" to prop("integer"),
+    "filtersEnabled" to prop("integer"),
+    "filters" to arraySchema(),
+)

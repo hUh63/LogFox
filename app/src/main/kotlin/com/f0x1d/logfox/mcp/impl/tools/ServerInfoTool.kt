@@ -2,7 +2,10 @@ package com.f0x1d.logfox.mcp.impl.tools
 
 import android.content.Context
 import androidx.preference.PreferenceManager
+import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
+import com.f0x1d.logfox.mcp.impl.buildQueryFromFilter
+import kotlinx.coroutines.flow.first
 import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
@@ -20,14 +23,16 @@ import timber.log.Timber
 class ServerInfoTool(
     @ApplicationContext private val context: Context,
     private val getBufferedLogsCountUseCase: GetBufferedLogsCountUseCase,
+    private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
 ) : McpTool {
 
     override val name: String = "server_info"
 
     override val description: String =
         "Report this LogFox MCP server: protocol version, transport, port, whether the " +
-            "access token is required, and how many lines are buffered. Use it to verify a " +
-            "connection before reading logs."
+            "access token is required, how many lines are buffered, and which log filters are " +
+            "currently enabled (they hide lines from every read/search call, so an empty result " +
+            "is often explained here). Use it to verify a connection and the environment."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -54,6 +59,28 @@ class ServerInfoTool(
             addProperty("port", preferences.getInt(PREF_ACTIVE_PORT, DEFAULT_PORT))
             addProperty("authenticationEnabled", preferences.getBoolean(PREF_AUTH, true))
             addProperty("bufferedLines", buffered)
+
+            // The enabled filters used to be a tool of their own (get_filters). They answer the
+            // same question - "what is this server actually doing to my logs" - and are tiny,
+            // so they belong in the environment report instead of costing a separate schema
+            val filters = runCatching { getAllEnabledFiltersFlowUseCase().first() }.getOrDefault(emptyList())
+
+            add(
+                "filters",
+                JsonArray().apply {
+                    filters.forEach { filter ->
+                        add(
+                            JsonObject().apply {
+                                addProperty("name", filter.name.orEmpty())
+                                addProperty("including", filter.including)
+                                addProperty("query", buildQueryFromFilter(filter))
+                            },
+                        )
+                    }
+                },
+            )
+
+            addProperty("filtersEnabled", filters.size)
         }
 
         ToolResult.text(json.toString(), json)

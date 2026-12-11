@@ -61,7 +61,6 @@ their revision). Connections are HTTP/1.1 keep-alive: several requests are serve
 | `query` | `action=get` / `action=set` the app's filter query |
 | `notes` | `action=list` / `search` / `list_lines` / `get` / `get_line` / `create` / `update` / `delete` (listings/search are paged, run in SQLite, and return previews; get/get_line return full text) |
 | `clear_logs` | Clear all logcat buffers |
-| `get_filters` | Enabled log filters with their query representation |
 | `get_stored_logs` | Read stored crash and recording logs |
 | `server_info` | Protocol, transport, port, buffer size, and request statistics |
 

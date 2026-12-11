@@ -209,6 +209,7 @@
     <string name="dmesg_no_matches">目前篩選條件下沒有內容</string>
     <string name="dmesg_permission_denied">核心日誌需要 root 或 Shizuku 權限才能讀取。請在「設定 → 終端機」切換後端後重新整理。</string>
     <string name="dmesg_empty">核心日誌為空（dmesg 沒有任何輸出）</string>
+    <string name="dmesg_failed">無法讀取核心日誌（dmesg：%1$s）。核心日誌通常需要 Root 或 Shizuku 權限，請在「設定 → 終端機」切換後端後重新整理。</string>
     <string name="lines_count">%1$d 行</string>
     <string name="overlay_permission_required">請先授予 LogFox「顯示在其他應用程式上層」權限才能顯示懸浮視窗</string>
     <string name="mcp_copy_client_config">複製用戶端設定（JSON）</string>

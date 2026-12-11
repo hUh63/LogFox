@@ -45,7 +45,7 @@ Settings → Service → MCP Server).
 Endpoints: `/sse`, `/messages`, `/mcp`, `/logs`, `/query`, `/filters`,
 `/tools`, `/health`. Tools: `read_logs` (including the long-poll `wait_ms`),
 `search_logs`, `log_stats`, `log_timeline`, `query`, `notes`, `clear_logs`,
-`get_filters`, `stored_logs`, `server_info`.
+`stored_logs`, `server_info` (which also reports the enabled filters).
 See [docs/mcp.md](docs/mcp.md).
 
 ## ProGuard retrace
