@@ -38,6 +38,16 @@ interface GetNoteSummariesUseCase {
     suspend operator fun invoke(limit: Int, offset: Int, previewLength: Int): List<NoteSummary>
 }
 
+/** One page of notes matching [query] (title or body), body truncated by SQLite. */
+interface SearchNoteSummariesUseCase {
+    suspend operator fun invoke(
+        query: String,
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+    ): List<NoteSummary>
+}
+
 /** One-shot read for callers that are not collecting the list (e.g. the MCP server). */
 interface GetNoteOnceUseCase {
     suspend operator fun invoke(id: Long): Note?

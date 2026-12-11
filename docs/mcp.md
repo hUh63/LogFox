@@ -59,7 +59,7 @@ their revision). Connections are HTTP/1.1 keep-alive: several requests are serve
 | `log_stats` | One pass over the buffer: level histogram, top tags/packages, newest errors |
 | `log_timeline` | Aggregate into adaptive time buckets: when did a burst start, level split per bucket |
 | `query` | `action=get` / `action=set` the app's filter query |
-| `notes` | `action=list` / `list_lines` / `get` / `get_line` / `create` / `update` / `delete` (listings are paged and return previews; get/get_line return full text) |
+| `notes` | `action=list` / `search` / `list_lines` / `get` / `get_line` / `create` / `update` / `delete` (listings/search are paged, run in SQLite, and return previews; get/get_line return full text) |
 | `clear_logs` | Clear all logcat buffers |
 | `get_filters` | Enabled log filters with their query representation |
 | `get_stored_logs` | Read stored crash and recording logs |

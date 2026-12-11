@@ -17,6 +17,14 @@ interface NoteDataSource {
      */
     suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<NoteSummaryEntity>
 
+    /** One page of search hits, body truncated by SQLite. */
+    suspend fun searchSummaries(
+        query: String,
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+    ): List<NoteSummaryEntity>
+
     suspend fun getById(id: Long): NoteEntity?
 
     fun getByIdAsFlow(id: Long): Flow<NoteEntity?>

@@ -5,7 +5,9 @@ import com.f0x1d.logfox.core.tea.BaseStoreViewModel
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetShowLogValuesUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsLevelFiltersUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetResumeLoggingWithBottomTouchUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -21,6 +23,7 @@ internal class LogsViewModel @Inject constructor(
     getResumeLoggingWithBottomTouchUseCase: GetResumeLoggingWithBottomTouchUseCase,
     getLogsExpandedUseCase: GetLogsExpandedUseCase,
     getLogsTextSizeUseCase: GetLogsTextSizeUseCase,
+    getLogsLevelFiltersUseCase: GetLogsLevelFiltersUseCase,
     getShowLogValuesUseCase: GetShowLogValuesUseCase,
     getQueryUseCase: GetQueryUseCase,
     getCaseSensitiveUseCase: GetCaseSensitiveUseCase,
@@ -30,7 +33,12 @@ internal class LogsViewModel @Inject constructor(
         logs = emptyList(),
         paused = false,
         query = getQueryUseCase(),
-        levelFilters = emptySet(),
+        // Restored, not reset: the chips used to live only in this view model, so re-creating
+        // the screen (switching the backend does) silently showed every level again. Unknown
+        // names are dropped, so a level removed in a future build cannot break the screen.
+        levelFilters = getLogsLevelFiltersUseCase()
+            .mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
+            .toSet(),
         caseSensitive = getCaseSensitiveUseCase(),
         filters = emptyList(),
         showLogValues = getShowLogValuesUseCase(),

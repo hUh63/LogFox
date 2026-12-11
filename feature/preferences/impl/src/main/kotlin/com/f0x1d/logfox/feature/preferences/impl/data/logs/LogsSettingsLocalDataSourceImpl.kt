@@ -52,6 +52,11 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
         defaultValue = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT,
     )
 
+    override fun logsLevelFilters(): Preference<String> = stringPreference(
+        key = KEY_LOGS_LEVEL_FILTERS,
+        defaultValue = LogsSettingsRepository.LOGS_LEVEL_FILTERS_DEFAULT,
+    )
+
     override fun logsExpanded(): Preference<Boolean> = booleanPreference(
         key = KEY_LOGS_EXPANDED,
         defaultValue = LogsSettingsRepository.LOGS_EXPANDED_DEFAULT,
@@ -111,6 +116,7 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
         const val LEGACY_DISPLAY_LIMIT = 10_000
         const val KEY_LOGS_UPDATE_INTERVAL = "pref_logs_update_interval"
         const val KEY_LOGS_TEXT_SIZE = "pref_logs_text_size"
+        const val KEY_LOGS_LEVEL_FILTERS = "pref_logs_level_filters"
         const val KEY_LOGS_DISPLAY_LIMIT = "pref_logs_display_limit"
         const val KEY_LOGS_EXPANDED = "pref_logs_expanded"
         const val KEY_RESUME_LOGS_WITH_TOUCH = "pref_resume_logs_with_touch"

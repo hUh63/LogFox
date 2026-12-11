@@ -28,6 +28,7 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsDisplayLimitU
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsLevelFiltersUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsUpdateIntervalFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsUpdateIntervalUseCase
@@ -50,6 +51,7 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetShowLogTimeUseCas
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetShowLogUidFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetShowLogUidUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsDisplayLimitUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsLevelFiltersUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsTextSizeUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsUpdateIntervalUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetShowLogContentUseCase
@@ -118,6 +120,7 @@ import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsDisplayLimit
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsExpandedFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsExpandedUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsTextSizeFlowUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsLevelFiltersUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsTextSizeUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsUpdateIntervalFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsUpdateIntervalUseCaseImpl
@@ -140,6 +143,7 @@ import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetShowLogTimeUseCa
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetShowLogUidFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetShowLogUidUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetLogsDisplayLimitUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetLogsLevelFiltersUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetLogsTextSizeUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetLogsUpdateIntervalUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.SetShowLogContentUseCaseImpl
@@ -282,6 +286,11 @@ internal interface PreferencesModule {
     fun bindGetLogsTextSizeUseCase(
         impl: GetLogsTextSizeUseCaseImpl,
     ): GetLogsTextSizeUseCase
+
+    @Binds
+    fun bindGetLogsLevelFiltersUseCase(
+        impl: GetLogsLevelFiltersUseCaseImpl,
+    ): GetLogsLevelFiltersUseCase
 
     @Binds
     fun bindGetLogsExpandedUseCase(
@@ -427,6 +436,11 @@ internal interface PreferencesModule {
     fun bindSetLogsTextSizeUseCase(
         impl: SetLogsTextSizeUseCaseImpl,
     ): SetLogsTextSizeUseCase
+
+    @Binds
+    fun bindSetLogsLevelFiltersUseCase(
+        impl: SetLogsLevelFiltersUseCaseImpl,
+    ): SetLogsLevelFiltersUseCase
 
     @Binds
     fun bindGetLogsDisplayLimitFlowUseCase(

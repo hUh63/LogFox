@@ -7,6 +7,7 @@ internal interface LogsSettingsLocalDataSource {
     fun logsTextSize(): Preference<Int>
     fun logsDisplayLimit(): Preference<Int>
     fun logsExpanded(): Preference<Boolean>
+    fun logsLevelFilters(): Preference<String>
     fun resumeLoggingWithBottomTouch(): Preference<Boolean>
     fun exportLogsInOriginalFormat(): Preference<Boolean>
 

@@ -8,6 +8,9 @@ interface LogsSettingsRepository {
         const val LOGS_UPDATE_INTERVAL_DEFAULT = 300L
         const val LOGS_TEXT_SIZE_DEFAULT = 14
 
+        /** Empty string: no level filter (every level is shown). */
+        const val LOGS_LEVEL_FILTERS_DEFAULT = ""
+
         // A flat 10_000 lines was both wasteful (a device with a 512 MB heap can hold far more)
         // and cramped at the same time. The default is now derived from the heap budget: a log
         // line costs roughly 400-600 bytes once the strings are counted, so a heap / 8 budget
@@ -32,6 +35,7 @@ interface LogsSettingsRepository {
     fun logsTextSize(): PreferenceStateFlow<Int>
     fun logsDisplayLimit(): PreferenceStateFlow<Int>
     fun logsExpanded(): PreferenceStateFlow<Boolean>
+    fun logsLevelFilters(): PreferenceStateFlow<String>
     fun resumeLoggingWithBottomTouch(): PreferenceStateFlow<Boolean>
     fun exportLogsInOriginalFormat(): PreferenceStateFlow<Boolean>
 

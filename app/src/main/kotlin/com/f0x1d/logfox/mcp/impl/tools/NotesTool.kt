@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.impl.intOrNull
@@ -34,6 +35,7 @@ import timber.log.Timber
  */
 class NotesTool(
     private val getNoteSummariesUseCase: GetNoteSummariesUseCase,
+    private val searchNoteSummariesUseCase: SearchNoteSummariesUseCase,
     private val getLogNoteSummariesUseCase: GetLogNoteSummariesUseCase,
     private val getLogNoteOnceUseCase: GetLogNoteOnceUseCase,
     private val saveNoteUseCase: SaveNoteUseCase,
@@ -62,8 +64,9 @@ class NotesTool(
                         addProperty("type", "string")
                         addProperty(
                             "description",
-                            "list (free-form notes, newest first) | list_lines (notes attached to " +
-                                "log lines) | get | get_line | create | update | delete",
+                            "list (free-form notes, newest first) | search (full-text search) | " +
+                                "list_lines (notes attached to log lines) | get | get_line | " +
+                                "create | update | delete",
                         )
                         addProperty("default", ACTION_LIST)
                     },
@@ -82,6 +85,13 @@ class NotesTool(
                         addProperty("type", "integer")
                         addProperty("description", "Rows to skip for list/list_lines, for paging (default 0)")
                         addProperty("default", 0)
+                    },
+                )
+                add(
+                    "query",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Text to search for in note titles and bodies (action=search)")
                     },
                 )
                 add(
@@ -118,6 +128,7 @@ class NotesTool(
     override suspend fun call(params: JsonObject): ToolResult = try {
         when (val action = params.stringOrNull("action")?.trim()?.lowercase() ?: ACTION_LIST) {
             ACTION_LIST -> list(params)
+            ACTION_SEARCH -> search(params)
             ACTION_LIST_LINES -> listLogNotes(params)
             ACTION_GET -> get(params)
             ACTION_GET_LINE -> getLine(params)
@@ -125,7 +136,7 @@ class NotesTool(
             ACTION_UPDATE -> update(params)
             ACTION_DELETE -> delete(params)
             else -> ToolResult.Error(
-                "Unknown action '$action'. Use list, list_lines, get, get_line, create, update or delete.",
+                "Unknown action '$action'. Use list, search, list_lines, get, get_line, create, update or delete.",
             )
         }
     } catch (e: Exception) {
@@ -143,6 +154,54 @@ class NotesTool(
 
         Timber.d("MCP notes/list: ${notes.size} (offset=$offset)")
 
+        return notePageResult(
+            action = ACTION_LIST,
+            notes = notes,
+            offset = offset,
+            pageSize = count,
+            emptyText = if (offset > 0) "No more notes (offset=$offset)." else "No notes yet.",
+        )
+    }
+
+    /**
+     * Full-text search, executed by SQLite.
+     *
+     * A separate action (rather than a query parameter on `list`) keeps "give me the newest notes"
+     * and "find the note that mentions this" from being confused by a model, and reuses the exact
+     * same paged/preview path so search results cost one LIMIT-ed query, not a full-table read.
+     */
+    private suspend fun search(params: JsonObject): ToolResult {
+        val query = params.stringOrNull("query")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return ToolResult.Error("'query' is required for action=search.")
+
+        val count = count(params)
+        val offset = offset(params)
+
+        val notes = withContext(Dispatchers.IO) {
+            searchNoteSummariesUseCase(query, count, offset, PREVIEW_LENGTH)
+        }
+
+        Timber.d("MCP notes/search: ${notes.size} (offset=$offset)")
+
+        return notePageResult(
+            action = ACTION_SEARCH,
+            notes = notes,
+            offset = offset,
+            pageSize = count,
+            emptyText = "No note matches \"$query\"${
+                if (offset > 0) " (offset=$offset)" else ""
+            }.",
+        )
+    }
+
+    /** One rendering path for both listings: same shape, same paging hint. */
+    private fun notePageResult(
+        action: String,
+        notes: List<com.f0x1d.logfox.feature.notes.model.NoteSummary>,
+        offset: Int,
+        pageSize: Int,
+        emptyText: String,
+    ): ToolResult {
         val array = JsonArray().apply {
             notes.forEach { note ->
                 add(
@@ -159,7 +218,7 @@ class NotesTool(
         }
 
         val text = if (notes.isEmpty()) {
-            if (offset > 0) "No more notes (offset=$offset)." else "No notes yet."
+            emptyText
         } else {
             buildString {
                 notes.forEachIndexed { index, note ->
@@ -174,8 +233,10 @@ class NotesTool(
                     appendTruncationMark(note.bodyLength, note.preview.length)
                 }
 
-                if (notes.size == count) {
-                    append("\n\n(more notes may follow: call notes action=list offset=")
+                if (notes.size == pageSize) {
+                    append("\n\n(more notes may follow: call notes action=")
+                        .append(action)
+                        .append(" offset=")
                         .append(offset + notes.size)
                         .append(')')
                 }
@@ -185,7 +246,7 @@ class NotesTool(
         return ToolResult.text(
             text,
             JsonObject().apply {
-                addProperty("action", ACTION_LIST)
+                addProperty("action", action)
                 addProperty("count", notes.size)
                 addProperty("offset", offset)
                 add("notes", array)
@@ -416,6 +477,7 @@ class NotesTool(
         const val PREVIEW_LENGTH = 160
 
         private const val ACTION_LIST = "list"
+        private const val ACTION_SEARCH = "search"
         private const val ACTION_LIST_LINES = "list_lines"
         private const val ACTION_GET = "get"
         private const val ACTION_GET_LINE = "get_line"

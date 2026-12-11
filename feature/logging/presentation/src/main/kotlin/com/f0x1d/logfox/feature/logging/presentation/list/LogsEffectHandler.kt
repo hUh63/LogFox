@@ -16,6 +16,7 @@ import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetResumeLoggingWithBottomTouchFlowUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsLevelFiltersUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetLogFileExtensionUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.CreateRecordingFromLinesUseCase
 import kotlinx.coroutines.CancellationException
@@ -44,11 +45,19 @@ internal class LogsEffectHandler @Inject constructor(
     private val loggingServiceDelegate: LoggingServiceDelegate,
     private val getLogFileExtensionUseCase: GetLogFileExtensionUseCase,
     private val dateTimeFormatter: DateTimeFormatter,
+    private val setLogsLevelFiltersUseCase: SetLogsLevelFiltersUseCase,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : EffectHandler<LogsSideEffect, LogsCommand> {
 
     override suspend fun handle(effect: LogsSideEffect, onCommand: suspend (LogsCommand) -> Unit) {
         when (effect) {
+            is LogsSideEffect.PersistLevelFilters -> {
+                // Preferences writes touch SharedPreferences: never on the main thread
+                withContext(ioDispatcher) {
+                    setLogsLevelFiltersUseCase(effect.levels.map { it.name }.toSet())
+                }
+            }
+
             is LogsSideEffect.CheckLogcatSilent -> {
                 onCommand(LogsCommand.LogcatSilentFound(getLogcatSilentTagUseCase()))
             }

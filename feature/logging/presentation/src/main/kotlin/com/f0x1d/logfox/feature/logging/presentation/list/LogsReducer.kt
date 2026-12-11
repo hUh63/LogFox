@@ -314,7 +314,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 levelFilters = command.levels,
                 logsChanged = true,
                 listRevision = state.listRevision + 1,
-            ).noSideEffects()
+            ).withSideEffects(LogsSideEffect.PersistLevelFilters(command.levels))
         }
 
         is LogsCommand.ToggleLevelFilter -> {
@@ -328,7 +328,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 levelFilters = levels,
                 logsChanged = true,
                 listRevision = state.listRevision + 1,
-            ).noSideEffects()
+            ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
         is LogsCommand.LogcatSilentFound -> {

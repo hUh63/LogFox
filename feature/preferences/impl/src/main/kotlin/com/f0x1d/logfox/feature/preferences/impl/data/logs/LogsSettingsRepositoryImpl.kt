@@ -19,6 +19,9 @@ internal class LogsSettingsRepositoryImpl @Inject constructor(
 
     override fun logsExpanded(): PreferenceStateFlow<Boolean> = localDataSource.logsExpanded().asPreferenceStateFlow()
 
+    override fun logsLevelFilters(): PreferenceStateFlow<String> =
+        localDataSource.logsLevelFilters().asPreferenceStateFlow()
+
     override fun resumeLoggingWithBottomTouch(): PreferenceStateFlow<Boolean> = localDataSource.resumeLoggingWithBottomTouch().asPreferenceStateFlow()
 
     override fun exportLogsInOriginalFormat(): PreferenceStateFlow<Boolean> = localDataSource.exportLogsInOriginalFormat().asPreferenceStateFlow()

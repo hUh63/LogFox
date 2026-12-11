@@ -26,6 +26,13 @@ internal class NoteDataSourceImpl @Inject constructor(
         previewLength: Int,
     ): List<NoteSummaryEntity> = noteDao.getSummaries(limit, offset, previewLength)
 
+    override suspend fun searchSummaries(
+        query: String,
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+    ): List<NoteSummaryEntity> = noteDao.searchSummaries(query, limit, offset, previewLength)
+
     override suspend fun getById(id: Long): NoteEntity? = noteDao.getById(id)?.toEntity()
 
     override fun getByIdAsFlow(id: Long): Flow<NoteEntity?> =

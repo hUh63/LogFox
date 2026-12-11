@@ -99,3 +99,24 @@ internal class GetNoteSummariesUseCaseImpl @Inject constructor(
             )
         }
 }
+
+internal class SearchNoteSummariesUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : SearchNoteSummariesUseCase {
+    override suspend fun invoke(
+        query: String,
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+    ): List<NoteSummary> = dataSource.searchSummaries(query, limit, offset, previewLength)
+        .map { summary ->
+            NoteSummary(
+                id = summary.id,
+                title = summary.title,
+                preview = summary.preview,
+                bodyLength = summary.bodyLength,
+                createdAt = summary.createdAt,
+                updatedAt = summary.updatedAt,
+            )
+        }
+}

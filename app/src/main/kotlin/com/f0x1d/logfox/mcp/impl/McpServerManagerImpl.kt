@@ -14,6 +14,7 @@ import com.f0x1d.logfox.feature.notes.domain.GetLogNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
+import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
@@ -55,6 +56,7 @@ class McpServerManagerImpl @Inject constructor(
     private val getLogNoteSummariesUseCase: GetLogNoteSummariesUseCase,
     private val getLogNoteOnceUseCase: GetLogNoteOnceUseCase,
     private val getNoteSummariesUseCase: GetNoteSummariesUseCase,
+    private val searchNoteSummariesUseCase: SearchNoteSummariesUseCase,
     private val saveNoteUseCase: SaveNoteUseCase,
     private val getNoteOnceUseCase: GetNoteOnceUseCase,
     private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
@@ -264,6 +266,7 @@ class McpServerManagerImpl @Inject constructor(
             LogTimelineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             NotesTool(
                 getNoteSummariesUseCase = getNoteSummariesUseCase,
+                searchNoteSummariesUseCase = searchNoteSummariesUseCase,
                 getLogNoteSummariesUseCase = getLogNoteSummariesUseCase,
                 getLogNoteOnceUseCase = getLogNoteOnceUseCase,
                 saveNoteUseCase = saveNoteUseCase,

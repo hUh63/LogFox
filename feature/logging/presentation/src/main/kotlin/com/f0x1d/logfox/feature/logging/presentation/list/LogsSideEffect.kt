@@ -54,6 +54,16 @@ internal sealed interface LogsSideEffect {
 
     data object ClearLogs : LogsSideEffect
 
+    /**
+     * Persists the level chips.
+     *
+     * They only lived in the view model, so anything that re-created it - switching the logging
+     * backend tears the activity down - brought back "all levels", which reads as "my filter was
+     * cleared for no reason".
+     */
+    data class PersistLevelFilters(var levels: Set<com.f0x1d.logfox.feature.logging.api.model.LogLevel>) :
+        LogsSideEffect
+
     data object RestartLogging : LogsSideEffect
 
     data object KillService : LogsSideEffect
