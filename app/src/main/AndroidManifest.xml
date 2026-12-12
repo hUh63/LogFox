@@ -60,8 +60,8 @@
             </intent-filter>
         </activity>
 
-        <!-- Started by the shell through `am start --display <id>` (see VirtualDisplayController),
-             so it has to be exported. It only renders the buffered log lines and takes no input. -->
+        <!-- Started by the shell with an explicit display id (see VirtualDisplayUseCase), so it
+             has to be exported. It only renders the buffered log lines and takes no input. -->
         <activity
             android:name=".vdisplay.VirtualDisplayLogsActivity"
             android:excludeFromRecents="true"
