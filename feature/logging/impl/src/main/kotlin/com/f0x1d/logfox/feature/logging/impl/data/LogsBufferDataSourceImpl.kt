@@ -134,6 +134,37 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         fun shares(block: Array<LogLine?>): Boolean =
             blockRefs.isNotEmpty() && blockRefs[blockRefs.size - 1] === block
 
+        /**
+         * Walks the blocks instead of indexing through [get]: a full pass over a 10k-line
+         * window (search, stats, export) pays a division and a bounds check per line through
+         * [get], which this avoids while keeping the same order.
+         */
+        override fun iterator(): Iterator<LogLine> = object : Iterator<LogLine> {
+
+            private var index = 0
+            private var blockIndex = headSkip / BLOCK_SIZE
+            private var offsetInBlock = headSkip % BLOCK_SIZE
+
+            override fun hasNext(): Boolean = index < size
+
+            override fun next(): LogLine {
+                if (index >= size) throw NoSuchElementException()
+
+                if (offsetInBlock == BLOCK_SIZE) {
+                    blockIndex++
+                    offsetInBlock = 0
+                }
+
+                val line = blockRefs[blockIndex][offsetInBlock]
+                    ?: throw IllegalStateException("unfilled slot at $blockIndex/$offsetInBlock")
+
+                offsetInBlock++
+                index++
+
+                return line
+            }
+        }
+
         override fun get(index: Int): LogLine {
             if (index < 0 || index >= size) {
                 throw IndexOutOfBoundsException("index=$index, size=$size")
