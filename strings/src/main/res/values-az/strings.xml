@@ -163,7 +163,6 @@
     <string name="session_cache_size_warning">Sessiya keşi operativ yaddaşda (RAM) saxlanılır, seçilmiş say ilə onu həddindən artıq doldurmadığınızdan əmin olun</string>
     <string name="export_logs_in_original_format">Qeydləri orijinal formatda ixrac et</string>
     <string name="type_crashes">%s xətası</string>
-    <string name="crashes_of">%s xətası (%s-dən)</string>
     <string name="per_app_notifications_settings">Hər tətbiq üçün bildiriş tənzimləmələri tətbiqin xəta təfərrüatlarında və LogFox-un sistem tənzimləmələrində mövcuddur</string>
     <string name="sort">Çeşidlə</string>
     <string name="in_reversed_order">Tərs sırada</string>

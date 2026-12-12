@@ -148,7 +148,6 @@
     <string name="session_cache_size_warning">Кэш сессии хранится в оперативной памяти, так что не переполните её выбранным значением</string>
     <string name="export_logs_in_original_format">Экспортировать логи в исходном виде</string>
     <string name="type_crashes">%s сбои</string>
-    <string name="crashes_of">%s сбои %s</string>
     <string name="per_app_notifications_settings">Настройки персонализированных уведомлений для приложений доступны в деталях сбоя и системных настройках LogFox</string>
     <string name="sort">Сортировка</string>
     <string name="in_reversed_order">В обратном порядке</string>

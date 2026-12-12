@@ -71,19 +71,24 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             val headId = command.logs.firstOrNull()?.id
             val tailId = command.logs.lastOrNull()?.id
 
-            val prunable = needsPruning && headId != null && tailId != null
+            // Everything still buffered lies in [headId, tailId]; null means "nothing to prune"
+            val keptRange = if (needsPruning && headId != null && tailId != null) {
+                headId..tailId
+            } else {
+                null
+            }
 
-            val selectedIds = if (!prunable) {
+            val selectedIds = if (keptRange == null) {
                 state.selectedIds
             } else {
-                val pruned = state.selectedIds.filterTo(HashSet()) { it in headId!!..tailId!! }
+                val pruned = state.selectedIds.filterTo(HashSet()) { it in keptRange }
                 if (pruned.size == state.selectedIds.size) state.selectedIds else pruned
             }
 
-            val expandedOverrides = if (!prunable) {
+            val expandedOverrides = if (keptRange == null) {
                 state.expandedOverrides
             } else {
-                val pruned = state.expandedOverrides.filterKeys { it in headId!!..tailId!! }
+                val pruned = state.expandedOverrides.filterKeys { it in keptRange }
                 if (pruned.size == state.expandedOverrides.size) state.expandedOverrides else pruned
             }
 
