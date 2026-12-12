@@ -59,6 +59,19 @@ Retrace: import mapping.txt** stores a `mapping.txt` (class + method + line rang
 `Caused by:` headers included) and every crash log is retraced before it is shown, copied,
 shared or exported. **Retrace: forget mapping** removes it again.
 
+## Virtual display
+
+**Logs → ⋮ → Tools → Virtual display** creates a hidden 720x1280 display through Shizuku's
+shell access (the same channel as Settings → Terminal) and puts a live, read-only log window on
+it, so the phone stays usable while logs are watched elsewhere. Tapping the entry again stops it
+and releases the display; the window also closes itself if the display disappears.
+
+The host (`vd.jar`, from
+[MerlinShieh/vdisplay-android](https://github.com/MerlinShieh/vdisplay-android)) ships inside the
+APK and is deployed to `/data/local/tmp` on first use. It needs Shizuku installed and LogFox
+granted; a failure reports the tail of `/data/local/tmp/vdisplay.log` instead of silently doing
+nothing.
+
 ## Log level filter
 
 The `V D I W E F S` row in the logs toolbar filters by level (Verbose, Debug, Info,

@@ -118,7 +118,31 @@ internal class LoggingRepositoryImpl @Inject constructor(
             // lines (stack traces, messages with newlines) can be appended to it instead
             // of being dropped
             var pending: LogLine? = null
+            val continuation = StringBuilder()
             var idleWaits = 0
+
+            // Continuation lines only extend the text of the pending record. Building that text
+            // with `String + String` rebuilt the whole record on every appended line, so a
+            // 200-line stack trace copied its first lines ~200 times; the builder is joined
+            // once, when the record is emitted.
+            suspend fun flushPending() {
+                val current = pending ?: return
+
+                pending = null
+
+                if (continuation.isEmpty()) {
+                    emit(current)
+                } else {
+                    emit(
+                        current.copy(
+                            content = current.content + continuation,
+                            originalContent = current.originalContent + continuation,
+                        ),
+                    )
+
+                    continuation.setLength(0)
+                }
+            }
 
             while (true) {
                 val line: String?
@@ -149,8 +173,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
                     }
 
                     if (line == null) {
-                        pending?.let { emit(it) }
-                        pending = null
+                        flushPending()
 
                         continue
                     }
@@ -164,10 +187,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
                 if (logLine == null) {
                     // `--------- beginning of main` and friends are separators, not content
                     if (pending != null && !line.startsWith("---------")) {
-                        pending = pending.copy(
-                            content = pending.content + "\n" + line,
-                            originalContent = pending.originalContent + "\n" + line,
-                        )
+                        continuation.append('\n').append(line)
                     }
 
                     continue
@@ -178,17 +198,18 @@ internal class LoggingRepositoryImpl @Inject constructor(
                 // stream: a log call in render() produced a new line, which produced a
                 // new render, and so on - a self-feeding loop that flooded the list.
                 if (logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
-                    pending?.let { emit(it) }
-                    pending = null
+                    flushPending()
+
                     continue
                 }
 
-                pending?.let { emit(it) }
+                flushPending()
+
                 pending = logLine
             }
 
             // Do not lose the last record when the stream simply ends
-            pending?.let { emit(it) }
+            flushPending()
         } finally {
             Timber.d("Destroying process")
             runCatching {

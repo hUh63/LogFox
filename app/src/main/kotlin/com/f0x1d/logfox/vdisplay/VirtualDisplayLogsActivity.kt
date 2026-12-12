@@ -1,17 +1,29 @@
 package com.f0x1d.logfox.vdisplay
 
+import android.content.Context
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
+import android.hardware.display.DisplayManager
 import android.os.Bundle
-import android.view.View
-import android.widget.ScrollView
+import android.os.Handler
+import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -22,12 +34,14 @@ import javax.inject.Inject
 /**
  * The log window that lives on the virtual display.
  *
- * It is deliberately a plain scrolling text view instead of the full logs screen: this surface
- * is never touched by the user (it is on a display the phone does not show), so it only has to
- * render the newest lines cheaply and stay current. Reusing `LogsFragment` would drag in
- * selection, filters, notes and a toolbar that cannot be reached from there.
+ * Deliberately not the full logs screen: nothing on that display can be touched, so this only
+ * has to show the newest lines and stay current. It is a [RecyclerView] over the shared buffer
+ * rather than a single rebuilt text block, so a refresh binds the handful of new rows instead of
+ * re-measuring hundreds of lines of text on every tick.
  *
- * Colour and size are fixed because nothing on this display can be themed by the user.
+ * It also ends itself when its display disappears: the task would otherwise be moved to the main
+ * screen when the display is released, i.e. a log window would suddenly appear in front of the
+ * user after they turned the virtual display off.
  */
 @AndroidEntryPoint
 class VirtualDisplayLogsActivity : AppCompatActivity() {
@@ -35,42 +49,75 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     @Inject
     lateinit var getLogsFlowUseCase: GetLogsFlowUseCase
 
-    private lateinit var scrollView: ScrollView
-    private lateinit var textView: TextView
+    private lateinit var statusView: TextView
+    private lateinit var listView: RecyclerView
+    private lateinit var displayManager: DisplayManager
+    private lateinit var linesAdapter: LinesAdapter
 
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val displayHandler = Handler(Looper.getMainLooper())
+    private var ownDisplayId = -1
 
-    // Rendering is skipped when neither end of the window moved: a tick that only changed an
-    // older line's continuation does not need a full rebuild
-    private var renderedFirstId = -1L
-    private var renderedLastId = -1L
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+
+        override fun onDisplayChanged(displayId: Int) = Unit
+
+        override fun onDisplayRemoved(displayId: Int) {
+            if (displayId == ownDisplayId) finish()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.setBackgroundDrawable(ColorDrawable(BACKGROUND))
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
-        textView = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = TEXT_SIZE_SP
-            setTextColor(TEXT_COLOR)
-            setPadding(PADDING_PX, PADDING_PX, PADDING_PX, PADDING_PX)
-            setTextIsSelectable(false)
-        }
+        @Suppress("DEPRECATION")
+        ownDisplayId = windowManager.defaultDisplay.displayId
 
-        scrollView = ScrollView(this).apply {
-            addView(
-                textView,
-                android.view.ViewGroup.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(BACKGROUND)
         }
 
-        setContentView(scrollView)
+        statusView = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(MUTED)
+            setPadding(PADDING_PX, PADDING_PX / 2, PADDING_PX, PADDING_PX / 2)
+            text = getString(Strings.virtual_display)
+        }
+
+        linesAdapter = LinesAdapter()
+
+        listView = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@VirtualDisplayLogsActivity)
+            adapter = linesAdapter
+            itemAnimator = null
+            setHasFixedSize(true)
+            setBackgroundColor(BACKGROUND)
+        }
+
+        root.addView(
+            statusView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        root.addView(
+            listView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ),
+        )
+
+        setContentView(root)
+
+        displayManager.registerDisplayListener(displayListener, displayHandler)
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -79,47 +126,182 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         }
     }
 
-    private fun render(lines: List<LogLine>) {
-        if (lines.isEmpty()) return
+    override fun onDestroy() {
+        runCatching { displayManager.unregisterDisplayListener(displayListener) }
 
-        val from = (lines.size - MAX_LINES).coerceAtLeast(0)
-        val firstId = lines[from].id
-        val lastId = lines.last().id
-
-        if (firstId == renderedFirstId && lastId == renderedLastId) return
-
-        val builder = StringBuilder((lines.size - from) * 96)
-
-        for (index in from until lines.size) {
-            appendLine(builder, lines[index])
-
-            builder.append('\n')
-        }
-
-        renderedFirstId = firstId
-        renderedLastId = lastId
-
-        textView.text = builder
-
-        // Following the tail is the only useful behaviour on a display nobody can scroll
-        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+        super.onDestroy()
     }
 
-    private fun appendLine(builder: StringBuilder, line: LogLine) {
-        builder.append(timeFormat.format(Date(line.dateAndTime)))
-        builder.append(' ')
-        builder.append(line.level.name.first())
-        builder.append('/')
-        builder.append(line.tag)
-        builder.append(": ")
-        builder.append(line.content)
+    private fun render(lines: List<LogLine>) {
+        val rowCount = linesAdapter.submit(lines)
+
+        statusView.text = getString(Strings.lines_count, rowCount)
+
+        if (linesAdapter.itemCount > 0) {
+            // Following the tail is the only useful behaviour on a display nobody can scroll
+            listView.scrollToPosition(linesAdapter.itemCount - 1)
+        }
+    }
+
+    /**
+     * Incremental window over the buffer: lines only ever arrive at the tail and leave at the
+     * head, so the overlap with the previous window is found by id and only the difference is
+     * reported. Falls back to a full swap when the windows do not overlap (new session).
+     */
+    private class LinesAdapter : RecyclerView.Adapter<LinesAdapter.LineHolder>() {
+
+        private val lines = ArrayList<LogLine>(CACHED_LINES)
+
+        fun submit(newLines: List<LogLine>): Int {
+            if (newLines.isEmpty()) {
+                if (lines.isNotEmpty()) {
+                    val removed = lines.size
+
+                    lines.clear()
+                    notifyItemRangeRemoved(0, removed)
+                }
+
+                return 0
+            }
+
+            val start = indexOf(newLines[0].id)
+
+            if (start < 0) {
+                lines.clear()
+                lines.addAll(newLines)
+                notifyDataSetChanged()
+
+                return lines.size
+            }
+
+            if (start > 0) {
+                lines.subList(0, start).clear()
+                notifyItemRangeRemoved(0, start)
+            }
+
+            // A smaller window (the display limit was lowered) drops rows at the tail
+            if (lines.size > newLines.size) {
+                val from = newLines.size
+                val removed = lines.size - from
+
+                lines.subList(from, lines.size).clear()
+                notifyItemRangeRemoved(from, removed)
+            }
+
+            val overlap = lines.size.coerceAtMost(newLines.size)
+
+            // A continuation line changes the text of the last record after it was already
+            // rendered; without this the newest (and often most interesting) line stayed stale
+            if (overlap > 0 && lines[overlap - 1] !== newLines[overlap - 1]) {
+                lines[overlap - 1] = newLines[overlap - 1]
+                notifyItemChanged(overlap - 1)
+            }
+
+            val inserted = newLines.size - lines.size
+
+            if (inserted > 0) {
+                val from = lines.size
+
+                for (index in from until newLines.size) lines.add(newLines[index])
+
+                notifyItemRangeInserted(from, inserted)
+            }
+
+            return lines.size
+        }
+
+        private fun indexOf(id: Long): Int {
+            var low = 0
+            var high = lines.size
+
+            while (low < high) {
+                val middle = (low + high) ushr 1
+
+                if (lines[middle].id < id) low = middle + 1 else high = middle
+            }
+
+            return if (low < lines.size && lines[low].id == id) low else -1
+        }
+
+        override fun getItemCount(): Int = lines.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LineHolder {
+            val view = TextView(parent.context).apply {
+                typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, TEXT_SIZE_SP)
+                setTextColor(TEXT)
+                setPadding(PADDING_PX, 1, PADDING_PX, 1)
+                gravity = Gravity.START
+            }
+
+            return LineHolder(view)
+        }
+
+        override fun onBindViewHolder(holder: LineHolder, position: Int) {
+            holder.bind(lines[position], TIME_FORMAT)
+        }
+
+        class LineHolder(private val view: TextView) : RecyclerView.ViewHolder(view) {
+
+            private val builder = SpannableStringBuilder()
+
+            fun bind(line: LogLine, timeFormat: SimpleDateFormat) {
+                builder.clear()
+
+                builder.append(timeFormat.format(Date(line.dateAndTime)))
+                builder.setSpan(
+                    ForegroundColorSpan(MUTED),
+                    0,
+                    builder.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+
+                builder.append(' ')
+                builder.append(line.level.name.first())
+
+                val levelStart = builder.length - 1
+
+                builder.setSpan(
+                    ForegroundColorSpan(levelColor(line.level)),
+                    levelStart,
+                    builder.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+
+                builder.append('/')
+                builder.append(line.tag)
+                builder.append(": ")
+                builder.append(line.content)
+
+                view.text = builder
+            }
+        }
+
+        private companion object {
+            val TIME_FORMAT = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+            const val CACHED_LINES = 512
+            const val TEXT_SIZE_SP = 9f
+            const val PADDING_PX = 10
+
+            const val TEXT = 0xFFCFD8DC.toInt()
+            const val MUTED = 0xFF78909C.toInt()
+
+            fun levelColor(level: LogLevel): Int = when (level) {
+                LogLevel.VERBOSE -> 0xFF9E9E9E.toInt()
+                LogLevel.DEBUG -> 0xFF64B5F6.toInt()
+                LogLevel.INFO -> 0xFF81C784.toInt()
+                LogLevel.WARNING -> 0xFFFFB74D.toInt()
+                LogLevel.ERROR -> 0xFFE57373.toInt()
+                LogLevel.FATAL -> 0xFFFF5252.toInt()
+                LogLevel.SILENT -> 0xFFB0BEC5.toInt()
+            }
+        }
     }
 
     private companion object {
-        const val MAX_LINES = 400
-        const val TEXT_SIZE_SP = 9f
-        const val PADDING_PX = 12
+        const val PADDING_PX = 10
         const val BACKGROUND = 0xFF000000.toInt()
-        const val TEXT_COLOR = 0xFFB0BEC5.toInt()
+        const val MUTED = 0xFF78909C.toInt()
     }
 }

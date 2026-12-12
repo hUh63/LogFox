@@ -248,6 +248,15 @@ class ReadLogsTool(
                     addProperty("mode", mode)
                     addProperty("count", 0)
 
+                    // Without the current window a client cannot tell "nothing new yet" from
+                    // "your since_id was evicted", which is the usual reason a poll looks stuck
+                    val buffer = getLogsSnapshotUseCase()
+
+                    addProperty("buffer_size", buffer.size)
+
+                    buffer.firstOrNull()?.let { addProperty("buffer_first_id", it.id) }
+                    buffer.lastOrNull()?.let { addProperty("buffer_last_id", it.id) }
+
                     if (waitMs > 0) {
                         addProperty("timed_out", timedOut)
                         addProperty("waited_ms", waitedMs)

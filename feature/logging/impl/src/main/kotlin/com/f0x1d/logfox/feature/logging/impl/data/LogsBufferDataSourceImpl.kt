@@ -3,17 +3,46 @@ package com.f0x1d.logfox.feature.logging.impl.data
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.ArrayDeque
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/**
+ * The rolling log buffer, stored as fixed-size blocks instead of one flat list.
+ *
+ * A full buffer evicts exactly as many lines as it appends, so the "snapshot" every consumer
+ * reads used to be rebuilt once per update tick: `ArrayDeque.toList()` copied all 10k references,
+ * several times a second, for a window whose contents changed by a handful of lines.
+ *
+ * Here a snapshot only copies the block pointers (a few dozen references), the blocks themselves
+ * are shared between snapshots, and appending into a block that a live snapshot still references
+ * copies just that one block first. Readers still get an immutable `List<LogLine>` with the same
+ * identity semantics as before (a snapshot instance never changes).
+ */
 @Singleton
 internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSource {
 
-    // An ArrayDeque hands out a contiguous snapshot and keeps the tail inserts cheap; the
-    // LinkedList version chased a node per line on every getAll() (once per update tick)
-    private val buffer = ArrayDeque<LogLine>()
     private val mutex = Mutex()
+
+    /** Lines per block. A block is copied at most once per snapshot, so larger is not better. */
+    private val blocks = ArrayList<Array<LogLine?>>()
+
+    /** Used slots in the last block (0..[BLOCK_SIZE]). */
+    private var tailFill = 0
+
+    /** Slots of the first block that were already evicted. */
+    private var headSkip = 0
+
+    /** Number of lines in the window: total slots minus [headSkip]. */
+    private var total = 0
+
+    /**
+     * Bumped on every mutation. A cached snapshot is only reusable when this did not move: the
+     * window size alone is not a change indicator, because a full buffer evicts as many lines
+     * as it appends and therefore keeps the same size while its contents change.
+     */
+    private var revision = 0L
+
+    private var snapshot: Snapshot? = null
 
     // Every operation here is a handful of in-memory instructions behind a mutex. They used
     // to run inside withContext(defaultDispatcher), i.e. one dispatcher hop *per log line*:
@@ -22,62 +51,103 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
     // hop was pure overhead on the hottest path in the app.
     override suspend fun add(logLine: LogLine, limit: Int) {
         mutex.withLock {
-            buffer.addLast(logLine)
-
             // A limit of 0 (the setting accepted it) made every line evict itself: the list
             // was always empty and lastLog() was always null, so restarts reset ids to 0 and
             // crash context collection silently stopped working
             val effectiveLimit = limit.coerceAtLeast(1)
-            var evicted = false
 
-            while (buffer.size > effectiveLimit) {
-                buffer.removeFirst()
-                evicted = true
+            if (blocks.isEmpty() || tailFill == BLOCK_SIZE) {
+                blocks.add(arrayOfNulls(BLOCK_SIZE))
+                tailFill = 0
+            } else if (snapshot?.shares(blocks.last()) == true) {
+                // The block a live snapshot still reads is about to be written: give the buffer
+                // its own copy and let the snapshot keep the untouched one
+                blocks[blocks.size - 1] = blocks[blocks.size - 1].copyOf()
             }
 
-            // A tail append without eviction leaves the previous snapshot a valid (smaller)
-            // version of the buffer. Dropping it on every single line made every consumer
-            // re-copy the whole 10k-row deque on each tick; getAll() can rebuild once per
-            // tick instead, which is one contiguous copy.
-            if (evicted) snapshot = null
-            snapshotSize = if (snapshot == null) 0 else buffer.size
+            blocks[blocks.size - 1][tailFill] = logLine
+            tailFill++
+            total++
+            revision++
+
+            while (total > effectiveLimit && blocks.isNotEmpty()) {
+                val first = blocks[0]
+
+                headSkip++
+                total--
+
+                if (headSkip >= first.size) {
+                    if (blocks.size == 1) {
+                        // The only block is now fully evicted: reuse it instead of dropping and
+                        // reallocating a block per line
+                        headSkip = 0
+                        tailFill = 0
+                        total = 0
+
+                        break
+                    }
+
+                    blocks.removeAt(0)
+                    headSkip = 0
+                }
+
+            }
         }
     }
-
-    // Cache of the last snapshot. Several consumers (the list mapper, the MCP server, crash
-    // dumps, the floating window) call getAll() within the same update cycle; without this
-    // each of them copied the whole buffer (tens of thousands of references) for nothing.
-    private var snapshot: List<LogLine>? = null
-    private var snapshotSize = 0
 
     override suspend fun getAll(): List<LogLine> = mutex.withLock {
         val cached = snapshot
 
-        if (cached != null && cached.size == snapshotSize && snapshotSize == buffer.size) {
-            return@withLock cached
-        }
+        if (cached != null && cached.revision == revision) return@withLock cached
 
-        buffer.toList().also {
-            snapshot = it
-            snapshotSize = it.size
-        }
+        // O(blocks): the lines themselves are not touched
+        Snapshot(blocks.toTypedArray(), headSkip, total, revision).also { snapshot = it }
     }
 
     override suspend fun size(): Int = mutex.withLock {
         // O(1): never builds the snapshot just to count it
-        buffer.size
+        total
     }
 
     override suspend fun clear() {
         mutex.withLock {
-            buffer.clear()
+            blocks.clear()
+            headSkip = 0
+            tailFill = 0
+            total = 0
+            revision++
             snapshot = null
-            snapshotSize = 0
         }
     }
 
     override suspend fun lastLog(): LogLine? = mutex.withLock {
-        // ArrayDeque has an O(1) peekLast(); this runs on every collected line
-        buffer.peekLast()
+        if (total == 0) null else blocks[blocks.size - 1][tailFill - 1]
+    }
+
+    private class Snapshot(
+        private val blockRefs: Array<Array<LogLine?>>,
+        private val headSkip: Int,
+        override val size: Int,
+        val revision: Long,
+    ) : AbstractList<LogLine>() {
+
+        fun shares(block: Array<LogLine?>): Boolean =
+            blockRefs.isNotEmpty() && blockRefs[blockRefs.size - 1] === block
+
+        override fun get(index: Int): LogLine {
+            if (index < 0 || index >= size) {
+                throw IndexOutOfBoundsException("index=$index, size=$size")
+            }
+
+            val position = headSkip + index
+            val blockIndex = position / BLOCK_SIZE
+
+            return blockRefs[blockIndex][position - blockIndex * BLOCK_SIZE]
+                ?: throw IllegalStateException("unfilled slot at $position")
+        }
+    }
+
+    private companion object {
+        const val BLOCK_SIZE = 256
     }
 }

@@ -34,7 +34,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
 
     override suspend fun runningDisplayId(): Int? = withContext(ioDispatcher) {
-        readState()?.displayId
+        readState()
     }
 
     override suspend fun start(): VirtualDisplayUseCase.Result = withContext(ioDispatcher) {
@@ -42,9 +42,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         deployHost()?.let { return@withContext VirtualDisplayUseCase.Result.Failed(it) }
 
-        val displayId = readState()?.displayId ?: startHost()
+        val displayId = readState() ?: startHost()
         ?: return@withContext VirtualDisplayUseCase.Result.Failed(
-            "The host did not report a display id. See $LOG_PATH for details.",
+            "the host did not report a display id (${hostLogTail()})",
         )
 
         if (!showOnDisplay(displayId)) {
@@ -131,7 +131,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val deadline = System.currentTimeMillis() + START_TIMEOUT_MS
 
         while (System.currentTimeMillis() < deadline) {
-            readState()?.let { return it.displayId }
+            readState()?.let { return it }
 
             delay(STATE_POLL_MS)
         }
@@ -154,23 +154,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         false
     }
 
-    private suspend fun readState(): HostState? = runCatching {
-        val output = shizukuTerminal.executeNow("sh", "-c", "cat $STATE_PATH 2>/dev/null").output
+    /** Last lines of the host log, so a failure message says why instead of "it did not start". */
+    private suspend fun hostLogTail(): String = runCatching {
+        shizukuTerminal.executeNow("sh", "-c", "tail -n 5 $LOG_PATH 2>/dev/null")
+            .output
+            .trim()
+            .takeIf { it.isNotEmpty() }
+    }.getOrNull() ?: "no host log"
 
-        var displayId: Int? = null
-        var pid = -1
-
-        output.lineSequence().forEach { line ->
-            when {
-                line.startsWith("display=") -> displayId = line.removePrefix("display=").trim().toIntOrNull()
-                line.startsWith("pid=") -> pid = line.removePrefix("pid=").trim().toIntOrNull() ?: -1
-            }
-        }
-
-        displayId?.let { HostState(it, pid) }
+    /** Display id of the running host, or null when the state file is missing/empty. */
+    private suspend fun readState(): Int? = runCatching {
+        shizukuTerminal.executeNow("sh", "-c", "cat $STATE_PATH 2>/dev/null")
+            .output
+            .lineSequence()
+            .firstOrNull { it.startsWith("display=") }
+            ?.removePrefix("display=")
+            ?.trim()
+            ?.toIntOrNull()
     }.getOrNull()
-
-    private data class HostState(val displayId: Int, val pid: Int)
 
     private companion object {
         const val BASE_PATH = "/data/local/tmp"
