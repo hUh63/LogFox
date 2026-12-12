@@ -35,7 +35,39 @@ internal class LogRows private constructor(
     /** Net change relative to [previous], or null when the next reader has to rebuild. */
     private val change: RowsChange?,
     private val previous: LogRows?,
+    /**
+     * How many revisions back [previous] reaches. The chain is cut at [MAX_CHAIN], because
+     * every node keeps the block pointers (and therefore the rendered rows) of its own
+     * revision alive: an unbounded chain grew by two nodes per refresh tick, so memory
+     * followed the number of ticks instead of the number of visible rows.
+     */
+    private val chainDepth: Int,
 ) : AbstractList<LogLineItem>(), IncrementalRows<LogLineItem> {
+
+    /**
+     * The next revision. [previous] is dropped once the history reaches [MAX_CHAIN]: readers
+     * that lag further behind than that already rebuild (see [changeSince]), so keeping the
+     * older nodes alive only held on to rows that are no longer in any window.
+     */
+    private fun next(
+        blocks: List<List<LogLineItem>>,
+        headSkip: Int,
+        size: Int,
+        change: RowsChange?,
+    ): LogRows {
+        val depth = chainDepth + 1
+        val linked = depth <= MAX_CHAIN
+
+        return LogRows(
+            blocks = blocks,
+            headSkip = headSkip,
+            size = size,
+            revision = revision + 1,
+            change = if (linked) change else null,
+            previous = if (linked) this else null,
+            chainDepth = if (linked) depth else 0,
+        )
+    }
 
     override fun get(index: Int): LogLineItem {
         if (index < 0 || index >= size) throw IndexOutOfBoundsException("index=$index, size=$size")
@@ -108,13 +140,11 @@ internal class LogRows private constructor(
             }
         }
 
-        return LogRows(
+        return next(
             blocks = newBlocks,
             headSkip = headSkip,
             size = size + added.size,
-            revision = revision + 1,
             change = RowsChange(removedHead = 0, removedTail = 0, insertedTail = added.size),
-            previous = this,
         )
     }
 
@@ -122,13 +152,11 @@ internal class LogRows private constructor(
         if (count <= 0) return this
 
         if (count >= size) {
-            return LogRows(
+            return next(
                 blocks = emptyList(),
                 headSkip = 0,
                 size = 0,
-                revision = revision + 1,
                 change = RowsChange(removedHead = size, removedTail = 0, insertedTail = 0),
-                previous = this,
             )
         }
 
@@ -144,24 +172,20 @@ internal class LogRows private constructor(
 
         val newBlocks = if (start == 0) blocks else blocks.subList(start, blocks.size).toList()
 
-        return LogRows(
+        return next(
             blocks = newBlocks,
             headSkip = skip,
             size = size - count,
-            revision = revision + 1,
             change = RowsChange(removedHead = count, removedTail = 0, insertedTail = 0),
-            previous = this,
         )
     }
 
-    fun replace(rows: List<LogLineItem>): LogRows = LogRows(
+    fun replace(rows: List<LogLineItem>): LogRows = next(
         blocks = buildBlocks(rows),
         headSkip = 0,
         size = rows.size,
-        revision = revision + 1,
         // A replacement cannot be described as head/tail movement, so readers rebuild
         change = null,
-        previous = this,
     )
 
     override fun changeSince(fromRevision: Long): RowsChange? {
@@ -261,10 +285,10 @@ internal class LogRows private constructor(
 
         private val EMPTY_CHANGE = RowsChange(0, 0, 0)
 
-        fun empty(): LogRows = LogRows(emptyList(), 0, 0, 0L, null, null)
+        fun empty(): LogRows = LogRows(emptyList(), 0, 0, 0L, null, null, 0)
 
         fun of(rows: List<LogLineItem>): LogRows =
-            LogRows(buildBlocks(rows), 0, rows.size, 0L, null, null)
+            LogRows(buildBlocks(rows), 0, rows.size, 0L, null, null, 0)
 
         private fun buildBlocks(rows: List<LogLineItem>): List<List<LogLineItem>> {
             if (rows.isEmpty()) return emptyList()

@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.logging.impl.data
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.collection.LruCache
 import com.f0x1d.logfox.feature.logging.api.data.LogLineParser
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
@@ -23,6 +24,17 @@ internal class LogLineParserImpl @Inject constructor(
     private val relaxedLogRegex = RELAXED_LOG_REGEX.toRegex()
     private val uidRegex = UID_REGEX.toRegex()
     private val uidsCache = LruCache<String, String>(CACHE_SIZE)
+
+    /**
+     * Uids that resolve to nothing, with the time the miss was recorded.
+     *
+     * On Android 11+ most third-party uids are not visible to the app unless they are declared,
+     * so `getPackagesForUid` returns null for them - and that miss used to be retried for
+     * *every log line*, i.e. a binder call plus reflection thousands of times per second for the
+     * same handful of uids. A short TTL keeps a freshly installed app from staying unnamed for
+     * the rest of the session.
+     */
+    private val missingUids = LruCache<String, Long>(CACHE_SIZE)
 
     override fun parse(id: Long, line: String): LogLine? {
         val trimmed = line.trim()
@@ -86,7 +98,17 @@ internal class LogLineParserImpl @Inject constructor(
     private fun resolvePackageName(uid: String): String? {
         uidsCache[uid]?.let { return it }
 
-        val integerUid = resolveIntegerUid(uid) ?: return null
+        val now = SystemClock.elapsedRealtime()
+
+        if (isRecentlyMissing(uid, now)) return null
+
+        val integerUid = resolveIntegerUid(uid)
+
+        if (integerUid == null) {
+            missingUids.put(uid, now)
+
+            return null
+        }
 
         return runCatching {
             val packageManager = context.packageManager
@@ -99,11 +121,29 @@ internal class LogLineParserImpl @Inject constructor(
             val packageName = packageManager
                 .getPackagesForUid(integerUid)
                 ?.firstOrNull()
-                ?: return@runCatching null
+
+            if (packageName == null) {
+                missingUids.put(uid, now)
+
+                return@runCatching null
+            }
 
             (sharedUserId(packageManager, packageName) ?: packageName)
-                .also { resolved -> uidsCache.put(uid, resolved) }
+                .also { resolved ->
+                    uidsCache.put(uid, resolved)
+                    missingUids.remove(uid)
+                }
         }.getOrNull()
+    }
+
+    private fun isRecentlyMissing(uid: String, now: Long): Boolean {
+        val missedAt = missingUids[uid] ?: return false
+
+        if (now - missedAt < MISSING_UID_TTL_MS) return true
+
+        missingUids.remove(uid)
+
+        return false
     }
 
     /**
@@ -178,6 +218,9 @@ internal class LogLineParserImpl @Inject constructor(
         const val UID_REGEX = "u(.+?).*a(.+)"
 
         const val CACHE_SIZE = 200
+
+        /** How long a "this uid has no package name" answer is trusted before retrying. */
+        const val MISSING_UID_TTL_MS = 60_000L
         const val USER_UID_MULTIPLIER = 100_000
         const val APP_UID_OFFSET = 10_000
 

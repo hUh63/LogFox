@@ -22,6 +22,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -749,6 +750,10 @@ internal class McpHttpServer(
             METHOD_PING -> successResponse(id, JsonObject())
             METHOD_TOOLS_LIST -> successResponse(id, toolsListJson())
             METHOD_TOOLS_CALL -> successResponse(id, callTool(message.objOrNull("params")))
+            METHOD_RESOURCES_LIST -> successResponse(id, resourcesListJson())
+            METHOD_RESOURCES_READ -> successResponse(id, readResource(message.objOrNull("params"), id))
+            METHOD_RESOURCES_TEMPLATES_LIST ->
+                successResponse(id, JsonObject().apply { add("resourceTemplates", JsonArray()) })
             METHOD_NOTIFICATIONS_INITIALIZED -> null
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
@@ -761,6 +766,17 @@ internal class McpHttpServer(
             "capabilities",
             JsonObject().apply {
                 add("tools", JsonObject().apply { addProperty("listChanged", false) })
+
+                // Read-only views of the server state. They exist so a client can ask "what is
+                // in the buffer / which filters are enabled" without spending a tool call or
+                // putting that state into the model's context on every turn.
+                add(
+                    "resources",
+                    JsonObject().apply {
+                        addProperty("subscribe", false)
+                        addProperty("listChanged", false)
+                    },
+                )
             },
         )
 
@@ -793,8 +809,101 @@ internal class McpHttpServer(
         return toolResultJson(tool.call(arguments))
     }
 
-    private suspend fun toolResultJson(result: ToolResult): JsonObject = when (result) {
-        is ToolResult.Value -> JsonObject().apply {
+    private fun resourcesListJson(): JsonObject = JsonObject().apply {
+        add(
+            "resources",
+            JsonArray().apply {
+                RESOURCES.forEach { resource ->
+                    add(
+                        JsonObject().apply {
+                            addProperty("uri", resource.uri)
+                            addProperty("name", resource.name)
+                            addProperty("description", resource.description)
+                            addProperty("mimeType", CONTENT_TYPE_JSON_MIME)
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    /**
+     * `resources/read`. The payloads are produced by calling the tool that already owns the
+     * data and reusing its `structuredContent`, so a resource never drifts from a tool and the
+     * server keeps exactly one implementation of "what is the buffer / which filters are on".
+     */
+    private suspend fun readResource(params: JsonObject?, id: JsonElement?): JsonObject {
+        val uri = params?.stringOrNull("uri")
+
+        if (uri.isNullOrEmpty()) return errorResponse(id, -32602, "Missing resource uri")
+
+        val data = when (uri) {
+            RESOURCE_STATUS -> toolStructured(TOOL_SERVER_INFO)
+            RESOURCE_BUFFER -> bufferStateJson()
+            RESOURCE_NOTES -> toolStructured(
+                TOOL_NOTES,
+                JsonObject().apply {
+                    addProperty("action", "list")
+                    addProperty("limit", NOTES_RESOURCE_LIMIT)
+                    // A resource read answers "what is there", so one line per note is enough
+                    addProperty("preview_length", NOTES_RESOURCE_PREVIEW)
+                },
+            )
+            else -> null
+        }
+
+        if (data == null) return errorResponse(id, -32602, "Unknown resource: $uri")
+
+        return JsonObject().apply {
+            add(
+                "contents",
+                JsonArray().apply {
+                    add(
+                        JsonObject().apply {
+                            addProperty("uri", uri)
+                            addProperty("mimeType", CONTENT_TYPE_JSON_MIME)
+                            addProperty("text", gson.toJson(data))
+                        },
+                    )
+                },
+            )
+        }
+    }
+
+    private suspend fun toolStructured(
+        name: String,
+        arguments: JsonObject = JsonObject(),
+    ): JsonElement? {
+        val tool = tools[name] ?: return null
+
+        return when (val result = tool.call(arguments)) {
+            is ToolResult.Value -> result.structured
+                ?: result.content.firstOrNull()?.text?.let { text ->
+                    runCatching { JsonParser.parseString(text) }.getOrNull()
+                }
+
+            is ToolResult.Error -> JsonObject().apply { addProperty("error", result.message) }
+        }
+    }
+
+    /**
+     * The buffer window without copying it: the flow's current value already is the shared
+     * immutable snapshot, so this is O(1) and gives a polling client its next `since_id`.
+     */
+    private suspend fun bufferStateJson(): JsonObject? {
+        val lines = getLogsFlowUseCase().firstOrNull() ?: return null
+
+        return JsonObject().apply {
+            addProperty("size", lines.size)
+
+            if (lines.isNotEmpty()) {
+                addProperty("first_id", lines.first().id)
+                addProperty("last_id", lines.last().id)
+            }
+        }
+    }
+
+    private suspend fun toolResultJson(result: ToolResult): JsonObject = when (result) {        is ToolResult.Value -> JsonObject().apply {
             add("content", blocksJson(result.content))
 
             // Protocol 2025-06-18: machine-readable payload alongside the text
@@ -1488,6 +1597,12 @@ internal class McpHttpServer(
         val keepAlive: Boolean = true,
     )
 
+    private data class McpResource(
+        val uri: String,
+        val name: String,
+        val description: String,
+    )
+
     companion object {
 
         const val HOST = "0.0.0.0"
@@ -1509,6 +1624,40 @@ internal class McpHttpServer(
         const val SERVER_NAME = "LogFox"
         const val SERVER_VERSION = "2.0"
 
+        private const val TOOL_SERVER_INFO = "server_info"
+        private const val TOOL_NOTES = "notes"
+
+        private const val CONTENT_TYPE_JSON_MIME = "application/json"
+
+        private const val RESOURCE_STATUS = "logfox://status"
+        private const val RESOURCE_BUFFER = "logfox://buffer"
+        private const val RESOURCE_NOTES = "logfox://notes"
+
+        private const val NOTES_RESOURCE_LIMIT = 20
+        private const val NOTES_RESOURCE_PREVIEW = 160
+
+        /**
+         * Resources are the "no tool call needed" path: the same payloads the tools return, but
+         * cacheable and readable on demand instead of being pushed into every model turn.
+         */
+        private val RESOURCES = listOf(
+            McpResource(
+                uri = RESOURCE_STATUS,
+                name = "status",
+                description = "Server version, endpoints, request counters and the enabled filters",
+            ),
+            McpResource(
+                uri = RESOURCE_BUFFER,
+                name = "buffer",
+                description = "Log buffer window: size, first_id, last_id (pass last_id as since_id)",
+            ),
+            McpResource(
+                uri = RESOURCE_NOTES,
+                name = "notes",
+                description = "The 20 most recent notes, one line each",
+            ),
+        )
+
         /** Body of the `/query` REST alias: the tool reads unless it is told to set. */
         private const val QUERY_GET_BODY = "{\"action\":\"get\"}"
 
@@ -1520,6 +1669,9 @@ internal class McpHttpServer(
         private const val METHOD_PING = "ping"
         private const val METHOD_TOOLS_LIST = "tools/list"
         private const val METHOD_TOOLS_CALL = "tools/call"
+        private const val METHOD_RESOURCES_LIST = "resources/list"
+        private const val METHOD_RESOURCES_READ = "resources/read"
+        private const val METHOD_RESOURCES_TEMPLATES_LIST = "resources/templates/list"
         private const val METHOD_NOTIFICATIONS_INITIALIZED = "notifications/initialized"
 
         private const val EVENT_ENDPOINT = "endpoint"

@@ -323,4 +323,10 @@
     <string name="startup_safe_mode_open_crashes">Show crashes</string>
     <string name="new_logs_chip">%1$d new lines</string>
     <string name="mcp_tools">MCP tools</string>
+    <string name="virtual_display">Virtual display</string>
+    <string name="virtual_display_starting">Starting the virtual display…</string>
+    <string name="virtual_display_started">Log window is running on virtual display %1$d</string>
+    <string name="virtual_display_stopped">Virtual display stopped</string>
+    <string name="virtual_display_shizuku_unavailable">A virtual display needs Shizuku shell access. Install Shizuku, grant LogFox access, then try again.</string>
+    <string name="virtual_display_failed">Virtual display failed: %1$s</string>
 </resources>

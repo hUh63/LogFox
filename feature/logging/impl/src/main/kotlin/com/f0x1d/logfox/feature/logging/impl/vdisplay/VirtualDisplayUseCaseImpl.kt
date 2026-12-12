@@ -1,0 +1,193 @@
+package com.f0x1d.logfox.feature.logging.impl.vdisplay
+
+import android.content.Context
+import android.util.Base64
+import com.f0x1d.logfox.core.di.IODispatcher
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
+import com.f0x1d.logfox.feature.terminals.api.base.Terminal
+import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import timber.log.Timber
+import java.io.ByteArrayOutputStream
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Virtual display through the `shell` user, reusing the Shizuku terminal LogFox already ships
+ * for the kernel log. See [VirtualDisplayUseCase] for why a privileged channel is required.
+ *
+ * The host (`vd.jar`, from MerlinShieh/vdisplay-android) is kept in this module's assets and
+ * deployed to `/data/local/tmp` on first use. It creates a 720x1280 public display and stays
+ * alive until `/data/local/tmp/vdisplay.stop` appears.
+ */
+@Singleton
+internal class VirtualDisplayUseCaseImpl @Inject constructor(
+    @ApplicationContext private val context: Context,
+    @ShizukuTerminal private val shizukuTerminal: Terminal,
+    @IODispatcher private val ioDispatcher: CoroutineDispatcher,
+) : VirtualDisplayUseCase {
+
+    override suspend fun isSupported(): Boolean =
+        runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
+
+    override suspend fun runningDisplayId(): Int? = withContext(ioDispatcher) {
+        readState()?.displayId
+    }
+
+    override suspend fun start(): VirtualDisplayUseCase.Result = withContext(ioDispatcher) {
+        if (!isSupported()) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
+
+        deployHost()?.let { return@withContext VirtualDisplayUseCase.Result.Failed(it) }
+
+        val displayId = readState()?.displayId ?: startHost()
+        ?: return@withContext VirtualDisplayUseCase.Result.Failed(
+            "The host did not report a display id. See $LOG_PATH for details.",
+        )
+
+        if (!showOnDisplay(displayId)) {
+            return@withContext VirtualDisplayUseCase.Result.Failed(
+                "Display $displayId was created but the log window could not be started on it.",
+            )
+        }
+
+        VirtualDisplayUseCase.Result.Ready(displayId)
+    }
+
+    override suspend fun stop() = withContext(ioDispatcher) {
+        if (!isSupported()) return@withContext
+
+        // The host polls for this file, so touching it is an orderly shutdown that releases the
+        // VirtualDisplay; pkill is the fallback for a host that no longer polls (and for a
+        // display left behind by an earlier LogFox process).
+        runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "touch $STOP_PATH; pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH; echo STOPPED",
+            )
+        }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
+    }
+
+    private suspend fun deployHost(): String? {
+        val bytes = assetBytes()
+
+        val existing = runCatching {
+            shizukuTerminal.executeNow("sh", "-c", "wc -c < $JAR_PATH 2>/dev/null")
+                .output.trim()
+                .toIntOrNull()
+        }.getOrNull()
+
+        if (existing == bytes.size) return null
+
+        // One argument through `echo`: the Shizuku user service splits its argument string on a
+        // unit separator, so raw binary would not survive the transport
+        val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+        val result = runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "echo '$encoded' | base64 -d > $JAR_PATH && chmod 644 $JAR_PATH && wc -c < $JAR_PATH",
+            )
+        }.getOrElse { throwable ->
+            Timber.w(throwable, "Deploying the virtual display host failed")
+
+            return throwable.localizedMessage ?: "Could not write the virtual display host"
+        }
+
+        return if (result.output.trim().toIntOrNull() == bytes.size) {
+            null
+        } else {
+            "Could not write $JAR_PATH (${result.errorOutput.take(200)})"
+        }
+    }
+
+    private fun assetBytes(): ByteArray = context.assets.open(ASSET_JAR).use { input ->
+        ByteArrayOutputStream(32 * 1024).also { output -> input.copyTo(output) }.toByteArray()
+    }
+
+    private suspend fun startHost(): Int? {
+        val started = runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "rm -f $STATE_PATH $LOG_PATH $STOP_PATH; " +
+                    "CLASSPATH=$JAR_PATH setsid app_process /system/bin vd.VdMain --serve " +
+                    "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
+            )
+        }.getOrNull()
+
+        if (started == null || !started.output.contains("STARTED")) {
+            Timber.w("Virtual display host did not start: ${started?.errorOutput}")
+
+            return null
+        }
+
+        // The host writes the state file once the display exists; polling that file is cheaper
+        // and more reliable than scraping logcat
+        val deadline = System.currentTimeMillis() + START_TIMEOUT_MS
+
+        while (System.currentTimeMillis() < deadline) {
+            readState()?.let { return it.displayId }
+
+            delay(STATE_POLL_MS)
+        }
+
+        return null
+    }
+
+    private suspend fun showOnDisplay(displayId: Int): Boolean = runCatching {
+        shizukuTerminal.executeNow(
+            "am",
+            "start",
+            "--display",
+            displayId.toString(),
+            "-n",
+            "${context.packageName}/$LOGS_ACTIVITY",
+        ).isSuccessful
+    }.getOrElse { throwable ->
+        Timber.w(throwable, "Launching the log window on display $displayId failed")
+
+        false
+    }
+
+    private suspend fun readState(): HostState? = runCatching {
+        val output = shizukuTerminal.executeNow("sh", "-c", "cat $STATE_PATH 2>/dev/null").output
+
+        var displayId: Int? = null
+        var pid = -1
+
+        output.lineSequence().forEach { line ->
+            when {
+                line.startsWith("display=") -> displayId = line.removePrefix("display=").trim().toIntOrNull()
+                line.startsWith("pid=") -> pid = line.removePrefix("pid=").trim().toIntOrNull() ?: -1
+            }
+        }
+
+        displayId?.let { HostState(it, pid) }
+    }.getOrNull()
+
+    private data class HostState(val displayId: Int, val pid: Int)
+
+    private companion object {
+        const val BASE_PATH = "/data/local/tmp"
+        const val JAR_PATH = "$BASE_PATH/vd.jar"
+        const val STATE_PATH = "$BASE_PATH/vdisplay.state"
+        const val STOP_PATH = "$BASE_PATH/vdisplay.stop"
+        const val LOG_PATH = "$BASE_PATH/vdisplay.log"
+        const val ASSET_JAR = "vdisplay/vd.jar"
+
+        /**
+         * The window that is launched onto the display. Declared in the app module's manifest,
+         * so the name is stable; this module cannot reference the class directly (it is a
+         * higher layer).
+         */
+        const val LOGS_ACTIVITY = "com.f0x1d.logfox.vdisplay.VirtualDisplayLogsActivity"
+
+        const val START_TIMEOUT_MS = 15_000L
+        const val STATE_POLL_MS = 250L
+    }
+}

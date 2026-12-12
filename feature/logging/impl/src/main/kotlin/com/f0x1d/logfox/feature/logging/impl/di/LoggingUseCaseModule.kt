@@ -23,6 +23,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.UpdateCaseSensitiveUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateSelectedLogLinesUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.impl.domain.AddLogLineUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.ClearLogsUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.ExportLogsToUriUseCaseImpl
@@ -46,6 +47,7 @@ import com.f0x1d.logfox.feature.logging.impl.domain.UpdateCaseSensitiveUseCaseIm
 import com.f0x1d.logfox.feature.logging.impl.domain.UpdateLogsUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.UpdateQueryUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.UpdateSelectedLogLinesUseCaseImpl
+import com.f0x1d.logfox.feature.logging.impl.vdisplay.VirtualDisplayUseCaseImpl
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -127,4 +129,9 @@ internal interface LoggingUseCaseModule {
 
     @Binds
     fun bindLoadDmesgLogsUseCase(impl: LoadDmesgLogsUseCaseImpl): LoadDmesgLogsUseCase
+
+    @Binds
+    fun bindVirtualDisplayUseCase(
+        impl: VirtualDisplayUseCaseImpl,
+    ): VirtualDisplayUseCase
 }

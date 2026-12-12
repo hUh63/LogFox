@@ -32,6 +32,7 @@ import com.f0x1d.logfox.core.ui.view.setupCloseButton
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.databinding.FragmentLogsBinding
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsCommand
@@ -76,6 +77,9 @@ internal class LogsFragment :
     @Inject
     internal lateinit var loggingServiceDelegate: LoggingServiceDelegate
 
+    @Inject
+    internal lateinit var virtualDisplayUseCase: VirtualDisplayUseCase
+
     private var lastLevelFilters: Set<LogLevel>? = null
 
     /**
@@ -96,6 +100,17 @@ internal class LogsFragment :
      * chip can tell them how much they are missing instead of silently holding it back.
      */
     private var followedLogId: Long = -1L
+
+    /**
+     * Newest rendered line id of the previous frame.
+     *
+     * This, not `adapter.itemCount`, decides whether a new frame needs to scroll: once the
+     * buffer is full every tick appends and evicts the same number of rows, so the item count
+     * stays constant while the last row keeps changing. Comparing counts therefore concluded
+     * "nothing changed" forever, and the list silently stopped following the tail after a few
+     * seconds on a busy device (and notably after returning from the background).
+     */
+    private var lastRenderedLastId: Long = -1L
 
     /** Last count rendered into the "N new lines" chip (-1 = nothing rendered yet). */
     private var lastNewLogsCount: Int = -1
@@ -353,6 +368,9 @@ internal class LogsFragment :
                 setClickListenerOn(R.id.overlay_item) {
                     openFloatingLogs()
                 }
+                setClickListenerOn(R.id.virtual_display_item) {
+                    toggleVirtualDisplay()
+                }
                 setClickListenerOn(R.id.save_current_log_item) {
                     send(LogsCommand.SaveCurrentLogsClicked)
                 }
@@ -480,6 +498,15 @@ internal class LogsFragment :
                 loggingServiceDelegate.ensureLogging()
             }
         }.onFailure { Log.w(LOGS_LOG_TAG, "healing the log pipeline failed", it) }
+
+        // Returning from the background: rows kept arriving while the list was not collecting
+        // renders, and the re-attached view can sit at an offset. A following list therefore
+        // lands on the tail again instead of staying one screen above it.
+        if (followTail) {
+            view?.post {
+                if (followTail && view != null) binding.scrollLogToBottom()
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -559,6 +586,49 @@ internal class LogsFragment :
                 }
             },
         )
+    }
+
+    /**
+     * Starts or stops the hidden virtual display that hosts a live log window.
+     *
+     * The display is created as the shell user through Shizuku (see [VirtualDisplayUseCase]), so
+     * the log window can stay there while the phone is used normally. Tapping the entry again
+     * stops it, which is also the only way to release the display if the window was closed some
+     * other way.
+     */
+    private fun toggleVirtualDisplay() {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+            if (displayId != null) {
+                runCatching { virtualDisplayUseCase.stop() }
+
+                if (isAdded) snackbar(Strings.virtual_display_stopped)
+
+                return@launch
+            }
+
+            if (isAdded) snackbar(Strings.virtual_display_starting)
+
+            when (val result = runCatching { virtualDisplayUseCase.start() }.getOrNull()) {
+                is VirtualDisplayUseCase.Result.Ready ->
+                    if (isAdded) snackbar(Strings.virtual_display_started, result.displayId)
+
+                VirtualDisplayUseCase.Result.ShizukuUnavailable -> if (isAdded) {
+                    Snackbar.make(
+                        binding.root,
+                        Strings.virtual_display_shizuku_unavailable,
+                        Snackbar.LENGTH_LONG,
+                    ).show()
+                }
+
+                is VirtualDisplayUseCase.Result.Failed -> if (isAdded) {
+                    snackbar(Strings.virtual_display_failed, result.message)
+                }
+
+                null -> if (isAdded) snackbar(Strings.virtual_display_failed, "unknown")
+            }
+        }
     }
 
     /**
@@ -1008,9 +1078,11 @@ internal class LogsFragment :
         // render of a recreated view ran before or after its first layout pass.
         val wasAtBottom = followTail
 
-        // The list adapter applies row changes incrementally (append/evict), so comparing the
-        // count before the submit tells us whether scrolling is needed at all
-        val countBefore = adapter.itemCount
+        // The list adapter applies row changes incrementally (append/evict), so a new tail id
+        // tells us whether anything new was rendered at all. Counting rows does not: a full
+        // buffer evicts exactly as many rows as it appends.
+        val lastId = items.lastOrNull()?.logLineId ?: -1L
+        val appended = lastId != lastRenderedLastId
 
         adapter.submitList(items) {
             try {
@@ -1020,7 +1092,7 @@ internal class LogsFragment :
                     if (wasAtBottom) {
                         // Only when rows actually appeared: scrolling a list that is already at
                         // the bottom costs a layout pass per refresh tick
-                        if (adapter.itemCount != countBefore || levelsChanged) scrollLogToBottom()
+                        if (appended || levelsChanged) scrollLogToBottom()
                     } else if (levelsChanged) {
                         // A different level set means a different list. Keeping the old scroll
                         // anchor made a 40-row "only E" result open at its *end* (the offset is
@@ -1046,6 +1118,8 @@ internal class LogsFragment :
             } catch (throwable: Throwable) {
                 Log.w(LOGS_LOG_TAG, "unread counter update failed", throwable)
             }
+
+            lastRenderedLastId = lastId
         }
     }
 
@@ -1093,6 +1167,18 @@ internal class LogsFragment :
 
         logsRecycler.stopScroll()
         logsRecycler.scrollToPosition(adapter.itemCount - 1)
+
+        // `scrollToPosition` only queues the position; it is applied by the next layout pass,
+        // and rows that arrive in between move the tail past it - the list then stopped one
+        // screen short, which is exactly what "tapping the new-lines chip does nothing" looked
+        // like. Re-anchor once after that pass, and only if it is really still not at the end.
+        logsRecycler.post {
+            if (!followTail || view == null) return@post
+
+            if (logsRecycler.canScrollVertically(1) && adapter.itemCount > 0) {
+                logsRecycler.scrollToPosition(adapter.itemCount - 1)
+            }
+        }
     }
 
     private fun snackbar(messageRes: Int) {

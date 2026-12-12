@@ -4,6 +4,7 @@ import com.f0x1d.logfox.core.tea.ReduceResult
 import com.f0x1d.logfox.core.tea.Reducer
 import com.f0x1d.logfox.core.tea.noSideEffects
 import com.f0x1d.logfox.core.tea.withSideEffects
+import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
 import com.f0x1d.logfox.feature.filters.api.model.filterAndSearch
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import javax.inject.Inject
@@ -251,9 +252,11 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
 
         is LogsCommand.CopyLog -> {
-            val logLine = state.logs
-                .firstOrNull { it.id == command.logLineId }
-                ?: return@reduce state.noSideEffects()
+            val index = state.logs.indexOfId(command.logLineId)
+            val logLine = if (index < 0) null else state.logs[index]
+
+            if (logLine == null) return@reduce state.noSideEffects()
+
             state.withSideEffects(
                 LogsSideEffect.FormatAndCopyLog(logLine),
             )
@@ -281,9 +284,11 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
 
         is LogsCommand.CreateFilterFromLog -> {
-            val logLine = state.logs
-                .firstOrNull { it.id == command.logLineId }
-                ?: return@reduce state.noSideEffects()
+            val index = state.logs.indexOfId(command.logLineId)
+            val logLine = if (index < 0) null else state.logs[index]
+
+            if (logLine == null) return@reduce state.noSideEffects()
+
             state.withSideEffects(
                 LogsSideEffect.OpenEditFilterFromLogLine(
                     uid = logLine.uid,
@@ -346,8 +351,19 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 logs = emptyList(),
                 selectedIds = emptySet(),
                 expandedOverrides = emptyMap(),
+                // The export/save flows keep their own snapshot of the lines they were started
+                // with; leaving them behind meant an export started before "clear logs" still
+                // wrote out lines that no longer exist anywhere in the UI
+                pendingExportLines = null,
+                pendingSaveCurrentLines = null,
                 logsChanged = true,
-            ).withSideEffects(LogsSideEffect.ClearLogs)
+            ).withSideEffects(
+                LogsSideEffect.ClearLogs,
+                // The shared selection data source is read by the extended-copy screen and by
+                // "to recording": without this reset they kept exporting lines the user had
+                // already cleared
+                LogsSideEffect.SyncSelectedLines(emptyList()),
+            )
         }
 
         is LogsCommand.RestartLogging -> {
@@ -374,10 +390,64 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             caseSensitive = caseSensitive,
         ).let { lines -> if (levelFilters.isEmpty()) lines else lines.filter { it.level in levelFilters } }
 
-    private fun LogsState.logsByIds(ids: Set<Long>): List<LogLine> =
-        // The buffer is already in time order and filtering keeps that order, so the previous
-        // sortedBy here was an O(n log n) copy on every checkbox tap
-        visibleLogs().filter { line -> line.id in ids }
+    private fun LogsState.logsByIds(ids: Set<Long>): List<LogLine> {
+        if (ids.isEmpty()) return emptyList()
+
+        val visible = visibleLineMatcher()
+        val result = ArrayList<LogLine>(ids.size)
+
+        // Ids increase strictly with buffer order, so each lookup is a binary search and only
+        // the requested lines are tested against the filter chain. Materialising the whole
+        // filtered window first (the previous version) cost an O(n) regex pass plus a full
+        // list copy on the main thread for every checkbox tap and every tick that evicted a
+        // selected line.
+        for (id in ids.sorted()) {
+            val index = logs.indexOfId(id)
+
+            if (index < 0) continue
+
+            val line = logs[index]
+
+            if (visible(line)) result.add(line)
+        }
+
+        return result
+    }
+
+    /**
+     * The visibility predicate [LogsViewStateMapper] applies, as a reusable lambda: filters are
+     * compiled once per call instead of once per line, and no intermediate list is built.
+     */
+    private fun LogsState.visibleLineMatcher(): (LogLine) -> Boolean {
+        val matcher = filters.compileMatcher()
+        val query = query
+        val caseSensitive = caseSensitive
+        val levels = levelFilters
+
+        return { line ->
+            matcher.matches(line) &&
+                (
+                    query == null ||
+                        line.tag.contains(query, ignoreCase = !caseSensitive) ||
+                        line.content.contains(query, ignoreCase = !caseSensitive)
+                    ) &&
+                (levels.isEmpty() || line.level in levels)
+        }
+    }
+
+    /** Binary search by id: ids are strictly increasing inside a buffer snapshot. */
+    private fun List<LogLine>.indexOfId(id: Long): Int {
+        var low = 0
+        var high = size
+
+        while (low < high) {
+            val middle = (low + high) ushr 1
+
+            if (this[middle].id < id) low = middle + 1 else high = middle
+        }
+
+        return if (low < size && this[low].id == id) low else -1
+    }
 
     private fun Set<Long>.toggle(id: Long): Set<Long> =
         if (id in this) this - id else this + id

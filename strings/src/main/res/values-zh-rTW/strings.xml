@@ -228,4 +228,10 @@
     <string name="mcp_link_hint">請將上方權杖作為 Authorization: Bearer 標頭使用。</string>
     <string name="new_logs_chip">%1$d 筆新日誌</string>
     <string name="mcp_tools">MCP 工具</string>
+    <string name="virtual_display">虛擬螢幕</string>
+    <string name="virtual_display_starting">正在啟動虛擬螢幕…</string>
+    <string name="virtual_display_started">日誌視窗已在虛擬螢幕 %1$d 上執行</string>
+    <string name="virtual_display_stopped">虛擬螢幕已停止</string>
+    <string name="virtual_display_shizuku_unavailable">虛擬螢幕需要 Shizuku 的 shell 權限。請安裝 Shizuku 並授權 LogFox 後重試。</string>
+    <string name="virtual_display_failed">虛擬螢幕啟動失敗：%1$s</string>
 </resources>

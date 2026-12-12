@@ -313,4 +313,10 @@
     <string name="view_log_dump">查看完整日志转储</string>
     <string name="new_logs_chip">%1$d 条新日志</string>
     <string name="mcp_tools">MCP 工具</string>
+    <string name="virtual_display">虚拟屏</string>
+    <string name="virtual_display_starting">正在启动虚拟屏…</string>
+    <string name="virtual_display_started">日志窗口已在虚拟屏 %1$d 上运行</string>
+    <string name="virtual_display_stopped">虚拟屏已停止</string>
+    <string name="virtual_display_shizuku_unavailable">虚拟屏需要 Shizuku 的 shell 权限。请安装 Shizuku 并授权 LogFox 后重试。</string>
+    <string name="virtual_display_failed">虚拟屏启动失败：%1$s</string>
 </resources>

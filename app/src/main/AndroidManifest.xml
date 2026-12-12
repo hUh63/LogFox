@@ -60,6 +60,16 @@
             </intent-filter>
         </activity>
 
+        <!-- Started by the shell through `am start --display <id>` (see VirtualDisplayController),
+             so it has to be exported. It only renders the buffered log lines and takes no input. -->
+        <activity
+            android:name=".vdisplay.VirtualDisplayLogsActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/virtual_display"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.LogFox" />
+
         <receiver android:name=".receiver.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>

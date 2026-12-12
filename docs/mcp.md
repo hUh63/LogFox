@@ -62,10 +62,22 @@ their revision). Connections are HTTP/1.1 keep-alive: several requests are serve
 | `notes` | `action=list` / `search` / `list_lines` / `get` / `get_line` / `create` / `update` / `delete` (listings/search are paged, run in SQLite, and return previews; get/get_line return full text) |
 | `clear_logs` | Clear all logcat buffers |
 | `get_stored_logs` | Read stored crash and recording logs |
-| `server_info` | Protocol, transport, port, buffer size, and request statistics |
+| `server_info` | Protocol, transport, port, buffer size, request statistics and the enabled filters |
 
 Every tool that filters lines accepts the same arguments (`level` as a letter or a name, `tag`
 and `contains` case-insensitive, optional `regex`), because they all run the same predicate.
+
+## Resources
+
+Read-only views of the server state, served by `resources/list` and `resources/read`. They are
+generated from the same code the tools use, so a resource never drifts from a tool, and a client
+can cache them instead of spending a tool call on "what is in the buffer right now".
+
+| URI | Content |
+| --- | --- |
+| `logfox://status` | Same payload as `server_info`: version, endpoints, counters, enabled filters |
+| `logfox://buffer` | `size`, `first_id`, `last_id` - pass `last_id` as `since_id` to `read_logs` |
+| `logfox://notes` | The 20 most recent notes, one line each |
 
 ## Client configuration
 

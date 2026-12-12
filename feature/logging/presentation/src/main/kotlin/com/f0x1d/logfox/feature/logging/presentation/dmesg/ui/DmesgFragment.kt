@@ -54,6 +54,15 @@ internal class DmesgFragment :
     /** The button that was last rendered as "on", to avoid touching every button on each frame */
     private var renderedLevels: Set<LogLevel>? = null
 
+    /**
+     * The truncated text last handed to the TextView.
+     *
+     * Comparing against `dmesgText.text.toString()` copied the whole page (up to a million
+     * chars) on the main thread just to decide that nothing had changed - every refresh, every
+     * 30 s auto-refresh included.
+     */
+    private var renderedPreview: String? = null
+
     private companion object {
         // One TextView holding several megabytes is measured and laid out on the main thread
         const val MAX_PREVIEW_CHARS = 1_000_000
@@ -131,6 +140,10 @@ internal class DmesgFragment :
                 binding.dmesgText.text = null
             }
 
+            // The next non-null text must be applied even if it equals the one rendered before
+            // this empty state
+            renderedPreview = null
+
             return
         }
 
@@ -143,7 +156,8 @@ internal class DmesgFragment :
 
         // Re-setting an identical multi-megabyte string on every state change was re-measuring
         // the whole page and dropping the user's text selection
-        if (binding.dmesgText.text?.toString() != preview) {
+        if (renderedPreview != preview) {
+            renderedPreview = preview
             binding.dmesgText.text = preview
         }
     }

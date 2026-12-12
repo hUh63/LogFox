@@ -46,6 +46,10 @@ Endpoints: `/sse`, `/messages`, `/mcp`, `/logs`, `/query`, `/filters`,
 `/tools`, `/health`. Tools: `read_logs` (including the long-poll `wait_ms`),
 `search_logs`, `log_stats`, `log_timeline`, `query`, `notes`, `clear_logs`,
 `stored_logs`, `server_info` (which also reports the enabled filters).
+
+Read-only state is also exposed as MCP **resources** (`logfox://status`,
+`logfox://buffer`, `logfox://notes`), so a client can ask for the current buffer range or the
+enabled filters without spending a tool call.
 See [docs/mcp.md](docs/mcp.md).
 
 ## ProGuard retrace
