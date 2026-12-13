@@ -32,6 +32,7 @@ import com.f0x1d.logfox.core.ui.view.setupCloseButton
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.databinding.FragmentLogsBinding
@@ -510,6 +511,22 @@ internal class LogsFragment :
                 if (followTail && view != null) binding.scrollLogToBottom()
             }
         }
+
+        refreshVirtualDisplayState()
+    }
+
+    /**
+     * Keeps the menu entry honest: while a display is running it reads "stop", with the id, so
+     * the user does not have to remember whether they turned it on.
+     */
+    private fun refreshVirtualDisplayState() {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                ?: return@launch
+
+            binding.toolbar.menu.findItem(R.id.virtual_display_item)?.title =
+                getString(Strings.virtual_display_running, displayId)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -604,16 +621,28 @@ internal class LogsFragment :
             val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
             if (displayId != null) {
-                runCatching { virtualDisplayUseCase.stop() }
-
-                if (isAdded) snackbar(Strings.virtual_display_stopped)
+                // Running: show the frame instead of silently stopping - the preview dialog's
+                // negative button is what releases the display
+                if (childFragmentManager.findFragmentByTag(TAG_VIRTUAL_DISPLAY_PREVIEW) == null) {
+                    VirtualDisplayPreviewDialog()
+                        .show(childFragmentManager, TAG_VIRTUAL_DISPLAY_PREVIEW)
+                }
 
                 return@launch
             }
 
             if (isAdded) snackbar(Strings.virtual_display_starting)
 
-            when (val result = runCatching { virtualDisplayUseCase.start() }.getOrNull()) {
+            // The window on the virtual display mirrors what is on this screen: same level
+            // chips, same query. Otherwise the remote view shows lines the user filtered out.
+            val domain = viewModel.domainState.value
+            val filter = VirtualDisplayFilter(
+                levels = domain.levelFilters.mapTo(HashSet()) { it.name },
+                query = domain.query,
+                caseSensitive = domain.caseSensitive,
+            )
+
+            when (val result = runCatching { virtualDisplayUseCase.start(filter) }.getOrNull()) {
                 is VirtualDisplayUseCase.Result.Ready ->
                     if (isAdded) snackbar(Strings.virtual_display_started, result.displayId)
 
@@ -1195,6 +1224,8 @@ internal class LogsFragment :
 
 // Diagnostics: visible in logcat (and in LogFox itself) for release builds too
 private const val LOGS_LOG_TAG = "LogFoxLogs"
+
+private const val TAG_VIRTUAL_DISPLAY_PREVIEW = "virtual-display-preview"
 
 /** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"

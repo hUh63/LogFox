@@ -328,4 +328,9 @@
     <string name="virtual_display_stopped">Virtual display stopped</string>
     <string name="virtual_display_shizuku_unavailable">A virtual display needs Shizuku shell access. Install Shizuku, grant LogFox access, then try again.</string>
     <string name="virtual_display_failed">Virtual display failed: %1$s</string>
+    <string name="virtual_display_running">Virtual display %1$d (tap to preview)</string>
+    <string name="virtual_display_stop">Stop virtual display</string>
+    <string name="virtual_display_preview_loading">Capturing…</string>
+    <string name="virtual_display_preview_live">Live preview %1$d x %2$d</string>
+    <string name="virtual_display_preview_failed">Preview unavailable (capture failed)</string>
 </resources>

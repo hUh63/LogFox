@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.vdisplay
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.os.Bundle
@@ -21,6 +22,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.strings.Strings
@@ -57,6 +59,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private val displayHandler = Handler(Looper.getMainLooper())
     private var ownDisplayId = -1
 
+    // Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter)
+    private var levelFilter: Set<LogLevel> = emptySet()
+    private var query: String? = null
+    private var caseSensitive = true
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
 
@@ -74,6 +81,8 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         @Suppress("DEPRECATION")
         ownDisplayId = windowManager.defaultDisplay.displayId
+
+        readFilter(intent)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -132,15 +141,92 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun render(lines: List<LogLine>) {
-        val result = linesAdapter.submit(lines)
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
 
-        statusView.text = getString(Strings.lines_count, result.count)
+        // Restarting the display with a different filter must change the window, not reopen
+        // the old subset (singleTask keeps this instance)
+        setIntent(intent)
+        readFilter(intent)
+        statusView.text = describeFilter(0)
+    }
+
+    private fun readFilter(intent: Intent) {
+        levelFilter = intent
+            .getStringExtra(VirtualDisplayFilter.EXTRA_LEVELS)
+            ?.split(',')
+            ?.mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
+            ?.toSet()
+            ?: emptySet()
+
+        query = intent.getStringExtra(VirtualDisplayFilter.EXTRA_QUERY)?.takeIf { it.isNotEmpty() }
+        caseSensitive = intent.getBooleanExtra(VirtualDisplayFilter.EXTRA_CASE_SENSITIVE, true)
+    }
+
+    private fun render(lines: List<LogLine>) {
+        val visible = if (levelFilter.isEmpty() && query == null) {
+            if (lines.size > MAX_ROWS) lines.subList(lines.size - MAX_ROWS, lines.size) else lines
+        } else {
+            matchingTail(lines)
+        }
+
+        val result = linesAdapter.submit(visible)
+
+        statusView.text = describeFilter(result.count)
 
         if (result.appended) {
             // Following the tail is the only useful behaviour on a display nobody can scroll
             listView.scrollToPosition(linesAdapter.itemCount - 1)
         }
+    }
+
+    /**
+     * The newest [MAX_ROWS] lines that pass the filter.
+     *
+     * Walked from the tail: a filter that matches a handful of lines costs a handful of
+     * predicate evaluations instead of a full pass over the buffer on every update.
+     */
+    private fun matchingTail(lines: List<LogLine>): List<LogLine> {
+        val result = ArrayList<LogLine>(minOf(lines.size, MAX_ROWS))
+
+        for (index in lines.lastIndex downTo 0) {
+            val line = lines[index]
+
+            if (!matches(line)) continue
+
+            result.add(line)
+
+            if (result.size >= MAX_ROWS) break
+        }
+
+        result.reverse()
+
+        return result
+    }
+
+    private fun matches(line: LogLine): Boolean {
+        if (levelFilter.isNotEmpty() && line.level !in levelFilter) return false
+
+        val query = query ?: return true
+        val ignoreCase = !caseSensitive
+
+        return line.tag.contains(query, ignoreCase = ignoreCase) ||
+            line.content.contains(query, ignoreCase = ignoreCase)
+    }
+
+    private fun describeFilter(count: Int): String = buildString {
+        append(getString(Strings.lines_count, count))
+
+        if (levelFilter.isNotEmpty()) {
+            append(" · ")
+            append(
+                LogLevel.entries
+                    .filter { it in levelFilter }
+                    .joinToString(",") { it.letter },
+            )
+        }
+
+        query?.let { append(" · ").append('"').append(it).append('"') }
     }
 
     /**
@@ -302,6 +388,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     private companion object {
+        /** Rows kept in the adapter; far more than the display can show, bounded for memory. */
+        const val MAX_ROWS = 600
+
         const val PADDING_PX = 10
         const val BACKGROUND = 0xFF000000.toInt()
         const val MUTED = 0xFF78909C.toInt()

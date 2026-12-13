@@ -233,4 +233,9 @@
     <string name="virtual_display_stopped">虛擬螢幕已停止</string>
     <string name="virtual_display_shizuku_unavailable">虛擬螢幕需要 Shizuku 的 shell 權限。請安裝 Shizuku 並授權 LogFox 後重試。</string>
     <string name="virtual_display_failed">虛擬螢幕啟動失敗：%1$s</string>
+    <string name="virtual_display_running">虛擬螢幕 %1$d（點擊預覽）</string>
+    <string name="virtual_display_stop">停止虛擬螢幕</string>
+    <string name="virtual_display_preview_loading">正在擷取…</string>
+    <string name="virtual_display_preview_live">即時預覽 %1$d x %2$d</string>
+    <string name="virtual_display_preview_failed">預覽無法使用（擷取失敗）</string>
 </resources>

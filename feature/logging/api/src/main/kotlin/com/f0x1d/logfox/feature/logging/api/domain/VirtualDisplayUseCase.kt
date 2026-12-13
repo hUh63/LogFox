@@ -24,8 +24,21 @@ interface VirtualDisplayUseCase {
     /** Display id of a running host, or null when nothing is running. */
     suspend fun runningDisplayId(): Int?
 
-    /** Deploys the host if needed, starts it, and puts the log window on the new display. */
-    suspend fun start(): Result
+    /**
+     * Deploys the host if needed, starts it, and puts the log window on the new display.
+     *
+     * [filter] is forwarded to the window, so the remote view mirrors the current level chips
+     * and query instead of showing every line.
+     */
+    suspend fun start(filter: VirtualDisplayFilter = VirtualDisplayFilter.NONE): Result
+
+    /**
+     * One PNG frame of the running display, or null when nothing is running / capture failed.
+     *
+     * This is how the hidden display becomes visible: the phone never shows it, so a preview
+     * has to capture it explicitly.
+     */
+    suspend fun capturePreview(): ByteArray?
 
     /** Releases the display. Safe to call when nothing is running. */
     suspend fun stop()

@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.logging.impl.vdisplay
 import android.content.Context
 import android.util.Base64
 import com.f0x1d.logfox.core.di.IODispatcher
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
@@ -42,7 +43,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         readState()
     }
 
-    override suspend fun start(): VirtualDisplayUseCase.Result = lifecycleMutex.withLock {
+    override suspend fun start(
+        filter: VirtualDisplayFilter,
+    ): VirtualDisplayUseCase.Result = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
         if (!isSupported()) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
 
@@ -53,7 +56,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             "the host did not report a display id (${hostLogTail()})",
         )
 
-        if (!showOnDisplay(displayId)) {
+        if (!showOnDisplay(displayId, filter)) {
             return@withContext VirtualDisplayUseCase.Result.Failed(
                 "Display $displayId was created but the log window could not be started on it.",
             )
@@ -61,6 +64,31 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             VirtualDisplayUseCase.Result.Ready(displayId)
         }
+    }
+
+    override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
+        val displayId = readState() ?: return@withContext null
+
+        // `screencap -d` wants the display id, but some builds only expose the SurfaceFlinger
+        // id for virtual displays, so the shell tries both. The image comes back base64-encoded:
+        // the privileged channel transports text, not binary.
+        val result = runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null || " +
+                    "{ SF=\$(dumpsys SurfaceFlinger --display-id 2>/dev/null | " +
+                    "sed -n 's/^Display \\([0-9]*\\) (Virtual display): displayName=\"minivd\".*/\\1/p' | tail -1); " +
+                    "[ -n \"\$SF\" ] && screencap -d \$SF -p $PREVIEW_PATH; }; " +
+                    "base64 $PREVIEW_PATH 2>/dev/null",
+            )
+        }.getOrNull()
+
+        val encoded = result?.output?.trim()
+
+        if (encoded.isNullOrEmpty()) return@withContext null
+
+        runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
     }
 
     override suspend fun stop() = lifecycleMutex.withLock {
@@ -158,15 +186,28 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return displayId
     }
 
-    private suspend fun showOnDisplay(displayId: Int): Boolean = runCatching {
-        shizukuTerminal.executeNow(
+    private suspend fun showOnDisplay(displayId: Int, filter: VirtualDisplayFilter): Boolean = runCatching {
+        val command = mutableListOf(
             "am",
             "start",
             "--display",
             displayId.toString(),
             "-n",
             "${context.packageName}/$LOGS_ACTIVITY",
-        ).isSuccessful
+        )
+
+        if (filter.levels.isNotEmpty()) {
+            // Sorted so two identical filters always produce the same command
+            command.addAll(listOf("--es", VirtualDisplayFilter.EXTRA_LEVELS, filter.levels.sorted().joinToString(",")))
+        }
+
+        filter.query?.takeIf { it.isNotEmpty() }?.let { query ->
+            command.addAll(listOf("--es", VirtualDisplayFilter.EXTRA_QUERY, query))
+        }
+
+        command.addAll(listOf("--ez", VirtualDisplayFilter.EXTRA_CASE_SENSITIVE, filter.caseSensitive.toString()))
+
+        shizukuTerminal.executeNow(*command.toTypedArray()).isSuccessful
     }.getOrElse { throwable ->
         Timber.w(throwable, "Launching the log window on display $displayId failed")
 
@@ -198,6 +239,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val STATE_PATH = "$BASE_PATH/vdisplay.state"
         const val STOP_PATH = "$BASE_PATH/vdisplay.stop"
         const val LOG_PATH = "$BASE_PATH/vdisplay.log"
+        const val PREVIEW_PATH = "$BASE_PATH/vdisplay-preview.png"
         const val ASSET_JAR = "vdisplay/vd.jar"
 
         /**
