@@ -73,10 +73,35 @@ Two hosts ship inside the APK and are deployed to `/data/local/tmp` on first use
   size and density and creates the virtual display reflectively, so the mirror matches the phone;
 * `vd.jar` is the fixed 720x1280 host and is the fallback.
 
-The adaptive host is tried first. If it cannot report a display id within 15 seconds the app
-stops it, remembers that and switches to the fixed host from then on, so an unsupported device
-costs one timeout instead of one per start. Both need Shizuku installed and LogFox granted; a
-failure reports the tail of `/data/local/tmp/vdisplay.log` instead of silently doing nothing.
+Both hosts are dex (ART does not load Java bytecode: a jar of `.class` files aborts with
+`ClassNotFoundException: vd.VdMain`, which is why the adaptive host is compiled with `d8` in
+`.github/workflows/build-vdjar.yml`). The adaptive host is tried first, but only after a
+`--probe` run: it validates the context, the display service and reflective access to
+`createVirtualDisplay` in about a second, so a host that cannot work fails immediately instead
+of costing the full timeout. On failure the app stops it, remembers that and switches to the
+fixed host from then on. Both need Shizuku installed and LogFox granted; a failure reports the
+tail of `/data/local/tmp/vdisplay.log` instead of silently doing nothing.
+
+### Operating a display that is never on screen
+
+Tapping the running entry opens a live preview (one frame per second, captured by the host
+itself from the buffer it already receives). A tap on the frame is injected at the same display
+coordinates, a fling becomes a swipe, and the two text fields run a step script or open an
+arbitrary activity on the display:
+
+```
+tap 540 1200
+swipe 540 1600 540 400
+key BACK
+text hello
+start com.android.settings/.Settings
+wait 500
+```
+
+The same steps are available to MCP clients through the `virtual_display` tool, which is what
+makes the display useful without a user: an agent can start it, launch any activity on it, drive
+it and read a captured frame, all without touching the real screen. A whole script runs in one
+privileged call, so twenty steps cost one binder round trip.
 
 The display is invisible, so it is driven from the preview dialog: **tap the picture** to tap the
 display at that point, **swipe it** to swipe the display. Coordinates are mapped from the captured

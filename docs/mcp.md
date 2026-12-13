@@ -63,6 +63,7 @@ their revision). Connections are HTTP/1.1 keep-alive: several requests are serve
 | `clear_logs` | Clear all logcat buffers |
 | `get_stored_logs` | Read stored crash and recording logs |
 | `server_info` | Protocol, transport, port, buffer size, request statistics and the enabled filters |
+| `virtual_display` | Operate the hidden virtual display: `status` / `start` / `stop` / `preview` / `script` / `tap` / `swipe` / `text` / `key` / `launch`. A display is invisible, so `preview` captures a frame and the input actions drive it; `script` runs one step per line (`tap X Y`, `swipe X1 Y1 X2 Y2`, `key BACK`, `text hi`, `start pkg/.Activity`, `wait 500`) in a single privileged call |
 
 Every tool that filters lines accepts the same arguments (`level` as a letter or a name, `tag`
 and `contains` case-insensitive, optional `regex`), because they all run the same predicate.

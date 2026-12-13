@@ -79,7 +79,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             if (!isAdaptiveDisabled()) {
                 // Preferred build: display size/density read from the real main display
-                val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH)
+                val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true)
 
                 if (adaptiveId != null) {
                     knownDisplayId = adaptiveId
@@ -94,7 +94,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 stopHost()
             }
 
-            val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH)
+            // No probe for the bundled host: it predates `--probe`, and running it with an
+            // unknown argument would create a display and then idle for five minutes
+            val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH, probe = false)
                 ?: return@withContext VirtualDisplayUseCase.Result.Failed(
                     lastHostFailure ?: "the host did not report a display id",
                 )
@@ -118,8 +120,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return VirtualDisplayUseCase.Result.Ready(displayId)
     }
 
-    /** Deploys [asset] to [jarPath], probes it and starts it, or null when it did not come up. */
-    private suspend fun startWith(asset: String, jarPath: String): Int? {
+    /** Deploys [asset] to [jarPath], optionally probes it and starts it; null on failure. */
+    private suspend fun startWith(asset: String, jarPath: String, probe: Boolean): Int? {
         lastHostFailure = null
 
         deployHost(asset, jarPath)?.let { failure ->
@@ -133,7 +135,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // runtime rejects, hidden-API blocked createVirtualDisplay) fails in under a second and
         // used to be indistinguishable from "the display took 15 s to appear". Probe first: it
         // turns a 15 s wait plus a tombstone into one quick, explainable failure.
-        if (!probeHost(jarPath)) {
+        if (probe && !probeHost(jarPath)) {
             lastHostFailure = "probe failed: ${hostLogTail()}"
 
             return null
