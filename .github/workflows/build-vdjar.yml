@@ -1,0 +1,38 @@
+name: Build vd.jar
+
+# Compiles the virtual-display host (tools/vd/VdMain.java) against the public SDK and uploads
+# the jar. The sandbox that maintains LogFox cannot download an android.jar reliably, and the
+# runner already has the SDK, so the build happens here; the artifact is then committed to
+# app/feature assets.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile vd.jar
+        run: |
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" || true
+          PLATFORM=$(ls -d "$ANDROID_HOME"/platforms/android-* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$PLATFORM" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" >/dev/null
+            PLATFORM="$ANDROID_HOME/platforms/android-36"
+          fi
+          echo "using $PLATFORM/android.jar"
+          mkdir -p vdout
+          javac -source 11 -target 11 -cp "$PLATFORM/android.jar" -d vdout tools/vd/VdMain.java
+          jar cf vd.jar -C vdout .
+          ls -l vd.jar
+          unzip -l vd.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vdjar
+          path: vd.jar
+          retention-days: 7
