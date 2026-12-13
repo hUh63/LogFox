@@ -40,7 +40,6 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     private val mappingFile = File(context.filesDir, MAPPING_FILE_NAME)
 
     @Volatile
-    @Volatile
     private var cached: ProguardRetrace? = null
 
     /**
