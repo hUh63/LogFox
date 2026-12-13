@@ -7,19 +7,19 @@ import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.feature.notes.databinding.ItemNoteBinding
-import com.f0x1d.logfox.feature.notes.model.Note
+import com.f0x1d.logfox.feature.notes.model.NoteSummary
 import com.f0x1d.logfox.feature.notes.ui.formatRelativeTime
 
 internal class NotesAdapter(
-    private val onClick: (Note) -> Unit,
-    private val onLongClick: (Note) -> Unit,
-) : ListAdapter<Note, NotesAdapter.Holder>(DIFF) {
+    private val onClick: (NoteSummary) -> Unit,
+    private val onLongClick: (NoteSummary) -> Unit,
+) : ListAdapter<NoteSummary, NotesAdapter.Holder>(DIFF) {
 
     private companion object {
-        val DIFF = object : DiffUtil.ItemCallback<Note>() {
+        val DIFF = object : DiffUtil.ItemCallback<NoteSummary>() {
             override fun areItemsTheSame(oldItem: Note, newItem: Note) = oldItem.id == newItem.id
 
-            override fun areContentsTheSame(oldItem: Note, newItem: Note) = oldItem == newItem
+            override fun areContentsTheSame(oldItem: NoteSummary, newItem: NoteSummary) = oldItem == newItem
         }
     }
 
@@ -34,8 +34,8 @@ internal class NotesAdapter(
         val binding = holder.binding
 
         binding.title.text = note.title.ifBlank { "—" }
-        binding.body.text = note.body
-        binding.body.isVisible = note.body.isNotBlank()
+        binding.body.text = note.preview
+        binding.body.isVisible = note.preview.isNotBlank()
         binding.time.text = formatRelativeTime(binding.root.context, note.updatedAt)
 
         binding.card.setOnClickListener { onClick(note) }

@@ -16,6 +16,8 @@ import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteOnceUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesFlowUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.GetNoteUseCase
@@ -56,6 +58,11 @@ internal interface NotesModule {
 
     @Binds
     fun bindGetNoteSummariesUseCase(impl: GetNoteSummariesUseCaseImpl): GetNoteSummariesUseCase
+
+    @Binds
+    fun bindGetNoteSummariesFlowUseCase(
+        impl: GetNoteSummariesFlowUseCaseImpl,
+    ): GetNoteSummariesFlowUseCase
 
     @Binds
     fun bindSearchNoteSummariesUseCase(

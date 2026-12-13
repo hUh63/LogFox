@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.logging.impl.vdisplay
 
 import android.content.Context
+import android.preference.PreferenceManager
 import android.util.Base64
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
@@ -47,23 +48,58 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         filter: VirtualDisplayFilter,
     ): VirtualDisplayUseCase.Result = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
-        if (!isSupported()) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
+            if (!isSupported()) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
 
-        deployHost()?.let { return@withContext VirtualDisplayUseCase.Result.Failed(it) }
+            readState()?.let { existing ->
+                return@withContext launchOn(existing, filter)
+            }
 
-        val displayId = readState() ?: startHost()
-        ?: return@withContext VirtualDisplayUseCase.Result.Failed(
-            "the host did not report a display id (${hostLogTail()})",
-        )
+            if (!isAdaptiveDisabled()) {
+                // Preferred build: display size/density read from the real main display
+                val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH)
 
+                if (adaptiveId != null) {
+                    return@withContext launchOn(adaptiveId, filter)
+                }
+
+                // That build could not start here (old ART, hidden-API enforcement, ...).
+                // Remember it so the next start does not pay another 15 s timeout, and fall
+                // back to the known-good 720x1280 host.
+                disableAdaptive("no display id (${hostLogTail()})")
+                stopHost()
+            }
+
+            val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH)
+                ?: return@withContext VirtualDisplayUseCase.Result.Failed(
+                    "the host did not report a display id (${hostLogTail()})",
+                )
+
+            launchOn(legacyId, filter)
+        }
+    }
+
+    private suspend fun launchOn(
+        displayId: Int,
+        filter: VirtualDisplayFilter,
+    ): VirtualDisplayUseCase.Result {
         if (!showOnDisplay(displayId, filter)) {
-            return@withContext VirtualDisplayUseCase.Result.Failed(
+            return VirtualDisplayUseCase.Result.Failed(
                 "Display $displayId was created but the log window could not be started on it.",
             )
         }
 
-            VirtualDisplayUseCase.Result.Ready(displayId)
+        return VirtualDisplayUseCase.Result.Ready(displayId)
+    }
+
+    /** Deploys [asset] to [jarPath] and starts it, or null when it did not come up. */
+    private suspend fun startWith(asset: String, jarPath: String): Int? {
+        deployHost(asset, jarPath)?.let { failure ->
+            Timber.w("Deploying $asset failed: $failure")
+
+            return null
         }
+
+        return startHost(jarPath)
     }
 
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
@@ -91,28 +127,27 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
     }
 
+    override suspend fun tap(x: Int, y: Int): Boolean = withContext(ioDispatcher) {
+        val displayId = readState() ?: return@withContext false
+
+        runCatching {
+            shizukuTerminal.executeNow("sh", "-c", "input -d $displayId tap $x $y")
+        }.onFailure { Timber.w(it, "Tapping display $displayId failed") }.isSuccess
+    }
+
     override suspend fun stop() = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
         if (!isSupported()) return@withContext
 
-        // The host polls for this file, so touching it is an orderly shutdown that releases the
-        // VirtualDisplay; pkill is the fallback for a host that no longer polls (and for a
-        // display left behind by an earlier LogFox process).
-        runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "touch $STOP_PATH; pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH; echo STOPPED",
-            )
-        }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
+        stopHost()
         }
     }
 
-    private suspend fun deployHost(): String? {
-        val bytes = assetBytes()
+    private suspend fun deployHost(asset: String, jarPath: String): String? {
+        val bytes = assetBytes(asset)
 
         val existing = runCatching {
-            shizukuTerminal.executeNow("sh", "-c", "wc -c < $JAR_PATH 2>/dev/null")
+            shizukuTerminal.executeNow("sh", "-c", "wc -c < $jarPath 2>/dev/null")
                 .output.trim()
                 .toIntOrNull()
         }.getOrNull()
@@ -127,10 +162,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
-                "echo '$encoded' | base64 -d > $JAR_PATH && chmod 644 $JAR_PATH && wc -c < $JAR_PATH",
+                "echo '$encoded' | base64 -d > $jarPath && chmod 644 $jarPath && wc -c < $jarPath",
             )
         }.getOrElse { throwable ->
-            Timber.w(throwable, "Deploying the virtual display host failed")
+            Timber.w(throwable, "Deploying $asset failed")
 
             return throwable.localizedMessage ?: "Could not write the virtual display host"
         }
@@ -138,21 +173,21 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return if (result.output.trim().toIntOrNull() == bytes.size) {
             null
         } else {
-            "Could not write $JAR_PATH (${result.errorOutput.take(200)})"
+            "Could not write $jarPath (${result.errorOutput.take(200)})"
         }
     }
 
-    private fun assetBytes(): ByteArray = context.assets.open(ASSET_JAR).use { input ->
+    private fun assetBytes(asset: String): ByteArray = context.assets.open(asset).use { input ->
         ByteArrayOutputStream(32 * 1024).also { output -> input.copyTo(output) }.toByteArray()
     }
 
-    private suspend fun startHost(): Int? {
+    private suspend fun startHost(jarPath: String): Int? {
         val started = runCatching {
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
                 "rm -f $STATE_PATH $LOG_PATH $STOP_PATH; " +
-                    "CLASSPATH=$JAR_PATH setsid app_process /system/bin vd.VdMain --serve " +
+                    "CLASSPATH=$jarPath setsid app_process /system/bin vd.VdMain --serve " +
                     "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
             )
         }.getOrNull()
@@ -215,6 +250,35 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /** Last lines of the host log, so a failure message says why instead of "it did not start". */
+    private suspend fun stopHost() {
+        // The host polls for this file, so touching it is an orderly shutdown that releases the
+        // VirtualDisplay; pkill is the fallback for a host that no longer polls (and for a
+        // display left behind by an earlier LogFox process).
+        runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "touch $STOP_PATH; pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH; echo STOPPED",
+            )
+        }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
+    }
+
+    private fun isAdaptiveDisabled(): Boolean = runCatching {
+        PreferenceManager.getDefaultSharedPreferences(context)
+            .getBoolean(PREF_ADAPTIVE_FAILED, false)
+    }.getOrDefault(false)
+
+    private fun disableAdaptive(reason: String) {
+        Timber.w("Adaptive virtual display host unusable, using the legacy host: $reason")
+
+        runCatching {
+            PreferenceManager.getDefaultSharedPreferences(context)
+                .edit()
+                .putBoolean(PREF_ADAPTIVE_FAILED, true)
+                .apply()
+        }
+    }
+
     private suspend fun hostLogTail(): String = runCatching {
         shizukuTerminal.executeNow("sh", "-c", "tail -n 5 $LOG_PATH 2>/dev/null")
             .output
@@ -235,12 +299,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     private companion object {
         const val BASE_PATH = "/data/local/tmp"
-        const val JAR_PATH = "$BASE_PATH/vd.jar"
+        const val LEGACY_JAR_PATH = "$BASE_PATH/vd.jar"
+        const val ADAPTIVE_JAR_PATH = "$BASE_PATH/vd-adaptive.jar"
         const val STATE_PATH = "$BASE_PATH/vdisplay.state"
         const val STOP_PATH = "$BASE_PATH/vdisplay.stop"
         const val LOG_PATH = "$BASE_PATH/vdisplay.log"
         const val PREVIEW_PATH = "$BASE_PATH/vdisplay-preview.png"
-        const val ASSET_JAR = "vdisplay/vd.jar"
+        const val ASSET_LEGACY = "vdisplay/vd.jar"
+        const val ASSET_ADAPTIVE = "vdisplay/vd-adaptive.jar"
+
+        /** Set after the adaptive host failed once, so later starts go straight to the legacy one. */
+        const val PREF_ADAPTIVE_FAILED = "pref_vd_adaptive_failed"
 
         /**
          * The window that is launched onto the display. Declared in the app module's manifest,

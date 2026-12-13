@@ -2,6 +2,8 @@ package com.f0x1d.logfox.feature.logging.presentation.list.ui
 
 import android.app.Dialog
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.view.MotionEvent
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.ViewGroup
@@ -39,6 +41,12 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private var captureJob: Job? = null
 
+    /** Size of the last captured frame, i.e. the display's own pixel size. */
+    private var frameWidth = 0
+    private var frameHeight = 0
+
+    private var lastTouch: Pair<Float, Float> = -1f to -1f
+
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val context = requireContext()
         val padding = (16 * resources.displayMetrics.density).toInt()
@@ -61,6 +69,45 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
+        }
+
+        // A tap on the frame is a tap on the display: the inverse image matrix turns the touch
+        // point into frame pixels, which are display pixels, and the host injects it
+        imageView.setOnClickListener { view ->
+            val x = lastTouch.first
+            val y = lastTouch.second
+            val width = frameWidth
+            val height = frameHeight
+
+            if (width <= 0 || height <= 0 || x < 0 || y < 0) return@setOnClickListener
+
+            val point = floatArrayOf(x.toFloat(), y.toFloat())
+            val inverse = Matrix()
+
+            if (!view.imageMatrix.invert(inverse)) return@setOnClickListener
+
+            inverse.mapPoints(point)
+
+            val displayX = point[0].toInt().coerceIn(0, width - 1)
+            val displayY = point[1].toInt().coerceIn(0, height - 1)
+
+            lifecycleScope.launch {
+                val ok = runCatching { virtualDisplayUseCase.tap(displayX, displayY) }.getOrDefault(false)
+
+                if (!ok && isAdded) {
+                    statusView.text = getString(Strings.virtual_display_preview_failed)
+                }
+            }
+        }
+
+        imageView.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> lastTouch = event.x to event.y
+                MotionEvent.ACTION_UP -> lastTouch = event.x to event.y
+            }
+
+            // false: the click listener above still receives the gesture
+            false
         }
 
         root.addView(statusView)
@@ -95,6 +142,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 }
 
                 if (bitmap != null) {
+                    frameWidth = bitmap.width
+                    frameHeight = bitmap.height
                     imageView.setImageBitmap(bitmap)
                     statusView.text = getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
                 } else {

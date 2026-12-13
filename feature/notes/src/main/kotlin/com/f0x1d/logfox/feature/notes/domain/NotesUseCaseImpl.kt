@@ -23,6 +23,24 @@ internal class SearchNotesUseCaseImpl @Inject constructor(
         dataSource.searchAsFlow(query).map { notes -> notes.map { it.toModel() } }
 }
 
+internal class GetNoteSummariesFlowUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : GetNoteSummariesFlowUseCase {
+    override fun invoke(limit: Int, previewLength: Int): Flow<List<NoteSummary>> =
+        dataSource.getSummariesAsFlow(limit, previewLength).map { summaries ->
+            summaries.map { summary ->
+                NoteSummary(
+                    id = summary.id,
+                    title = summary.title,
+                    preview = summary.preview,
+                    bodyLength = summary.bodyLength,
+                    createdAt = summary.createdAt,
+                    updatedAt = summary.updatedAt,
+                )
+            }
+        }
+}
+
 internal class GetNoteUseCaseImpl @Inject constructor(
     private val dataSource: NoteDataSource,
 ) : GetNoteUseCase {
@@ -39,8 +57,11 @@ internal class SaveNoteUseCaseImpl @Inject constructor(
         val existing = id?.let { dataSource.getById(it) }
 
         return if (existing == null) {
+            // A stale editor (the note was deleted elsewhere) must not lose its text; reusing
+            // the id keeps every reference to it valid instead of forking a second note
             dataSource.insert(
                 NoteEntity(
+                    id = id ?: 0,
                     title = title,
                     body = body,
                     createdAt = now,

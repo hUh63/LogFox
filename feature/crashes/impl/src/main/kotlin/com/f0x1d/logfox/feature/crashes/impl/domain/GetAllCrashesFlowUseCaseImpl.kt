@@ -9,5 +9,10 @@ import javax.inject.Inject
 internal class GetAllCrashesFlowUseCaseImpl @Inject constructor(
     private val crashesRepository: CrashesRepository,
 ) : GetAllCrashesFlowUseCase {
-    override fun invoke(): Flow<List<AppCrash>> = crashesRepository.getAllAsFlow()
+    override fun invoke(packageName: String?): Flow<List<AppCrash>> =
+        if (packageName == null) {
+            crashesRepository.getAllAsFlow()
+        } else {
+            crashesRepository.getAllByPackageAsFlow(packageName)
+        }
 }

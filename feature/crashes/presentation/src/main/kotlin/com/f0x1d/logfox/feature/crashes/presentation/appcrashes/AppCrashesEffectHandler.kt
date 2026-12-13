@@ -26,13 +26,11 @@ internal class AppCrashesEffectHandler @Inject constructor(
     ) {
         when (effect) {
             is AppCrashesSideEffect.LoadCrashes -> {
-                getAllCrashesFlowUseCase()
+                // Filtered in SQL: the screen used to read every crash of every app and then
+                // drop all but one package in memory
+                getAllCrashesFlowUseCase(packageName)
                     .map { crashes ->
-                        crashes.filter { crash ->
-                            crash.packageName == packageName
-                        }.map {
-                            AppCrashesCount(it)
-                        }
+                        crashes.map { AppCrashesCount(it) }
                     }
                     .flowOn(defaultDispatcher)
                     .collect { crashes ->

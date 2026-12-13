@@ -40,6 +40,15 @@ interface VirtualDisplayUseCase {
      */
     suspend fun capturePreview(): ByteArray?
 
+    /**
+     * Taps the running display at [x]/[y] in display pixels.
+     *
+     * This is what makes an invisible display controllable: the preview dialog maps a tap on the
+     * captured frame back to display coordinates and injects it through `input -d <id>`, so the
+     * window on the display can be driven without ever being on screen.
+     */
+    suspend fun tap(x: Int, y: Int): Boolean
+
     /** Releases the display. Safe to call when nothing is running. */
     suspend fun stop()
 }

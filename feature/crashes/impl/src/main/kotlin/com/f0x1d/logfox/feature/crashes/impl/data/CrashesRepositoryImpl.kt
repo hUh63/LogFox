@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.crashes.impl.data
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.crashes.api.data.CrashesRepository
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesCount
 import com.f0x1d.logfox.feature.crashes.impl.mapper.toDomainModel
 import com.f0x1d.logfox.feature.crashes.impl.mapper.toEntity
 import com.f0x1d.logfox.feature.database.api.data.AppCrashDataSource
@@ -21,9 +22,21 @@ internal class CrashesRepositoryImpl @Inject constructor(
 ) : CrashesRepository {
 
     override fun getAllAsFlow(): Flow<List<AppCrash>> = appCrashDataSource.getAllAsFlow()
+
+    override fun getAllByPackageAsFlow(packageName: String): Flow<List<AppCrash>> =
+        appCrashDataSource.getAllByPackageAsFlow(packageName)
         .map { list -> list.map { it.toDomainModel() } }
         .distinctUntilChanged()
         .flowOn(ioDispatcher)
+
+    override fun getGroupsAsFlow(): Flow<List<AppCrashesCount>> =
+        appCrashDataSource.getGroupsAsFlow()
+            .map { groups ->
+                groups.map { group ->
+                    AppCrashesCount(lastCrash = group.crash.toDomainModel(), count = group.count)
+                }
+            }
+            .flowOn(ioDispatcher)
 
     override fun getByIdAsFlow(id: Long): Flow<AppCrash?> = appCrashDataSource.getByIdAsFlow(id)
         .map { it?.toDomainModel() }

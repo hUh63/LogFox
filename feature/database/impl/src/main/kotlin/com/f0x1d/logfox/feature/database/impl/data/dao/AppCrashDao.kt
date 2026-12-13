@@ -1,6 +1,8 @@
 package com.f0x1d.logfox.feature.database.impl.data.dao
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.Query
@@ -31,6 +33,48 @@ internal interface AppCrashDao {
         """,
     )
     fun getAllAsFlow(deleted: Boolean = false): Flow<List<AppCrashRoomEntity>>
+
+    /**
+     * Same projection as [getAllAsFlow], narrowed to one package.
+     *
+     * The per-app screen used to collect the whole table and filter it in memory, so opening
+     * one app still read every crash ever collected (metadata for all of them).
+     */
+    @Query(
+        """
+        SELECT id, app_name, package_name, crash_type, date_and_time, '' AS log,
+               log_file, log_dump_file, is_deleted, deleted_time
+        FROM AppCrash
+        WHERE is_deleted = :deleted AND package_name = :packageName
+        ORDER BY date_and_time DESC
+        """,
+    )
+    fun getAllByPackageAsFlow(
+        packageName: String,
+        deleted: Boolean = false,
+    ): Flow<List<AppCrashRoomEntity>>
+
+    /**
+     * One row per package: the newest crash (`MAX(id)` is the newest insert) plus the count.
+     *
+     * The homepage used to read every crash metadata row and group it in memory, so a long
+     * history was fully transferred and grouped on every write just to show one row per app.
+     */
+    @Query(
+        """
+        SELECT c.id, c.app_name, c.package_name, c.crash_type, c.date_and_time, '' AS log,
+               c.log_file, c.log_dump_file, c.is_deleted, c.deleted_time, t.crash_count AS crash_count
+        FROM AppCrash c
+        JOIN (
+            SELECT package_name, MAX(id) AS last_id, COUNT(*) AS crash_count
+            FROM AppCrash
+            WHERE is_deleted = :deleted
+            GROUP BY package_name
+        ) t ON t.last_id = c.id
+        ORDER BY c.date_and_time DESC
+        """,
+    )
+    fun getGroupsAsFlow(deleted: Boolean = false): Flow<List<AppCrashGroupRow>>
 
     @Query("SELECT * FROM AppCrash WHERE is_deleted = :deleted ORDER BY date_and_time DESC")
     suspend fun getAll(deleted: Boolean = false): List<AppCrashRoomEntity>
@@ -98,3 +142,9 @@ internal interface AppCrashDao {
     @Delete
     suspend fun _delete(crashes: List<AppCrashRoomEntity>)
 }
+
+/** Projection of [AppCrashDao.getGroupsAsFlow]: the newest crash of a package and its count. */
+internal data class AppCrashGroupRow(
+    @Embedded val crash: AppCrashRoomEntity,
+    @ColumnInfo(name = "crash_count") val crashCount: Int,
+)

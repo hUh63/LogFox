@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.database.impl.data
 
 import com.f0x1d.logfox.feature.database.api.data.AppCrashDataSource
 import com.f0x1d.logfox.feature.database.api.entity.AppCrashEntity
+import com.f0x1d.logfox.feature.database.api.entity.AppCrashGroupEntity
 import com.f0x1d.logfox.feature.database.impl.data.dao.AppCrashDao
 import com.f0x1d.logfox.feature.database.impl.mapper.toData
 import com.f0x1d.logfox.feature.database.impl.mapper.toRoom
@@ -15,6 +16,12 @@ internal class AppCrashDataSourceImpl @Inject constructor(
 
     override fun getAllAsFlow(deleted: Boolean): Flow<List<AppCrashEntity>> =
         dao.getAllAsFlow(deleted).map { list -> list.map { it.toData() } }
+
+    override fun getAllByPackageAsFlow(packageName: String, deleted: Boolean): Flow<List<AppCrashEntity>> =
+        dao.getAllByPackageAsFlow(packageName, deleted).map { list -> list.map { it.toData() } }
+
+    override fun getGroupsAsFlow(deleted: Boolean): Flow<List<AppCrashGroupEntity>> =
+        dao.getGroupsAsFlow(deleted).map { rows -> rows.map { AppCrashGroupEntity(it.crash.toData(), it.crashCount) } }
 
     override suspend fun getAll(deleted: Boolean): List<AppCrashEntity> =
         dao.getAll(deleted).map { it.toData() }

@@ -6,9 +6,8 @@ import com.f0x1d.logfox.feature.crashes.api.domain.CheckAppDisabledUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ClearAllCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteAllCrashesByPackageNameUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteCrashUseCase
-import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
+import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesGroupsFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.UpdateCrashesSearchQueryUseCase
-import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesCount
 import com.f0x1d.logfox.feature.preferences.api.domain.crashes.GetCrashesSortReversedOrderFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.crashes.GetCrashesSortTypeFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.crashes.SetCrashesSortReversedOrderUseCase
@@ -22,7 +21,7 @@ import javax.inject.Inject
 internal class CrashesEffectHandler
 @Inject
 constructor(
-    private val getAllCrashesFlowUseCase: GetAllCrashesFlowUseCase,
+    private val getAllCrashesGroupsFlowUseCase: GetAllCrashesGroupsFlowUseCase,
     private val deleteAllCrashesByPackageNameUseCase: DeleteAllCrashesByPackageNameUseCase,
     private val deleteCrashUseCase: DeleteCrashUseCase,
     private val clearAllCrashesUseCase: ClearAllCrashesUseCase,
@@ -41,20 +40,11 @@ constructor(
         when (effect) {
             is CrashesSideEffect.LoadCrashes -> {
                 combine(
-                    getAllCrashesFlowUseCase(),
+                    getAllCrashesGroupsFlowUseCase(),
                     getCrashesSortTypeFlowUseCase(),
                     getCrashesSortReversedOrderFlowUseCase(),
-                ) { crashes, sortType, sortInReversedOrder ->
-                    val groupedCrashes = crashes.groupBy { it.packageName }
-
-                    val appCrashes =
-                        groupedCrashes
-                            .map {
-                                AppCrashesCount(
-                                    lastCrash = it.value.first(),
-                                    count = it.value.size,
-                                )
-                            }.let(sortType.sorter)
+                ) { appCrashes, sortType, sortInReversedOrder ->
+                    val sorted = appCrashes.let(sortType.sorter)
                             .let { result ->
                                 if (sortInReversedOrder) {
                                     result.asReversed()
@@ -63,7 +53,7 @@ constructor(
                                 }
                             }
 
-                    Triple(appCrashes, sortType, sortInReversedOrder)
+                    Triple(sorted, sortType, sortInReversedOrder)
                 }.distinctUntilChanged()
                     .flowOn(defaultDispatcher)
                     .collect { (crashes, sortType, sortInReversedOrder) ->

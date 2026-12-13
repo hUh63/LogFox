@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.mcp.impl
 
+import android.util.Log
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
@@ -906,8 +907,10 @@ internal class McpHttpServer(
     private suspend fun toolResultJson(result: ToolResult): JsonObject = when (result) {        is ToolResult.Value -> JsonObject().apply {
             add("content", blocksJson(result.content))
 
-            // Protocol 2025-06-18: machine-readable payload alongside the text
-            result.structured?.let { add("structuredContent", it) }
+            // Protocol 2025-06-18: machine-readable payload alongside the text. It used to be
+            // exempt from MAX_CONTENT_CHARS, so a tool whose text was truncated (a notes search,
+            // stored_logs) still shipped the whole payload a second time in structured form.
+            result.structured?.takeIf(::fitsStructuredBudget)?.let { add("structuredContent", it) }
         }
 
         is ToolResult.Error -> toolErrorJson(result.message)
@@ -927,6 +930,22 @@ internal class McpHttpServer(
         )
 
         addProperty("isError", true)
+    }
+
+    /**
+     * True when [structured] fits the same budget as the text block.
+     *
+     * The text block is the contract: a client that reads it already gets the same JSON, so
+     * dropping an oversized structured payload loses nothing and bounds the response size.
+     */
+    private fun fitsStructuredBudget(structured: JsonElement): Boolean {
+        val length = structured.toString().length
+
+        if (length <= MAX_CONTENT_CHARS) return true
+
+        Log.w(TAG, "Dropping structuredContent of $length chars (budget $MAX_CONTENT_CHARS)")
+
+        return false
     }
 
     private fun blocksJson(blocks: List<ContentBlock>): JsonArray = JsonArray().apply {
@@ -1664,6 +1683,8 @@ internal class McpHttpServer(
         private const val BEARER_PREFIX = "Bearer "
 
         private const val METHOD_OPTIONS = "OPTIONS"
+
+        private const val TAG = "McpHttpServer"
 
         private const val METHOD_INITIALIZE = "initialize"
         private const val METHOD_PING = "ping"

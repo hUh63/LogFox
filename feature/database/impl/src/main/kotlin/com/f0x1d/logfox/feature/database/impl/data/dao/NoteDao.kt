@@ -58,6 +58,19 @@ internal interface NoteDao {
         previewLength: Int,
     ): List<NoteSummaryEntity>
 
+    /**
+     * Live version of [getSummaries] for the list screen.
+     *
+     * The screen used to collect every note with its whole body and render a page of it: a
+     * note holding a pasted log dump made every keystroke in the search field copy megabytes.
+     */
+    @Query(
+        "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
+            "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
+            "FROM Note ORDER BY updated_at DESC LIMIT :limit",
+    )
+    fun getSummariesAsFlow(limit: Int, previewLength: Int): Flow<List<NoteSummaryEntity>>
+
     @Query("SELECT COUNT(*) FROM Note")
     suspend fun count(): Int
 

@@ -1,10 +1,21 @@
 package com.f0x1d.logfox.feature.crashes.api.data
 
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesCount
 import kotlinx.coroutines.flow.Flow
 
 interface CrashesRepository {
     fun getAllAsFlow(): Flow<List<AppCrash>>
+
+    /** Crashes of one package only, so the per-app screen never reads the whole table. */
+    fun getAllByPackageAsFlow(packageName: String): Flow<List<AppCrash>>
+
+    /**
+     * One entry per package: its newest crash and the number of crashes it has.
+     *
+     * Aggregated in SQL, so the crashes list no longer reads and groups the whole table.
+     */
+    fun getGroupsAsFlow(): Flow<List<AppCrashesCount>>
 
     fun getByIdAsFlow(id: Long): Flow<AppCrash?>
 
