@@ -17,7 +17,7 @@ internal class NotesAdapter(
 
     private companion object {
         val DIFF = object : DiffUtil.ItemCallback<NoteSummary>() {
-            override fun areItemsTheSame(oldItem: Note, newItem: Note) = oldItem.id == newItem.id
+            override fun areItemsTheSame(oldItem: NoteSummary, newItem: NoteSummary) = oldItem.id == newItem.id
 
             override fun areContentsTheSame(oldItem: NoteSummary, newItem: NoteSummary) = oldItem == newItem
         }
