@@ -51,7 +51,16 @@ internal class ShizukuTerminal @Inject constructor(
         // forever left the setup screen doing literally nothing on click, see
         // F0x1d/LogFox#249 and F0x1d/LogFox#256
         private const val PERMISSION_TIMEOUT_MS = 30_000L
-        private const val BIND_TIMEOUT_MS = 15_000L
+        private const val BIND_TIMEOUT_MS = 5_000L
+
+        /** A single binder round trip must never take longer than this. */
+        private const val EXECUTE_TIMEOUT_MS = 5_000L
+
+        /** Handing out the three pipe descriptors is a local map lookup, not a shell start. */
+        private const val DESCRIPTOR_TIMEOUT_MS = 2_000L
+
+        private const val PREFS_NAME = "shizuku_terminal"
+        private const val PREF_LAST_PERMISSION_REQUEST_AT = "last_permission_request_at"
 
         private const val EXIT_CODE_FAILURE = 3
 
@@ -69,8 +78,21 @@ internal class ShizukuTerminal @Inject constructor(
     private val permissionMutex = Mutex()
 
     // Retrying the system dialog on every logging start would cost 30 s each time, so a
-    // denied request is only repeated after this cooldown
-    private var lastPermissionRequestAt = 0L
+    // denied request is only repeated after this cooldown. It is persisted because a fresh
+    // process reset the in-memory value and re-opened the dialog (and its 30 s wait) on every
+    // cold start - the "first launch hangs on the logs screen" report.
+    private var lastPermissionRequestAt = loadPermissionRequestAt()
+
+    /**
+     * Binder calls here are blocking and cannot be interrupted. When the Shizuku user service
+     * wedged (or the system was busy), the call never returned, the collection job stayed
+     * "active" forever and no restart ever happened: the log list just stayed empty. Every
+     * blocking call therefore runs here with a deadline, so a stuck binder costs one thread
+     * and a restart instead of the whole pipeline.
+     */
+    private val blockingCalls = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "shizuku-call").apply { isDaemon = true }
+    }
 
     @Volatile
     private var userService: IUserService? = null
@@ -88,12 +110,68 @@ internal class ShizukuTerminal @Inject constructor(
             .tag(context.getString(Strings.app_name))
     }
 
+    /**
+     * Silent availability check.
+     *
+     * This used to ask for the permission when it was missing, i.e. every log-collection start
+     * during the first launch opened the Shizuku dialog and then waited up to 30 s for an
+     * answer. The log list stayed empty for that whole time with no explanation, which is
+     * exactly the "the app hangs on the logs screen" report. Probing availability must never
+     * block on user interaction: [ensureAccess] is the interactive variant, called only when
+     * the user actually picks the Shizuku backend.
+     */
     override suspend fun isSupported(): Boolean {
+        if (!hasPermissionSilently()) return false
+
+        return runCatching { ensureUserServiceBound() }.getOrDefault(false)
+    }
+
+    override suspend fun ensureAccess(): Boolean {
         val hasPermission = runCatching { ensurePermission() }.getOrDefault(false)
 
         if (hasPermission.not()) return false
 
         return runCatching { ensureUserServiceBound() }.getOrDefault(false)
+    }
+
+    private fun hasPermissionSilently(): Boolean = runCatching {
+        Shizuku.pingBinder() &&
+            !Shizuku.isPreV11() &&
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
+    private fun preferences() = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun loadPermissionRequestAt(): Long = runCatching {
+        preferences().getLong(PREF_LAST_PERMISSION_REQUEST_AT, 0L)
+    }.getOrDefault(0L)
+
+    private fun persistPermissionRequestAt() {
+        runCatching { preferences().edit().putLong(PREF_LAST_PERMISSION_REQUEST_AT, lastPermissionRequestAt).apply() }
+    }
+
+    /**
+     * Runs a blocking binder call with a deadline.
+     *
+     * A timed-out call keeps its thread parked inside the binder transaction (that cannot be
+     * undone), so the pool is bounded and the user service is reset afterwards: the next call
+     * binds a fresh service instead of queueing behind the stuck one.
+     */
+    private fun <T> callBlocking(what: String, timeoutMs: Long, block: () -> T): T? {
+        val future = blockingCalls.submit(java.util.concurrent.Callable { block() })
+
+        return try {
+            future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (timeout: java.util.concurrent.TimeoutException) {
+            future.cancel(true)
+
+            Timber.w("Shizuku call '$what' timed out after $timeoutMs ms")
+            resetUserService()
+
+            null
+        } catch (exception: java.util.concurrent.ExecutionException) {
+            throw exception.cause ?: exception
+        }
     }
 
     private suspend fun ensurePermission(): Boolean = permissionMutex.withLock {
@@ -118,6 +196,7 @@ internal class ShizukuTerminal @Inject constructor(
                 false
             } else {
                 lastPermissionRequestAt = now
+                persistPermissionRequestAt()
 
                 requestPermissionDialog()
             }
@@ -207,7 +286,9 @@ internal class ShizukuTerminal @Inject constructor(
         // RemoteException here used to crash the app right after the first
         // Shizuku authorization
         runCatching {
-            service.executeNow(command.joinToString(COMMAND_SEPARATOR))
+            callBlocking("executeNow", EXECUTE_TIMEOUT_MS) {
+                service.executeNow(command.joinToString(COMMAND_SEPARATOR))
+            } ?: TerminalResult(EXIT_CODE_FAILURE)
         }.getOrElse { throwable ->
             Timber.w(throwable, "Shizuku user service failed, resetting")
             resetUserService()
@@ -218,15 +299,23 @@ internal class ShizukuTerminal @Inject constructor(
 
     override fun execute(vararg command: String) = runCatching {
         userService?.run {
-            val processId = execute(command.joinToString(COMMAND_SEPARATOR))
+            val processId = callBlocking("execute", EXECUTE_TIMEOUT_MS) {
+                execute(command.joinToString(COMMAND_SEPARATOR))
+            } ?: return@run null
 
             // Every binder call can return null (the :service process restarted, its
             // process table was cleared, ...). Returning on the first null leaked the
             // pipes already created AND left the logcat child running in the service
             // process forever - the 10 s retry kept adding more of them.
-            val outputDescriptor = runCatching { processOutput(processId) }.getOrNull()
-            val errorDescriptor = runCatching { processError(processId) }.getOrNull()
-            val inputDescriptor = runCatching { processInput(processId) }.getOrNull()
+            val outputDescriptor = callBlocking("processOutput", DESCRIPTOR_TIMEOUT_MS) {
+                processOutput(processId)
+            }
+            val errorDescriptor = callBlocking("processError", DESCRIPTOR_TIMEOUT_MS) {
+                processError(processId)
+            }
+            val inputDescriptor = callBlocking("processInput", DESCRIPTOR_TIMEOUT_MS) {
+                processInput(processId)
+            }
 
             if (outputDescriptor == null || errorDescriptor == null || inputDescriptor == null) {
                 listOfNotNull(outputDescriptor, errorDescriptor, inputDescriptor)

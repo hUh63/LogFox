@@ -40,8 +40,10 @@ internal class PreferencesServiceEffectHandler @Inject constructor(
             is PreferencesServiceSideEffect.CheckTerminalSupport -> {
                 val terminal = terminals.getValue(effect.type)
                 // Visible in LogFox itself (logcat tag below): "the switch does nothing" can
-                // then be told apart from "the backend is not available on this device"
-                val supported = terminal.isSupported()
+                // then be told apart from "the backend is not available on this device".
+                // Interactive on purpose: this runs because the user picked the backend, so
+                // the missing permission prompt is the expected answer here.
+                val supported = terminal.ensureAccess()
 
                 Log.d(TERMINAL_LOG_TAG, "isSupported(${effect.type}) = $supported")
 

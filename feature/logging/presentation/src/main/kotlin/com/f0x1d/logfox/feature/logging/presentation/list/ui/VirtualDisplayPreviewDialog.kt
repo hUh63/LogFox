@@ -8,12 +8,16 @@ import android.view.MotionEvent
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -141,6 +145,66 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         root.addView(statusView)
         root.addView(imageView)
+
+        // Driving the display without it ever being on screen: a script of steps runs in one
+        // privileged call, and any activity can be put on the display. Both are the same code
+        // path the MCP tool uses, so what a user types here and what an agent sends behave
+        // identically.
+        val actionsInput = EditText(context).apply {
+            hint = context.getString(Strings.virtual_display_actions_hint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            isSingleLine = false
+            maxLines = 4
+            setText("tap 540 1200\nkey BACK")
+        }
+
+        val launchInput = EditText(context).apply {
+            hint = context.getString(Strings.virtual_display_launch_hint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            isSingleLine = true
+        }
+
+        fun runScript(steps: List<VirtualDisplayAction>) {
+            if (steps.isEmpty()) {
+                statusView.text = getString(Strings.virtual_display_actions_failed, 0)
+
+                return
+            }
+
+            lifecycleScope.launch {
+                val ok = runCatching { virtualDisplayUseCase.perform(steps) }.getOrDefault(false)
+
+                if (isAdded) {
+                    statusView.text = getString(
+                        if (ok) Strings.virtual_display_actions_done else Strings.virtual_display_actions_failed,
+                        steps.size,
+                    )
+                }
+            }
+        }
+
+        val runActions = Button(context).apply {
+            text = context.getString(Strings.virtual_display_actions_run)
+            setOnClickListener {
+                runScript(VirtualDisplayScript.parse(actionsInput.text.toString()))
+            }
+        }
+
+        val launchButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_launch_run)
+            setOnClickListener {
+                val component = launchInput.text.toString().trim()
+
+                if (component.isNotEmpty()) {
+                    runScript(listOf(VirtualDisplayAction.Start(component)))
+                }
+            }
+        }
+
+        root.addView(actionsInput)
+        root.addView(runActions)
+        root.addView(launchInput)
+        root.addView(launchButton)
 
         return MaterialAlertDialogBuilder(context)
             .setTitle(Strings.virtual_display)

@@ -323,4 +323,10 @@
     <string name="virtual_display_preview_loading">正在抓取…</string>
     <string name="virtual_display_preview_live">实时预览 %1$d x %2$d</string>
     <string name="virtual_display_preview_failed">预览不可用（抓帧失败）</string>
+    <string name="virtual_display_actions_hint">动作脚本：tap X Y / swipe X1 Y1 X2 Y2 / key BACK / text hello / start 包名/.Activity / wait 500</string>
+    <string name="virtual_display_actions_run">执行动作</string>
+    <string name="virtual_display_actions_done">已在虚拟屏执行 %1$d 个动作</string>
+    <string name="virtual_display_actions_failed">动作执行失败（已解析 %1$d 个动作）</string>
+    <string name="virtual_display_launch_hint">在虚拟屏打开应用：com.android.settings/.Settings</string>
+    <string name="virtual_display_launch_run">打开</string>
 </resources>

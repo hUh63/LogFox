@@ -4,6 +4,7 @@ import android.content.Context
 import android.preference.PreferenceManager
 import android.util.Base64
 import com.f0x1d.logfox.core.di.IODispatcher
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
@@ -33,15 +34,37 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : VirtualDisplayUseCase {
 
+    /** Why the last host start failed, so [start] can say it instead of "it did not start". */
+    private var lastHostFailure: String? = null
+
+    /**
+     * Whether the running host implements the capture protocol (the adaptive build does, the
+     * bundled legacy host does not). Null until the first capture, which decides it.
+     */
+    @Volatile
+    private var hostCanCapture: Boolean? = null
+
     // Start/stop are user-driven and each spawns/parks a privileged process; a double tap used
     // to run two hosts and leave the first display unknown to the state file
     private val lifecycleMutex = Mutex()
+
+    /**
+     * Display id of a host this process started.
+     *
+     * [runningDisplayId] is polled from `onResume`, and every poll is a privileged `cat` -
+     * a binder round trip per resume just to keep a menu label honest. Until something was
+     * started, no host can be running, so the shell is skipped entirely.
+     */
+    @Volatile
+    private var knownDisplayId: Int? = null
 
     override suspend fun isSupported(): Boolean =
         runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
 
     override suspend fun runningDisplayId(): Int? = withContext(ioDispatcher) {
-        readState()
+        knownDisplayId?.let { return@withContext it }
+
+        readState()?.also { knownDisplayId = it }
     }
 
     override suspend fun start(
@@ -59,20 +82,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH)
 
                 if (adaptiveId != null) {
+                    knownDisplayId = adaptiveId
+
                     return@withContext launchOn(adaptiveId, filter)
                 }
 
                 // That build could not start here (old ART, hidden-API enforcement, ...).
-                // Remember it so the next start does not pay another 15 s timeout, and fall
-                // back to the known-good 720x1280 host.
-                disableAdaptive("no display id (${hostLogTail()})")
+                // Remember it so the next start does not pay another timeout, and fall back
+                // to the known-good 720x1280 host.
+                disableAdaptive(lastHostFailure ?: "no display id")
                 stopHost()
             }
 
             val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH)
                 ?: return@withContext VirtualDisplayUseCase.Result.Failed(
-                    "the host did not report a display id (${hostLogTail()})",
+                    lastHostFailure ?: "the host did not report a display id",
                 )
+
+            knownDisplayId = legacyId
 
             launchOn(legacyId, filter)
         }
@@ -91,36 +118,93 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return VirtualDisplayUseCase.Result.Ready(displayId)
     }
 
-    /** Deploys [asset] to [jarPath] and starts it, or null when it did not come up. */
+    /** Deploys [asset] to [jarPath], probes it and starts it, or null when it did not come up. */
     private suspend fun startWith(asset: String, jarPath: String): Int? {
+        lastHostFailure = null
+
         deployHost(asset, jarPath)?.let { failure ->
             Timber.w("Deploying $asset failed: $failure")
+            lastHostFailure = "deploy failed: $failure"
 
             return null
         }
 
-        return startHost(jarPath)
+        // A jar that cannot even load its main class (Java bytecode instead of dex, a jar the
+        // runtime rejects, hidden-API blocked createVirtualDisplay) fails in under a second and
+        // used to be indistinguishable from "the display took 15 s to appear". Probe first: it
+        // turns a 15 s wait plus a tombstone into one quick, explainable failure.
+        if (!probeHost(jarPath)) {
+            lastHostFailure = "probe failed: ${hostLogTail()}"
+
+            return null
+        }
+
+        val displayId = startHost(jarPath)
+
+        if (displayId == null) {
+            lastHostFailure = "the host did not report a display id: ${hostLogTail()}"
+        }
+
+        return displayId
+    }
+
+    /** Runs the host with `--probe`: validates context + hidden-API access, creates nothing. */
+    private suspend fun probeHost(jarPath: String): Boolean = runCatching {
+        val result = shizukuTerminal.executeNow(
+            "sh",
+            "-c",
+            "CLASSPATH=$jarPath app_process -Djava.class.path=$jarPath /system/bin vd.VdMain --probe " +
+                "2>&1 | tail -n 20",
+        )
+
+        val output = result.output
+
+        Timber.d("Host probe for $jarPath: $output")
+
+        output.contains("PROBE_OK")
+    }.getOrElse { throwable ->
+        Timber.w(throwable, "Probing $jarPath failed")
+
+        false
     }
 
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
         val displayId = readState() ?: return@withContext null
 
-        // `screencap -d` wants the display id, but some builds only expose the SurfaceFlinger
-        // id for virtual displays, so the shell tries both. The image comes back base64-encoded:
-        // the privileged channel transports text, not binary.
-        val result = runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null || " +
-                    "{ SF=\$(dumpsys SurfaceFlinger --display-id 2>/dev/null | " +
-                    "sed -n 's/^Display \\([0-9]*\\) (Virtual display): displayName=\"minivd\".*/\\1/p' | tail -1); " +
-                    "[ -n \"\$SF\" ] && screencap -d \$SF -p $PREVIEW_PATH; }; " +
-                    "base64 $PREVIEW_PATH 2>/dev/null",
-            )
-        }.getOrNull()
+        // The host already receives every frame of its own display: asking it to encode one
+        // PNG is exact (it is this display's content, not whatever SurfaceFlinger maps to the
+        // id) and needs no sed gymnastics. The shell also waits for the file, so the whole
+        // capture is a single privileged call.
+        // Probed once: the legacy host has no capture support, and waiting for a file it will
+        // never write costs the full timeout on every frame of the preview loop
+        val hostCapture = hostCanCapture
 
-        val encoded = result?.output?.trim()
+        val fromHost = if (hostCapture == false) {
+            null
+        } else {
+            runCatching {
+                shizukuTerminal.executeNow(
+                    "sh",
+                    "-c",
+                    "rm -f $PREVIEW_PATH; touch $CAPTURE_PATH; " +
+                        "i=0; while [ \$i -lt $CAPTURE_CHECKS ]; do [ -s $PREVIEW_PATH ] && break; " +
+                        "sleep 0.2; i=\$((i+1)); done; base64 $PREVIEW_PATH 2>/dev/null",
+                )
+            }.getOrNull()?.output?.trim()?.takeIf { it.isNotEmpty() }
+                .also { result -> if (result == null) hostCanCapture = false }
+        }
+
+        if (fromHost != null) hostCanCapture = true
+
+        val encoded = fromHost
+            ?: runCatching {
+                // Fallback for the legacy host, which does not implement the capture file
+                shizukuTerminal.executeNow(
+                    "sh",
+                    "-c",
+                    "screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; base64 $PREVIEW_PATH 2>/dev/null",
+                )
+            }.getOrNull()?.output?.trim()
 
         if (encoded.isNullOrEmpty()) return@withContext null
 
@@ -153,11 +237,69 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }.onFailure { Timber.w(it, "Swiping display $displayId failed") }.isSuccess
     }
 
+    override suspend fun perform(actions: List<VirtualDisplayAction>): Boolean = withContext(ioDispatcher) {
+        if (actions.isEmpty()) return@withContext false
+
+        val displayId = readState() ?: return@withContext false
+
+        // One shell invocation for the whole script: twenty steps used to be twenty binder
+        // round trips plus twenty process spawns, which made "drive the display" feel slow.
+        // Each line is validated before it is embedded, so a script coming from an MCP client
+        // cannot break out of the command it is placed in.
+        val script = buildString {
+            append("D=").append(displayId).append('\n')
+
+            actions.forEach { action ->
+                action.toShellCommand()?.let { line -> append(line).append('\n') }
+            }
+
+            append("echo VD_ACTIONS_DONE")
+        }
+
+        runCatching {
+            shizukuTerminal.executeNow("sh", "-c", script).output.contains("VD_ACTIONS_DONE")
+        }.onFailure { Timber.w(it, "Running ${actions.size} display action(s) failed") }
+            .getOrDefault(false)
+    }
+
+    private fun VirtualDisplayAction.toShellCommand(): String? = when (this) {
+        is VirtualDisplayAction.Tap -> "input -d \$D tap $x $y"
+
+        is VirtualDisplayAction.Swipe ->
+            "input -d \$D swipe $fromX $fromY $toX $toY ${durationMs.coerceAtLeast(1)}"
+
+        is VirtualDisplayAction.Key -> {
+            // Only a plain key name/code: `input` takes one token here, and anything else
+            // would be a second command
+            if (key.matches(Regex("[A-Za-z0-9_]+"))) "input -d \$D keyevent $key" else null
+        }
+
+        is VirtualDisplayAction.Text -> {
+            // `input` handles single quotes, so the usual `'\''` dance is enough
+            val escaped = text.replace("'", "'\\''")
+
+            if (escaped.isEmpty()) null else "input -d \$D text '$escaped'"
+        }
+
+        is VirtualDisplayAction.Start -> {
+            if (component.matches(Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\\\$]+"))) {
+                "am start --display \$D -n $component > /dev/null 2>&1"
+            } else {
+                null
+            }
+        }
+
+        is VirtualDisplayAction.Wait -> "sleep " + (millis.coerceIn(0L, 60_000L) / 1000.0)
+    }
+
     override suspend fun stop() = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
-        if (!isSupported()) return@withContext
+            knownDisplayId = null
 
-        stopHost()
+            // Stopping must work even when Shizuku went away: touching the stop file is the
+            // only way to release a display whose host is still alive, and the state file has
+            // to be cleared either way so the next start does not adopt a ghost display.
+            runCatching { stopHost() }
         }
     }
 
@@ -200,12 +342,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     private suspend fun startHost(jarPath: String): Int? {
+        // Both spellings of the class path are set on purpose: the environment variable is what
+        // the original host relied on, while `-Djava.class.path` is the documented app_process
+        // option. A runtime that ignores one honours the other, and a host that cannot find
+        // vd.VdMain aborts inside ART instead of reporting an error we could read.
         val started = runCatching {
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
                 "rm -f $STATE_PATH $LOG_PATH $STOP_PATH; " +
-                    "CLASSPATH=$jarPath setsid app_process /system/bin vd.VdMain --serve " +
+                    "CLASSPATH=$jarPath setsid app_process -Djava.class.path=$jarPath " +
+                    "/system/bin vd.VdMain --serve " +
                     "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
             )
         }.getOrNull()
@@ -223,7 +370,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
-                "i=0; while [ \$i -lt $MAX_STATE_CHECKS ]; do [ -s $STATE_PATH ] && break; " +
+                "i=0; while [ \$i -lt $MAX_STATE_CHECKS ]; do " +
+                    "if [ -s $STATE_PATH ]; then break; fi; " +
+                    "if ! pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1; then echo HOST_GONE; break; fi; " +
                     "sleep 0.2; i=\$((i+1)); done; cat $STATE_PATH 2>/dev/null",
             )
         }.getOrNull()
@@ -323,6 +472,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val STOP_PATH = "$BASE_PATH/vdisplay.stop"
         const val LOG_PATH = "$BASE_PATH/vdisplay.log"
         const val PREVIEW_PATH = "$BASE_PATH/vdisplay-preview.png"
+        const val CAPTURE_PATH = "$BASE_PATH/vdisplay.capture"
         const val ASSET_LEGACY = "vdisplay/vd.jar"
         const val ASSET_ADAPTIVE = "vdisplay/vd-adaptive.jar"
 
@@ -338,5 +488,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** 75 x 200 ms - the same 15 s budget the polling loop had, spent inside the shell. */
         const val MAX_STATE_CHECKS = 75
+
+        /** 15 x 200 ms: a frame arrives within a second, the rest is slack for a busy device. */
+        const val CAPTURE_CHECKS = 15
     }
 }

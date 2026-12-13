@@ -36,6 +36,7 @@ object StartupGuard {
     private const val KEY_LAST_STAGE = "last_stage"
     private const val KEY_LAST_FAILURE = "last_failure"
 
+    private const val SLOW_STEP_MS = 100L
     private const val CRASH_DIR = "crashes"
     private const val STARTUP_CRASH_PREFIX = "startup_crash_"
 
@@ -118,8 +119,14 @@ object StartupGuard {
      */
     fun <T> step(name: String, block: () -> T): T? {
         stage(name)
+
+        // A slow step is the difference between "the app starts" and "the logs screen sits
+        // empty for seconds": those milliseconds were never written down, so a slow backend
+        // bind or a slow database open could only be guessed at.
+        val startedAt = System.nanoTime()
+
         return try {
-            block()
+            block().also { measure(name, startedAt) }
         } catch (t: Throwable) {
             val message = "$name: ${t.javaClass.simpleName}: ${t.message}"
             lastFailure = message
@@ -130,6 +137,15 @@ object StartupGuard {
             // of this launch to safe mode.
             if (t is LinkageError) isSafeMode = true
             null
+        }
+    }
+
+    /** Logs a step that took long enough to be felt, so a startup stall is measurable. */
+    private fun measure(name: String, startedAt: Long) {
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+
+        if (elapsedMs >= SLOW_STEP_MS) {
+            runCatching { Log.w(TAG, "startup step '$name' took ${elapsedMs}ms") }
         }
     }
 

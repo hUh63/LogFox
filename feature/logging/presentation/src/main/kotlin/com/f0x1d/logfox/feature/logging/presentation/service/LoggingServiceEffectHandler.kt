@@ -66,6 +66,9 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     /** Consecutive sessions that ended without delivering a single line, used for back-off. */
     private var emptySessions = 0
 
+    /** Consecutive "backend is not available" retries, used for back-off. */
+    private var unsupportedRetries = 0
+
     /**
      * Last snapshot handed to the UI. The buffer returns the very same instance while nothing
      * arrived, so an identity check skips the whole update path on an idle tick.
@@ -311,6 +314,8 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                         }
 
                         if (fallback != null) {
+                            unsupportedRetries = 0
+
                             val message = context.getString(Strings.terminal_unavailable_falling_back)
                             onCommand(LoggingServiceCommand.ShowToast(message))
                             onCommand(
@@ -319,8 +324,18 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                                 )
                             )
                         } else {
-                            // Wait and retry with same terminal
-                            delay(RETRY_DELAY_MS)
+                            // Nothing to fall back to (the user pinned this backend). Retry,
+                            // but not every 10 s forever: an unavailable backend used to be
+                            // re-probed for the whole session, and on Shizuku that probe waited
+                            // for the permission dialog each time. Back off instead.
+                            unsupportedRetries = (unsupportedRetries + 1)
+                                .coerceAtMost(MAX_UNSUPPORTED_BACKOFF_EXPONENT)
+
+                            delay(
+                                (RETRY_DELAY_MS shl (unsupportedRetries - 1))
+                                    .coerceAtMost(MAX_UNSUPPORTED_BACKOFF_MS),
+                            )
+
                             onCommand(
                                 LoggingServiceCommand.TerminalSelected(terminal)
                             )
@@ -448,6 +463,10 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
         /** 5s, 10s, 20s, then the cap. */
         private const val MAX_EMPTY_BACKOFF_EXPONENT = 4
+
+        /** Back-off for a backend that stays unavailable: 10 s, 20 s, 40 s, 80 s, then the cap. */
+        private const val MAX_UNSUPPORTED_BACKOFF_MS = 120_000L
+        private const val MAX_UNSUPPORTED_BACKOFF_EXPONENT = 4
     }
 
     // Keeps the log pipeline alive when a single step fails: rethrows cancellation only

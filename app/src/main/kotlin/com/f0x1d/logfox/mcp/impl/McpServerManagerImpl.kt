@@ -307,6 +307,10 @@ class McpServerManagerImpl @Inject constructor(
                 getNoteOnceUseCase = getNoteOnceUseCase,
                 deleteNoteByIdUseCase = deleteNoteByIdUseCase,
             ),
+            VirtualDisplayTool(
+                context = context,
+                virtualDisplayUseCase = virtualDisplayUseCase,
+            ),
             ServerInfoTool(
                 context = context,
                 getBufferedLogsCountUseCase = getBufferedLogsCountUseCase,

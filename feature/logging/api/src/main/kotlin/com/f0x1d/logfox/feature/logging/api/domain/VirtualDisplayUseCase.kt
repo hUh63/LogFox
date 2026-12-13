@@ -57,6 +57,16 @@ interface VirtualDisplayUseCase {
      */
     suspend fun swipe(fromX: Int, fromY: Int, toX: Int, toY: Int, durationMs: Int = 200): Boolean
 
+    /**
+     * Runs [actions] on the running display in one privileged call.
+     *
+     * This is the "operate it in the background" path: a script of taps, keys, texts and app
+     * launches executes inside a single shell invocation, so driving twenty steps costs one
+     * binder round trip instead of twenty. Returns true when the whole script ran (a step that
+     * failed does not abort the rest, exactly like a shell script).
+     */
+    suspend fun perform(actions: List<VirtualDisplayAction>): Boolean
+
     /** Releases the display. Safe to call when nothing is running. */
     suspend fun stop()
 }

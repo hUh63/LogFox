@@ -36,7 +36,7 @@ internal class CrashesRepositoryImpl @Inject constructor(
         appCrashDataSource.getGroupsAsFlow()
             .map { groups ->
                 groups.map { group ->
-                    AppCrashesCount(lastCrash = group.crash.toDomainModel(), count = group.count)
+                    AppCrashesCount(lastCrash = group.crash.toDomainModel(), count = group.crashCount)
                 }
             }
             .flowOn(ioDispatcher)

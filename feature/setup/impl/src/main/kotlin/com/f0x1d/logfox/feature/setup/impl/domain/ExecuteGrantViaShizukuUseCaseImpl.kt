@@ -19,7 +19,7 @@ internal class ExecuteGrantViaShizukuUseCaseImpl @Inject constructor(
         get() = arrayOf("pm", "grant", context.packageName, Manifest.permission.READ_LOGS)
 
     override suspend fun invoke(): Boolean = runCatching {
-        shizukuTerminal.isSupported() &&
+        shizukuTerminal.ensureAccess() &&
             shizukuTerminal.executeNow(*grantCommand).isSuccessful
     }.getOrElse { throwable ->
         // A timeout/cancellation must propagate: swallowing it made the caller report
