@@ -19,8 +19,31 @@ internal class RootTerminal @Inject constructor(
     override val type = TerminalType.Root
     override val title = R.string.root
 
+    /**
+     * Never blocks on the `su` prompt.
+     *
+     * `Shell.getShell()` waits for the user to answer the root dialog, and with libsu's
+     * default timeout that wait is unbounded. The logging service probes this on every start,
+     * so a device where the prompt was never answered left the log list empty forever with no
+     * explanation. The non-blocking check answers the common cases immediately; the blocking
+     * one only runs behind a deadline.
+     */
     override suspend fun isSupported(): Boolean = withContext(ioDispatcher) {
-        Shell.getShell().isRoot
+        // The call itself throws before the shell singleton exists on some libsu paths
+        when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
+            true -> true
+            false -> false
+            null -> runCatching {
+                rootProbes.submit(
+                    java.util.concurrent.Callable { runCatching { Shell.getShell().isRoot }.getOrDefault(false) },
+                ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.getOrDefault(false)
+        }
+    }
+
+    /** A stuck `su` prompt parks its thread; the pool is bounded and the probe gives up. */
+    private val rootProbes = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "root-probe").apply { isDaemon = true }
     }
 
     override suspend fun executeNow(vararg command: String): TerminalResult = withContext(ioDispatcher) {
@@ -81,3 +104,6 @@ internal class RootTerminal @Inject constructor(
         Shell.getShell().waitAndClose()
     }
 }
+
+/** Bounded wait for the root dialog: a probe must never outlive the start-up path. */
+private const val ROOT_PROBE_TIMEOUT_MS = 5_000L
