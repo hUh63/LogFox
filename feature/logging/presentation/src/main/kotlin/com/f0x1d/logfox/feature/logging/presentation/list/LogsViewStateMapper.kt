@@ -264,13 +264,20 @@ internal class LogsViewStateMapper @Inject constructor(
         // "clear logs" + "restart logging" (the buffer is empty, so the next session starts
         // at id 0). Without it a cached item for the *old* id 0 would be reused for a brand
         // new line and the list would show stale text under fresh rows.
+        //
+        // Selection is deliberately *not* part of the signature: it does not change the
+        // rendered text, and "select all" flips it for every row at once - which used to
+        // re-format every line (buildString per row) instead of copying a small item object.
         var signature = line.dateAndTime.hashCode() * 31 + formatSignature
         signature = signature * 31 + if (expanded) 1 else 0
-        signature = signature * 31 + if (selected) 1 else 0
 
         val cached = itemCache[line.id]
 
-        if (cached != null && cached.signature == signature) return cached.item
+        if (cached != null && cached.signature == signature) {
+            val item = cached.item
+
+            return if (item.selected == selected) item else item.copy(selected = selected)
+        }
 
         return line.toPresentationModel(
             displayText = line.formatOriginal(
