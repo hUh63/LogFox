@@ -3,6 +3,7 @@ package vd;
 import android.app.ActivityOptions;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -17,19 +18,28 @@ import android.view.Display;
 import android.view.Surface;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
+import java.nio.ByteBuffer;
 import java.lang.reflect.Method;
 
 /**
  * Hosts a public virtual display as the shell user, matching the main display.
  *
- * This is a fork of MerlinShieh/vdisplay-android's single-file host with two changes:
+ * This is a fork of MerlinShieh/vdisplay-android's single-file host with these changes:
  *  - the display size and density are read from the real main display instead of being the
  *    fixed 720x1280@320, which made the remote window a small letterboxed area;
  *  - it is compiled against the public SDK, so `createVirtualDisplay` is reached reflectively
- *    (it is a hidden API). Same runtime behaviour, buildable on a normal CI runner.
+ *    (it is a hidden API). Same runtime behaviour, buildable on a normal CI runner;
+ *  - `--probe` validates the whole path (context, hidden-API access, display service) and
+ *    exits, so the app can decide whether this host works before spending 15 s on it;
+ *  - `--size=WxH@DPI` overrides the detected geometry.
  *
- * Usage: app_process /system/bin vd.VdMain --serve
+ * The jar must contain `classes.dex`: ART loads dex, not Java bytecode. A jar of `.class`
+ * files starts and then aborts with `ClassNotFoundException: vd.VdMain`, which is what the
+ * classpath looked like before d8 ran in the build.
+ *
+ * Usage: app_process -Djava.class.path=/data/local/tmp/vd.jar /system/bin vd.VdMain --serve
  * The state file (/data/local/tmp/vdisplay.state) carries `display=`, `pid=` and `size=`.
  */
 public class VdMain {
@@ -38,9 +48,97 @@ public class VdMain {
     static volatile int frames = 0;
 
     static int W = 720, H = 1280, DPI = 320;
+    static boolean sizeForced = false;
+
+    /**
+     * A frame is only copied when the app asked for one: a full RGBA copy per frame is ~10 MB
+     * for a 1080x2400 display and would run at the refresh rate for nothing. The app touches
+     * `vdisplay.capture`; the reader thread notices, writes one PNG and clears the request.
+     */
+    static volatile boolean captureRequested = false;
 
     public static void main(final String[] args) {
+        boolean probe = contains(args, "--probe");
+
+        relaxHiddenApi();
+
+        if (parseSize(args)) {
+            System.out.println("FORCED_SIZE " + W + "x" + H + "@" + DPI);
+        }
+
+        Context ctx = buildContext();
+
+        if (probe) {
+            probeDisplay(ctx);
+            return;
+        }
+
+        final Context fctx = ctx;
+
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    work(fctx, args);
+                } catch (Throwable e) {
+                    System.out.println("FATAL: " + e);
+                    e.printStackTrace(System.out);
+                }
+            }
+        });
+        t.start();
+        Looper.loop();
+    }
+
+    static boolean contains(String[] args, String value) {
+        if (args == null) return false;
+
+        for (String arg : args) {
+            if (value.equals(arg)) return true;
+        }
+
+        return false;
+    }
+
+    /** `--size=1080x2400@440` - lets the app ask for a geometry when detection is wrong. */
+    static boolean parseSize(String[] args) {
+        if (args == null) return false;
+
+        for (String arg : args) {
+            if (arg == null || !arg.startsWith("--size=")) continue;
+
+            try {
+                String value = arg.substring("--size=".length());
+                String[] parts = value.split("@");
+                String[] geometry = parts[0].split("x");
+
+                int width = Integer.parseInt(geometry[0].trim());
+                int height = Integer.parseInt(geometry[1].trim());
+                int dpi = parts.length > 1 ? Integer.parseInt(parts[1].trim()) : DPI;
+
+                if (width > 0 && height > 0 && dpi > 0) {
+                    W = width;
+                    H = height;
+                    DPI = dpi;
+                    sizeForced = true;
+
+                    return true;
+                }
+            } catch (Throwable t) {
+                System.out.println("SIZE_ARG_FAIL " + t);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Uses the shell's own package context so the display is attributed to `com.android.shell`
+     * (the user the host runs as). Falling back to the system context keeps older builds
+     * working, where the shell package cannot be resolved this way.
+     */
+    static Context buildContext() {
         Context ctx = null;
+
         try {
             Looper.prepareMainLooper();
             Class<?> at = Class.forName("android.app.ActivityThread");
@@ -59,20 +157,58 @@ public class VdMain {
             t.printStackTrace(System.out);
         }
 
-        final Context fctx = ctx;
+        return ctx;
+    }
 
-        Thread t = new Thread(new Runnable() {
-            public void run() {
-                try {
-                    work(fctx, args);
-                } catch (Throwable e) {
-                    System.out.println("FATAL: " + e);
-                    e.printStackTrace(System.out);
-                }
-            }
-        });
-        t.start();
-        Looper.loop();
+    /**
+     * Hidden-API enforcement: as the shell user this usually fails (the exemption list is
+     * reserved for debuggable apps), but when it works `createVirtualDisplay` is reachable
+     * without any wrapper at all.
+     */
+    static void relaxHiddenApi() {
+        try {
+            Class<?> vmRuntime = Class.forName("dalvik.system.VMRuntime");
+            Object runtime = vmRuntime.getMethod("getRuntime").invoke(null);
+            vmRuntime.getMethod("setHiddenApiExemptions", String[].class)
+                    .invoke(runtime, (Object) new String[]{"L"});
+            System.out.println("HIDDEN_API_EXEMPT_OK");
+        } catch (Throwable t) {
+            System.out.println("HIDDEN_API_EXEMPT_FAIL " + t);
+        }
+    }
+
+    /** Validates everything except actually creating a display, then exits with 0. */
+    static void probeDisplay(Context ctx) {
+        if (ctx == null) {
+            System.out.println("PROBE_FAIL no-context");
+            System.out.println("PROBE_DONE");
+
+            return;
+        }
+
+        try {
+            Object service = ctx.getSystemService(Context.DISPLAY_SERVICE);
+            System.out.println("PROBE_DISPLAY_SERVICE " + (service != null));
+
+            Method method = DisplayManager.class.getMethod(
+                    "createVirtualDisplay",
+                    String.class,
+                    int.class,
+                    int.class,
+                    int.class,
+                    Surface.class,
+                    int.class,
+                    VirtualDisplay.Callback.class,
+                    Handler.class
+            );
+
+            System.out.println("PROBE_METHOD " + (method != null));
+            System.out.println("PROBE_OK");
+        } catch (Throwable t) {
+            System.out.println("PROBE_FAIL " + t);
+        }
+
+        System.out.println("PROBE_DONE");
     }
 
     /** Reads the main display's real size and density; keeps the defaults if it fails. */
@@ -123,10 +259,54 @@ public class VdMain {
         );
     }
 
+    /** Encodes the newest frame to PNG. Called on the reader thread, so it closes nothing. */
+    static void savePng(Image image) {
+        FileOutputStream out = null;
+
+        try {
+            Image.Plane plane = image.getPlanes()[0];
+            ByteBuffer buffer = plane.getBuffer();
+            int pixelStride = plane.getPixelStride();
+            int rowStride = plane.getRowStride();
+            int width = image.getWidth();
+            int height = image.getHeight();
+
+            int rowPadding = rowStride - pixelStride * width;
+
+            // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
+            // created wide enough to absorb the padding and then cropped
+            Bitmap padded = Bitmap.createBitmap(
+                    width + rowPadding / pixelStride,
+                    height,
+                    Bitmap.Config.ARGB_8888
+            );
+            padded.copyPixelsFromBuffer(buffer);
+
+            Bitmap cropped = Bitmap.createBitmap(padded, 0, 0, width, height);
+
+            out = new FileOutputStream(BASE + "/vdisplay-preview.png");
+            cropped.compress(Bitmap.CompressFormat.PNG, 100, out);
+            out.flush();
+
+            System.out.println("CAPTURE_OK " + width + "x" + height);
+        } catch (Throwable t) {
+            System.out.println("CAPTURE_FAIL " + t);
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     static void work(Context ctx, String[] args) throws Exception {
         if (ctx == null) return;
 
-        readMainDisplay(ctx);
+        if (!sizeForced) {
+            readMainDisplay(ctx);
+        }
 
         DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
         ImageReader reader = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, 3);
@@ -135,12 +315,18 @@ public class VdMain {
         reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
             public void onImageAvailable(ImageReader r) {
                 Image img = null;
+                boolean wantCapture = captureRequested;
                 try {
                     img = r.acquireLatestImage();
-                    if (img != null) frames++;
+                    if (img != null) {
+                        frames++;
+                        if (wantCapture) savePng(img);
+                    }
                 } catch (Throwable e) {
+                    if (wantCapture) System.out.println("CAPTURE_FAIL " + e);
                 } finally {
                     if (img != null) img.close();
+                    if (wantCapture) captureRequested = false;
                 }
             }
         }, new Handler(ht.getLooper()));
@@ -149,7 +335,7 @@ public class VdMain {
         int id = vd.getDisplay().getDisplayId();
         System.out.println("VD_CREATED id=" + id);
 
-        boolean serve = args.length > 0 && "--serve".equals(args[0]);
+        boolean serve = contains(args, "--serve");
 
         if (serve) {
             FileWriter fw = new FileWriter(BASE + "/vdisplay.state");
@@ -160,8 +346,14 @@ public class VdMain {
             System.out.println("VD_READY display=" + id + " size=" + W + "x" + H + "@" + DPI);
 
             File stop = new File(BASE + "/vdisplay.stop");
+            File capture = new File(BASE + "/vdisplay.capture");
             while (!stop.exists()) {
-                Thread.sleep(500);
+                if (!captureRequested && capture.exists()) {
+                    capture.delete();
+                    captureRequested = true;
+                }
+
+                Thread.sleep(200);
             }
 
             stop.delete();
@@ -173,16 +365,22 @@ public class VdMain {
             return;
         }
 
-        if (args.length >= 2) {
-            Intent i = new Intent(Intent.ACTION_MAIN).setClassName(args[0], args[1])
+        // `vd.VdMain com.example/com.example.MainActivity`: launch that component on the display
+        for (String arg : args) {
+            if (arg == null || !arg.contains("/")) continue;
+
+            String[] component = arg.split("/");
+            Intent i = new Intent(Intent.ACTION_MAIN).setClassName(component[0], component[1])
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             Bundle b = ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle();
             try {
                 ctx.startActivity(i, b);
-                System.out.println("LAUNCH_OK " + args[0] + "/" + args[1]);
+                System.out.println("LAUNCH_OK " + component[0] + "/" + component[1]);
             } catch (Throwable e) {
                 System.out.println("LAUNCH_FAIL " + e);
             }
+
+            break;
         }
 
         for (int s = 0; s < 300; s++) {
