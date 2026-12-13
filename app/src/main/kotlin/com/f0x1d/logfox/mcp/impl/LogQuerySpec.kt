@@ -141,9 +141,11 @@ internal fun List<LogLine>.takeMatchingAfter(
     if (start >= size || count <= 0) return emptyList()
 
     if (spec.isEmpty) {
-        val window = subList(start, size)
-
-        return if (window.size <= count) window else window.subList(window.size - count, window.size)
+        // From the *start* of the unseen window, exactly like the filtered branch below: taking
+        // the tail skipped everything in the middle when more than `count` lines arrived between
+        // two polls, and the client (which feeds `last_id` back as `since_id`) could never
+        // recover the skipped lines
+        return subList(start, minOf(start + count, size))
     }
 
     val result = ArrayList<LogLine>(minOf(count, 64))

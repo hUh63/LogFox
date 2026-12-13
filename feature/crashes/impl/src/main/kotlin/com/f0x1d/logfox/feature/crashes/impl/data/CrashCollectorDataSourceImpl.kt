@@ -25,6 +25,17 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : CrashCollectorDataSource {
 
+    /**
+     * File name stem for [crash]: timestamp + package.
+     *
+     * Two crashes of different apps can share the same millisecond (the timestamp comes from the
+     * first line of the crash), and the duplicate check only rejects the same package. A
+     * timestamp-only name made the second write truncate the first file, so two database rows
+     * pointed at one file and deleting either of them removed the other one's stack trace.
+     */
+    private fun fileKey(crash: AppCrash): String =
+        "${crash.dateAndTime}-${Integer.toHexString(crash.packageName.hashCode())}"
+
     private val logsDir = File(context.filesDir, "crashes").apply {
         if (!exists()) mkdirs()
     }
@@ -60,7 +71,7 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
                 // A failing disk must not swallow the crash itself: the row (and the
                 // notification) is more important than its log attachment
                 runCatching {
-                    File(logsDir, "${appCrash.dateAndTime}-crash.log").apply {
+                    File(logsDir, "${fileKey(appCrash)}-crash.log").apply {
                         writeText(crashLog)
                     }
                 }.onFailure { Timber.w(it, "Failed to write crash log") }.getOrNull()
@@ -72,7 +83,7 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
         // The crash log above only contains the crash's own lines. The dump keeps the whole
         // buffered logcat context around it (what happened right before the crash), which is
         // what the details screen and the zip export expose as a separate file.
-        val logDumpFile = if (collecting) writeLogDump(appCrash.dateAndTime) else null
+        val logDumpFile = if (collecting) writeLogDump(fileKey(appCrash)) else null
 
         val crashWithLog = appCrash.copy(
             logFile = logFile,
@@ -116,13 +127,13 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
      * Writes the whole buffered logcat to a file next to the crash log. Capped so a long
      * session cannot fill the disk: the dump is a context snapshot, not an archive.
      */
-    private suspend fun writeLogDump(dateAndTime: Long): File? = withContext(ioDispatcher) {
+    private suspend fun writeLogDump(key: String): File? = withContext(ioDispatcher) {
         runCatching {
             val lines = getLogsSnapshotUseCase()
 
             if (lines.isEmpty()) return@runCatching null
 
-            val dumpFile = File(logsDir, "$dateAndTime-dump.log")
+            val dumpFile = File(logsDir, "$key-dump.log")
             var writtenChars = 0L
             var writtenLines = 0
 

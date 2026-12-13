@@ -40,6 +40,7 @@ import java.util.UUID
 import timber.log.Timber
 import java.net.BindException
 import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -65,7 +66,18 @@ class McpServerManagerImpl @Inject constructor(
 
     private val tools: Map<String, McpTool> by lazy { buildToolsMap() }
 
+    @Volatile
     private var server: McpHttpServer? = null
+
+    /**
+     * Set by [stopNow], which runs from `onDestroy` and cannot take the suspend lifecycle lock.
+     *
+     * A stop that arrives while [startLocked] is awaiting the tool map or the token used to be
+     * lost: `server` was still null, so the stop returned, and start then bound the port with
+     * nobody left to close it - the server kept serving on the LAN with no service and no way
+     * to stop it (the next start reported "port in use"). Every suspension point re-checks it.
+     */
+    private val stopRequested = AtomicBoolean(false)
 
     // start()/stop() are called from onCreate and from every onStartCommand action, each in
     // its own coroutine. Two overlapping starts both saw `server == null`, both bound the
@@ -76,6 +88,7 @@ class McpServerManagerImpl @Inject constructor(
     // on the main thread: the first access loads a file from disk
     private val publishScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile
     override var port: Int = McpServerManager.DEFAULT_PORT
         private set
 
@@ -101,6 +114,8 @@ class McpServerManagerImpl @Inject constructor(
             return null
         }
 
+        stopRequested.set(false)
+
         Timber.d("[MCP] Server start requested on port $port")
         Timber.d("[MCP] Checking if port $port is free")
 
@@ -114,6 +129,12 @@ class McpServerManagerImpl @Inject constructor(
             // Building the tool map constructs every input/output schema; keeping it on the
             // caller's (main) thread made the first start visibly janky
             val preparedTools = withContext(Dispatchers.IO) { tools }
+
+            if (stopRequested.get()) {
+                Timber.d("[MCP] Stop requested while preparing, aborting start")
+
+                return null
+            }
 
             val instance = McpHttpServer(
                 port = port,
@@ -135,6 +156,16 @@ class McpServerManagerImpl @Inject constructor(
                 server = null
                 runCatching { instance.stop() }
                 throw e
+            }
+
+            // The service may have been destroyed while the socket was being bound
+            if (stopRequested.get()) {
+                Timber.d("[MCP] Stop requested while binding, releasing the server")
+
+                server = null
+                runCatching { instance.stop() }
+
+                return null
             }
 
             Timber.d("[MCP] Server start completed, isRunning=$isRunning")
@@ -207,6 +238,8 @@ class McpServerManagerImpl @Inject constructor(
     }
 
     override fun stopNow() {
+        stopRequested.set(true)
+
         val instance = server ?: return
 
         runCatching { instance.stop() }

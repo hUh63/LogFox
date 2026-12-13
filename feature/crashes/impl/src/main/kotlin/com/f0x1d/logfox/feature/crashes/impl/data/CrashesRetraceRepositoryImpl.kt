@@ -40,7 +40,22 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     private val mappingFile = File(context.filesDir, MAPPING_FILE_NAME)
 
     @Volatile
+    @Volatile
     private var cached: ProguardRetrace? = null
+
+    /**
+     * The stored mapping failed to parse, and at which file stamp.
+     *
+     * A failure used to leave `cached` null, so every call re-read and re-parsed the whole file
+     * (tens of MB, up to the size limit) - and the crash-details flow calls this on every
+     * database emission. A corrupt import therefore turned opening one crash into repeated
+     * full-file parses. The failure is remembered until the file changes (new import / clear).
+     */
+    @Volatile
+    private var failedStamp: Long = -1L
+
+    @Volatile
+    private var failureRemembered = false
 
     override fun isMappingAvailable(): Boolean = mappingFile.exists()
 
@@ -124,6 +139,8 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
         }
 
         cached = retrace
+        failureRemembered = false
+        failedStamp = -1L
 
         MappingImportResult.Success
     }
@@ -155,6 +172,8 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     override suspend fun clearMapping() = withContext(ioDispatcher) {
         runCatching { mappingFile.delete() }
         cached = null
+        failureRemembered = false
+        failedStamp = -1L
     }
 
     override fun retrace(text: String): String {
@@ -172,15 +191,23 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
 
         if (!mappingFile.exists()) return null
 
+        val stamp = mappingFile.lastModified()
+
+        if (failureRemembered && failedStamp == stamp) return null
+
         val parsed = runCatching {
             // Streamed: a mapping of tens of MB no longer needs to fit in a String first
             mappingFile.bufferedReader().use { reader -> ProguardRetrace.parse(reader) }
         }.getOrElse { throwable ->
             Timber.e(throwable, "Failed to parse stored ProGuard mapping")
+
+            failureRemembered = true
+            failedStamp = stamp
+
             null
         }
 
-        cached = parsed
+        if (parsed != null) cached = parsed
 
         return parsed
     }
