@@ -133,11 +133,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     private fun render(lines: List<LogLine>) {
-        val rowCount = linesAdapter.submit(lines)
+        val result = linesAdapter.submit(lines)
 
-        statusView.text = getString(Strings.lines_count, rowCount)
+        statusView.text = getString(Strings.lines_count, result.count)
 
-        if (linesAdapter.itemCount > 0) {
+        if (result.appended) {
             // Following the tail is the only useful behaviour on a display nobody can scroll
             listView.scrollToPosition(linesAdapter.itemCount - 1)
         }
@@ -152,7 +152,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         private val lines = ArrayList<LogLine>(CACHED_LINES)
 
-        fun submit(newLines: List<LogLine>): Int {
+        class RowResult(val count: Int, val appended: Boolean)
+
+        fun submit(newLines: List<LogLine>): RowResult {
             if (newLines.isEmpty()) {
                 if (lines.isNotEmpty()) {
                     val removed = lines.size
@@ -161,7 +163,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                     notifyItemRangeRemoved(0, removed)
                 }
 
-                return 0
+                return RowResult(0, false)
             }
 
             val start = indexOf(newLines[0].id)
@@ -171,7 +173,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                 lines.addAll(newLines)
                 notifyDataSetChanged()
 
-                return lines.size
+                return RowResult(lines.size, true)
             }
 
             if (start > 0) {
@@ -207,7 +209,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                 notifyItemRangeInserted(from, inserted)
             }
 
-            return lines.size
+            return RowResult(lines.size, inserted > 0 || start > 0)
         }
 
         private fun indexOf(id: Long): Int {

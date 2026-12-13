@@ -329,8 +329,11 @@ internal class LogsFragment :
                 send(LogsCommand.SwitchState)
             }
             setClickListenerOn(R.id.select_all_item) {
-                val visibleIds = adapter.currentList.mapTo(mutableSetOf()) { it.logLineId }
-                send(LogsCommand.SelectAll(visibleIds))
+                // Two ids instead of 10k boxed longs: the reducer keeps the selection as bounds
+                val first = adapter.currentList.firstOrNull()?.logLineId
+                val last = adapter.currentList.lastOrNull()?.logLineId
+
+                if (first != null && last != null) send(LogsCommand.SelectAll(first, last))
             }
             setClickListenerOn(R.id.search_item) {
                 send(LogsCommand.OpenSearch)

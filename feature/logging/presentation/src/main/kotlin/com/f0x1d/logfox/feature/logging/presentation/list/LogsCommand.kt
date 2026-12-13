@@ -26,7 +26,13 @@ internal sealed interface LogsCommand {
 
     data class SelectLine(val logLineId: Long, val selected: Boolean) : LogsCommand
 
-    data class SelectAll(val visibleIds: Set<Long>) : LogsCommand
+    /**
+     * Selects every visible line as the id range [firstId]..[lastId].
+     *
+     * The range is taken from the rendered rows (they are in id order), so the command costs
+     * nothing to build - the old version boxed every visible id into a set first.
+     */
+    data class SelectAll(val firstId: Long, val lastId: Long) : LogsCommand
 
     data object ClearSelection : LogsCommand
 

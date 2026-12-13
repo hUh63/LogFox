@@ -111,6 +111,7 @@ internal class LogsViewStateMapper @Inject constructor(
         val textSize: Int,
         val logsExpanded: Boolean,
         val selectedIds: Set<Long>,
+        val selectAllRange: LongRange?,
         val expandedOverrides: Map<Long, Boolean>,
         val selectedCount: Int,
     ) {
@@ -146,6 +147,7 @@ internal class LogsViewStateMapper @Inject constructor(
             prev.visibility === currentVisibility &&
             prev.sameFormat(state) &&
             prev.selectedIds === state.selectedIds &&
+            prev.selectAllRange == state.selectAllRange &&
             prev.expandedOverrides === state.expandedOverrides
         ) {
             prev
@@ -245,6 +247,7 @@ internal class LogsViewStateMapper @Inject constructor(
             textSize = state.textSize,
             logsExpanded = state.logsExpanded,
             selectedIds = state.selectedIds,
+            selectAllRange = state.selectAllRange,
             expandedOverrides = state.expandedOverrides,
             selectedCount = selectedCount,
         )
@@ -255,7 +258,7 @@ internal class LogsViewStateMapper @Inject constructor(
     /** Formats one line, reusing the cached item when nothing it depends on changed. */
     private fun mapLine(line: LogLine, state: LogsState, formatSignature: Int): LogLineItem {
         val expanded = state.expandedOverrides.getOrElse(line.id) { state.logsExpanded }
-        val selected = line.id in state.selectedIds
+        val selected = state.isSelected(line.id)
 
         // dateAndTime is part of the signature because line ids restart from 0 after
         // "clear logs" + "restart logging" (the buffer is empty, so the next session starts

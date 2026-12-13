@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
@@ -99,39 +100,19 @@ class LogStatsTool(
 
             val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
 
-            // One IntArray slot per level instead of a String-keyed map with boxed counters:
-            // a 60k-line pass used to do 60k map lookups and (above 127) 60k boxed increments
-            val levelCounts = IntArray(LogLevel.entries.size)
-            val tags = HashMap<String, Int>()
-            val packages = HashMap<String, Int>()
-            val errorLines = ArrayDeque<LogLine>(errors)
-
-            for (position in start until lines.size) {
-                val line = lines[position]
-
-                if (levelFilter != null && line.level != levelFilter) continue
-
-                levelCounts[line.level.ordinal]++
-                if (line.tag.isNotEmpty()) tags.merge(line.tag, 1, Int::plus)
-
-                val packageName = line.packageName
-                if (!packageName.isNullOrEmpty()) packages.merge(packageName, 1, Int::plus)
-
-                if (errors > 0 && line.level.isProblem()) {
-                    errorLines.addLast(line)
-                    if (errorLines.size > errors) errorLines.removeFirst()
-                }
-            }
+            // One shared pass over the window; log_timeline reads the same scan instead of
+            // walking the buffer again
+            val scan = LogSnapshotScan.of(lines, start, LogQuerySpec(level = levelFilter))
 
             Stats(
                 total = lines.size - start,
                 buffered = lines.size,
                 newestId = lines.lastOrNull()?.id,
                 oldestId = if (start < lines.size) lines[start].id else null,
-                levels = buildLevelCounts(levelCounts),
-                tags = tags.entries.sortedByDescending { it.value }.take(top),
-                packages = packages.entries.sortedByDescending { it.value }.take(top),
-                errors = errorLines.toList(),
+                levels = buildLevelCounts(scan.levelCounts),
+                tags = scan.tags.entries.sortedByDescending { it.value }.take(top),
+                packages = scan.packages.entries.sortedByDescending { it.value }.take(top),
+                errors = if (errors == 0) emptyList() else scan.errorLines.takeLast(errors),
             )
         }
 
@@ -220,6 +201,3 @@ class LogStatsTool(
         const val MAX_ERRORS = 100
     }
 }
-
-/** Levels that deserve to be surfaced by default: errors and fatals. */
-private fun LogLevel.isProblem(): Boolean = this == LogLevel.ERROR || this == LogLevel.FATAL

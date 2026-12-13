@@ -8,7 +8,8 @@ import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
@@ -30,6 +31,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : VirtualDisplayUseCase {
 
+    // Start/stop are user-driven and each spawns/parks a privileged process; a double tap used
+    // to run two hosts and leave the first display unknown to the state file
+    private val lifecycleMutex = Mutex()
+
     override suspend fun isSupported(): Boolean =
         runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
 
@@ -37,7 +42,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         readState()
     }
 
-    override suspend fun start(): VirtualDisplayUseCase.Result = withContext(ioDispatcher) {
+    override suspend fun start(): VirtualDisplayUseCase.Result = lifecycleMutex.withLock {
+        withContext(ioDispatcher) {
         if (!isSupported()) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
 
         deployHost()?.let { return@withContext VirtualDisplayUseCase.Result.Failed(it) }
@@ -53,10 +59,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             )
         }
 
-        VirtualDisplayUseCase.Result.Ready(displayId)
+            VirtualDisplayUseCase.Result.Ready(displayId)
+        }
     }
 
-    override suspend fun stop() = withContext(ioDispatcher) {
+    override suspend fun stop() = lifecycleMutex.withLock {
+        withContext(ioDispatcher) {
         if (!isSupported()) return@withContext
 
         // The host polls for this file, so touching it is an orderly shutdown that releases the
@@ -69,6 +77,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 "touch $STOP_PATH; pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH; echo STOPPED",
             )
         }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
+        }
     }
 
     private suspend fun deployHost(): String? {
@@ -126,17 +135,27 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             return null
         }
 
-        // The host writes the state file once the display exists; polling that file is cheaper
-        // and more reliable than scraping logcat
-        val deadline = System.currentTimeMillis() + START_TIMEOUT_MS
+        // Wait inside the shell: one privileged call instead of a binder round trip every
+        // 250 ms (up to 60 of them), and the wait happens in the shell process rather than in
+        // a coroutine that has to wake up repeatedly
+        val waited = runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "i=0; while [ \$i -lt $MAX_STATE_CHECKS ]; do [ -s $STATE_PATH ] && break; " +
+                    "sleep 0.2; i=\$((i+1)); done; cat $STATE_PATH 2>/dev/null",
+            )
+        }.getOrNull()
 
-        while (System.currentTimeMillis() < deadline) {
-            readState()?.let { return it }
+        val displayId = waited
+            ?.output
+            ?.lineSequence()
+            ?.firstOrNull { it.startsWith("display=") }
+            ?.removePrefix("display=")
+            ?.trim()
+            ?.toIntOrNull()
 
-            delay(STATE_POLL_MS)
-        }
-
-        return null
+        return displayId
     }
 
     private suspend fun showOnDisplay(displayId: Int): Boolean = runCatching {
@@ -188,7 +207,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
          */
         const val LOGS_ACTIVITY = "com.f0x1d.logfox.vdisplay.VirtualDisplayLogsActivity"
 
-        const val START_TIMEOUT_MS = 15_000L
-        const val STATE_POLL_MS = 250L
+        /** 75 x 200 ms - the same 15 s budget the polling loop had, spent inside the shell. */
+        const val MAX_STATE_CHECKS = 75
     }
 }

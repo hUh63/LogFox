@@ -124,10 +124,14 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
 
         is LogsCommand.ItemClicked -> {
-            if (state.selectedIds.isNotEmpty()) {
-                val newIds = state.selectedIds.toggle(command.logLineId)
-                state.copy(selectedIds = newIds, logsChanged = true)
-                    .withSideEffects(LogsSideEffect.SyncSelectedLines(state.logsByIds(newIds)))
+            if (state.hasSelection()) {
+                // Changing one row needs concrete ids; the "all" bounds are expanded once here
+                // instead of on every rendering pass
+                val expanded = state.expandSelection()
+                val newIds = expanded.selectedIds.toggle(command.logLineId)
+
+                expanded.copy(selectedIds = newIds, logsChanged = true)
+                    .withSideEffects(LogsSideEffect.SyncSelectedLines(expanded.logsByIds(newIds)))
             } else {
                 val currentExpanded = state.expandedOverrides.getOrElse(command.logLineId) {
                     state.logsExpanded
@@ -140,31 +144,39 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
 
         is LogsCommand.SelectLine -> {
+            val expanded = state.expandSelection()
+
             val newIds = if (command.selected) {
-                state.selectedIds + command.logLineId
+                expanded.selectedIds + command.logLineId
             } else {
-                state.selectedIds - command.logLineId
+                expanded.selectedIds - command.logLineId
             }
-            state.copy(selectedIds = newIds, logsChanged = true)
-                .withSideEffects(LogsSideEffect.SyncSelectedLines(state.logsByIds(newIds)))
+
+            expanded.copy(selectedIds = newIds, logsChanged = true)
+                .withSideEffects(LogsSideEffect.SyncSelectedLines(expanded.logsByIds(newIds)))
         }
 
         is LogsCommand.SelectAll -> {
             // "Select all" used to toggle to an empty selection on the second tap, which
             // deselected everything and left selection mode - the opposite of the label.
             // Deselecting is the job of the close button / ClearSelection.
-            if (state.selectedIds == command.visibleIds) {
+            val range = command.firstId..command.lastId
+
+            if (state.selectAllRange == range) {
                 state.noSideEffects()
             } else {
-                state.copy(selectedIds = command.visibleIds, logsChanged = true)
-                    .withSideEffects(
-                        LogsSideEffect.SyncSelectedLines(state.logsByIds(command.visibleIds)),
-                    )
+                // O(1): the selection is kept as id bounds, and no id is boxed. Copy/export
+                // resolve the bounds against the visible rows when they are actually used.
+                state.copy(
+                    selectedIds = emptySet(),
+                    selectAllRange = range,
+                    logsChanged = true,
+                ).noSideEffects()
             }
         }
 
         is LogsCommand.ClearSelection -> {
-            state.copy(selectedIds = emptySet(), logsChanged = true)
+            state.copy(selectedIds = emptySet(), selectAllRange = null, logsChanged = true)
                 .withSideEffects(LogsSideEffect.SyncSelectedLines(emptyList()))
         }
 
@@ -316,7 +328,14 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
 
         is LogsCommand.OpenExtendedCopy -> {
-            state.withSideEffects(LogsSideEffect.NavigateToExtendedCopy)
+            // The extended-copy screen reads the shared selection source, so a lazy "all"
+            // selection is materialised right before it opens (once, not per tick)
+            val expanded = state.expandSelection()
+
+            expanded.withSideEffects(
+                LogsSideEffect.SyncSelectedLines(expanded.selectedLines()),
+                LogsSideEffect.NavigateToExtendedCopy,
+            )
         }
 
         is LogsCommand.SetLevelFilter -> {
@@ -380,8 +399,32 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
     }
 
-    private fun LogsState.selectedLines(): List<LogLine> =
-        logsByIds(selectedIds)
+    private fun LogsState.selectedLines(): List<LogLine> {
+        val range = selectAllRange
+
+        if (range == null) return logsByIds(selectedIds)
+
+        // Bounds -> concrete lines, resolved against the same visibility rules the list uses
+        return visibleLogs().filter { it.id in range }
+    }
+
+    /**
+     * Turns the lazy "all visible" bounds into an explicit id set.
+     *
+     * Only selection *changes* need ids; a pure "select all" stays a range so the tap is O(1)
+     * no matter how many rows are on screen.
+     */
+    private fun LogsState.expandSelection(): LogsState {
+        val range = selectAllRange ?: return this
+
+        return copy(
+            selectedIds = visibleLogs()
+                .asSequence()
+                .filter { it.id in range }
+                .mapTo(HashSet()) { it.id },
+            selectAllRange = null,
+        )
+    }
 
     /**
      * Mirrors [LogsViewStateMapper] exactly: the toolbar counts only lines that survived the

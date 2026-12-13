@@ -138,28 +138,21 @@ class LogTimelineTool(
         spec: LogQuerySpec,
         requestedBuckets: Int,
     ): Timeline {
-        var scanned = 0
+        // Shared with log_stats: the line predicate runs once, and the bucket pass below only
+        // touches flat arrays instead of visiting every LogLine a second time
+        val scan = LogSnapshotScan.of(lines, start, spec, floorTime)
+
+        if (scan.matched == 0) return Timeline(0, 0, 0, 0, scan.scanned, emptyList())
+
         var minTime = Long.MAX_VALUE
         var maxTime = Long.MIN_VALUE
-        var total = 0
 
-        // Pass 1: only the range and the total, so the bucket width can adapt to the data
-        for (position in start until lines.size) {
-            val line = lines[position]
+        for (index in 0 until scan.matched) {
+            val time = scan.times[index]
 
-            if (floorTime != null && line.dateAndTime < floorTime) continue
-
-            scanned++
-
-            if (!spec.matches(line)) continue
-
-            total++
-
-            if (line.dateAndTime < minTime) minTime = line.dateAndTime
-            if (line.dateAndTime > maxTime) maxTime = line.dateAndTime
+            if (time < minTime) minTime = time
+            if (time > maxTime) maxTime = time
         }
-
-        if (total == 0) return Timeline(0, 0, 0, 0, scanned, emptyList())
 
         val span = (maxTime - minTime).coerceAtLeast(1)
         val bucketMs = ceilDiv(span + 1, requestedBuckets.toLong()).coerceAtLeast(1)
@@ -169,22 +162,16 @@ class LogTimelineTool(
         val levels = Array(used) { IntArray(LEVELS.size) }
         val lastIds = LongArray(used) { -1L }
 
-        // Pass 2: fill the buckets
-        for (position in start until lines.size) {
-            val line = lines[position]
+        for (index in 0 until scan.matched) {
+            val bucket = ((scan.times[index] - minTime) / bucketMs).toInt().coerceIn(0, used - 1)
 
-            if (floorTime != null && line.dateAndTime < floorTime) continue
-            if (!spec.matches(line)) continue
+            counts[bucket]++
 
-            val index = ((line.dateAndTime - minTime) / bucketMs).toInt().coerceIn(0, used - 1)
+            val level = scan.levels[index].toInt()
 
-            counts[index]++
+            if (level in levels[bucket].indices) levels[bucket][level]++
 
-            val levelIndex = LEVELS.indexOf(line.level)
-
-            if (levelIndex >= 0) levels[index][levelIndex]++
-
-            lastIds[index] = line.id
+            lastIds[bucket] = scan.ids[index]
         }
 
         val bucketList = ArrayList<Bucket>(used)
@@ -204,8 +191,8 @@ class LogTimelineTool(
             fromMs = minTime,
             toMs = maxTime,
             bucketMs = bucketMs,
-            total = total,
-            scanned = scanned,
+            total = scan.matched,
+            scanned = scan.scanned,
             buckets = bucketList,
         )
     }

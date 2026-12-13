@@ -22,6 +22,15 @@ internal data class LogsState(
     val filters: List<UserFilter>,
     val showLogValues: ShowLogValues,
     val selectedIds: Set<Long>,
+    /**
+     * Id bounds of the last "select all", as `firstId..lastId` at the moment it was tapped.
+     *
+     * Selecting 10k lines used to box every id into a `HashSet` on the main thread for a click
+     * whose result is "all of these". The bounds express the same thing in O(1); the explicit
+     * [selectedIds] set is only used again once the user changes the selection (see
+     * `expandSelection`), which is a real decision and happens once.
+     */
+    val selectAllRange: LongRange? = null,
     val expandedOverrides: Map<Long, Boolean>,
     val logsExpanded: Boolean,
     val textSize: Int,
@@ -46,4 +55,11 @@ internal data class LogsState(
     val pendingExportLines: List<LogLine>? = null,
     /** Same snapshot trick for "save current logs" (which exports the visible list). */
     val pendingSaveCurrentLines: List<LogLine>? = null,
-)
+) {
+
+    /** Whether anything is selected, in either representation. */
+    fun hasSelection(): Boolean = selectAllRange != null || selectedIds.isNotEmpty()
+
+    fun isSelected(id: Long): Boolean =
+        (selectAllRange != null && id in selectAllRange) || id in selectedIds
+}
