@@ -49,6 +49,14 @@ interface VirtualDisplayUseCase {
      */
     suspend fun tap(x: Int, y: Int): Boolean
 
+    /**
+     * Swipes on the running display, in display pixels.
+     *
+     * Pairs with [tap]: together they are enough to scroll the log window on a display that is
+     * never drawn on screen.
+     */
+    suspend fun swipe(fromX: Int, fromY: Int, toX: Int, toY: Int, durationMs: Int = 200): Boolean
+
     /** Releases the display. Safe to call when nothing is running. */
     suspend fun stop()
 }

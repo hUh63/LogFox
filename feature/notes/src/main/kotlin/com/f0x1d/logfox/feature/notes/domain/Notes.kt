@@ -30,6 +30,17 @@ interface DeleteNoteUseCase {
 }
 
 /**
+ * Live page of note summaries (body truncated by SQLite), for the notes list.
+ *
+ * The list used to collect every note with its whole body and render a page of it: a note
+ * holding a pasted log dump made the first frame - and every keystroke in the search field -
+ * copy megabytes into the heap.
+ */
+interface GetNoteSummariesFlowUseCase {
+    operator fun invoke(limit: Int = 500, previewLength: Int = 200): Flow<List<NoteSummary>>
+}
+
+/**
  * One page of notes, with the body already truncated by SQLite.
  *
  * Listing used to read the whole table (bodies included) and then drop all but a page in memory.

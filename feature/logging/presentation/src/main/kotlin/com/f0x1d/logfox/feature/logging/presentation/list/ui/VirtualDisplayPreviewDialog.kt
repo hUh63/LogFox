@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.logging.presentation.list.ui
 import android.app.Dialog
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.view.GestureDetector
 import android.view.MotionEvent
 import android.os.Bundle
 import android.util.TypedValue
@@ -47,6 +48,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private var lastTouch: Pair<Float, Float> = -1f to -1f
 
+    private var gestureDetector: GestureDetector? = null
+
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val context = requireContext()
         val padding = (16 * resources.displayMetrics.density).toInt()
@@ -71,9 +74,36 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             )
         }
 
+        gestureDetector = GestureDetector(
+            context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onFling(
+                    first: MotionEvent?,
+                    second: MotionEvent?,
+                    velocityX: Float,
+                    velocityY: Float,
+                ): Boolean {
+                    if (first == null || second == null) return false
+
+                    val from = toDisplayPoint(first.x, first.y)
+                    val to = toDisplayPoint(second.x, second.y)
+
+                    if (from[0] < 0 || to[0] < 0) return false
+
+                    lifecycleScope.launch {
+                        runCatching {
+                            virtualDisplayUseCase.swipe(from[0], from[1], to[0], to[1])
+                        }.getOrDefault(false)
+                    }
+
+                    return true
+                }
+            },
+        )
+
         // A tap on the frame is a tap on the display: the inverse image matrix turns the touch
         // point into frame pixels, which are display pixels, and the host injects it
-        imageView.setOnClickListener { view ->
+        imageView.setOnClickListener { _ ->
             val x = lastTouch.first
             val y = lastTouch.second
             val width = frameWidth
@@ -81,15 +111,12 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
             if (width <= 0 || height <= 0 || x < 0 || y < 0) return@setOnClickListener
 
-            val point = floatArrayOf(x.toFloat(), y.toFloat())
-            val inverse = Matrix()
+            val point = toDisplayPoint(x, y)
 
-            if (!view.imageMatrix.invert(inverse)) return@setOnClickListener
+            if (point[0] < 0 || point[1] < 0) return@setOnClickListener
 
-            inverse.mapPoints(point)
-
-            val displayX = point[0].toInt().coerceIn(0, width - 1)
-            val displayY = point[1].toInt().coerceIn(0, height - 1)
+            val displayX = point[0]
+            val displayY = point[1]
 
             lifecycleScope.launch {
                 val ok = runCatching { virtualDisplayUseCase.tap(displayX, displayY) }.getOrDefault(false)
@@ -100,11 +127,13 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             }
         }
 
-        imageView.setOnTouchListener { _, event ->
+        imageView.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> lastTouch = event.x to event.y
                 MotionEvent.ACTION_UP -> lastTouch = event.x to event.y
             }
+
+            gestureDetector?.onTouchEvent(event)
 
             // false: the click listener above still receives the gesture
             false
@@ -167,6 +196,26 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         imageView.setImageDrawable(null)
 
         super.onDestroyView()
+    }
+
+    /** View coordinates to display pixels; (-1, -1) when the frame is not drawn yet. */
+    private fun toDisplayPoint(viewX: Float, viewY: Float): IntArray {
+        val width = frameWidth
+        val height = frameHeight
+
+        if (width <= 0 || height <= 0) return intArrayOf(-1, -1)
+
+        val point = floatArrayOf(viewX, viewY)
+        val inverse = Matrix()
+
+        if (!imageView.imageMatrix.invert(inverse)) return intArrayOf(-1, -1)
+
+        inverse.mapPoints(point)
+
+        return intArrayOf(
+            point[0].toInt().coerceIn(0, width - 1),
+            point[1].toInt().coerceIn(0, height - 1),
+        )
     }
 
     private companion object {

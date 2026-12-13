@@ -135,6 +135,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }.onFailure { Timber.w(it, "Tapping display $displayId failed") }.isSuccess
     }
 
+    override suspend fun swipe(
+        fromX: Int,
+        fromY: Int,
+        toX: Int,
+        toY: Int,
+        durationMs: Int,
+    ): Boolean = withContext(ioDispatcher) {
+        val displayId = readState() ?: return@withContext false
+
+        runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "input -d $displayId swipe $fromX $fromY $toX $toY $durationMs",
+            )
+        }.onFailure { Timber.w(it, "Swiping display $displayId failed") }.isSuccess
+    }
+
     override suspend fun stop() = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
         if (!isSupported()) return@withContext

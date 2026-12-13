@@ -22,6 +22,9 @@ internal class CrashesRepositoryImpl @Inject constructor(
 ) : CrashesRepository {
 
     override fun getAllAsFlow(): Flow<List<AppCrash>> = appCrashDataSource.getAllAsFlow()
+        .map { list -> list.map { it.toDomainModel() } }
+        .distinctUntilChanged()
+        .flowOn(ioDispatcher)
 
     override fun getAllByPackageAsFlow(packageName: String): Flow<List<AppCrash>> =
         appCrashDataSource.getAllByPackageAsFlow(packageName)
