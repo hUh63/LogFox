@@ -244,4 +244,13 @@
     <string name="virtual_display_actions_failed">動作執行失敗（已解析 %1$d 個動作）</string>
     <string name="virtual_display_launch_hint">在虛擬螢幕開啟應用程式：com.android.settings/.Settings</string>
     <string name="virtual_display_launch_run">開啟</string>
+    <string name="virtual_display_record_start">錄製</string>
+    <string name="virtual_display_record_stop">停止錄製</string>
+    <string name="virtual_display_record_started">正在錄製：操作虛擬螢幕，完成後點「停止錄製」</string>
+    <string name="virtual_display_record_saved">已儲存 %1$d 個動作</string>
+    <string name="virtual_display_record_empty">沒有錄到動作</string>
+    <string name="virtual_display_record_replay">回放</string>
+    <string name="virtual_display_record_played">已回放 %1$d 個動作</string>
+    <string name="virtual_display_record_replay_failed">回放失敗（錄製了 %1$d 個動作）</string>
+    <string name="virtual_display_record_none">還沒有錄製</string>
 </resources>

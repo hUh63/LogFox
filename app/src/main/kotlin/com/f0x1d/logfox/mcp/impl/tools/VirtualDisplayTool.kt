@@ -2,10 +2,13 @@ package com.f0x1d.logfox.mcp.impl.tools
 
 import android.content.Context
 import android.util.Base64
+import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.toScriptLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.impl.intOrNull
@@ -29,16 +32,21 @@ import java.io.File
 class VirtualDisplayTool(
     private val context: Context,
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
+    private val recorder: VirtualDisplayRecorder,
+    private val playRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
 ) : McpTool {
 
     override val name: String = "virtual_display"
 
     override val description: String =
         "Operate LogFox's hidden virtual display. Actions: status, start, stop, preview, script, " +
-            "tap, swipe, text, key, launch. A virtual display is invisible, so use preview to " +
-            "see it, then tap/swipe/text/key/launch (or a whole script) to drive it. " +
-            "script takes one step per line: tap X Y | swipe X1 Y1 X2 Y2 [ms] | key BACK | " +
-            "text hello | start com.android.settings/.Settings | wait 500."
+            "tap, swipe, text, key, launch, record_start, record_stop, record_cancel, " +
+            "record_list, record_get, record_play, record_delete. A virtual display is invisible, " +
+            "so use preview to see it, then tap/swipe/text/key/launch (or a whole script) to " +
+            "drive it. script takes one step per line: tap X Y | swipe X1 Y1 X2 Y2 [ms] | " +
+            "key BACK | text hello | start com.android.settings/.Settings | wait 500. " +
+            "record_start/record_stop capture the steps you drive in between, and record_play " +
+            "replays them (speed > 1 shortens the waits) - record once, replay as often as needed."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -81,6 +89,15 @@ class VirtualDisplayTool(
                     },
                 )
                 add("query", stringProp("action=start: text filter shown on the display"))
+                add("name", stringProp("action=record_start: recording name (default: timestamp)"))
+                add("recording_id", stringProp("action=record_play / record_get / record_delete"))
+                add(
+                    "speed",
+                    JsonObject().apply {
+                        addProperty("type", "number")
+                        addProperty("description", "action=record_play: 1 = recorded speed, 2 = twice as fast")
+                    },
+                )
                 add(
                     "inline",
                     JsonObject().apply {
@@ -146,6 +163,13 @@ class VirtualDisplayTool(
                 listOf(VirtualDisplayAction.Start(params.stringOrNull("component").orEmpty())),
                 action,
             )
+            "record_start" -> recordStart(params)
+            "record_stop" -> recordStop()
+            "record_cancel" -> recordCancel()
+            "record_list" -> recordList()
+            "record_get" -> recordGet(params)
+            "record_play" -> recordPlay(params)
+            "record_delete" -> recordDelete(params)
             else -> ToolResult.Error("Unknown action: $action")
         }
     } catch (e: Exception) {
@@ -261,8 +285,168 @@ class VirtualDisplayTool(
         )
     }
 
+    private fun recordStart(params: JsonObject): ToolResult {
+        if (!recorder.start(params.stringOrNull("name"))) {
+            return ToolResult.Error("a recording is already in progress; call record_stop first")
+        }
+
+        val name = recorder.recordingName().orEmpty()
+        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+        if (displayId == null) {
+            // Stop right away: a recording nobody can replay (no display) would just be noise
+            recorder.cancel()
+
+            return ToolResult.Error("no display is running: call action=start first")
+        }
+
+        return ToolResult.text(
+            "recording '$name' on display $displayId: drive it, then call record_stop",
+            JsonObject().apply {
+                addProperty("action", "record_start")
+                addProperty("ok", true)
+                addProperty("name", name)
+                addProperty("display_id", displayId)
+            },
+        )
+    }
+
+    private fun recordStop(): ToolResult {
+        val recording = recorder.stop()
+            ?: return ToolResult.text(
+                "nothing was recorded",
+                JsonObject().apply {
+                    addProperty("action", "record_stop")
+                    addProperty("ok", false)
+                    addProperty("steps", 0)
+                },
+            )
+
+        return ToolResult.text(
+            "recorded ${recording.actions.size} step(s) as '${recording.name}' (id ${recording.id})",
+            JsonObject().apply {
+                addProperty("action", "record_stop")
+                addProperty("ok", true)
+                addProperty("id", recording.id)
+                addProperty("name", recording.name)
+                addProperty("steps", recording.actions.size)
+                addProperty("script", recording.toScript())
+            },
+        )
+    }
+
+    private fun recordCancel(): ToolResult {
+        val wasRecording = recorder.isRecording()
+
+        recorder.cancel()
+
+        return ToolResult.text(
+            if (wasRecording) "recording discarded" else "no recording was in progress",
+            JsonObject().apply {
+                addProperty("action", "record_cancel")
+                addProperty("ok", wasRecording)
+            },
+        )
+    }
+
+    private fun recordList(): ToolResult {
+        val recordings = recorder.list()
+
+        val array = JsonArray()
+
+        recordings.forEach { recording ->
+            array.add(
+                JsonObject().apply {
+                    addProperty("id", recording.id)
+                    addProperty("name", recording.name)
+                    addProperty("created_at", recording.createdAt)
+                    addProperty("steps", recording.actions.size)
+                    // One line per step, capped: the list answers "what do I have", not "what
+                    // does each one do" (that is record_get)
+                    addProperty("preview", recording.actions.take(PREVIEW_STEPS).joinToString("\n") { it.toScriptLine() })
+                },
+            )
+        }
+
+        return ToolResult.text(
+            if (recordings.isEmpty()) {
+                "no recordings yet"
+            } else {
+                recordings.joinToString("\n") { recording ->
+                    "${recording.id}  ${recording.name}  ${recording.actions.size} step(s)"
+                }
+            },
+            JsonObject().apply {
+                addProperty("action", "record_list")
+                addProperty("ok", true)
+                add("recordings", array)
+            },
+        )
+    }
+
+    private fun recordGet(params: JsonObject): ToolResult {
+        val id = params.stringOrNull("recording_id")
+
+        val recording = id?.let(recorder::get)
+            ?: return ToolResult.Error("no such recording: $id (use action=record_list)")
+
+        return ToolResult.text(
+            recording.toScript(),
+            JsonObject().apply {
+                addProperty("action", "record_get")
+                addProperty("ok", true)
+                addProperty("id", recording.id)
+                addProperty("name", recording.name)
+                addProperty("steps", recording.actions.size)
+                addProperty("script", recording.toScript())
+            },
+        )
+    }
+
+    private suspend fun recordPlay(params: JsonObject): ToolResult {
+        val id = params.stringOrNull("recording_id")
+            ?: return ToolResult.Error("recording_id is required")
+
+        val speed = params.get("speed")?.asFloat ?: 1f
+
+        if (speed <= 0f) return ToolResult.Error("speed must be greater than 0")
+
+        val played = playRecordingUseCase(id, speed)
+
+        return ToolResult.text(
+            if (played) "replayed recording $id at ${speed}x" else "replay failed (unknown id or no running display)",
+            JsonObject().apply {
+                addProperty("action", "record_play")
+                addProperty("ok", played)
+                addProperty("id", id)
+                addProperty("speed", speed)
+            },
+        )
+    }
+
+    private fun recordDelete(params: JsonObject): ToolResult {
+        val id = params.stringOrNull("recording_id")
+            ?: return ToolResult.Error("recording_id is required")
+
+        val deleted = recorder.delete(id)
+
+        return ToolResult.text(
+            if (deleted) "deleted recording $id" else "no such recording: $id",
+            JsonObject().apply {
+                addProperty("action", "record_delete")
+                addProperty("ok", deleted)
+                addProperty("id", id)
+            },
+        )
+    }
+
     private fun requireInt(params: JsonObject, name: String): Int =
         params.intOrNull(name) ?: throw IllegalArgumentException("'$name' is required")
+
+    private companion object {
+        /** Steps shown per recording in a list answer. */
+        const val PREVIEW_STEPS = 5
+    }
 
     private fun intProp(description: String): JsonObject = JsonObject().apply {
         addProperty("type", "integer")

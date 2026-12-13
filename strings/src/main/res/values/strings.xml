@@ -339,4 +339,13 @@
     <string name="virtual_display_actions_failed">Could not run the steps (%1$d step(s) parsed)</string>
     <string name="virtual_display_launch_hint">Open an app on the display: com.android.settings/.Settings</string>
     <string name="virtual_display_launch_run">Open</string>
+    <string name="virtual_display_record_start">Record</string>
+    <string name="virtual_display_record_stop">Stop recording</string>
+    <string name="virtual_display_record_started">Recording: drive the display, then tap Stop</string>
+    <string name="virtual_display_record_saved">Saved %1$d step(s)</string>
+    <string name="virtual_display_record_empty">Nothing was recorded</string>
+    <string name="virtual_display_record_replay">Replay</string>
+    <string name="virtual_display_record_played">Replayed %1$d step(s)</string>
+    <string name="virtual_display_record_replay_failed">Replay failed (%1$d step(s) recorded)</string>
+    <string name="virtual_display_record_none">No recording yet</string>
 </resources>

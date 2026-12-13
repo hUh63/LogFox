@@ -1,0 +1,291 @@
+package com.f0x1d.logfox.feature.logging.impl.vdisplay
+
+import android.content.Context
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecording
+import dagger.hilt.android.qualifiers.ApplicationContext
+import org.json.JSONArray
+import org.json.JSONObject
+import timber.log.Timber
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Records steps and keeps them in `files/virtual_display/recordings.json`.
+ *
+ * Capture is in-memory while recording: every step would otherwise rewrite the file, and a
+ * drag-based script is dozens of steps. The file is written once when [stop] is called, through
+ * a temporary file and a rename, so a kill in the middle cannot leave a half-written list (the
+ * previous recordings stay readable).
+ */
+@Singleton
+internal class VirtualDisplayRecorderImpl @Inject constructor(
+    @ApplicationContext private val context: Context,
+) : VirtualDisplayRecorder {
+
+    private val lock = Any()
+
+    private var captured: MutableList<VirtualDisplayAction>? = null
+    private var currentName: String? = null
+
+    /** False while a playback runs, so it does not record itself. */
+    @Volatile
+    private var capturing = true
+
+    /** Parsed list, read from disk once per process until something is written. */
+    @Volatile
+    private var cached: List<VirtualDisplayRecording>? = null
+
+    private val file: File
+        get() = File(context.filesDir, "$DIR_NAME/recordings.json")
+
+    override fun isRecording(): Boolean = synchronized(lock) { captured != null }
+
+    override fun recordingName(): String? = synchronized(lock) { captured?.let { currentName } }
+
+    override fun start(name: String?): Boolean = synchronized(lock) {
+        if (captured != null) return false
+
+        captured = mutableListOf()
+        currentName = name?.takeIf { it.isNotBlank() } ?: defaultName()
+
+        true
+    }
+
+    override fun cancel() = synchronized(lock) {
+        captured = null
+        currentName = null
+    }
+
+    override fun stop(): VirtualDisplayRecording? {
+        var buffer: MutableList<VirtualDisplayAction>? = null
+        var name = ""
+
+        synchronized(lock) {
+            buffer = captured ?: return null
+            name = currentName ?: defaultName()
+
+            captured = null
+            currentName = null
+        }
+
+        val actions = buffer?.toList().orEmpty()
+
+        // A recording without steps is a mistap, not a recording
+        if (actions.isEmpty()) return null
+
+        val recording = VirtualDisplayRecording(
+            id = System.currentTimeMillis().toString(),
+            name = name,
+            createdAt = System.currentTimeMillis(),
+            actions = actions,
+        )
+
+        val existing = list()
+
+        write(
+            (existing + recording)
+                .sortedByDescending { it.createdAt }
+                .take(MAX_RECORDINGS),
+        )
+
+        return recording
+    }
+
+    override fun append(action: VirtualDisplayAction) {
+        synchronized(lock) {
+            if (!capturing) return
+
+            captured?.add(action)
+        }
+    }
+
+    override suspend fun <T> withoutCapture(block: suspend () -> T): T {
+        val previous = capturing
+        capturing = false
+
+        return try {
+            block()
+        } finally {
+            capturing = previous
+        }
+    }
+
+    override fun list(): List<VirtualDisplayRecording> {
+        cached?.let { return it }
+
+        val parsed = read()
+
+        cached = parsed
+
+        return parsed
+    }
+
+    override fun get(id: String): VirtualDisplayRecording? =
+        list().firstOrNull { recording -> recording.id == id }
+
+    override fun delete(id: String): Boolean {
+        val remaining = list().filterNot { it.id == id }
+
+        if (remaining.size == list().size) return false
+
+        write(remaining)
+
+        return true
+    }
+
+    private fun defaultName(): String = NAME_FORMAT.format(Date())
+
+    private fun read(): List<VirtualDisplayRecording> = runCatching {
+        val source = file
+
+        if (!source.isFile) return emptyList()
+
+        val root = JSONObject(source.readText())
+        val array = root.optJSONArray(KEY_RECORDINGS) ?: return emptyList()
+
+        (0 until array.length()).mapNotNull { index -> parseRecording(array.optJSONObject(index)) }
+    }.getOrElse { throwable ->
+        // A corrupt file must not take the screen down: the recordings are a convenience, and
+        // the next [write] replaces the file anyway
+        Timber.w(throwable, "Reading virtual display recordings failed")
+
+        emptyList()
+    }
+
+    private fun parseRecording(json: JSONObject?): VirtualDisplayRecording? {
+        if (json == null) return null
+
+        val actionsJson = json.optJSONArray(KEY_ACTIONS) ?: return null
+        val actions = (0 until actionsJson.length())
+            .mapNotNull { index -> parseAction(actionsJson.optJSONObject(index)) }
+
+        return VirtualDisplayRecording(
+            id = json.optString(KEY_ID).takeIf { it.isNotEmpty() } ?: return null,
+            name = json.optString(KEY_NAME),
+            createdAt = json.optLong(KEY_CREATED_AT),
+            actions = actions,
+        )
+    }
+
+    private fun parseAction(json: JSONObject?): VirtualDisplayAction? {
+        if (json == null) return null
+
+        val type = json.optString("t")
+
+        return when (type) {
+            "tap" -> VirtualDisplayAction.Tap(json.optInt("x"), json.optInt("y"))
+
+            "swipe" -> VirtualDisplayAction.Swipe(
+                fromX = json.optInt("fx"),
+                fromY = json.optInt("fy"),
+                toX = json.optInt("tx"),
+                toY = json.optInt("ty"),
+                durationMs = json.optInt("d", 200),
+            )
+
+            "key" -> json.optString("k").takeIf { it.isNotEmpty() }?.let(VirtualDisplayAction::Key)
+
+            "text" -> json.optString("v").let(VirtualDisplayAction::Text)
+
+            "start" -> json.optString("c").takeIf { it.isNotEmpty() }?.let(VirtualDisplayAction::Start)
+
+            "wait" -> VirtualDisplayAction.Wait(json.optLong("ms"))
+
+            else -> null
+        }
+    }
+
+    private fun encodeRecording(recording: VirtualDisplayRecording): JSONObject = JSONObject().apply {
+        put(KEY_ID, recording.id)
+        put(KEY_NAME, recording.name)
+        put(KEY_CREATED_AT, recording.createdAt)
+        put(
+            KEY_ACTIONS,
+            JSONArray().apply { recording.actions.forEach { add(encodeAction(it)) } },
+        )
+    }
+
+    private fun encodeAction(action: VirtualDisplayAction): JSONObject = JSONObject().apply {
+        when (action) {
+            is VirtualDisplayAction.Tap -> {
+                put("t", "tap")
+                put("x", action.x)
+                put("y", action.y)
+            }
+
+            is VirtualDisplayAction.Swipe -> {
+                put("t", "swipe")
+                put("fx", action.fromX)
+                put("fy", action.fromY)
+                put("tx", action.toX)
+                put("ty", action.toY)
+                put("d", action.durationMs)
+            }
+
+            is VirtualDisplayAction.Key -> {
+                put("t", "key")
+                put("k", action.key)
+            }
+
+            is VirtualDisplayAction.Text -> {
+                put("t", "text")
+                put("v", action.text)
+            }
+
+            is VirtualDisplayAction.Start -> {
+                put("t", "start")
+                put("c", action.component)
+            }
+
+            is VirtualDisplayAction.Wait -> {
+                put("t", "wait")
+                put("ms", action.millis)
+            }
+        }
+    }
+
+    private fun write(recordings: List<VirtualDisplayRecording>) {
+        cached = recordings
+
+        runCatching {
+            val target = file
+            target.parentFile?.mkdirs()
+
+            val json = JSONObject().apply {
+                put(
+                    KEY_RECORDINGS,
+                    JSONArray().apply { recordings.forEach { add(encodeRecording(it)) } },
+                )
+            }
+
+            val temporary = File(target.parentFile, "${target.name}.tmp")
+            temporary.writeText(json.toString())
+            temporary.renameTo(target)
+        }.onFailure { throwable ->
+            Timber.w(throwable, "Writing virtual display recordings failed")
+        }
+    }
+
+    private companion object {
+        const val DIR_NAME = "virtual_display"
+        const val KEY_RECORDINGS = "recordings"
+        const val KEY_ID = "id"
+        const val KEY_NAME = "name"
+        const val KEY_CREATED_AT = "createdAt"
+        const val KEY_ACTIONS = "actions"
+
+        /**
+         * Storage bound, not a feature limit: a step is a few dozen bytes and the list is
+         * rewritten on every stop. Old recordings are the ones nobody replays.
+         */
+        const val MAX_RECORDINGS = 100
+
+        val NAME_FORMAT = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+    }
+}

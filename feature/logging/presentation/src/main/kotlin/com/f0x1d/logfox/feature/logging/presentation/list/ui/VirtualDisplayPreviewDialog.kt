@@ -16,7 +16,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
+import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.strings.Strings
@@ -40,6 +42,12 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     @Inject
     lateinit var virtualDisplayUseCase: VirtualDisplayUseCase
+
+    @Inject
+    lateinit var recorder: VirtualDisplayRecorder
+
+    @Inject
+    lateinit var playRecordingUseCase: PlayVirtualDisplayRecordingUseCase
 
     private lateinit var imageView: ImageView
     private lateinit var statusView: TextView
@@ -201,6 +209,71 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             }
         }
 
+        // Recording turns "I did it once with my fingers" into something repeatable: the taps
+        // above are captured as they happen and replayed later, or handed to an agent
+        val recordButton = Button(context).apply {
+            text = context.getString(
+                if (recorder.isRecording()) Strings.virtual_display_record_stop
+                else Strings.virtual_display_record_start,
+            )
+
+            setOnClickListener {
+                if (recorder.isRecording()) {
+                    val recording = recorder.stop()
+
+                    if (recording == null) {
+                        statusView.text = getString(Strings.virtual_display_record_empty)
+                    } else {
+                        statusView.text = getString(
+                            Strings.virtual_display_record_saved,
+                            recording.actions.size,
+                        )
+                    }
+                } else {
+                    recorder.start()
+
+                    statusView.text = getString(Strings.virtual_display_record_started)
+                }
+
+                // The label says what the next tap does
+                text = context.getString(
+                    if (recorder.isRecording()) Strings.virtual_display_record_stop
+                    else Strings.virtual_display_record_start,
+                )
+            }
+        }
+
+        val replayButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_record_replay)
+
+            setOnClickListener {
+                val latest = recorder.list().firstOrNull()
+
+                if (latest == null) {
+                    statusView.text = getString(Strings.virtual_display_record_none)
+
+                    return@setOnClickListener
+                }
+
+                lifecycleScope.launch {
+                    val played = runCatching { playRecordingUseCase(latest.id) }.getOrDefault(false)
+
+                    if (isAdded) {
+                        statusView.text = getString(
+                            if (played) Strings.virtual_display_record_played
+                            else Strings.virtual_display_record_replay_failed,
+                            latest.actions.size,
+                        )
+                    }
+                }
+            }
+        }
+
+        val recordingRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        recordingRow.addView(recordButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        recordingRow.addView(replayButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        root.addView(recordingRow)
         root.addView(actionsInput)
         root.addView(runActions)
         root.addView(launchInput)

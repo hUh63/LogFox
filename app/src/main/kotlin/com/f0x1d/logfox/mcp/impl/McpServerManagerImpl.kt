@@ -5,6 +5,8 @@ import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCa
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
@@ -50,6 +52,8 @@ import javax.inject.Singleton
 class McpServerManagerImpl @Inject constructor(
     private val getLogsFlowUseCase: GetLogsFlowUseCase,
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
+    private val virtualDisplayRecorder: VirtualDisplayRecorder,
+    private val playVirtualDisplayRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
     private val clearLogsUseCase: ClearLogsUseCase,
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val updateQueryUseCase: UpdateQueryUseCase,
@@ -311,6 +315,8 @@ class McpServerManagerImpl @Inject constructor(
             VirtualDisplayTool(
                 context = context,
                 virtualDisplayUseCase = virtualDisplayUseCase,
+                recorder = virtualDisplayRecorder,
+                playRecordingUseCase = playVirtualDisplayRecordingUseCase,
             ),
             ServerInfoTool(
                 context = context,

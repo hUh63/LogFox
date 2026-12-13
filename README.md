@@ -103,6 +103,16 @@ makes the display useful without a user: an agent can start it, launch any activ
 it and read a captured frame, all without touching the real screen. A whole script runs in one
 privileged call, so twenty steps cost one binder round trip.
 
+### Recording a sequence and replaying it
+
+Tapping **Record** in the preview captures every step that succeeds - taps, swipes, keys, texts
+and app launches - while you drive the display. **Stop recording** stores it under a timestamp
+name; **Replay** runs the newest one again. Recordings are kept in
+`files/virtual_display/recordings.json` and are edited as the same script syntax above, so a
+recorded run can be corrected by hand and pasted back into the script field (or sent through
+MCP). Playback suspends capture, so a replay never records itself, and `speed` on the MCP side
+stretches or shortens the waits without touching the coordinates.
+
 The display is invisible, so it is driven from the preview dialog: **tap the picture** to tap the
 display at that point, **swipe it** to swipe the display. Coordinates are mapped from the captured
 frame back to display pixels and injected with `input -d <id>`, which is what makes an off-screen
