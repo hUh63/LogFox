@@ -1,9 +1,13 @@
 name: Build vd.jar
 
-# Compiles the virtual-display host (tools/vd/VdMain.java) against the public SDK and uploads
-# the jar. The sandbox that maintains LogFox cannot download an android.jar reliably, and the
-# runner already has the SDK, so the build happens here; the artifact is then committed to
-# app/feature assets.
+# Compiles the virtual-display host (tools/vd/VdMain.java) against the public SDK, converts
+# the classes to dex and uploads the jar. The sandbox that maintains LogFox cannot download an
+# android.jar reliably, and the runner already has the SDK, so the build happens here; the
+# artifact is then committed to the feature assets.
+#
+# ART executes dex, not Java bytecode: a jar holding `.class` files starts and then aborts with
+# `No pending exception expected: java.lang.ClassNotFoundException: vd.VdMain`, which is exactly
+# the tombstone the device produced. d8 is therefore part of the build, not an optimisation.
 on:
   workflow_dispatch:
 
@@ -25,11 +29,27 @@ jobs:
             PLATFORM="$ANDROID_HOME/platforms/android-36"
           fi
           echo "using $PLATFORM/android.jar"
-          mkdir -p vdout
+
+          rm -rf vdout vddex && mkdir -p vdout vddex
           javac -source 11 -target 11 -cp "$PLATFORM/android.jar" -d vdout tools/vd/VdMain.java
-          jar cf vd.jar -C vdout .
+
+          D8=$(ls -d "$ANDROID_HOME"/build-tools/*/d8 2>/dev/null | sort -V | tail -1)
+          if [ -z "$D8" ]; then
+            echo "d8 not found, installing build-tools"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0" >/dev/null
+            D8=$(ls -d "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -1)
+          fi
+          echo "using $D8"
+
+          find vdout -name '*.class' > classes.txt
+          cat classes.txt
+          "$D8" --min-api 26 --output vddex $(cat classes.txt)
+
+          # The host jar must contain classes.dex (ART does not read .class files)
+          jar cf vd.jar -C vddex classes.dex
           ls -l vd.jar
           unzip -l vd.jar
+          unzip -p vd.jar classes.dex | head -c 8 | xxd
 
       - uses: actions/upload-artifact@v4
         with:
