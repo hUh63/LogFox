@@ -79,11 +79,11 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onFling(
                     first: MotionEvent?,
-                    second: MotionEvent?,
+                    second: MotionEvent,
                     velocityX: Float,
                     velocityY: Float,
                 ): Boolean {
-                    if (first == null || second == null) return false
+                    if (first == null) return false
 
                     val from = toDisplayPoint(first.x, first.y)
                     val to = toDisplayPoint(second.x, second.y)
