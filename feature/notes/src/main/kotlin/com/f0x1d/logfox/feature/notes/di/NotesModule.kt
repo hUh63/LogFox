@@ -30,6 +30,8 @@ import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.SearchLogNotesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchLogNotesUseCaseImpl
+import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesFlowUseCase
+import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesFlowUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCaseImpl
 import com.f0x1d.logfox.feature.notes.domain.SearchNotesUseCase
@@ -63,6 +65,11 @@ internal interface NotesModule {
     fun bindGetNoteSummariesFlowUseCase(
         impl: GetNoteSummariesFlowUseCaseImpl,
     ): GetNoteSummariesFlowUseCase
+
+    @Binds
+    fun bindSearchNoteSummariesFlowUseCase(
+        impl: SearchNoteSummariesFlowUseCaseImpl,
+    ): SearchNoteSummariesFlowUseCase
 
     @Binds
     fun bindSearchNoteSummariesUseCase(

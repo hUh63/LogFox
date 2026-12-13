@@ -67,9 +67,24 @@ internal interface NoteDao {
     @Query(
         "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
             "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
-            "FROM Note ORDER BY updated_at DESC LIMIT :limit",
+            "FROM Note ORDER BY updated_at DESC",
     )
-    fun getSummariesAsFlow(limit: Int, previewLength: Int): Flow<List<NoteSummaryEntity>>
+    fun getSummariesAsFlow(previewLength: Int): Flow<List<NoteSummaryEntity>>
+
+    /**
+     * Live search over title/body with the body truncated in SQLite.
+     *
+     * No LIMIT on purpose: the list shows everything that matches, exactly like the full read
+     * it replaces - only the bodies stop being copied.
+     */
+    @Query(
+        "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
+            "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
+            "FROM Note WHERE instr(lower(title), lower(:query)) > 0 " +
+            "OR instr(lower(body), lower(:query)) > 0 " +
+            "ORDER BY updated_at DESC",
+    )
+    fun searchSummariesAsFlow(query: String, previewLength: Int): Flow<List<NoteSummaryEntity>>
 
     @Query("SELECT COUNT(*) FROM Note")
     suspend fun count(): Int

@@ -2,6 +2,7 @@ package com.f0x1d.logfox.mcp.impl
 
 import android.util.Log
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.ContentBlock
@@ -66,6 +67,8 @@ internal class McpHttpServer(
     private val gson: Gson,
     private val tools: Map<String, McpTool>,
     private val getLogsFlowUseCase: GetLogsFlowUseCase,
+    // Lets a resource report whether the hidden display is up, so an agent stops guessing
+    private val virtualDisplayUseCase: VirtualDisplayUseCase,
 ) {
 
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -841,6 +844,7 @@ internal class McpHttpServer(
         val data = when (uri) {
             RESOURCE_STATUS -> toolStructured(TOOL_SERVER_INFO)
             RESOURCE_BUFFER -> bufferStateJson()
+            RESOURCE_VIRTUAL_DISPLAY -> virtualDisplayJson()
             RESOURCE_NOTES -> toolStructured(
                 TOOL_NOTES,
                 JsonObject().apply {
@@ -891,6 +895,16 @@ internal class McpHttpServer(
      * The buffer window without copying it: the flow's current value already is the shared
      * immutable snapshot, so this is O(1) and gives a polling client its next `since_id`.
      */
+    /** `logfox://virtual_display`: whether the hidden display is running, and on which id. */
+    private suspend fun virtualDisplayJson(): JsonObject {
+        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+        return JsonObject().apply {
+            addProperty("running", displayId != null)
+            displayId?.let { addProperty("display_id", it) }
+        }
+    }
+
     private suspend fun bufferStateJson(): JsonObject? {
         val lines = getLogsFlowUseCase().firstOrNull() ?: return null
 
@@ -1651,6 +1665,7 @@ internal class McpHttpServer(
         private const val RESOURCE_STATUS = "logfox://status"
         private const val RESOURCE_BUFFER = "logfox://buffer"
         private const val RESOURCE_NOTES = "logfox://notes"
+        private const val RESOURCE_VIRTUAL_DISPLAY = "logfox://virtual_display"
 
         private const val NOTES_RESOURCE_LIMIT = 20
         private const val NOTES_RESOURCE_PREVIEW = 160
@@ -1674,6 +1689,11 @@ internal class McpHttpServer(
                 uri = RESOURCE_NOTES,
                 name = "notes",
                 description = "The 20 most recent notes, one line each",
+            ),
+            McpResource(
+                uri = RESOURCE_VIRTUAL_DISPLAY,
+                name = "virtual_display",
+                description = "Whether the hidden virtual display is running, and its display id",
             ),
         )
 

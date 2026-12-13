@@ -66,11 +66,22 @@ shell access (the same channel as Settings → Terminal) and puts a live, read-o
 it, so the phone stays usable while logs are watched elsewhere. Tapping the entry again stops it
 and releases the display; the window also closes itself if the display disappears.
 
-The host (`vd.jar`, from
-[MerlinShieh/vdisplay-android](https://github.com/MerlinShieh/vdisplay-android)) ships inside the
-APK and is deployed to `/data/local/tmp` on first use. It needs Shizuku installed and LogFox
-granted; a failure reports the tail of `/data/local/tmp/vdisplay.log` instead of silently doing
-nothing.
+Two hosts ship inside the APK and are deployed to `/data/local/tmp` on first use
+(`vd.jar`, from [MerlinShieh/vdisplay-android](https://github.com/MerlinShieh/vdisplay-android)):
+
+* `vd-adaptive.jar` (built by this repo, `tools/vd/VdMain.java`) reads the real main display's
+  size and density and creates the virtual display reflectively, so the mirror matches the phone;
+* `vd.jar` is the fixed 720x1280 host and is the fallback.
+
+The adaptive host is tried first. If it cannot report a display id within 15 seconds the app
+stops it, remembers that and switches to the fixed host from then on, so an unsupported device
+costs one timeout instead of one per start. Both need Shizuku installed and LogFox granted; a
+failure reports the tail of `/data/local/tmp/vdisplay.log` instead of silently doing nothing.
+
+The display is invisible, so it is driven from the preview dialog: **tap the picture** to tap the
+display at that point, **swipe it** to swipe the display. Coordinates are mapped from the captured
+frame back to display pixels and injected with `input -d <id>`, which is what makes an off-screen
+window usable both by hand and programmatically.
 
 ## Log level filter
 

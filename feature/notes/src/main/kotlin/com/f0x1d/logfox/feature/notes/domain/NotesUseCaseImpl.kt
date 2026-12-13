@@ -26,20 +26,28 @@ internal class SearchNotesUseCaseImpl @Inject constructor(
 internal class GetNoteSummariesFlowUseCaseImpl @Inject constructor(
     private val dataSource: NoteDataSource,
 ) : GetNoteSummariesFlowUseCase {
-    override fun invoke(limit: Int, previewLength: Int): Flow<List<NoteSummary>> =
-        dataSource.getSummariesAsFlow(limit, previewLength).map { summaries ->
-            summaries.map { summary ->
-                NoteSummary(
-                    id = summary.id,
-                    title = summary.title,
-                    preview = summary.preview,
-                    bodyLength = summary.bodyLength,
-                    createdAt = summary.createdAt,
-                    updatedAt = summary.updatedAt,
-                )
-            }
-        }
+    override fun invoke(previewLength: Int): Flow<List<NoteSummary>> =
+        dataSource.getSummariesAsFlow(previewLength).map { summaries -> summaries.toModels() }
 }
+
+internal class SearchNoteSummariesFlowUseCaseImpl @Inject constructor(
+    private val dataSource: NoteDataSource,
+) : SearchNoteSummariesFlowUseCase {
+    override fun invoke(query: String, previewLength: Int): Flow<List<NoteSummary>> =
+        dataSource.searchSummariesAsFlow(query, previewLength).map { summaries -> summaries.toModels() }
+}
+
+private fun List<com.f0x1d.logfox.feature.database.api.entity.NoteSummaryEntity>.toModels() =
+    map { summary ->
+        NoteSummary(
+            id = summary.id,
+            title = summary.title,
+            preview = summary.preview,
+            bodyLength = summary.bodyLength,
+            createdAt = summary.createdAt,
+            updatedAt = summary.updatedAt,
+        )
+    }
 
 internal class GetNoteUseCaseImpl @Inject constructor(
     private val dataSource: NoteDataSource,

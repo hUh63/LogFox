@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesFlowUseCase
-import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
+import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesFlowUseCase
 import com.f0x1d.logfox.feature.notes.model.NoteSummary
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -14,7 +14,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -25,7 +24,7 @@ internal enum class NotesSort { UPDATED, CREATED, TITLE }
 @HiltViewModel
 internal class NotesViewModel @Inject constructor(
     private val getNoteSummariesFlowUseCase: GetNoteSummariesFlowUseCase,
-    private val searchNoteSummariesUseCase: SearchNoteSummariesUseCase,
+    private val searchNoteSummariesFlowUseCase: SearchNoteSummariesFlowUseCase,
     private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
 ) : ViewModel() {
 
@@ -44,18 +43,9 @@ internal class NotesViewModel @Inject constructor(
         .debounce { text -> if (text.isBlank()) 0L else SEARCH_DEBOUNCE_MS }
         .flatMapLatest { text ->
             if (text.isBlank()) {
-                getNoteSummariesFlowUseCase(limit = LIST_LIMIT, previewLength = PREVIEW_LENGTH)
+                getNoteSummariesFlowUseCase(previewLength = PREVIEW_LENGTH)
             } else {
-                flow {
-                    emit(
-                        searchNoteSummariesUseCase(
-                            query = text,
-                            limit = LIST_LIMIT,
-                            offset = 0,
-                            previewLength = PREVIEW_LENGTH,
-                        ),
-                    )
-                }
+                searchNoteSummariesFlowUseCase(query = text, previewLength = PREVIEW_LENGTH)
             }
         }
 
@@ -81,9 +71,6 @@ internal class NotesViewModel @Inject constructor(
 
     private companion object {
         const val SEARCH_DEBOUNCE_MS = 120L
-
-        /** One page is plenty for a list; the count above it is still the page size. */
-        const val LIST_LIMIT = 500
 
         /** Characters of the body shown per row. */
         const val PREVIEW_LENGTH = 200

@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCa
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
@@ -47,6 +48,7 @@ import javax.inject.Singleton
 @Singleton
 class McpServerManagerImpl @Inject constructor(
     private val getLogsFlowUseCase: GetLogsFlowUseCase,
+    private val virtualDisplayUseCase: VirtualDisplayUseCase,
     private val clearLogsUseCase: ClearLogsUseCase,
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val updateQueryUseCase: UpdateQueryUseCase,
@@ -142,6 +144,7 @@ class McpServerManagerImpl @Inject constructor(
                 gson = gson,
                 tools = preparedTools,
                 getLogsFlowUseCase = getLogsFlowUseCase,
+                virtualDisplayUseCase = virtualDisplayUseCase,
             )
 
             // Publish the instance *before* starting: start() suspends on IO while binding,

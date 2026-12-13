@@ -37,7 +37,12 @@ interface DeleteNoteUseCase {
  * copy megabytes into the heap.
  */
 interface GetNoteSummariesFlowUseCase {
-    operator fun invoke(limit: Int = 500, previewLength: Int = 200): Flow<List<NoteSummary>>
+    operator fun invoke(previewLength: Int = 200): Flow<List<NoteSummary>>
+}
+
+/** Live search returning summaries: the body is truncated by SQLite. */
+interface SearchNoteSummariesFlowUseCase {
+    operator fun invoke(query: String, previewLength: Int = 200): Flow<List<NoteSummary>>
 }
 
 /**
