@@ -790,17 +790,17 @@ internal class LogsFragment :
         if (
             levelFilters != lastMirrorLevels ||
             state.query != lastMirrorQuery ||
-            state.caseSensitive != lastMirrorCaseSensitive
+            domain.caseSensitive != lastMirrorCaseSensitive
         ) {
             lastMirrorLevels = levelFilters
             lastMirrorQuery = state.query
-            lastMirrorCaseSensitive = state.caseSensitive
+            lastMirrorCaseSensitive = domain.caseSensitive
 
             mirrorFilterToVirtualDisplay(
                 VirtualDisplayFilter(
                     levels = levelFilters.mapTo(HashSet(levelFilters.size)) { it.name },
                     query = state.query,
-                    caseSensitive = state.caseSensitive,
+                    caseSensitive = domain.caseSensitive,
                 ),
             )
         }

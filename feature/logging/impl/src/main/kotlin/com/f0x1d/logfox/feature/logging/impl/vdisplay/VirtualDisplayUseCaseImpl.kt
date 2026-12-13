@@ -308,6 +308,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // only way to release a display whose host is still alive, and the state file has
             // to be cleared either way so the next start does not adopt a ghost display.
             runCatching { stopHost() }
+
+            Unit
         }
     }
 
