@@ -33,6 +33,16 @@ interface VirtualDisplayUseCase {
     suspend fun start(filter: VirtualDisplayFilter = VirtualDisplayFilter.NONE): Result
 
     /**
+     * Re-applies [filter] to the window that is already on the display.
+     *
+     * The window is started with the filter as intent extras, so mirroring a filter change is
+     * the same `am start` again: the activity is `singleTask` and updates in place. Without
+     * this, the remote view kept showing the filter that was active when it was created while
+     * the main list moved on.
+     */
+    suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean
+
+    /**
      * One PNG frame of the running display, or null when nothing is running / capture failed.
      *
      * This is how the hidden display becomes visible: the phone never shows it, so a preview

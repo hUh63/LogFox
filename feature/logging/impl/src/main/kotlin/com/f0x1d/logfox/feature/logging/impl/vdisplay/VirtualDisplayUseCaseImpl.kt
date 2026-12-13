@@ -170,6 +170,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         false
     }
 
+    override suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
+        val displayId = readState() ?: return@withContext false
+
+        showOnDisplay(displayId, filter)
+    }
+
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
         val displayId = readState() ?: return@withContext null
 

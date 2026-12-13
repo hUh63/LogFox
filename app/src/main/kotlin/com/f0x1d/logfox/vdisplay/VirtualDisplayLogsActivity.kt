@@ -77,6 +77,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // The display keeps running while the phone is locked: without this the window is
+        // paused by the lock screen and the remote view freezes until the user unlocks
+        setShowWhenLocked(true)
+
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
         @Suppress("DEPRECATION")

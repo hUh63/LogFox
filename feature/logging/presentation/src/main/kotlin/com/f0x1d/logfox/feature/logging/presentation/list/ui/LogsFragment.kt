@@ -55,6 +55,8 @@ import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 import javax.inject.Inject
@@ -127,6 +129,15 @@ internal class LogsFragment :
     private var lastSubtitleQuery: String? = null
     private var lastSubtitleFiltersSize: Int = -1
     private var lastPlaceholderText: Int = 0
+
+    /** Filter the window on the virtual display is showing; null until one is mirrored. */
+    private var mirroredFilter: VirtualDisplayFilter? = null
+    private var mirrorFilterJob: Job? = null
+
+    /** Inputs of the last mirrored filter, compared as plain values on every render. */
+    private var lastMirrorLevels: Set<LogLevel> = emptySet()
+    private var lastMirrorQuery: String? = null
+    private var lastMirrorCaseSensitive = true
 
     /** Bottom padding the list had before the selection bar existed (-1 = not measured yet) */
     private var recyclerBaseBottomPadding = -1
@@ -239,6 +250,14 @@ internal class LogsFragment :
         lastSubtitleQuery = null
         lastSubtitleFiltersSize = -1
         lastPlaceholderText = 0
+
+        // The display survives the view, so its window still shows the last mirrored filter
+        mirroredFilter = null
+        mirrorFilterJob?.cancel()
+
+        lastMirrorLevels = emptySet()
+        lastMirrorQuery = null
+        lastMirrorCaseSensitive = true
 
         // Measured again against this view: the previous baseline belonged to a dead one
         recyclerBaseBottomPadding = -1
@@ -529,6 +548,29 @@ internal class LogsFragment :
         }
     }
 
+    /**
+     * Pushes the current filter to the running window, de-bounced.
+     *
+     * A filter change while the list is being dragged produces one render per frame; each one
+     * would otherwise spawn an `am start`. It is skipped entirely while no display is running
+     * (the cached id is enough to know, no privileged call per render).
+     */
+    private fun mirrorFilterToVirtualDisplay(filter: VirtualDisplayFilter) {
+        if (filter == mirroredFilter) return
+
+        mirroredFilter = filter
+        mirrorFilterJob?.cancel()
+
+        mirrorFilterJob = viewLifecycleOwner.lifecycleScope.launch {
+            delay(MIRROR_FILTER_DEBOUNCE_MS)
+
+            if (virtualDisplayUseCase.runningDisplayId() == null) return@launch
+
+            runCatching { virtualDisplayUseCase.updateFilter(filter) }
+                .onFailure { Log.w(LOGS_LOG_TAG, "mirroring the filter to the display failed", it) }
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
 
@@ -738,6 +780,29 @@ internal class LogsFragment :
                     )
                 }
             }
+        }
+
+        // The window on the virtual display mirrors what is on screen. Changing a chip or the
+        // query used to leave it on the filter it was started with, so the remote view and the
+        // main list disagreed until the display was restarted by hand. The three plain values
+        // are compared first: building the filter (a HashSet of level names) on every refresh
+        // tick was an allocation per frame for a value that almost never changes.
+        if (
+            levelFilters != lastMirrorLevels ||
+            state.query != lastMirrorQuery ||
+            state.caseSensitive != lastMirrorCaseSensitive
+        ) {
+            lastMirrorLevels = levelFilters
+            lastMirrorQuery = state.query
+            lastMirrorCaseSensitive = state.caseSensitive
+
+            mirrorFilterToVirtualDisplay(
+                VirtualDisplayFilter(
+                    levels = levelFilters.mapTo(HashSet(levelFilters.size)) { it.name },
+                    query = state.query,
+                    caseSensitive = state.caseSensitive,
+                ),
+            )
         }
 
         step("rows") {
@@ -1243,3 +1308,6 @@ private const val STALE_RESTART_MS = 45_000L
 
 /** Count-only summary updates are throttled to this interval; a level change applies at once. */
 private const val SUMMARY_MIN_INTERVAL_MS = 500L
+
+/** De-bounce for mirroring the filter: one `am start` per settled change, not per frame. */
+private const val MIRROR_FILTER_DEBOUNCE_MS = 400L
