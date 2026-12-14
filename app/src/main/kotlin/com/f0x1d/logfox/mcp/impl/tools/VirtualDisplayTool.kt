@@ -89,6 +89,10 @@ class VirtualDisplayTool(
                     },
                 )
                 add("query", stringProp("action=start: text filter shown on the display"))
+                add(
+                    "size",
+                    stringProp("action=start: display geometry WxH@DPI (default: match the main display)"),
+                )
                 add("name", stringProp("action=record_start: recording name (default: timestamp)"))
                 add("recording_id", stringProp("action=record_play / record_get / record_delete"))
                 add(
@@ -206,7 +210,9 @@ class VirtualDisplayTool(
             query = params.stringOrNull("query")?.takeIf { it.isNotBlank() },
         )
 
-        return when (val result = virtualDisplayUseCase.start(filter)) {
+        val size = params.stringOrNull("size")?.takeIf { it.isNotBlank() }
+
+        return when (val result = virtualDisplayUseCase.start(filter, size)) {
             is VirtualDisplayUseCase.Result.Ready -> ToolResult.text(
                 "virtual display started (display ${result.displayId})",
                 JsonObject().apply {
