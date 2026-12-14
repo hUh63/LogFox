@@ -249,27 +249,47 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             }
         }
 
+        fun playRecording(id: String, steps: Int) {
+            lifecycleScope.launch {
+                val played = runCatching { playRecordingUseCase(id) }.getOrDefault(false)
+
+                if (isAdded) {
+                    statusView.text = getString(
+                        if (played) Strings.virtual_display_record_played
+                        else Strings.virtual_display_record_replay_failed,
+                        steps,
+                    )
+                }
+            }
+        }
+
         val replayButton = Button(context).apply {
             text = context.getString(Strings.virtual_display_record_replay)
 
             setOnClickListener {
-                val latest = recorder.list().firstOrNull()
+                val recordings = recorder.list()
 
-                if (latest == null) {
-                    statusView.text = getString(Strings.virtual_display_record_none)
+                when {
+                    recordings.isEmpty() ->
+                        statusView.text = getString(Strings.virtual_display_record_none)
 
-                    return@setOnClickListener
-                }
+                    recordings.size == 1 -> playRecording(recordings[0].id, recordings[0].actions.size)
 
-                lifecycleScope.launch {
-                    val played = runCatching { playRecordingUseCase(latest.id) }.getOrDefault(false)
+                    else -> {
+                        // More than one stored sequence: choose instead of always replaying the
+                        // newest, which made earlier recordings unreachable from the phone
+                        val labels = recordings
+                            .map { recording -> "${recording.name} · ${recording.actions.size}" }
+                            .toTypedArray()
 
-                    if (isAdded) {
-                        statusView.text = getString(
-                            if (played) Strings.virtual_display_record_played
-                            else Strings.virtual_display_record_replay_failed,
-                            latest.actions.size,
-                        )
+                        MaterialAlertDialogBuilder(context)
+                            .setTitle(Strings.virtual_display_record_replay)
+                            .setItems(labels) { _, which ->
+                                val recording = recordings[which]
+
+                                playRecording(recording.id, recording.actions.size)
+                            }
+                            .show()
                     }
                 }
             }

@@ -100,6 +100,12 @@ class OverlayLogService : LifecycleService() {
     private var paused = false
 
     private var lastRenderAt = 0L
+
+    /** Snapshot last painted; a repeated emission of the same instance needs no repaint. */
+    private var lastRenderedLines: List<LogLine>? = null
+
+    /** Reused across frames: a fresh builder per tick was pure garbage for a 300-row tail. */
+    private val renderBuilder = StringBuilder(MAX_LINES * 64)
     private var pendingRender: Runnable? = null
 
     // Kept so resuming can repaint immediately: if logging itself is paused/stopped the flow
@@ -524,6 +530,7 @@ class OverlayLogService : LifecycleService() {
         if (!paused) {
             // Resume has to repaint right away: logging may be paused/stopped, so waiting for
             // the next emission would leave the panel frozen on the pre-pause frame
+            lastRenderedLines = null
             lastLines?.let { lines -> safelyRenderNow(lines) }
         }
     }
@@ -579,7 +586,13 @@ class OverlayLogService : LifecycleService() {
 
         if (paused) return
 
+        // The buffer hands out the same immutable snapshot while nothing arrived: repainting
+        // it would rebuild hundreds of rows for an identical frame
+        if (lines === lastRenderedLines) return
+
         val text = panelText ?: return
+
+        lastRenderedLines = lines
 
         // Only the tail is rendered: a 60k-row buffer rebuilt into one string per tick would
         // burn the UI thread for no visible benefit (the panel shows a few dozen rows)
@@ -589,7 +602,7 @@ class OverlayLogService : LifecycleService() {
             lines
         }
 
-        val builder = StringBuilder(tail.size * 64)
+        val builder = renderBuilder.apply { setLength(0) }
 
         for (line in tail) {
             builder
@@ -604,7 +617,7 @@ class OverlayLogService : LifecycleService() {
             builder.append('\n')
         }
 
-        text.text = builder
+        text.text = builder.toString()
 
         panelScroll?.post {
             runCatching { panelScroll?.fullScroll(View.FOCUS_DOWN) }
