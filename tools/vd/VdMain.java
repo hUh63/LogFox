@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Surface;
@@ -56,6 +57,22 @@ public class VdMain {
      * `vdisplay.capture`; the reader thread notices, writes one PNG and clears the request.
      */
     static volatile boolean captureRequested = false;
+
+    /** When the pending capture was requested, so a still screen can fall back to the cache. */
+    static volatile long captureRequestedAt = 0L;
+
+    /**
+     * The newest frame, kept as raw RGBA (at most every [CACHE_INTERVAL_MS]).
+     *
+     * A still display produces no new frames, and a capture that waits for one therefore timed
+     * out seconds after the window stopped drawing - the preview worked once and then said
+     * "capture failed" forever. The cached frame is what the screen still shows, so it is a
+     * correct answer for a capture request when nothing new arrives.
+     */
+    static volatile Frame lastFrame;
+    static volatile long lastFrameAt = 0L;
+    static final long CACHE_INTERVAL_MS = 400L;
+    static final long STALE_CAPTURE_MS = 400L;
 
     public static void main(final String[] args) {
         boolean probe = contains(args, "--probe");
@@ -259,18 +276,11 @@ public class VdMain {
         );
     }
 
-    /** Encodes the newest frame to PNG. Called on the reader thread, so it closes nothing. */
-    static void savePng(Image image) {
+    /** Encodes the given RGBA buffer to PNG. */
+    static void writePng(int width, int height, int rowStride, int pixelStride, ByteBuffer buffer) {
         FileOutputStream out = null;
 
         try {
-            Image.Plane plane = image.getPlanes()[0];
-            ByteBuffer buffer = plane.getBuffer();
-            int pixelStride = plane.getPixelStride();
-            int rowStride = plane.getRowStride();
-            int width = image.getWidth();
-            int height = image.getHeight();
-
             int rowPadding = rowStride - pixelStride * width;
 
             // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
@@ -301,6 +311,75 @@ public class VdMain {
         }
     }
 
+    /** Encodes the newest frame to PNG. Called on the reader thread, so it closes nothing. */
+    static void savePng(Image image) {
+        try {
+            Image.Plane plane = image.getPlanes()[0];
+            ByteBuffer buffer = plane.getBuffer();
+            buffer.position(0);
+
+            writePng(image.getWidth(), image.getHeight(), plane.getRowStride(), plane.getPixelStride(), buffer);
+        } catch (Throwable t) {
+            System.out.println("CAPTURE_FAIL " + t);
+        }
+    }
+
+    /** One immutable captured frame: replaced as a whole, so a reader never mixes two frames. */
+    static final class Frame {
+        final byte[] pixels;
+        final int width, height, rowStride, pixelStride;
+
+        Frame(byte[] pixels, int width, int height, int rowStride, int pixelStride) {
+            this.pixels = pixels;
+            this.width = width;
+            this.height = height;
+            this.rowStride = rowStride;
+            this.pixelStride = pixelStride;
+        }
+    }
+
+    /** Copies the frame so a later capture still has something to encode. Called on the reader
+     *  thread at most every [CACHE_INTERVAL_MS] - a full RGBA copy per frame would be tens of
+     *  megabytes per second for a preview nobody is watching. */
+    static void cacheFrame(Image image) {
+        try {
+            Image.Plane plane = image.getPlanes()[0];
+            ByteBuffer buffer = plane.getBuffer();
+            buffer.position(0);
+
+            byte[] copy = new byte[buffer.remaining()];
+            buffer.get(copy);
+
+            lastFrame = new Frame(
+                    copy,
+                    image.getWidth(),
+                    image.getHeight(),
+                    plane.getRowStride(),
+                    plane.getPixelStride()
+            );
+            lastFrameAt = SystemClock.uptimeMillis();
+        } catch (Throwable t) {
+            System.out.println("CACHE_FAIL " + t);
+        }
+    }
+
+    /** Writes the cached frame when no new one arrived (the display is not drawing). */
+    static boolean writePngFromCache() {
+        Frame frame = lastFrame;
+
+        if (frame == null) return false;
+
+        writePng(
+                frame.width,
+                frame.height,
+                frame.rowStride,
+                frame.pixelStride,
+                ByteBuffer.wrap(frame.pixels)
+        );
+
+        return true;
+    }
+
     static void work(Context ctx, String[] args) throws Exception {
         if (ctx == null) return;
 
@@ -320,7 +399,12 @@ public class VdMain {
                     img = r.acquireLatestImage();
                     if (img != null) {
                         frames++;
-                        if (wantCapture) savePng(img);
+                        if (wantCapture) {
+                            savePng(img);
+                            cacheFrame(img);
+                        } else if (SystemClock.uptimeMillis() - lastFrameAt >= CACHE_INTERVAL_MS) {
+                            cacheFrame(img);
+                        }
                     }
                 } catch (Throwable e) {
                     if (wantCapture) System.out.println("CAPTURE_FAIL " + e);
@@ -350,10 +434,18 @@ public class VdMain {
             while (!stop.exists()) {
                 if (!captureRequested && capture.exists()) {
                     capture.delete();
+                    captureRequestedAt = SystemClock.uptimeMillis();
                     captureRequested = true;
+                } else if (captureRequested
+                        && SystemClock.uptimeMillis() - captureRequestedAt > STALE_CAPTURE_MS) {
+                    // Nothing is drawing: encode the last frame instead of waiting for a new
+                    // one that will never come
+                    if (writePngFromCache()) {
+                        captureRequested = false;
+                    }
                 }
 
-                Thread.sleep(200);
+                Thread.sleep(150);
             }
 
             stop.delete();
