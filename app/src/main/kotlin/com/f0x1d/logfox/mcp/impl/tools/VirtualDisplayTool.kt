@@ -285,7 +285,7 @@ class VirtualDisplayTool(
         )
     }
 
-    private fun recordStart(params: JsonObject): ToolResult {
+    private suspend fun recordStart(params: JsonObject): ToolResult {
         if (!recorder.start(params.stringOrNull("name"))) {
             return ToolResult.Error("a recording is already in progress; call record_stop first")
         }
