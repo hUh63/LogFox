@@ -207,7 +207,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         put(KEY_CREATED_AT, recording.createdAt)
         put(
             KEY_ACTIONS,
-            JSONArray().apply { recording.actions.forEach { add(encodeAction(it)) } },
+            JSONArray().apply { recording.actions.forEach { action -> put(encodeAction(action)) } },
         )
     }
 
@@ -260,7 +260,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
             val json = JSONObject().apply {
                 put(
                     KEY_RECORDINGS,
-                    JSONArray().apply { recordings.forEach { add(encodeRecording(it)) } },
+                    JSONArray().apply { recordings.forEach { recording -> put(encodeRecording(recording)) } },
                 )
             }
 
