@@ -305,7 +305,22 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // `input` handles single quotes, so the usual `'\''` dance is enough
             val escaped = text.replace("'", "'\\''")
 
-            if (escaped.isEmpty()) null else "input -d \$D text '$escaped'"
+            when {
+                escaped.isEmpty() -> null
+
+                // `input text` only accepts printable ASCII
+                text.all { character -> character.code in 0x20..0x7E } ->
+                    "input -d \$D text '$escaped'"
+
+                else -> {
+                    // Non-ASCII goes through the clipboard and a paste key (the two spellings
+                    // of the shell command cover Android 12+ and vendor builds); if neither
+                    // exists the paste fails and the ASCII attempt is the last resort
+                    "(cmd clipboard set-text '$escaped' >/dev/null 2>&1 || " +
+                        "cmd clipboard set-primary-clip '$escaped' >/dev/null 2>&1) && " +
+                        "input -d \$D keyevent 279 || input -d \$D text '$escaped'"
+                }
+            }
         }
 
         is VirtualDisplayAction.Start -> {

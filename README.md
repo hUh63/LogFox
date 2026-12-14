@@ -120,7 +120,11 @@ recorded run can be corrected by hand and pasted back into the script field (or 
 MCP). The pauses between steps are recorded too (anything above 80 ms becomes a `wait`), so a
 replay keeps the rhythm that let the screen update instead of firing every tap at once.
 Playback suspends capture, so a replay never records itself, and `speed` on the MCP side
-stretches or shortens those waits without touching the coordinates.
+stretches or shortens those waits without touching the coordinates; `repeat` + `interval_ms`
+turn a recording into a poll loop. A `text` step that is not printable ASCII is typed by
+setting the clipboard and pressing paste (the shell's `input text` only accepts ASCII). The
+`preview` tool answer carries the frame as an image content block (downscaled to 720 px), so a
+client can actually look at the hidden display.
 
 The display is invisible, so it is driven from the preview dialog: **tap the picture** to tap the
 display at that point, **swipe it** to swipe the display. Coordinates are mapped from the captured

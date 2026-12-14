@@ -91,5 +91,17 @@ interface VirtualDisplayRecorder {
 
 /** Replays a stored recording on the running display. */
 interface PlayVirtualDisplayRecordingUseCase {
-    suspend operator fun invoke(id: String, speed: Float = 1f): Boolean
+    /**
+     * Runs the recording [repeat] times with [intervalMs] between rounds.
+     *
+     * Repeating is what makes a recording a poll: "open the page, tap refresh, wait" once
+     * recorded can run every few seconds without the caller re-sending the steps. Stops at the
+     * first failed round and returns false.
+     */
+    suspend operator fun invoke(
+        id: String,
+        speed: Float = 1f,
+        repeat: Int = 1,
+        intervalMs: Long = 0L,
+    ): Boolean
 }

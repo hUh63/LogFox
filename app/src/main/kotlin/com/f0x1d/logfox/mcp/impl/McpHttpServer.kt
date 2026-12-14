@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.mcp.impl
 
+import android.os.SystemClock
+
 import android.util.Log
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
@@ -845,15 +847,9 @@ internal class McpHttpServer(
             RESOURCE_STATUS -> toolStructured(TOOL_SERVER_INFO)
             RESOURCE_BUFFER -> bufferStateJson()
             RESOURCE_VIRTUAL_DISPLAY -> virtualDisplayJson()
-            RESOURCE_NOTES -> toolStructured(
-                TOOL_NOTES,
-                JsonObject().apply {
-                    addProperty("action", "list")
-                    addProperty("limit", NOTES_RESOURCE_LIMIT)
-                    // A resource read answers "what is there", so one line per note is enough
-                    addProperty("preview_length", NOTES_RESOURCE_PREVIEW)
-                },
-            )
+            // A polled resource used to hit the database on every read; the listing changes
+            // only when a tool writes, so a short cache costs nothing visible
+            RESOURCE_NOTES -> cachedNotesResource()
             else -> null
         }
 
@@ -918,6 +914,31 @@ internal class McpHttpServer(
         }
     }
 
+    @Volatile
+    private var notesResourceCache: Pair<Long, JsonElement?>? = null
+
+    private suspend fun cachedNotesResource(): JsonElement? {
+        val now = SystemClock.elapsedRealtime()
+
+        notesResourceCache?.let { (at, value) ->
+            if (now - at < RESOURCE_CACHE_MS) return value
+        }
+
+        val value = toolStructured(
+            TOOL_NOTES,
+            JsonObject().apply {
+                addProperty("action", "list")
+                addProperty("limit", NOTES_RESOURCE_LIMIT)
+                // A resource read answers "what is there", so one line per note is enough
+                addProperty("preview_length", NOTES_RESOURCE_PREVIEW)
+            },
+        )
+
+        notesResourceCache = now to value
+
+        return value
+    }
+
     private suspend fun toolResultJson(result: ToolResult): JsonObject = when (result) {        is ToolResult.Value -> JsonObject().apply {
             add("content", blocksJson(result.content))
 
@@ -970,6 +991,24 @@ internal class McpHttpServer(
         var used = 0
 
         for (block in blocks) {
+            if (block.type == ContentBlock.TYPE_IMAGE) {
+                val data = block.base64.orEmpty()
+
+                if (data.length <= MAX_IMAGE_CHARS) {
+                    add(
+                        JsonObject().apply {
+                            addProperty("type", ContentBlock.TYPE_IMAGE)
+                            addProperty("data", data)
+                            addProperty("mimeType", block.mimeType ?: "image/png")
+                        },
+                    )
+                } else {
+                    add(textBlockJson("[image omitted: ${data.length} base64 chars exceeds $MAX_IMAGE_CHARS]"))
+                }
+
+                continue
+            }
+
             val text = block.text ?: block.data?.toString().orEmpty()
             val remaining = MAX_CONTENT_CHARS - used
 
@@ -1748,6 +1787,12 @@ internal class McpHttpServer(
 
         /** Hard cap on the textual payload of one tool result (~256 KB of UTF-16). */
         private const val MAX_CONTENT_CHARS = 256_000
+
+        /** How long a resource read may reuse the last notes listing. */
+        private const val RESOURCE_CACHE_MS = 2_000L
+
+        /** ~2.2 MB of image data, base64. A preview is downscaled well below this. */
+        private const val MAX_IMAGE_CHARS = 3_000_000
         // Every request this server understands is small: a tool call carries a handful of
         // arguments, query/set carries one string. The old 16 MB limit still allowed 32
         // authenticated-but-hostile clients to make the app reserve 512 MB at once; 1 MB is

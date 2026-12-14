@@ -15,6 +15,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.widget.NestedScrollView
 import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
@@ -284,9 +285,19 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         root.addView(launchInput)
         root.addView(launchButton)
 
+        // The dialog holds a frame, a status line, recording controls, a script editor, a
+        // launch field and the buttons: on a short screen (or with a large font) that does not
+        // fit, and a clipped dialog has no way to reach the rest of the controls
+        val scroll = NestedScrollView(context).apply {
+            addView(
+                root,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+
         return MaterialAlertDialogBuilder(context)
             .setTitle(Strings.virtual_display)
-            .setView(root)
+            .setView(scroll)
             .setNegativeButton(Strings.virtual_display_stop) { _, _ ->
                 // Stopping the display also ends a recording in progress: its steps belong to
                 // a display that no longer exists

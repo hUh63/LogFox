@@ -1,6 +1,8 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Base64
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
@@ -9,6 +11,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.toScriptLine
+import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.impl.intOrNull
@@ -16,6 +19,7 @@ import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import timber.log.Timber
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
@@ -102,11 +106,16 @@ class VirtualDisplayTool(
                         addProperty("description", "action=record_play: 1 = recorded speed, 2 = twice as fast")
                     },
                 )
+                add("repeat", intProp("action=record_play: how many rounds (default 1, max 100)"))
+                add("interval_ms", intProp("action=record_play: pause between rounds, ms (default 0)"))
                 add(
                     "inline",
                     JsonObject().apply {
                         addProperty("type", "boolean")
-                        addProperty("description", "action=preview: also return the PNG as base64")
+                        addProperty(
+                            "description",
+                            "action=preview: attach the frame as an image content block (default true)",
+                        )
                     },
                 )
             },
@@ -246,33 +255,77 @@ class VirtualDisplayTool(
         val frame = virtualDisplayUseCase.capturePreview()
             ?: return ToolResult.Error("no frame: the display is not running or the capture failed")
 
-        // A 1080x2400 PNG is a few hundred KB: writing it next to the recordings keeps the
-        // answer small, and `inline` exists for callers that cannot read files
+        // The full frame is written next to the recordings, and a downscaled copy is returned
+        // as an MCP image block: an agent cannot use a hidden display unless it can see it,
+        // and base64 inside a text answer forced every client to decode it by hand. 720 px is
+        // enough to read a log line and keeps the whole answer in the low hundreds of KB.
         val file = File(context.filesDir, "virtual_display/preview.png")
         runCatching {
             file.parentFile?.mkdirs()
             file.writeBytes(frame)
         }.onFailure { Timber.w(it, "Saving the virtual display frame failed") }
 
-        val inline = params.get("inline")?.asBoolean == true
+        val inline = params.get("inline")?.asBoolean != false
+
         val structured = JsonObject().apply {
             addProperty("action", "preview")
             addProperty("ok", true)
             addProperty("path", if (file.isFile) file.absolutePath else "")
             addProperty("size", frame.size)
-
-            if (inline) {
-                addProperty("preview_base64", Base64.encodeToString(frame, Base64.NO_WRAP))
-            }
         }
 
         val text = buildString {
             append("captured ").append(frame.size).append(" bytes")
             if (file.isFile) append(" into ").append(file.absolutePath)
+            if (inline) append(" (image attached)")
         }
 
-        return ToolResult.text(text, structured)
+        if (!inline) return ToolResult.text(text, structured)
+
+        val preview = scaledPng(frame, MAX_PREVIEW_WIDTH) ?: frame
+
+        return ToolResult.Value(
+            listOf(
+                ContentBlock.text(text),
+                ContentBlock.image(Base64.encodeToString(preview, Base64.NO_WRAP), "image/png"),
+            ),
+            structured.apply {
+                addProperty("preview_size", preview.size)
+            },
+        )
     }
+
+    /** Downscales to [maxWidth] so the attached image stays small enough for a tool result. */
+    private fun scaledPng(frame: ByteArray, maxWidth: Int): ByteArray? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+
+        BitmapFactory.decodeByteArray(frame, 0, frame.size, bounds)
+
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        val sample = (bounds.outWidth / maxWidth).coerceAtLeast(1)
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeByteArray(frame, 0, frame.size, options) ?: return null
+        val scaled = if (decoded.width > maxWidth) {
+            Bitmap.createScaledBitmap(
+                decoded,
+                maxWidth,
+                (decoded.height.toLong() * maxWidth / decoded.width).toInt().coerceAtLeast(1),
+                true,
+            )
+        } else {
+            decoded
+        }
+
+        val out = ByteArrayOutputStream((scaled.width * scaled.height / 4).coerceAtLeast(1024))
+
+        scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+
+        if (scaled !== decoded) decoded.recycle()
+        scaled.recycle()
+
+        out.toByteArray()
+    }.getOrNull()
 
     private suspend fun run(actions: List<VirtualDisplayAction>, action: String): ToolResult {
         if (actions.isEmpty()) {
@@ -417,15 +470,24 @@ class VirtualDisplayTool(
 
         if (speed <= 0f) return ToolResult.Error("speed must be greater than 0")
 
-        val played = playRecordingUseCase(id, speed)
+        val repeat = (params.intOrNull("repeat") ?: 1).coerceAtLeast(1)
+        val intervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
+
+        val played = playRecordingUseCase(id, speed, repeat, intervalMs)
 
         return ToolResult.text(
-            if (played) "replayed recording $id at ${speed}x" else "replay failed (unknown id or no running display)",
+            if (played) {
+                "replayed recording $id at ${speed}x" + if (repeat > 1) " x$repeat" else ""
+            } else {
+                "replay failed (unknown id, no running display, or a round failed)"
+            },
             JsonObject().apply {
                 addProperty("action", "record_play")
                 addProperty("ok", played)
                 addProperty("id", id)
                 addProperty("speed", speed)
+                addProperty("repeat", repeat)
+                addProperty("interval_ms", intervalMs)
             },
         )
     }
@@ -452,6 +514,9 @@ class VirtualDisplayTool(
     private companion object {
         /** Steps shown per recording in a list answer. */
         const val PREVIEW_STEPS = 5
+
+        /** Width of the attached preview; enough to read a log line, small enough to ship. */
+        const val MAX_PREVIEW_WIDTH = 720
     }
 
     private fun intProp(description: String): JsonObject = JsonObject().apply {
