@@ -254,4 +254,5 @@
     <string name="virtual_display_record_replay_failed">回放失敗（錄製了 %1$d 個動作）</string>
     <string name="virtual_display_record_none">還沒有錄製</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>
+    <string name="virtual_display_restart">重新啟動虛擬螢幕</string>
 </resources>

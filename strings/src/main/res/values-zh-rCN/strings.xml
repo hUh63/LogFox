@@ -339,4 +339,5 @@
     <string name="virtual_display_record_replay_failed">回放失败（录制了 %1$d 个动作）</string>
     <string name="virtual_display_record_none">还没有录制</string>
     <string name="virtual_display_not_running">虚拟屏未运行</string>
+    <string name="virtual_display_restart">重启虚拟屏</string>
 </resources>

@@ -6,6 +6,7 @@ import android.graphics.Matrix
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.ViewGroup
 import android.widget.Button
@@ -61,6 +62,10 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     private var lastTouch: Pair<Float, Float> = -1f to -1f
 
     private var gestureDetector: GestureDetector? = null
+
+    /** Last host-log line, refreshed at most every few seconds while capturing fails. */
+    private var lastHostLogAt = 0L
+    private var lastHostLog: String = ""
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val context = requireContext()
@@ -283,12 +288,33 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             .setTitle(Strings.virtual_display)
             .setView(root)
             .setNegativeButton(Strings.virtual_display_stop) { _, _ ->
+                // Stopping the display also ends a recording in progress: its steps belong to
+                // a display that no longer exists
+                runCatching { recorder.cancel() }
+
                 lifecycleScope.launch {
                     runCatching { virtualDisplayUseCase.stop() }
 
                     if (isAdded) {
                         Toast.makeText(requireContext(), Strings.virtual_display_stopped, Toast.LENGTH_SHORT)
                             .show()
+                    }
+                }
+            }
+            // A host that died leaves the dialog open with nothing to preview: restarting
+            // from here beats closing it and hunting the menu entry again
+            .setNeutralButton(Strings.virtual_display_restart) { _, _ ->
+                lifecycleScope.launch {
+                    runCatching { virtualDisplayUseCase.stop() }
+
+                    when (val result = runCatching { virtualDisplayUseCase.start() }.getOrNull()) {
+                        is VirtualDisplayUseCase.Result.Ready -> if (isAdded) {
+                            statusView.text = getString(Strings.virtual_display_started, result.displayId)
+                        }
+
+                        else -> if (isAdded) {
+                            statusView.text = getString(Strings.virtual_display_not_running)
+                        }
                     }
                 }
             }
@@ -314,13 +340,32 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                     statusView.text = getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
                 } else {
                     // Say which half failed: "capture failed" while the display is gone reads
-                    // like a capture bug, and the fix is to start the display again
+                    // like a capture bug, and the fix is to start the display again. The last
+                    // line of the host log is appended so a failure can be reported without
+                    // pulling logs first (throttled: the tail is a privileged call).
                     val running = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull() != null
 
-                    statusView.text = getString(
+                    if (running) {
+                        val now = SystemClock.elapsedRealtime()
+
+                        if (now - lastHostLogAt >= HOST_LOG_INTERVAL_MS) {
+                            lastHostLogAt = now
+                            lastHostLog = runCatching { virtualDisplayUseCase.hostLogTail() }.getOrNull()
+                                ?.lineSequence()
+                                ?.lastOrNull { it.isNotBlank() }
+                                ?.take(120)
+                                .orEmpty()
+                        }
+                    } else {
+                        lastHostLog = ""
+                    }
+
+                    val base = getString(
                         if (running) Strings.virtual_display_preview_failed
                         else Strings.virtual_display_not_running,
                     )
+
+                    statusView.text = if (lastHostLog.isEmpty()) base else "$base · $lastHostLog"
                 }
 
                 delay(CAPTURE_INTERVAL_MS)
@@ -364,5 +409,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private companion object {
         const val CAPTURE_INTERVAL_MS = 1_000L
+
+        /** The host log is a privileged call: one tail every few seconds while failing is plenty. */
+        const val HOST_LOG_INTERVAL_MS = 3_000L
     }
 }

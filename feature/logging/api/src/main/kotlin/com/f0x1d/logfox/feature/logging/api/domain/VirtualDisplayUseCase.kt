@@ -85,6 +85,14 @@ interface VirtualDisplayUseCase {
      */
     suspend fun perform(actions: List<VirtualDisplayAction>): Boolean
 
+    /**
+     * Last lines of the host log (`/data/local/tmp/vdisplay.log`), or null.
+     *
+     * Surfaced so a failed start or capture can say *why* on screen instead of leaving the
+     * user with a generic "capture failed" for a bug report they cannot complete.
+     */
+    suspend fun hostLogTail(): String?
+
     /** Releases the display. Safe to call when nothing is running. */
     suspend fun stop()
 }

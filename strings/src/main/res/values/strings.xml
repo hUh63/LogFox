@@ -349,4 +349,5 @@
     <string name="virtual_display_record_replay_failed">Replay failed (%1$d step(s) recorded)</string>
     <string name="virtual_display_record_none">No recording yet</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>
+    <string name="virtual_display_restart">Restart</string>
 </resources>

@@ -150,7 +150,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // used to be indistinguishable from "the display took 15 s to appear". Probe first: it
         // turns a 15 s wait plus a tombstone into one quick, explainable failure.
         if (probe && !probeHost(jarPath)) {
-            lastHostFailure = "probe failed: ${hostLogTail()}"
+            lastHostFailure = "probe failed: ${hostLogTail() ?: "no host log"}"
 
             return null
         }
@@ -158,7 +158,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val displayId = startHost(jarPath, size)
 
         if (displayId == null) {
-            lastHostFailure = "the host did not report a display id: ${hostLogTail()}"
+            lastHostFailure = "the host did not report a display id: ${hostLogTail() ?: "no host log"}"
         }
 
         return displayId
@@ -185,7 +185,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
-        val displayId = readState() ?: return@withContext false
+        val displayId = activeDisplayId() ?: return@withContext false
 
         showOnDisplay(displayId, filter)
     }
@@ -193,7 +193,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
         // The preview loop runs at 1 fps: a second `cat` of the state file per frame is pure
         // overhead once this process started the host itself
-        val displayId = (knownDisplayId ?: readState()) ?: return@withContext null
+        val displayId = activeDisplayId() ?: return@withContext null
 
         // The host already receives every frame of its own display: asking it to encode one
         // PNG is exact (it is this display's content, not whatever SurfaceFlinger maps to the
@@ -239,7 +239,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun tap(x: Int, y: Int): Boolean = withContext(ioDispatcher) {
-        val displayId = readState() ?: return@withContext false
+        val displayId = activeDisplayId() ?: return@withContext false
 
         runCatching {
             shizukuTerminal.executeNow("sh", "-c", "input -d $displayId tap $x $y")
@@ -253,7 +253,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         toY: Int,
         durationMs: Int,
     ): Boolean = withContext(ioDispatcher) {
-        val displayId = readState() ?: return@withContext false
+        val displayId = activeDisplayId() ?: return@withContext false
 
         runCatching {
             shizukuTerminal.executeNow(
@@ -267,7 +267,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun perform(actions: List<VirtualDisplayAction>): Boolean = withContext(ioDispatcher) {
         if (actions.isEmpty()) return@withContext false
 
-        val displayId = readState() ?: return@withContext false
+        val displayId = activeDisplayId() ?: return@withContext false
 
         // One shell invocation for the whole script: twenty steps used to be twenty binder
         // round trips plus twenty process spawns, which made "drive the display" feel slow.
@@ -475,12 +475,18 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
-    private suspend fun hostLogTail(): String = runCatching {
+    override suspend fun hostLogTail(): String? = runCatching {
         shizukuTerminal.executeNow("sh", "-c", "tail -n 5 $LOG_PATH 2>/dev/null")
             .output
             .trim()
             .takeIf { it.isNotEmpty() }
-    }.getOrNull() ?: "no host log"
+    }.getOrNull()
+
+    /**
+     * Display id for an action: the cached one when this process started the host, otherwise
+     * the state file. Saves one privileged `cat` per tap/swipe/script step.
+     */
+    private suspend fun activeDisplayId(): Int? = knownDisplayId ?: readState()?.also { knownDisplayId = it }
 
     /** True when the host process from the state file is still running. */
     private suspend fun hostAlive(): Boolean = runCatching {
