@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.logging.impl.vdisplay
 
 import android.content.Context
+import android.os.SystemClock
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecording
@@ -33,6 +34,16 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     private var captured: MutableList<VirtualDisplayAction>? = null
     private var currentName: String? = null
 
+    /**
+     * When the last step was captured (monotonic ms, 0 when nothing was captured yet).
+     *
+     * The gap between two human steps is the part a replay most needs: tapping "three times"
+     * without the pauses lands on a screen that has not updated yet. Gaps are therefore stored
+     * as [VirtualDisplayAction.Wait] steps, which [VirtualDisplayRecording.atSpeed] can then
+     * stretch or shorten.
+     */
+    private var lastStepAt = 0L
+
     /** False while a playback runs, so it does not record itself. */
     @Volatile
     private var capturing = true
@@ -53,6 +64,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
         captured = mutableListOf()
         currentName = name?.takeIf { it.isNotBlank() } ?: defaultName()
+        lastStepAt = 0L
 
         true
     }
@@ -60,6 +72,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     override fun cancel() = synchronized(lock) {
         captured = null
         currentName = null
+        lastStepAt = 0L
     }
 
     override fun stop(): VirtualDisplayRecording? {
@@ -72,6 +85,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
             captured = null
             currentName = null
+            lastStepAt = 0L
         }
 
         val actions = buffer?.toList().orEmpty()
@@ -101,7 +115,19 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         synchronized(lock) {
             if (!capturing) return
 
-            captured?.add(action)
+            val buffer = captured ?: return
+            val now = SystemClock.uptimeMillis()
+
+            // Only a real pause is stored: steps that come back-to-back (a script, a fling's
+            // single swipe) must not grow a wall of 1 ms waits
+            if (lastStepAt != 0L) {
+                val gap = now - lastStepAt
+
+                if (gap >= MIN_STEP_GAP_MS) buffer.add(VirtualDisplayAction.Wait(gap))
+            }
+
+            buffer.add(action)
+            lastStepAt = now
         }
     }
 
@@ -285,6 +311,9 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
          * rewritten on every stop. Old recordings are the ones nobody replays.
          */
         const val MAX_RECORDINGS = 100
+
+        /** Gaps shorter than this are input jitter, not intent. */
+        const val MIN_STEP_GAP_MS = 80L
 
         val NAME_FORMAT = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
     }

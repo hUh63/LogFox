@@ -110,8 +110,10 @@ and app launches - while you drive the display. **Stop recording** stores it und
 name; **Replay** runs the newest one again. Recordings are kept in
 `files/virtual_display/recordings.json` and are edited as the same script syntax above, so a
 recorded run can be corrected by hand and pasted back into the script field (or sent through
-MCP). Playback suspends capture, so a replay never records itself, and `speed` on the MCP side
-stretches or shortens the waits without touching the coordinates.
+MCP). The pauses between steps are recorded too (anything above 80 ms becomes a `wait`), so a
+replay keeps the rhythm that let the screen update instead of firing every tap at once.
+Playback suspends capture, so a replay never records itself, and `speed` on the MCP side
+stretches or shortens those waits without touching the coordinates.
 
 The display is invisible, so it is driven from the preview dialog: **tap the picture** to tap the
 display at that point, **swipe it** to swipe the display. Coordinates are mapped from the captured
