@@ -69,17 +69,25 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     override suspend fun start(
         filter: VirtualDisplayFilter,
+        size: String?,
     ): VirtualDisplayUseCase.Result = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
             if (!isSupported()) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
 
             readState()?.let { existing ->
-                return@withContext launchOn(existing, filter)
+                if (hostAlive()) return@withContext launchOn(existing, filter)
+
+                // The state file outlives a host that crashed or was killed: adopting it would
+                // report a display that does not exist, so every window launch and every
+                // capture failed until the app was restarted
+                Timber.w("Stale virtual display state for display $existing, restarting the host")
+                stopHost()
+                knownDisplayId = null
             }
 
             if (!isAdaptiveDisabled()) {
                 // Preferred build: display size/density read from the real main display
-                val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true)
+                val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = size)
 
                 if (adaptiveId != null) {
                     knownDisplayId = adaptiveId
@@ -96,7 +104,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             // No probe for the bundled host: it predates `--probe`, and running it with an
             // unknown argument would create a display and then idle for five minutes
-            val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH, probe = false)
+            // The bundled host has a fixed geometry: a requested size cannot be honoured
+            val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH, probe = false, size = null)
                 ?: return@withContext VirtualDisplayUseCase.Result.Failed(
                     lastHostFailure ?: "the host did not report a display id",
                 )
@@ -121,7 +130,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /** Deploys [asset] to [jarPath], optionally probes it and starts it; null on failure. */
-    private suspend fun startWith(asset: String, jarPath: String, probe: Boolean): Int? {
+    private suspend fun startWith(
+        asset: String,
+        jarPath: String,
+        probe: Boolean,
+        size: String?,
+    ): Int? {
         lastHostFailure = null
 
         deployHost(asset, jarPath)?.let { failure ->
@@ -141,7 +155,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             return null
         }
 
-        val displayId = startHost(jarPath)
+        val displayId = startHost(jarPath, size)
 
         if (displayId == null) {
             lastHostFailure = "the host did not report a display id: ${hostLogTail()}"
@@ -177,7 +191,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
-        val displayId = readState() ?: return@withContext null
+        // The preview loop runs at 1 fps: a second `cat` of the state file per frame is pure
+        // overhead once this process started the host itself
+        val displayId = (knownDisplayId ?: readState()) ?: return@withContext null
 
         // The host already receives every frame of its own display: asking it to encode one
         // PNG is exact (it is this display's content, not whatever SurfaceFlinger maps to the
@@ -206,11 +222,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         val encoded = fromHost
             ?: runCatching {
-                // Fallback for the legacy host, which does not implement the capture file
+                // Fallback for the legacy host, which does not implement the capture file.
+                // The old file is removed first: encoding a stale frame from a previous
+                // session as "the current screen" is worse than reporting a failure.
                 shizukuTerminal.executeNow(
                     "sh",
                     "-c",
-                    "screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; base64 $PREVIEW_PATH 2>/dev/null",
+                    "rm -f $PREVIEW_PATH; screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; " +
+                        "base64 $PREVIEW_PATH 2>/dev/null",
                 )
             }.getOrNull()?.output?.trim()
 
@@ -351,7 +370,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         ByteArrayOutputStream(32 * 1024).also { output -> input.copyTo(output) }.toByteArray()
     }
 
-    private suspend fun startHost(jarPath: String): Int? {
+    private suspend fun startHost(jarPath: String, size: String?): Int? {
         // Both spellings of the class path are set on purpose: the environment variable is what
         // the original host relied on, while `-Djava.class.path` is the documented app_process
         // option. A runtime that ignores one honours the other, and a host that cannot find
@@ -362,7 +381,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 "-c",
                 "rm -f $STATE_PATH $LOG_PATH $STOP_PATH; " +
                     "CLASSPATH=$jarPath setsid app_process -Djava.class.path=$jarPath " +
-                    "/system/bin vd.VdMain --serve " +
+                    "/system/bin vd.VdMain --serve" + (size?.let { " --size=$it" } ?: "") + " " +
                     "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
             )
         }.getOrNull()
@@ -462,6 +481,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             .trim()
             .takeIf { it.isNotEmpty() }
     }.getOrNull() ?: "no host log"
+
+    /** True when the host process from the state file is still running. */
+    private suspend fun hostAlive(): Boolean = runCatching {
+        shizukuTerminal.executeNow(
+            "sh",
+            "-c",
+            "pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1 && echo ALIVE || echo GONE",
+        ).output.contains("ALIVE")
+    }.getOrDefault(true)
 
     /** Display id of the running host, or null when the state file is missing/empty. */
     private suspend fun readState(): Int? = runCatching {

@@ -61,6 +61,22 @@ class OverlayLogService : LifecycleService() {
 
         // How much of the panel has to stay on screen while dragging
         private const val MIN_VISIBLE_DP = 72
+
+        // Smallest panel the resize handles stop at
+        private const val MIN_WIDTH_DP = 180
+        private const val MIN_HEIGHT_DP = 120
+
+        private const val PREFS_NAME = "overlay_panel"
+        private const val KEY_X = "x"
+        private const val KEY_Y = "y"
+        private const val KEY_W = "width"
+        private const val KEY_H = "height"
+
+        // Edge flags for the resize handles
+        private const val EDGE_LEFT = 1
+        private const val EDGE_TOP = 2
+        private const val EDGE_RIGHT = 4
+        private const val EDGE_BOTTOM = 8
     }
 
     @Inject
@@ -204,6 +220,8 @@ class OverlayLogService : LifecycleService() {
             y = dp(96)
         }
 
+        restorePanelBounds(params)
+
         panelText = view.findViewById(R.id.panelText)
         panelScroll = view.findViewById(R.id.panelScroll)
         pauseButton = view.findViewById(R.id.pauseButton)
@@ -212,9 +230,16 @@ class OverlayLogService : LifecycleService() {
             stopSelf()
         }
 
-        // Tapping the title opens the app: the panel is often used while another app is in
-        // front, and getting back to the full list meant finding the launcher icon again
-        view.findViewById<TextView>(R.id.panelTitle)?.setOnClickListener {
+        pauseButton?.apply {
+            text = getString(Strings.pause)
+            setOnClickListener { setPaused(!paused) }
+        }
+
+        // The whole header drags, and a tap (no movement) opens the app: the panel is often
+        // used while another app is in front, and getting back to the full list meant finding
+        // the launcher icon again. The title used to own a click listener, which made it
+        // consume the touch and the header could not be dragged from the middle of the bar.
+        installDrag(view.findViewById(R.id.panelHeader), params) {
             runCatching {
                 mainActivityPendingIntentProvider.provide(OPEN_APP_INTENT_ID).send()
             }.onFailure { throwable ->
@@ -222,12 +247,14 @@ class OverlayLogService : LifecycleService() {
             }
         }
 
-        pauseButton?.apply {
-            text = getString(Strings.pause)
-            setOnClickListener { setPaused(!paused) }
-        }
-
-        installDrag(view.findViewById(R.id.panelHeader), params)
+        installResize(view.findViewById(R.id.resizeLeft), params, EDGE_LEFT)
+        installResize(view.findViewById(R.id.resizeRight), params, EDGE_RIGHT)
+        installResize(view.findViewById(R.id.resizeTop), params, EDGE_TOP)
+        installResize(view.findViewById(R.id.resizeBottom), params, EDGE_BOTTOM)
+        installResize(view.findViewById(R.id.resizeTopLeft), params, EDGE_LEFT or EDGE_TOP)
+        installResize(view.findViewById(R.id.resizeTopRight), params, EDGE_RIGHT or EDGE_TOP)
+        installResize(view.findViewById(R.id.resizeBottomLeft), params, EDGE_LEFT or EDGE_BOTTOM)
+        installResize(view.findViewById(R.id.resizeBottomRight), params, EDGE_RIGHT or EDGE_BOTTOM)
 
         val added = runCatching {
             windowManager.addView(view, params)
@@ -259,7 +286,11 @@ class OverlayLogService : LifecycleService() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun installDrag(handle: View?, params: WindowManager.LayoutParams) {
+    private fun installDrag(
+        handle: View?,
+        params: WindowManager.LayoutParams,
+        onTap: (() -> Unit)? = null,
+    ) {
         if (handle == null) return
 
         val slop = TAP_SLOP_DP * resources.displayMetrics.density
@@ -268,6 +299,7 @@ class OverlayLogService : LifecycleService() {
         var startY = 0
         var touchX = 0f
         var touchY = 0f
+        var moved = false
 
         handle.setOnTouchListener { _, event ->
             when (event.actionMasked) {
@@ -276,6 +308,7 @@ class OverlayLogService : LifecycleService() {
                     startY = params.y
                     touchX = event.rawX
                     touchY = event.rawY
+                    moved = false
                     true
                 }
 
@@ -283,7 +316,9 @@ class OverlayLogService : LifecycleService() {
                     val dx = event.rawX - touchX
                     val dy = event.rawY - touchY
 
-                    if (abs(dx) > slop || abs(dy) > slop) {
+                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) moved = true
+
+                    if (moved) {
                         // Clamped: a window with LAYOUT_NO_LIMITS could be dragged completely
                         // off screen and there was no way to get it back
                         val metrics = resources.displayMetrics
@@ -309,8 +344,145 @@ class OverlayLogService : LifecycleService() {
                     true
                 }
 
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        onTap?.invoke()
+                    } else {
+                        rememberPanelBounds(params)
+                    }
+
+                    true
+                }
+
                 else -> true
             }
+        }
+    }
+
+    /**
+     * Resizes the panel by dragging an edge or a corner, like a free-form window.
+     *
+     * [edges] is a mask of [EDGE_LEFT]/[EDGE_TOP]/[EDGE_RIGHT]/[EDGE_BOTTOM]: dragging the left
+     * or top side moves the origin as well, so the opposite side stays where the user put it.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun installResize(
+        handle: View?,
+        params: WindowManager.LayoutParams,
+        edges: Int,
+    ) {
+        if (handle == null) return
+
+        var startX = 0
+        var startY = 0
+        var startWidth = 0
+        var startHeight = 0
+        var downRawX = 0f
+        var downRawY = 0f
+
+        handle.setOnTouchListener { _, event ->
+            val metrics = resources.displayMetrics
+            val minWidth = dp(MIN_WIDTH_DP)
+            val minHeight = dp(MIN_HEIGHT_DP)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x
+                    startY = params.y
+                    startWidth = params.width
+                    startHeight = params.height
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).toInt()
+                    val dy = (event.rawY - downRawY).toInt()
+
+                    var width = startWidth
+                    var height = startHeight
+                    var x = startX
+                    var y = startY
+
+                    if (edges and EDGE_RIGHT != 0) width = startWidth + dx
+                    if (edges and EDGE_LEFT != 0) {
+                        width = startWidth - dx
+                        x = startX + dx
+                    }
+                    if (edges and EDGE_BOTTOM != 0) height = startHeight + dy
+                    if (edges and EDGE_TOP != 0) {
+                        height = startHeight - dy
+                        y = startY + dy
+                    }
+
+                    // The opposite side must not move when the minimum is reached
+                    if (width < minWidth) {
+                        if (edges and EDGE_LEFT != 0) x -= minWidth - width
+                        width = minWidth
+                    }
+                    if (height < minHeight) {
+                        if (edges and EDGE_TOP != 0) y -= minHeight - height
+                        height = minHeight
+                    }
+
+                    width = width.coerceAtMost(metrics.widthPixels)
+                    height = height.coerceAtMost(metrics.heightPixels)
+                    x = x.coerceAtLeast(0)
+                    y = y.coerceAtLeast(0)
+
+                    params.width = width
+                    params.height = height
+                    params.x = x
+                    params.y = y
+
+                    val view = panelView ?: return@setOnTouchListener true
+
+                    runCatching { windowManager.updateViewLayout(view, params) }
+                        .onFailure { throwable ->
+                            Timber.w(throwable, "Failed to resize the floating panel")
+                        }
+
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    rememberPanelBounds(params)
+                    true
+                }
+
+                else -> true
+            }
+        }
+    }
+
+    private fun prefs() = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+
+    /** Restores the last position and size, clamped to the current screen. */
+    private fun restorePanelBounds(params: WindowManager.LayoutParams) {
+        val metrics = resources.displayMetrics
+        val savedX = prefs().getInt(KEY_X, params.x)
+        val savedY = prefs().getInt(KEY_Y, params.y)
+        val savedWidth = prefs().getInt(KEY_W, params.width)
+        val savedHeight = prefs().getInt(KEY_H, params.height)
+
+        val width = savedWidth.coerceIn(dp(MIN_WIDTH_DP), metrics.widthPixels)
+        val height = savedHeight.coerceIn(dp(MIN_HEIGHT_DP), metrics.heightPixels)
+
+        params.width = width
+        params.height = height
+        params.x = savedX.coerceIn(dp(MIN_VISIBLE_DP) - width, metrics.widthPixels - dp(MIN_VISIBLE_DP))
+        params.y = savedY.coerceIn(0, metrics.heightPixels - dp(MIN_VISIBLE_DP))
+    }
+
+    private fun rememberPanelBounds(params: WindowManager.LayoutParams) {
+        runCatching {
+            prefs().edit()
+                .putInt(KEY_X, params.x)
+                .putInt(KEY_Y, params.y)
+                .putInt(KEY_W, params.width)
+                .putInt(KEY_H, params.height)
+                .apply()
         }
     }
 

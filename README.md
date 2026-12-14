@@ -82,6 +82,13 @@ of costing the full timeout. On failure the app stops it, remembers that and swi
 fixed host from then on. Both need Shizuku installed and LogFox granted; a failure reports the
 tail of `/data/local/tmp/vdisplay.log` instead of silently doing nothing.
 
+### Floating log window
+
+**Logs → ⋮ → Tools → Floating logs** opens a small always-on-top panel with the live tail.
+Drag the title bar to move it, drag any edge or corner to resize it (the bottom-right corner
+has a visible grip), and tap the title to bring the app back to the front. Position and size are
+remembered between openings.
+
 ### Operating a display that is never on screen
 
 Tapping the running entry opens a live preview (one frame per second, captured by the host

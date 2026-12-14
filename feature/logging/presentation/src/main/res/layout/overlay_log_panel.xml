@@ -1,77 +1,142 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/panelRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#E6101214"
-    android:orientation="vertical">
+    android:background="#E6101214">
 
     <LinearLayout
-        android:id="@+id/panelHeader"
+        android:id="@+id/panelContent"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="#FF1E2124"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
-        <TextView
-            android:id="@+id/panelTitle"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:paddingLeft="10dp"
-            android:paddingTop="6dp"
-            android:paddingRight="6dp"
-            android:paddingBottom="6dp"
-            android:text="LogFox"
-            android:textColor="#FF9AA0A6"
-            android:textSize="11sp" />
-
-        <TextView
-            android:id="@+id/pauseButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:paddingLeft="10dp"
-            android:paddingTop="8dp"
-            android:paddingRight="10dp"
-            android:paddingBottom="8dp"
-            android:text="@string/pause"
-            android:textColor="#FF8AB4F8"
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/closeButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:paddingLeft="10dp"
-            android:paddingTop="8dp"
-            android:paddingRight="10dp"
-            android:paddingBottom="8dp"
-            android:text="@string/close"
-            android:textColor="#FFFF7B72"
-            android:textSize="12sp" />
-    </LinearLayout>
-
-    <ScrollView
-        android:id="@+id/panelScroll"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:paddingLeft="8dp"
-        android:paddingTop="4dp"
-        android:paddingRight="8dp"
-        android:paddingBottom="4dp"
-        android:scrollbars="vertical">
-
-        <TextView
-            android:id="@+id/panelText"
+        <LinearLayout
+            android:id="@+id/panelHeader"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:fontFamily="monospace"
-            android:textColor="#FFE3E3E3"
-            android:textSize="10sp" />
-    </ScrollView>
+            android:background="#FF1E2124"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-</LinearLayout>
+            <TextView
+                android:id="@+id/panelTitle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingLeft="10dp"
+                android:paddingTop="6dp"
+                android:paddingRight="6dp"
+                android:paddingBottom="6dp"
+                android:text="LogFox"
+                android:textColor="#FF9AA0A6"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/pauseButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:paddingLeft="10dp"
+                android:paddingTop="8dp"
+                android:paddingRight="10dp"
+                android:paddingBottom="8dp"
+                android:text="@string/pause"
+                android:textColor="#FF8AB4F8"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/closeButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:paddingLeft="10dp"
+                android:paddingTop="8dp"
+                android:paddingRight="10dp"
+                android:paddingBottom="8dp"
+                android:text="@string/close"
+                android:textColor="#FFFF7B72"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <ScrollView
+            android:id="@+id/panelScroll"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:paddingLeft="8dp"
+            android:paddingTop="4dp"
+            android:paddingRight="8dp"
+            android:paddingBottom="4dp"
+            android:scrollbars="vertical">
+
+            <TextView
+                android:id="@+id/panelText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:textColor="#FFE3E3E3"
+                android:textSize="10sp" />
+        </ScrollView>
+    </LinearLayout>
+
+    <!-- Resize targets: thin strips on the edges plus larger corners. Transparent so they do not
+         draw over the log text, with a visible grip on the bottom-right corner. -->
+
+    <View
+        android:id="@+id/resizeLeft"
+        android:layout_width="14dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="start|center_vertical" />
+
+    <View
+        android:id="@+id/resizeRight"
+        android:layout_width="14dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="end|center_vertical" />
+
+    <View
+        android:id="@+id/resizeTop"
+        android:layout_width="match_parent"
+        android:layout_height="14dp"
+        android:layout_gravity="top|center_horizontal" />
+
+    <View
+        android:id="@+id/resizeBottom"
+        android:layout_width="match_parent"
+        android:layout_height="14dp"
+        android:layout_gravity="bottom|center_horizontal" />
+
+    <View
+        android:id="@+id/resizeTopLeft"
+        android:layout_width="26dp"
+        android:layout_height="26dp"
+        android:layout_gravity="top|start" />
+
+    <View
+        android:id="@+id/resizeTopRight"
+        android:layout_width="26dp"
+        android:layout_height="26dp"
+        android:layout_gravity="top|end" />
+
+    <View
+        android:id="@+id/resizeBottomLeft"
+        android:layout_width="26dp"
+        android:layout_height="26dp"
+        android:layout_gravity="bottom|start" />
+
+    <View
+        android:id="@+id/resizeBottomRight"
+        android:layout_width="26dp"
+        android:layout_height="26dp"
+        android:layout_gravity="bottom|end" />
+
+    <!-- Visible grip so the resize handle can be found without guessing -->
+    <View
+        android:layout_width="10dp"
+        android:layout_height="10dp"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="4dp"
+        android:background="@drawable/overlay_resize_grip" />
+
+</FrameLayout>

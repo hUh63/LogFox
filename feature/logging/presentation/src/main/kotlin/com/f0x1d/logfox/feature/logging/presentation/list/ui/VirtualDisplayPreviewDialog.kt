@@ -313,7 +313,14 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                     imageView.setImageBitmap(bitmap)
                     statusView.text = getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
                 } else {
-                    statusView.text = getString(Strings.virtual_display_preview_failed)
+                    // Say which half failed: "capture failed" while the display is gone reads
+                    // like a capture bug, and the fix is to start the display again
+                    val running = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull() != null
+
+                    statusView.text = getString(
+                        if (running) Strings.virtual_display_preview_failed
+                        else Strings.virtual_display_not_running,
+                    )
                 }
 
                 delay(CAPTURE_INTERVAL_MS)

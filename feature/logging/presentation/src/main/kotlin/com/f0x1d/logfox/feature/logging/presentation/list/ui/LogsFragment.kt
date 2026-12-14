@@ -685,8 +685,17 @@ internal class LogsFragment :
             )
 
             when (val result = runCatching { virtualDisplayUseCase.start(filter) }.getOrNull()) {
-                is VirtualDisplayUseCase.Result.Ready ->
-                    if (isAdded) snackbar(Strings.virtual_display_started, result.displayId)
+                is VirtualDisplayUseCase.Result.Ready -> if (isAdded) {
+                    snackbar(Strings.virtual_display_started, result.displayId)
+                    refreshVirtualDisplayState()
+
+                    // The display is invisible by design, so show what is on it right away:
+                    // a start that only informs "running" looks like nothing happened
+                    if (childFragmentManager.findFragmentByTag(TAG_VIRTUAL_DISPLAY_PREVIEW) == null) {
+                        VirtualDisplayPreviewDialog()
+                            .show(childFragmentManager, TAG_VIRTUAL_DISPLAY_PREVIEW)
+                    }
+                }
 
                 VirtualDisplayUseCase.Result.ShizukuUnavailable -> if (isAdded) {
                     Snackbar.make(

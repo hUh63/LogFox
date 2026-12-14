@@ -86,6 +86,13 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         @Suppress("DEPRECATION")
         ownDisplayId = windowManager.defaultDisplay.displayId
 
+        // A window created while the virtual display was being torn down lands on the main
+        // screen - a log page appearing in front of the user for no reason. Never stay there.
+        if (ownDisplayId == android.view.Display.DEFAULT_DISPLAY) {
+            finish()
+            return
+        }
+
         readFilter(intent)
 
         val root = LinearLayout(this).apply {

@@ -30,7 +30,15 @@ interface VirtualDisplayUseCase {
      * [filter] is forwarded to the window, so the remote view mirrors the current level chips
      * and query instead of showing every line.
      */
-    suspend fun start(filter: VirtualDisplayFilter = VirtualDisplayFilter.NONE): Result
+    suspend fun start(
+        filter: VirtualDisplayFilter = VirtualDisplayFilter.NONE,
+        /**
+         * Geometry override for the display, `WxH@DPI` (e.g. `1080x2400@440`). Null means
+         * "match the main display". Some apps lay out badly at the phone's own size, and a
+         * smaller display is cheaper to capture.
+         */
+        size: String? = null,
+    ): Result
 
     /**
      * Re-applies [filter] to the window that is already on the display.
