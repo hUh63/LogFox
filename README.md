@@ -92,7 +92,13 @@ remembered between openings.
 ### Operating a display that is never on screen
 
 Tapping the running entry opens a live preview (one frame per second, captured by the host
-itself from the buffer it already receives). A tap on the frame is injected at the same display
+itself from the buffer it already receives). The capture leaves the host as a bounded JPEG
+(720 px wide) written to `/data/local/tmp` and is streamed to the app over a process pipe:
+it never travels back through a Shizuku binder reply, whose ~1 MB transaction limit broke the
+preview as soon as the screen had content (the first blank frame was tiny and worked, every
+later one failed). Unchanged frames come from the host's frame cache, so a still display keeps
+previewing. Stopping closes the log window first and waits for the host to release the display
+before force-killing it, so the window is never reparented onto the main screen. A tap on the frame is injected at the same display
 coordinates, a fling becomes a swipe, and the two text fields run a step script or open an
 arbitrary activity on the display:
 
@@ -118,7 +124,9 @@ name; **Replay** runs the newest one again. Recordings are kept in
 `files/virtual_display/recordings.json` and are edited as the same script syntax above, so a
 recorded run can be corrected by hand and pasted back into the script field (or sent through
 MCP). The pauses between steps are recorded too (anything above 80 ms becomes a `wait`), so a
-replay keeps the rhythm that let the screen update instead of firing every tap at once.
+replay keeps the rhythm that let the screen update instead of firing every tap at once. Waits
+are honoured by the app with a coroutine delay instead of `sleep` inside the privileged shell
+call, so a long script or a repeatedly replayed recording is not limited by one call's budget.
 Playback suspends capture, so a replay never records itself, and `speed` on the MCP side
 stretches or shortens those waits without touching the coordinates; `repeat` + `interval_ms`
 turn a recording into a poll loop. A `text` step that is not printable ASCII is typed by

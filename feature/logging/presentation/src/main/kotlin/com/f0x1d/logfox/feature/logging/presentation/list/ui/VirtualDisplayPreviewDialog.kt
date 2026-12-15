@@ -94,6 +94,10 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             adjustViewBounds = true
             scaleType = ImageView.ScaleType.FIT_CENTER
 
+            // A 1272x2800 frame at full dialog width would be ~2.2x taller than the dialog and
+            // push every control below the fold; cap it so the status and buttons stay in view
+            maxHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt()
+
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
