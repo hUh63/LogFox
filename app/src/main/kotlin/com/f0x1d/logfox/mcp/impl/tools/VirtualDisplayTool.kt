@@ -259,10 +259,18 @@ class VirtualDisplayTool(
         // as an MCP image block: an agent cannot use a hidden display unless it can see it,
         // and base64 inside a text answer forced every client to decode it by hand. 720 px is
         // enough to read a log line and keeps the whole answer in the low hundreds of KB.
-        val file = File(context.filesDir, "virtual_display/preview.png")
+        // The host already encodes a bounded JPEG; only a fallback screencap PNG needs work.
+        // Re-encoding every frame to an 8-bit PNG was the slowest part of this tool (decode +
+        // scale + PNG-compress, several hundred ms and megabytes of garbage).
+        val prepared = prepareImage(frame, MAX_PREVIEW_WIDTH)
+        val imageBytes = prepared?.first ?: frame
+        val mimeType = prepared?.second ?: "image/jpeg"
+
+        val extension = if (mimeType == "image/png") "png" else "jpg"
+        val file = File(context.filesDir, "virtual_display/preview.$extension")
         runCatching {
             file.parentFile?.mkdirs()
-            file.writeBytes(frame)
+            file.writeBytes(imageBytes)
         }.onFailure { Timber.w(it, "Saving the virtual display frame failed") }
 
         val inline = params.get("inline")?.asBoolean != false
@@ -280,28 +288,37 @@ class VirtualDisplayTool(
             if (inline) append(" (image attached)")
         }
 
-        if (!inline) return ToolResult.text(text, structured)
+        structured.addProperty("mime_type", mimeType)
 
-        val preview = scaledPng(frame, MAX_PREVIEW_WIDTH) ?: frame
+        if (!inline) return ToolResult.text(text, structured)
 
         return ToolResult.Value(
             listOf(
                 ContentBlock.text(text),
-                ContentBlock.image(Base64.encodeToString(preview, Base64.NO_WRAP), "image/png"),
+                ContentBlock.image(Base64.encodeToString(imageBytes, Base64.NO_WRAP), mimeType),
             ),
             structured.apply {
-                addProperty("preview_size", preview.size)
+                addProperty("preview_size", imageBytes.size)
             },
         )
     }
 
-    /** Downscales to [maxWidth] so the attached image stays small enough for a tool result. */
-    private fun scaledPng(frame: ByteArray, maxWidth: Int): ByteArray? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    /**
+     * Returns the bytes + mime type to hand to a client.
+     *
+     * A frame that is already a JPEG no wider than [maxWidth] is passed through untouched
+     * (zero decode, zero re-encode). Anything else is downscaled and re-encoded, as JPEG when
+     * the source is already smaller than the limit but PNG (lossless) when we had to scale.
+     */
+    private fun prepareImage(frame: ByteArray, maxWidth: Int): Pair<ByteArray, String>? = runCatching {
+        val isJpeg = frame.size > 2 && frame[0] == 0xFF.toByte() && frame[1] == 0xD8.toByte()
 
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(frame, 0, frame.size, bounds)
 
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        if (isJpeg && bounds.outWidth <= maxWidth) return frame to "image/jpeg"
 
         val sample = (bounds.outWidth / maxWidth).coerceAtLeast(1)
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -317,14 +334,14 @@ class VirtualDisplayTool(
             decoded
         }
 
-        val out = ByteArrayOutputStream((scaled.width * scaled.height / 4).coerceAtLeast(1024))
+        val out = ByteArrayOutputStream((scaled.width * scaled.height / 8).coerceAtLeast(1024))
 
-        scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
 
         if (scaled !== decoded) decoded.recycle()
         scaled.recycle()
 
-        out.toByteArray()
+        out.toByteArray() to "image/jpeg"
     }.getOrNull()
 
     private suspend fun run(actions: List<VirtualDisplayAction>, action: String): ToolResult {

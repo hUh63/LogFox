@@ -1,12 +1,15 @@
 package com.f0x1d.logfox.vdisplay
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -23,10 +26,13 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -59,10 +65,32 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private val displayHandler = Handler(Looper.getMainLooper())
     private var ownDisplayId = -1
 
+    /**
+     * logcat produces hundreds of lines a second; the shared buffer emits on every batch.
+     * Rendering (and re-measuring the list) at that rate burned CPU for a screen nobody can
+     * scroll, so updates are coalesced to at most [MIN_RENDER_INTERVAL_MS].
+     */
+    private var latestLines: List<LogLine> = emptyList()
+    private var pendingRenderJob: Job? = null
+    private var lastRenderAt = 0L
+
     // Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter)
     private var levelFilter: Set<LogLevel> = emptySet()
     private var query: String? = null
     private var caseSensitive = true
+
+    /**
+     * Sent by [VirtualDisplayUseCase.stop] before the host releases the display: closing the
+     * window first keeps the system from moving its task onto the main screen when the
+     * display disappears.
+     */
+    private val stopReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (ownDisplayId != android.view.Display.DEFAULT_DISPLAY) finish()
+        }
+    }
+
+    private var stopReceiverRegistered = false
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
@@ -139,15 +167,43 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         displayManager.registerDisplayListener(displayListener, displayHandler)
 
+        runCatching {
+            val filter = IntentFilter(VirtualDisplayUseCase.ACTION_STOPPING)
+
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(stopReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(stopReceiver, filter)
+            }
+
+            stopReceiverRegistered = true
+        }
+
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                getLogsFlowUseCase().collect { lines -> render(lines) }
+                getLogsFlowUseCase().collect { lines -> scheduleRender(lines) }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        // Belt and braces for a display that vanished before the listener fired: a window that
+        // ended up on the main display is never what the user asked for
+        @Suppress("DEPRECATION")
+        if (windowManager.defaultDisplay.displayId == android.view.Display.DEFAULT_DISPLAY) {
+            finish()
         }
     }
 
     override fun onDestroy() {
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
+
+        if (stopReceiverRegistered) {
+            runCatching { unregisterReceiver(stopReceiver) }
+            stopReceiverRegistered = false
+        }
 
         super.onDestroy()
     }
@@ -172,6 +228,28 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         query = intent.getStringExtra(VirtualDisplayFilter.EXTRA_QUERY)?.takeIf { it.isNotEmpty() }
         caseSensitive = intent.getBooleanExtra(VirtualDisplayFilter.EXTRA_CASE_SENSITIVE, true)
+    }
+
+    private fun scheduleRender(lines: List<LogLine>) {
+        latestLines = lines
+
+        val now = SystemClock.uptimeMillis()
+        val since = now - lastRenderAt
+
+        if (since >= MIN_RENDER_INTERVAL_MS && pendingRenderJob?.isActive != true) {
+            lastRenderAt = now
+            render(lines)
+
+            return
+        }
+
+        if (pendingRenderJob?.isActive == true) return
+
+        pendingRenderJob = lifecycleScope.launch {
+            delay((MIN_RENDER_INTERVAL_MS - since).coerceAtLeast(0L))
+            lastRenderAt = SystemClock.uptimeMillis()
+            render(latestLines)
+        }
     }
 
     private fun render(lines: List<LogLine>) {
@@ -401,6 +479,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private companion object {
         /** Rows kept in the adapter; far more than the display can show, bounded for memory. */
         const val MAX_ROWS = 600
+
+        /** At most five list refreshes a second, whatever logcat's rate is. */
+        const val MIN_RENDER_INTERVAL_MS = 200L
 
         const val PADDING_PX = 10
         const val BACKGROUND = 0xFF000000.toInt()

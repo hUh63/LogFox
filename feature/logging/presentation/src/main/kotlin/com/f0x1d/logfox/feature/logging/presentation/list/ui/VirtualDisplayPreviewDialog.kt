@@ -54,6 +54,14 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     private lateinit var imageView: ImageView
     private lateinit var statusView: TextView
 
+    /**
+     * Feedback for buttons (run steps, replay, record, stop, restart). Kept apart from
+     * [statusView]: the capture loop overwrites the status line every second, which used to
+     * wipe the result of a tap or a script before the user could read it - "Run steps" looked
+     * like it did nothing even when it worked.
+     */
+    private lateinit var messageView: TextView
+
     private var captureJob: Job? = null
 
     /** Size of the last captured frame, i.e. the display's own pixel size. */
@@ -157,8 +165,13 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             false
         }
 
+        messageView = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+
         root.addView(statusView)
         root.addView(imageView)
+        root.addView(messageView)
 
         // Driving the display without it ever being on screen: a script of steps runs in one
         // privileged call, and any activity can be put on the display. Both are the same code
@@ -180,7 +193,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         fun runScript(steps: List<VirtualDisplayAction>) {
             if (steps.isEmpty()) {
-                statusView.text = getString(Strings.virtual_display_actions_failed, 0)
+                messageView.text = getString(Strings.virtual_display_actions_failed, 0)
 
                 return
             }
@@ -189,7 +202,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 val ok = runCatching { virtualDisplayUseCase.perform(steps) }.getOrDefault(false)
 
                 if (isAdded) {
-                    statusView.text = getString(
+                    messageView.text = getString(
                         if (ok) Strings.virtual_display_actions_done else Strings.virtual_display_actions_failed,
                         steps.size,
                     )
@@ -211,6 +224,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
                 if (component.isNotEmpty()) {
                     runScript(listOf(VirtualDisplayAction.Start(component)))
+                } else {
+                    messageView.text = context.getString(Strings.virtual_display_launch_hint)
                 }
             }
         }
@@ -228,9 +243,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                     val recording = recorder.stop()
 
                     if (recording == null) {
-                        statusView.text = getString(Strings.virtual_display_record_empty)
+                        messageView.text = getString(Strings.virtual_display_record_empty)
                     } else {
-                        statusView.text = getString(
+                        messageView.text = getString(
                             Strings.virtual_display_record_saved,
                             recording.actions.size,
                         )
@@ -238,7 +253,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 } else {
                     recorder.start()
 
-                    statusView.text = getString(Strings.virtual_display_record_started)
+                    messageView.text = getString(Strings.virtual_display_record_started)
                 }
 
                 // The label says what the next tap does
@@ -254,7 +269,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 val played = runCatching { playRecordingUseCase(id) }.getOrDefault(false)
 
                 if (isAdded) {
-                    statusView.text = getString(
+                    messageView.text = getString(
                         if (played) Strings.virtual_display_record_played
                         else Strings.virtual_display_record_replay_failed,
                         steps,
@@ -271,7 +286,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
                 when {
                     recordings.isEmpty() ->
-                        statusView.text = getString(Strings.virtual_display_record_none)
+                        messageView.text = getString(Strings.virtual_display_record_none)
 
                     recordings.size == 1 -> playRecording(recordings[0].id, recordings[0].actions.size)
 
@@ -305,6 +320,61 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         root.addView(launchInput)
         root.addView(launchButton)
 
+        // Management actions live inside the scroll view instead of the dialog's button row.
+        // Three buttons (Close / Stop / Restart) next to each other in that row were clipped on
+        // a phone screen - their text did not fit, and the dialog has no way to scroll a button
+        // bar. Full-width buttons in the content are always readable.
+        root.addView(
+            Button(context).apply {
+                text = context.getString(Strings.virtual_display_restart)
+                setOnClickListener {
+                    lifecycleScope.launch {
+                        runCatching { recorder.cancel() }
+                        runCatching { virtualDisplayUseCase.stop() }
+
+                        when (val result = runCatching { virtualDisplayUseCase.start() }.getOrNull()) {
+                            is VirtualDisplayUseCase.Result.Ready -> if (isAdded) {
+                                messageView.text = getString(Strings.virtual_display_started, result.displayId)
+                            }
+
+                            else -> if (isAdded) {
+                                messageView.text = getString(Strings.virtual_display_not_running)
+                            }
+                        }
+                    }
+                }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        root.addView(
+            Button(context).apply {
+                text = context.getString(Strings.virtual_display_stop)
+                setOnClickListener {
+                    // Stopping the display also ends a recording in progress: its steps
+                    // belong to a display that no longer exists
+                    runCatching { recorder.cancel() }
+
+                    lifecycleScope.launch {
+                        runCatching { virtualDisplayUseCase.stop() }
+
+                        if (isAdded) {
+                            messageView.text = getString(Strings.virtual_display_stopped)
+                        }
+                    }
+                }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        root.addView(
+            Button(context).apply {
+                text = context.getString(Strings.close)
+                setOnClickListener { dismissAllowingStateLoss() }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
         // The dialog holds a frame, a status line, recording controls, a script editor, a
         // launch field and the buttons: on a short screen (or with a large font) that does not
         // fit, and a clipped dialog has no way to reach the rest of the controls
@@ -318,38 +388,6 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         return MaterialAlertDialogBuilder(context)
             .setTitle(Strings.virtual_display)
             .setView(scroll)
-            .setNegativeButton(Strings.virtual_display_stop) { _, _ ->
-                // Stopping the display also ends a recording in progress: its steps belong to
-                // a display that no longer exists
-                runCatching { recorder.cancel() }
-
-                lifecycleScope.launch {
-                    runCatching { virtualDisplayUseCase.stop() }
-
-                    if (isAdded) {
-                        Toast.makeText(requireContext(), Strings.virtual_display_stopped, Toast.LENGTH_SHORT)
-                            .show()
-                    }
-                }
-            }
-            // A host that died leaves the dialog open with nothing to preview: restarting
-            // from here beats closing it and hunting the menu entry again
-            .setNeutralButton(Strings.virtual_display_restart) { _, _ ->
-                lifecycleScope.launch {
-                    runCatching { virtualDisplayUseCase.stop() }
-
-                    when (val result = runCatching { virtualDisplayUseCase.start() }.getOrNull()) {
-                        is VirtualDisplayUseCase.Result.Ready -> if (isAdded) {
-                            statusView.text = getString(Strings.virtual_display_started, result.displayId)
-                        }
-
-                        else -> if (isAdded) {
-                            statusView.text = getString(Strings.virtual_display_not_running)
-                        }
-                    }
-                }
-            }
-            .setPositiveButton(Strings.close) { _, _ -> dismissAllowingStateLoss() }
             .create()
     }
 
@@ -360,9 +398,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         captureJob = lifecycleScope.launch {
             while (isActive) {
                 val frame = runCatching { virtualDisplayUseCase.capturePreview() }.getOrNull()
-                val bitmap = frame?.let { bytes ->
-                    runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
-                }
+                val bitmap = frame?.let(::decodePreview)
 
                 if (bitmap != null) {
                     frameWidth = bitmap.width
@@ -399,10 +435,24 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                     statusView.text = if (lastHostLog.isEmpty()) base else "$base · $lastHostLog"
                 }
 
-                delay(CAPTURE_INTERVAL_MS)
+                // Failing keeps retrying, just not at 1 Hz: each miss can cost a wait in the
+                // shell, and a 2 s spacing still recovers as soon as the host answers again
+                delay(if (bitmap != null) CAPTURE_INTERVAL_MS else CAPTURE_FAIL_RETRY_MS)
             }
         }
     }
+
+    /** Decodes a frame, downsampling only when the source is wider than the screen. */
+    private fun decodePreview(bytes: ByteArray): android.graphics.Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= MAX_PREVIEW_WIDTH) sample *= 2
+
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    }.getOrNull()
 
     override fun onStop() {
         captureJob?.cancel()
@@ -440,6 +490,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private companion object {
         const val CAPTURE_INTERVAL_MS = 1_000L
+        const val CAPTURE_FAIL_RETRY_MS = 2_000L
+        const val MAX_PREVIEW_WIDTH = 1080
 
         /** The host log is a privileged call: one tail every few seconds while failing is plenty. */
         const val HOST_LOG_INTERVAL_MS = 3_000L

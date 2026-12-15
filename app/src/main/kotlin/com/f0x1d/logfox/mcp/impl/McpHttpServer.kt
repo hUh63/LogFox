@@ -891,14 +891,32 @@ internal class McpHttpServer(
      * The buffer window without copying it: the flow's current value already is the shared
      * immutable snapshot, so this is O(1) and gives a polling client its next `since_id`.
      */
-    /** `logfox://virtual_display`: whether the hidden display is running, and on which id. */
+    @Volatile
+    private var virtualDisplayCache: Pair<Long, JsonObject>? = null
+
+    /**
+     * `logfox://virtual_display`: whether the hidden display is running, and on which id.
+     *
+     * Cached for the same short window as the notes resource: a polling client used to cause
+     * one privileged `cat` per read whenever no host was running.
+     */
     private suspend fun virtualDisplayJson(): JsonObject {
+        val now = SystemClock.elapsedRealtime()
+
+        virtualDisplayCache?.let { (at, value) ->
+            if (now - at < RESOURCE_CACHE_MS) return value
+        }
+
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
-        return JsonObject().apply {
+        val json = JsonObject().apply {
             addProperty("running", displayId != null)
             displayId?.let { addProperty("display_id", it) }
         }
+
+        virtualDisplayCache = now to json
+
+        return json
     }
 
     private suspend fun bufferStateJson(): JsonObject? {

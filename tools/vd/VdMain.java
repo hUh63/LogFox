@@ -54,12 +54,32 @@ public class VdMain {
     /**
      * A frame is only copied when the app asked for one: a full RGBA copy per frame is ~10 MB
      * for a 1080x2400 display and would run at the refresh rate for nothing. The app touches
-     * `vdisplay.capture`; the reader thread notices, writes one PNG and clears the request.
+     * `vdisplay.capture`; the reader thread notices, writes one JPEG and clears the request.
      */
     static volatile boolean captureRequested = false;
 
     /** When the pending capture was requested, so a still screen can fall back to the cache. */
     static volatile long captureRequestedAt = 0L;
+
+    /**
+     * What a capture request asked for: the maximum width of the JPEG. The app writes the
+     * number into `vdisplay.capture`; empty means [DEFAULT_PREVIEW_WIDTH].
+     *
+     * The capture used to be returned to the app as a base64 string through the Shizuku binder
+     * reply. A 1272x2800 PNG of a text-filled screen is several megabytes, which exceeds the
+     * 1 MB binder transaction limit, so the very first frame (a blank screen, a tiny PNG)
+     * worked and every later capture failed forever. The host now writes a bounded JPEG to a
+     * file and the app streams that file over a pipe, which has no size limit.
+     */
+    static volatile int captureWidth = 0;
+
+    static final String PREVIEW_FILE = BASE + "/vdisplay-preview.jpg";
+    static final String PREVIEW_TMP = BASE + "/vdisplay-preview.jpg.tmp";
+    static final int DEFAULT_PREVIEW_WIDTH = 720;
+    static final int JPEG_QUALITY = 82;
+
+    /** Serialises the file write: the reader thread and the serve loop can both encode. */
+    static final Object WRITE_LOCK = new Object();
 
     /**
      * The newest frame, kept as raw RGBA (at most every [CACHE_INTERVAL_MS]).
@@ -72,7 +92,7 @@ public class VdMain {
     static volatile Frame lastFrame;
     static volatile long lastFrameAt = 0L;
     static final long CACHE_INTERVAL_MS = 400L;
-    static final long STALE_CAPTURE_MS = 400L;
+    static final long STALE_CAPTURE_MS = 250L;
 
     public static void main(final String[] args) {
         boolean probe = contains(args, "--probe");
@@ -276,51 +296,94 @@ public class VdMain {
         );
     }
 
-    /** Encodes the given RGBA buffer to PNG. */
-    static void writePng(int width, int height, int rowStride, int pixelStride, ByteBuffer buffer) {
-        FileOutputStream out = null;
+    /**
+     * Encodes the RGBA buffer to a JPEG no wider than [maxWidth] and replaces the preview file
+     * atomically (write a temp file, then rename), so the app never reads a half-written frame.
+     */
+    static boolean writeJpeg(int width, int height, int rowStride, int pixelStride,
+                             ByteBuffer buffer, int maxWidth) {
+        Bitmap padded = null;
+        Bitmap cropped = null;
+        Bitmap scaled = null;
 
         try {
-            int rowPadding = rowStride - pixelStride * width;
+            synchronized (WRITE_LOCK) {
+                int requestedWidth = maxWidth > 0 ? maxWidth : DEFAULT_PREVIEW_WIDTH;
+                int targetWidth = Math.min(requestedWidth, width);
 
-            // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
-            // created wide enough to absorb the padding and then cropped
-            Bitmap padded = Bitmap.createBitmap(
-                    width + rowPadding / pixelStride,
-                    height,
-                    Bitmap.Config.ARGB_8888
-            );
-            padded.copyPixelsFromBuffer(buffer);
+                int rowPadding = rowStride - pixelStride * width;
 
-            Bitmap cropped = Bitmap.createBitmap(padded, 0, 0, width, height);
+                // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
+                // created wide enough to absorb the padding and then cropped
+                padded = Bitmap.createBitmap(
+                        width + rowPadding / pixelStride,
+                        height,
+                        Bitmap.Config.ARGB_8888
+                );
+                buffer.position(0);
+                padded.copyPixelsFromBuffer(buffer);
 
-            out = new FileOutputStream(BASE + "/vdisplay-preview.png");
-            cropped.compress(Bitmap.CompressFormat.PNG, 100, out);
-            out.flush();
+                cropped = padded.getWidth() == width ? padded : Bitmap.createBitmap(padded, 0, 0, width, height);
 
-            System.out.println("CAPTURE_OK " + width + "x" + height);
+                Bitmap out = cropped;
+                if (targetWidth < width) {
+                    int targetHeight = Math.max(1, (int) ((long) height * targetWidth / width));
+                    scaled = Bitmap.createScaledBitmap(cropped, targetWidth, targetHeight, true);
+                    out = scaled;
+                }
+
+                File tmp = new File(PREVIEW_TMP);
+                boolean compressed;
+                FileOutputStream fos = new FileOutputStream(tmp);
+                try {
+                    compressed = out.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos);
+                    fos.flush();
+                } finally {
+                    fos.close();
+                }
+
+                File dst = new File(PREVIEW_FILE);
+                if (!compressed || !tmp.renameTo(dst)) {
+                    // renameTo is a no-op when dst exists on some runtimes: replace explicitly
+                    dst.delete();
+                    if (!compressed || !tmp.renameTo(dst)) {
+                        tmp.delete();
+                        System.out.println("CAPTURE_FAIL write");
+                        return false;
+                    }
+                }
+
+                System.out.println("CAPTURE_OK " + out.getWidth() + "x" + out.getHeight()
+                        + " " + dst.length());
+                return true;
+            }
         } catch (Throwable t) {
             System.out.println("CAPTURE_FAIL " + t);
+            return false;
         } finally {
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (Throwable ignored) {
-                }
-            }
+            if (scaled != null) scaled.recycle();
+            if (cropped != null && cropped != padded) cropped.recycle();
+            if (padded != null) padded.recycle();
         }
     }
 
-    /** Encodes the newest frame to PNG. Called on the reader thread, so it closes nothing. */
-    static void savePng(Image image) {
+    /** Encodes the newest frame to JPEG. Called on the reader thread; closes nothing. */
+    static boolean saveJpeg(Image image, int maxWidth) {
         try {
             Image.Plane plane = image.getPlanes()[0];
             ByteBuffer buffer = plane.getBuffer();
-            buffer.position(0);
 
-            writePng(image.getWidth(), image.getHeight(), plane.getRowStride(), plane.getPixelStride(), buffer);
+            return writeJpeg(
+                    image.getWidth(),
+                    image.getHeight(),
+                    plane.getRowStride(),
+                    plane.getPixelStride(),
+                    buffer,
+                    maxWidth
+            );
         } catch (Throwable t) {
             System.out.println("CAPTURE_FAIL " + t);
+            return false;
         }
     }
 
@@ -364,20 +427,64 @@ public class VdMain {
     }
 
     /** Writes the cached frame when no new one arrived (the display is not drawing). */
-    static boolean writePngFromCache() {
+    static boolean writeJpegFromCache() {
         Frame frame = lastFrame;
 
         if (frame == null) return false;
 
-        writePng(
+        return writeJpeg(
                 frame.width,
                 frame.height,
                 frame.rowStride,
                 frame.pixelStride,
-                ByteBuffer.wrap(frame.pixels)
+                ByteBuffer.wrap(frame.pixels),
+                captureWidth
         );
+    }
 
-        return true;
+    /** Reads at most [limit] bytes of a request file (the capture width / launch component). */
+    static String readRequest(File file, int limit) {
+        try {
+            byte[] data = new byte[limit];
+            java.io.FileInputStream in = new java.io.FileInputStream(file);
+            try {
+                int read = in.read(data);
+                return read <= 0 ? "" : new String(data, 0, read, "UTF-8").trim();
+            } finally {
+                in.close();
+            }
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** A numeric capture width, or 0 for the default when the request carried none. */
+    static int parseWidth(String request) {
+        try {
+            if (request == null) return 0;
+            String first = request.trim().split("\\s+")[0];
+            int value = Integer.parseInt(first);
+            return value > 0 ? Math.min(value, W) : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** Launches a component on the virtual display from this host's shell context. */
+    static void launchComponent(Context ctx, int id, String component) {
+        try {
+            String[] parts = component.trim().split("/");
+            if (parts.length != 2) throw new IllegalArgumentException("bad component " + component);
+
+            Intent i = new Intent(Intent.ACTION_MAIN)
+                    .setClassName(parts[0], parts[1])
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Bundle b = ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle();
+            ctx.startActivity(i, b);
+            System.out.println("LAUNCH_HOST_OK " + component);
+        } catch (Throwable e) {
+            System.out.println("LAUNCH_HOST_FAIL " + e);
+        }
     }
 
     static void work(Context ctx, String[] args) throws Exception {
@@ -395,12 +502,13 @@ public class VdMain {
             public void onImageAvailable(ImageReader r) {
                 Image img = null;
                 boolean wantCapture = captureRequested;
+                boolean saved = false;
                 try {
                     img = r.acquireLatestImage();
                     if (img != null) {
                         frames++;
                         if (wantCapture) {
-                            savePng(img);
+                            saved = saveJpeg(img, captureWidth);
                             cacheFrame(img);
                         } else if (SystemClock.uptimeMillis() - lastFrameAt >= CACHE_INTERVAL_MS) {
                             cacheFrame(img);
@@ -410,7 +518,9 @@ public class VdMain {
                     if (wantCapture) System.out.println("CAPTURE_FAIL " + e);
                 } finally {
                     if (img != null) img.close();
-                    if (wantCapture) captureRequested = false;
+                    // A frame that could not be saved must not consume the request: the serve
+                    // loop retries from the cache instead of the app timing out for nothing
+                    if (wantCapture && saved) captureRequested = false;
                 }
             }
         }, new Handler(ht.getLooper()));
@@ -431,21 +541,35 @@ public class VdMain {
 
             File stop = new File(BASE + "/vdisplay.stop");
             File capture = new File(BASE + "/vdisplay.capture");
+            File launch = new File(BASE + "/vdisplay.launch");
             while (!stop.exists()) {
-                if (!captureRequested && capture.exists()) {
+                if (capture.exists()) {
+                    // Read the requested width before deleting the request file
+                    String request = readRequest(capture, 64);
                     capture.delete();
+                    captureWidth = parseWidth(request);
                     captureRequestedAt = SystemClock.uptimeMillis();
                     captureRequested = true;
                 } else if (captureRequested
                         && SystemClock.uptimeMillis() - captureRequestedAt > STALE_CAPTURE_MS) {
                     // Nothing is drawing: encode the last frame instead of waiting for a new
                     // one that will never come
-                    if (writePngFromCache()) {
+                    if (writeJpegFromCache()) {
                         captureRequested = false;
                     }
                 }
 
-                Thread.sleep(150);
+                // Shortcut for ROMs that refuse `am start --display`: the host runs as the
+                // shell user, so it can start an activity on its own display through the
+                // public activity manager API instead
+                if (launch.exists()) {
+                    String component = readRequest(launch, 128);
+                    launch.delete();
+
+                    if (component.contains("/")) launchComponent(ctx, id, component);
+                }
+
+                Thread.sleep(80);
             }
 
             stop.delete();

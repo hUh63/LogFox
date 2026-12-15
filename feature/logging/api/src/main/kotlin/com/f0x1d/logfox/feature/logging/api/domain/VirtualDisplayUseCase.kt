@@ -9,6 +9,15 @@ package com.f0x1d.logfox.feature.logging.api.domain
  */
 interface VirtualDisplayUseCase {
 
+    companion object {
+        /**
+         * Broadcast sent right before the host is stopped: the log window on the display
+         * finishes itself instead of being moved onto the phone's main screen by the system
+         * when the display disappears.
+         */
+        const val ACTION_STOPPING = "com.f0x1d.logfox.action.VIRTUAL_DISPLAY_STOPPING"
+    }
+
     sealed interface Result {
         data class Ready(val displayId: Int) : Result
 

@@ -1,8 +1,9 @@
 package com.f0x1d.logfox.feature.logging.impl.vdisplay
 
 import android.content.Context
+import android.content.Intent
+import android.os.SystemClock
 import android.preference.PreferenceManager
-import android.util.Base64
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
@@ -11,11 +12,15 @@ import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -38,11 +43,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private var lastHostFailure: String? = null
 
     /**
-     * Whether the running host implements the capture protocol (the adaptive build does, the
-     * bundled legacy host does not). Null until the first capture, which decides it.
+     * Until when host-side capture is skipped, because the last request timed out / returned
+     * nothing (e.g. the bundled legacy host, which has no capture protocol).
+     *
+     * This used to be a permanent `Boolean?` flag: one failed capture disabled the host for the
+     * rest of the process, which is how a single slow frame turned into "capture failed forever".
      */
     @Volatile
-    private var hostCanCapture: Boolean? = null
+    private var hostCaptureBlockedUntil = 0L
 
     // Start/stop are user-driven and each spawns/parks a privileged process; a double tap used
     // to run two hosts and leave the first display unknown to the state file
@@ -72,9 +80,18 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         size: String?,
     ): VirtualDisplayUseCase.Result = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
-            if (!isSupported()) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
+            if (!isSupported()) {
+                // Starting a display is an explicit action (menu, preview dialog, MCP): ask
+                // for the Shizuku grant interactively once, instead of failing without ever
+                // showing the permission prompt
+                val granted = runCatching { shizukuTerminal.ensureAccess() }.getOrDefault(false)
+
+                if (!granted) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
+            }
 
             readState()?.let { existing ->
+                knownDisplayId = existing
+
                 if (hostAlive()) return@withContext launchOn(existing, filter)
 
                 // The state file outlives a host that crashed or was killed: adopting it would
@@ -91,6 +108,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 if (adaptiveId != null) {
                     knownDisplayId = adaptiveId
+                    hostCaptureBlockedUntil = 0L
 
                     return@withContext launchOn(adaptiveId, filter)
                 }
@@ -111,6 +129,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 )
 
             knownDisplayId = legacyId
+            hostCaptureBlockedUntil = 0L
 
             launchOn(legacyId, filter)
         }
@@ -195,47 +214,97 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // overhead once this process started the host itself
         val displayId = activeDisplayId() ?: return@withContext null
 
-        // The host already receives every frame of its own display: asking it to encode one
-        // PNG is exact (it is this display's content, not whatever SurfaceFlinger maps to the
-        // id) and needs no sed gymnastics. The shell also waits for the file, so the whole
-        // capture is a single privileged call.
-        // Probed once: the legacy host has no capture support, and waiting for a file it will
-        // never write costs the full timeout on every frame of the preview loop
-        val hostCapture = hostCanCapture
+        val now = SystemClock.elapsedRealtime()
 
-        val fromHost = if (hostCapture == false) {
-            null
+        val fromHost = if (now >= hostCaptureBlockedUntil) {
+            val bytes = requestHostCapture()
+
+            if (bytes != null) {
+                hostCaptureBlockedUntil = 0L
+                bytes
+            } else {
+                hostCaptureBlockedUntil = now + HOST_CAPTURE_RETRY_MS
+                null
+            }
         } else {
-            runCatching {
-                shizukuTerminal.executeNow(
-                    "sh",
-                    "-c",
-                    "rm -f $PREVIEW_PATH; touch $CAPTURE_PATH; " +
-                        "i=0; while [ \$i -lt $CAPTURE_CHECKS ]; do [ -s $PREVIEW_PATH ] && break; " +
-                        "sleep 0.2; i=\$((i+1)); done; base64 $PREVIEW_PATH 2>/dev/null",
-                )
-            }.getOrNull()?.output?.trim()?.takeIf { it.isNotEmpty() }
-                .also { result -> if (result == null) hostCanCapture = false }
+            null
         }
 
-        if (fromHost != null) hostCanCapture = true
+        fromHost?.takeIf(::isImageBytes)
+            ?: captureWithScreencap(displayId)?.takeIf(::isImageBytes)
+    }
 
-        val encoded = fromHost
-            ?: runCatching {
-                // Fallback for the legacy host, which does not implement the capture file.
-                // The old file is removed first: encoding a stale frame from a previous
-                // session as "the current screen" is worse than reporting a failure.
-                shizukuTerminal.executeNow(
-                    "sh",
-                    "-c",
-                    "rm -f $PREVIEW_PATH; screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; " +
-                        "base64 $PREVIEW_PATH 2>/dev/null",
-                )
-            }.getOrNull()?.output?.trim()
+    /**
+     * Asks the host for one frame and streams the JPEG it writes.
+     *
+     * The frame must NOT travel back as a string through the Shizuku binder reply: a PNG of the
+     * full-size display is megabytes, the binder transaction limit is ~1 MB, and the string
+     * transport is what made the preview work exactly once (while the screen was still blank)
+     * and fail forever once there was text on it. A process started through
+     * [Terminal.execute] exposes its stdout as a pipe, so the image is read as raw bytes with
+     * no such limit.
+     */
+    private fun requestHostCapture(): ByteArray? {
+        val script =
+            "rm -f $PREVIEW_PATH; echo $CAPTURE_WIDTH > $CAPTURE_PATH; " +
+                "i=0; while [ \$i -lt $CAPTURE_WAIT_CHECKS ]; do [ -s $PREVIEW_PATH ] && break; " +
+                "sleep 0.1; i=\$((i+1)); done; [ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
 
-        if (encoded.isNullOrEmpty()) return@withContext null
+        return streamCommand(script, CAPTURE_TIMEOUT_MS)
+    }
 
-        runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
+    /** Last resort for the legacy host: `screencap -d` writes a PNG that is streamed too. */
+    private fun captureWithScreencap(displayId: Int): ByteArray? {
+        val script =
+            "rm -f $PREVIEW_PATH; screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; " +
+                "[ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
+
+        return streamCommand(script, SCREENCAP_TIMEOUT_MS)
+    }
+
+    /**
+     * Runs [script] through the user service and returns its raw stdout bytes.
+     *
+     * The read is bounded by a deadline: a stuck pipe is unblocked by destroying the process,
+     * because a blocking `read` does not react to coroutine cancellation.
+     */
+    private fun streamCommand(script: String, timeoutMs: Long): ByteArray? = runCatching {
+        val process = shizukuTerminal.execute("sh", "-c", script) ?: return@runCatching null
+
+        val reader = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "vdisplay-capture").apply { isDaemon = true }
+        }
+
+        try {
+            val future = reader.submit(Callable {
+                runCatching { process.output.use { it.readBytes() } }.getOrNull()
+            })
+
+            val bytes = future.get(timeoutMs, TimeUnit.MILLISECONDS)
+
+            bytes?.takeIf { it.isNotEmpty() }
+        } catch (throwable: Throwable) {
+            Timber.d(throwable, "Streaming virtual display capture failed")
+            null
+        } finally {
+            reader.shutdownNow()
+            runCatching { process.output.close() }
+            runCatching { process.destroy() }
+        }
+    }.getOrElse { throwable ->
+        Timber.w(throwable, "Could not stream a virtual display capture")
+        null
+    }
+
+    /** PNG or JPEG: whatever a capture produced has to start with one of those signatures. */
+    private fun isImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+
+        val png = bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte()
+        val jpeg = bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+
+        return png || jpeg
     }
 
     override suspend fun tap(x: Int, y: Int): Boolean = withContext(ioDispatcher) {
@@ -269,24 +338,53 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         val displayId = activeDisplayId() ?: return@withContext false
 
-        // One shell invocation for the whole script: twenty steps used to be twenty binder
-        // round trips plus twenty process spawns, which made "drive the display" feel slow.
-        // Each line is validated before it is embedded, so a script coming from an MCP client
-        // cannot break out of the command it is placed in.
-        val script = buildString {
-            append("D=").append(displayId).append('\n')
+        // Non-wait steps are batched into one shell invocation (twenty steps used to be twenty
+        // binder round trips and twenty process spawns), but waits are honoured by the caller
+        // with a coroutine delay. Sleeping inside the shell script exceeded the 5 s budget of
+        // one privileged call, so any recorded sequence with a pause in it - replaying a
+        // recording is full of them - failed as a whole.
+        var allOk = true
+        var ranAny = false
+        val batch = ArrayList<String>(actions.size)
 
-            actions.forEach { action ->
-                action.toShellCommand()?.let { line -> append(line).append('\n') }
+        suspend fun flushBatch() {
+            if (batch.isEmpty()) return
+
+            val script = buildString {
+                append("D=").append(displayId).append('\n')
+                append("VD_FAIL=0\n")
+
+                batch.forEach { line ->
+                    append("( ").append(line).append(" ) || { VD_FAIL=1; echo VD_STEP_FAIL; }\n")
+                }
+
+                append("echo VD_ACTIONS_DONE fail=\$VD_FAIL")
             }
 
-            append("echo VD_ACTIONS_DONE")
+            val ok = runCatching {
+                shizukuTerminal.executeNow("sh", "-c", script).output
+                    .contains("VD_ACTIONS_DONE fail=0")
+            }.onFailure { Timber.w(it, "Running ${batch.size} display action(s) failed") }
+                .getOrDefault(false)
+
+            if (!ok) allOk = false
+            ranAny = true
+            batch.clear()
         }
 
-        runCatching {
-            shizukuTerminal.executeNow("sh", "-c", script).output.contains("VD_ACTIONS_DONE")
-        }.onFailure { Timber.w(it, "Running ${actions.size} display action(s) failed") }
-            .getOrDefault(false)
+        actions.forEach { action ->
+            if (action is VirtualDisplayAction.Wait) {
+                flushBatch()
+                ranAny = true
+                delay(action.millis.coerceIn(0L, 60_000L))
+            } else {
+                action.toShellCommand()?.let(batch::add)
+            }
+        }
+
+        flushBatch()
+
+        ranAny && allOk
     }
 
     private fun VirtualDisplayAction.toShellCommand(): String? = when (this) {
@@ -324,19 +422,34 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         is VirtualDisplayAction.Start -> {
-            if (component.matches(Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\\\$]+"))) {
-                "am start --display \$D -n $component > /dev/null 2>&1"
+            if (component.matches(Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\\$]+"))) {
+                // The component is single-quoted: a `$` inside a nested class name would
+                // otherwise be expanded by the shell. If `am start --display` is refused (some
+                // ROMs restrict it), ask the host to do it from its shell context instead.
+                "am start --display \$D -n '$component' >/dev/null 2>&1 || " +
+                    "{ echo '$component' > $LAUNCH_PATH; sleep 0.4; }"
             } else {
                 null
             }
         }
 
-        is VirtualDisplayAction.Wait -> "sleep " + (millis.coerceIn(0L, 60_000L) / 1000.0)
+        // Handled by perform (delay), never embedded in a shell batch
+        is VirtualDisplayAction.Wait -> null
     }
 
     override suspend fun stop() = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
             knownDisplayId = null
+            hostCaptureBlockedUntil = 0L
+
+            // Close the log window BEFORE the display goes away. When the display is removed
+            // first, the system reparents its task onto the main display and the log page
+            // flashes up in front of the user.
+            runCatching {
+                context.sendBroadcast(
+                    Intent(VirtualDisplayUseCase.ACTION_STOPPING).setPackage(context.packageName),
+                )
+            }
 
             // Stopping must work even when Shizuku went away: touching the stop file is the
             // only way to release a display whose host is still alive, and the state file has
@@ -466,10 +579,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // VirtualDisplay; pkill is the fallback for a host that no longer polls (and for a
         // display left behind by an earlier LogFox process).
         runCatching {
+            // Give the host a moment to release the display itself (`VirtualDisplay.release`
+            // runs on its main loop) before SIGKILL. Killing it mid-loop makes the system tear
+            // the display down abruptly and the log window jumps to the main screen.
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
-                "touch $STOP_PATH; pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH; echo STOPPED",
+                "touch $STOP_PATH; i=0; while pgrep -f 'vd[.]VdMai[n]' >/dev/null 2>&1 && " +
+                    "[ \$i -lt $STOP_WAIT_CHECKS ]; do sleep 0.1; i=\$((i+1)); done; " +
+                    "pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH; " +
+                    "echo STOPPED",
             )
         }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
     }
@@ -510,7 +629,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             "-c",
             "pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1 && echo ALIVE || echo GONE",
         ).output.contains("ALIVE")
-    }.getOrDefault(true)
+    }.getOrDefault(false)
 
     /** Display id of the running host, or null when the state file is missing/empty. */
     private suspend fun readState(): Int? = runCatching {
@@ -530,8 +649,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val STATE_PATH = "$BASE_PATH/vdisplay.state"
         const val STOP_PATH = "$BASE_PATH/vdisplay.stop"
         const val LOG_PATH = "$BASE_PATH/vdisplay.log"
-        const val PREVIEW_PATH = "$BASE_PATH/vdisplay-preview.png"
+        const val PREVIEW_PATH = "$BASE_PATH/vdisplay-preview.jpg"
         const val CAPTURE_PATH = "$BASE_PATH/vdisplay.capture"
+        const val LAUNCH_PATH = "$BASE_PATH/vdisplay.launch"
+
+        /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */
+        const val CAPTURE_WIDTH = 720
+        const val CAPTURE_WAIT_CHECKS = 30
+        const val CAPTURE_TIMEOUT_MS = 6_000L
+        const val SCREENCAP_TIMEOUT_MS = 8_000L
+
+        /** While the host capture just failed (e.g. legacy host) try it again after this. */
+        const val HOST_CAPTURE_RETRY_MS = 10_000L
+        const val STOP_WAIT_CHECKS = 20
         const val ASSET_LEGACY = "vdisplay/vd.jar"
         const val ASSET_ADAPTIVE = "vdisplay/vd-adaptive.jar"
 
@@ -548,7 +678,5 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         /** 75 x 200 ms - the same 15 s budget the polling loop had, spent inside the shell. */
         const val MAX_STATE_CHECKS = 75
 
-        /** 15 x 200 ms: a frame arrives within a second, the rest is slack for a busy device. */
-        const val CAPTURE_CHECKS = 15
     }
 }

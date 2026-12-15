@@ -41,6 +41,30 @@ internal class RootTerminal @Inject constructor(
         }
     }
 
+    /**
+     * Interactive variant: asks the root manager for access.
+     *
+     * `isSupported()` deliberately never opens the `su` prompt (the logging start-up probes it
+     * on every launch). Picking the root backend is an explicit user action though, so it has
+     * to show the prompt - before this, picking Root without a grant checked
+     * [Shell.isAppGrantedRoot] (which is simply false) and reported "unavailable" without ever
+     * asking, and every later attempt did the same.
+     */
+    override suspend fun ensureAccess(): Boolean = withContext(ioDispatcher) {
+        when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
+            true -> return@withContext true
+            else -> Unit
+        }
+
+        val granted = runCatching {
+            rootProbes.submit(
+                java.util.concurrent.Callable { runCatching { Shell.getShell().isRoot }.getOrDefault(false) },
+            ).get(ROOT_ACCESS_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+
+        granted
+    }
+
     /** A stuck `su` prompt parks its thread; the pool is bounded and the probe gives up. */
     private val rootProbes = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "root-probe").apply { isDaemon = true }
@@ -107,3 +131,6 @@ internal class RootTerminal @Inject constructor(
 
 /** Bounded wait for the root dialog: a probe must never outlive the start-up path. */
 private const val ROOT_PROBE_TIMEOUT_MS = 5_000L
+
+/** The interactive root prompt waits for the user to answer, so it gets a longer budget. */
+private const val ROOT_ACCESS_TIMEOUT_MS = 25_000L

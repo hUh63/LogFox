@@ -127,7 +127,12 @@ internal class ShizukuTerminal @Inject constructor(
     }
 
     override suspend fun ensureAccess(): Boolean {
-        val hasPermission = runCatching { ensurePermission() }.getOrDefault(false)
+        // Interactive: called because the user picked this backend. The cooldown only exists
+        // to keep the silent start-up path from reopening the dialog every launch - applying
+        // it here meant that after one denied/dismissed request, picking the backend again
+        // showed "unavailable" and never asked again (for 5 minutes, persisted across
+        // restarts). Explicitly selecting a backend always requests access.
+        val hasPermission = runCatching { ensurePermission(interactive = true) }.getOrDefault(false)
 
         if (hasPermission.not()) return false
 
@@ -174,11 +179,11 @@ internal class ShizukuTerminal @Inject constructor(
         }
     }
 
-    private suspend fun ensurePermission(): Boolean = permissionMutex.withLock {
-        requestPermissionLocked()
+    private suspend fun ensurePermission(interactive: Boolean = false): Boolean = permissionMutex.withLock {
+        requestPermissionLocked(interactive)
     }
 
-    private suspend fun requestPermissionLocked(): Boolean = when {
+    private suspend fun requestPermissionLocked(interactive: Boolean): Boolean = when {
         runCatching { Shizuku.pingBinder() }.getOrDefault(false).not() -> false
 
         Shizuku.isPreV11() -> false
@@ -192,7 +197,7 @@ internal class ShizukuTerminal @Inject constructor(
         else -> {
             val now = SystemClock.elapsedRealtime()
 
-            if (now - lastPermissionRequestAt < PERMISSION_RETRY_COOLDOWN_MS) {
+            if (!interactive && now - lastPermissionRequestAt < PERMISSION_RETRY_COOLDOWN_MS) {
                 false
             } else {
                 lastPermissionRequestAt = now
