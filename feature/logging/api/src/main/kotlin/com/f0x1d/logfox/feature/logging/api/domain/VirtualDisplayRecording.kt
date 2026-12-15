@@ -86,6 +86,15 @@ interface VirtualDisplayRecorder {
 
     fun get(id: String): VirtualDisplayRecording?
 
+    /**
+     * Stores [actions] straight as a named recording, without going through tap capture.
+     *
+     * The script editor and MCP clients already have a step list (typed or sent as a script);
+     * saving it turns it into the same replayable, re-editable recording a finger recording
+     * produces. Null when there is nothing to store.
+     */
+    fun save(name: String?, actions: List<VirtualDisplayAction>): VirtualDisplayRecording?
+
     fun delete(id: String): Boolean
 }
 

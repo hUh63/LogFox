@@ -73,6 +73,11 @@ Two hosts ship inside the APK and are deployed to `/data/local/tmp` on first use
   size and density and creates the virtual display reflectively, so the mirror matches the phone;
 * `vd.jar` is the fixed 720x1280 host and is the fallback.
 
+The preview dialog's **Restart** reproduces the last start (same filter and `size`), and
+**Save as recording** turns the script field into a named recording that replays like a finger
+recording. MCP exposes both as `restart` and `record_save`, plus `filter` for the mirrored log
+filter and `screenshot` as an alias of `preview`.
+
 Both hosts are dex (ART does not load Java bytecode: a jar of `.class` files aborts with
 `ClassNotFoundException: vd.VdMain`, which is why the adaptive host is compiled with `d8` in
 `.github/workflows/build-vdjar.yml`). The adaptive host is tried first, but only after a
@@ -87,7 +92,9 @@ tail of `/data/local/tmp/vdisplay.log` instead of silently doing nothing.
 **Logs → ⋮ → Tools → Floating logs** opens a small always-on-top panel with the live tail.
 Drag the title bar to move it, drag any edge or corner to resize it (the bottom-right corner
 has a visible grip), and tap the title to bring the app back to the front. Position and size are
-remembered between openings.
+remembered between openings. Only the rows that fit the panel are rendered (instead of a fixed
+300-row tail on every tick), and scrolling up to read an earlier line stays where you put it:
+the tail is followed only while the view is at the bottom.
 
 ### Operating a display that is never on screen
 

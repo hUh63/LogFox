@@ -531,20 +531,31 @@ internal class LogsFragment :
             }
         }
 
+        childFragmentManager.setFragmentResultListener(
+            VirtualDisplayPreviewDialog.RESULT_CHANGED,
+            viewLifecycleOwner,
+        ) { _, _ -> refreshVirtualDisplayState() }
+
         refreshVirtualDisplayState()
     }
 
     /**
      * Keeps the menu entry honest: while a display is running it reads "stop", with the id, so
-     * the user does not have to remember whether they turned it on.
+     * the user does not have to remember whether they turned it on - and back to the plain label
+     * when it is gone (it used to keep the old "running" title after the display was stopped,
+     * because the null case returned early).
      */
     private fun refreshVirtualDisplayState() {
         viewLifecycleOwner.lifecycleScope.launch {
             val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-                ?: return@launch
 
-            binding.toolbar.menu.findItem(R.id.virtual_display_item)?.title =
+            val title = if (displayId != null) {
                 getString(Strings.virtual_display_running, displayId)
+            } else {
+                getString(Strings.virtual_display)
+            }
+
+            binding.toolbar.menu.findItem(R.id.virtual_display_item)?.title = title
         }
     }
 

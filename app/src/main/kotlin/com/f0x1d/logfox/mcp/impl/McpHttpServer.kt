@@ -844,7 +844,7 @@ internal class McpHttpServer(
         if (uri.isNullOrEmpty()) return errorResponse(id, -32602, "Missing resource uri")
 
         val data = when (uri) {
-            RESOURCE_STATUS -> toolStructured(TOOL_SERVER_INFO)
+            RESOURCE_STATUS -> cachedServerInfoResource()
             RESOURCE_BUFFER -> bufferStateJson()
             RESOURCE_VIRTUAL_DISPLAY -> virtualDisplayJson()
             // A polled resource used to hit the database on every read; the listing changes
@@ -934,6 +934,27 @@ internal class McpHttpServer(
 
     @Volatile
     private var notesResourceCache: Pair<Long, JsonElement?>? = null
+
+    @Volatile
+    private var serverInfoResourceCache: Pair<Long, JsonElement?>? = null
+
+    /**
+     * `logfox://status` polls the buffer count and the enabled filters (a DB query each); a
+     * client polling every second paid for that every read. Same short window as the notes.
+     */
+    private suspend fun cachedServerInfoResource(): JsonElement? {
+        val now = SystemClock.elapsedRealtime()
+
+        serverInfoResourceCache?.let { (at, value) ->
+            if (now - at < RESOURCE_CACHE_MS) return value
+        }
+
+        val value = toolStructured(TOOL_SERVER_INFO)
+
+        serverInfoResourceCache = now to value
+
+        return value
+    }
 
     private suspend fun cachedNotesResource(): JsonElement? {
         val now = SystemClock.elapsedRealtime()

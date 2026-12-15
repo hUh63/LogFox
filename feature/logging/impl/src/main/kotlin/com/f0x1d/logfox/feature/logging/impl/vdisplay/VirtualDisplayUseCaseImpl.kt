@@ -67,19 +67,77 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var knownDisplayId: Int? = null
 
+    /** Filter + geometry of the last start, so [restart] reproduces the same display. */
+    @Volatile
+    private var lastFilter: VirtualDisplayFilter = VirtualDisplayFilter.NONE
+    @Volatile
+    private var lastSize: String? = null
+
+    /**
+     * Set after repeated capture failures: an id we still believe in may belong to a host that
+     * crashed or was killed, and every surface used to keep reporting that ghost as running.
+     */
+    @Volatile
+    private var hostSuspectDead = false
+    @Volatile
+    private var captureFailures = 0
+
+    /** When the state file was last seen empty: negative cache for repeated status polls. */
+    @Volatile
+    private var lastEmptyStateAt = 0L
+
     override suspend fun isSupported(): Boolean =
         runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
 
     override suspend fun runningDisplayId(): Int? = withContext(ioDispatcher) {
-        knownDisplayId?.let { return@withContext it }
+        val known = knownDisplayId
 
-        readState()?.also { knownDisplayId = it }
+        if (known != null && !hostSuspectDead) return@withContext known
+
+        if (known == null && !hostSuspectDead) {
+            val now = SystemClock.elapsedRealtime()
+
+            // "Nothing running" is cached briefly: the menu refresh and a failing preview both
+            // poll this, and each miss used to cost a privileged `cat` of the state file
+            if (now - lastEmptyStateAt < EMPTY_STATE_CACHE_MS) return@withContext null
+
+            val stateId = readState()
+
+            if (stateId == null) {
+                lastEmptyStateAt = now
+                return@withContext null
+            }
+
+            knownDisplayId = stateId
+            return@withContext stateId
+        }
+
+        // The cached id is suspect: verify the host really answers before reporting it
+        val stateId = readState()
+
+        if (stateId != null && hostAlive()) {
+            knownDisplayId = stateId
+            hostSuspectDead = false
+            return@withContext stateId
+        }
+
+        if (stateId != null) runCatching { stopHost() }
+
+        knownDisplayId = null
+        hostSuspectDead = false
+        lastEmptyStateAt = SystemClock.elapsedRealtime()
+
+        null
     }
 
     override suspend fun start(
         filter: VirtualDisplayFilter,
         size: String?,
-    ): VirtualDisplayUseCase.Result = lifecycleMutex.withLock {
+    ): VirtualDisplayUseCase.Result {
+        lastFilter = filter
+        lastSize = size
+
+        return lifecycleMutex.withLock {
         withContext(ioDispatcher) {
             if (!isSupported()) {
                 // Starting a display is an explicit action (menu, preview dialog, MCP): ask
@@ -110,6 +168,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 if (adaptiveId != null) {
                     knownDisplayId = adaptiveId
                     hostCaptureBlockedUntil = 0L
+                    captureFailures = 0
+                    hostSuspectDead = false
+                    lastEmptyStateAt = 0L
 
                     return@withContext launchOn(adaptiveId, filter)
                 }
@@ -131,9 +192,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             knownDisplayId = legacyId
             hostCaptureBlockedUntil = 0L
+            captureFailures = 0
+            hostSuspectDead = false
+            lastEmptyStateAt = 0L
 
             launchOn(legacyId, filter)
+            }
         }
+    }
+
+    override suspend fun restart(): VirtualDisplayUseCase.Result {
+        stop()
+
+        return start(lastFilter, lastSize)
     }
 
     private suspend fun launchOn(
@@ -211,9 +282,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
-        // The preview loop runs at 1 fps: a second `cat` of the state file per frame is pure
-        // overhead once this process started the host itself
-        val displayId = activeDisplayId() ?: return@withContext null
+        // runningDisplayId serves the cached id in O(1) and verifies it once it is suspect
+        val displayId = runningDisplayId() ?: return@withContext null
 
         val now = SystemClock.elapsedRealtime()
 
@@ -231,8 +301,22 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             null
         }
 
-        fromHost?.takeIf(::isImageBytes)
+        val frame = fromHost?.takeIf(::isImageBytes)
             ?: captureWithScreencap(displayId)?.takeIf(::isImageBytes)
+
+        if (frame == null) {
+            captureFailures++
+
+            // Two misses in a row with an id we believe in usually mean the host is gone
+            // (crashed, killed, Shizuku restarted): let runningDisplayId verify next round
+            // instead of reporting "capture failed" forever for a display that does not exist
+            if (captureFailures >= 2) hostSuspectDead = true
+        } else {
+            captureFailures = 0
+            hostSuspectDead = false
+        }
+
+        frame
     }
 
     /**
@@ -442,6 +526,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         withContext(ioDispatcher) {
             knownDisplayId = null
             hostCaptureBlockedUntil = 0L
+            captureFailures = 0
+            hostSuspectDead = false
+            lastEmptyStateAt = SystemClock.elapsedRealtime()
 
             // Close the log window BEFORE the display goes away. When the display is removed
             // first, the system reparents its task onto the main display and the log page
@@ -662,6 +749,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** While the host capture just failed (e.g. legacy host) try it again after this. */
         const val HOST_CAPTURE_RETRY_MS = 10_000L
+
+        /** "No display" answers are reused this long to avoid a privileged cat on every poll. */
+        const val EMPTY_STATE_CACHE_MS = 2_000L
         const val STOP_WAIT_CHECKS = 20
         const val ASSET_LEGACY = "vdisplay/vd.jar"
         const val ASSET_ADAPTIVE = "vdisplay/vd-adaptive.jar"

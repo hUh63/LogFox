@@ -221,6 +221,23 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             }
         }
 
+        // The script editor is a way to author a sequence by hand; saving it stores the same
+        // kind of recording a finger recording produces, so it can be replayed from the list
+        // and by MCP later without retyping
+        val saveScriptButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_record_save)
+            setOnClickListener {
+                val steps = VirtualDisplayScript.parse(actionsInput.text.toString())
+                val saved = if (steps.isEmpty()) null else recorder.save(null, steps)
+
+                messageView.text = if (saved == null) {
+                    getString(Strings.virtual_display_record_empty)
+                } else {
+                    getString(Strings.virtual_display_record_saved, saved.actions.size)
+                }
+            }
+        }
+
         val launchButton = Button(context).apply {
             text = context.getString(Strings.virtual_display_launch_run)
             setOnClickListener {
@@ -321,6 +338,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         root.addView(recordingRow)
         root.addView(actionsInput)
         root.addView(runActions)
+        root.addView(saveScriptButton)
         root.addView(launchInput)
         root.addView(launchButton)
 
@@ -336,7 +354,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                         runCatching { recorder.cancel() }
                         runCatching { virtualDisplayUseCase.stop() }
 
-                        when (val result = runCatching { virtualDisplayUseCase.start() }.getOrNull()) {
+                        when (val result = runCatching { virtualDisplayUseCase.restart() }.getOrNull()) {
                             is VirtualDisplayUseCase.Result.Ready -> if (isAdded) {
                                 messageView.text = getString(Strings.virtual_display_started, result.displayId)
                             }
@@ -465,6 +483,14 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         super.onStop()
     }
 
+    override fun onDismiss(dialog: android.content.DialogInterface) {
+        super.onDismiss(dialog)
+
+        // The logs screen refreshes its menu title from this: stopping the display from here
+        // used to leave "Virtual display N (tap to preview)" in the toolbar forever
+        runCatching { parentFragmentManager.setFragmentResult(RESULT_CHANGED, Bundle()) }
+    }
+
     override fun onDestroyView() {
         // Drop the last frame: a 720x1280 bitmap is a few MB and the dialog is gone
         imageView.setImageDrawable(null)
@@ -492,7 +518,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         )
     }
 
-    private companion object {
+    companion object {
+        const val RESULT_CHANGED = "virtual_display_preview_changed"
+
         const val CAPTURE_INTERVAL_MS = 1_000L
         const val CAPTURE_FAIL_RETRY_MS = 2_000L
         const val MAX_PREVIEW_WIDTH = 1080

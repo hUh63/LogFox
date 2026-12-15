@@ -43,14 +43,17 @@ class VirtualDisplayTool(
     override val name: String = "virtual_display"
 
     override val description: String =
-        "Operate LogFox's hidden virtual display. Actions: status, start, stop, preview, script, " +
-            "tap, swipe, text, key, launch, record_start, record_stop, record_cancel, " +
-            "record_list, record_get, record_play, record_delete. A virtual display is invisible, " +
-            "so use preview to see it, then tap/swipe/text/key/launch (or a whole script) to " +
-            "drive it. script takes one step per line: tap X Y | swipe X1 Y1 X2 Y2 [ms] | " +
-            "key BACK | text hello | start com.android.settings/.Settings | wait 500. " +
-            "record_start/record_stop capture the steps you drive in between, and record_play " +
-            "replays them (speed > 1 shortens the waits) - record once, replay as often as needed."
+        "Operate LogFox's hidden virtual display. Actions: status, start, stop, restart, preview " +
+            "(alias screenshot), filter, script, tap, swipe, text, key, launch, record_start, " +
+            "record_stop, record_cancel, record_list, record_get, record_save, record_play, " +
+            "record_delete. A virtual display is invisible, so use preview to see it, then " +
+            "tap/swipe/text/key/launch (or a whole script) to drive it. restart reuses the " +
+            "filter and size of the last start; filter sets levels/query mirrored by the log " +
+            "window on the display. script takes one step per line: tap X Y | swipe X1 Y1 X2 Y2 " +
+            "[ms] | key BACK | text hello | start com.android.settings/.Settings | wait 500. " +
+            "record_start/record_stop capture the steps you drive in between, record_save stores " +
+            "a script as a named recording, and record_play replays a recording (speed > 1 " +
+            "shortens the waits) - record once, replay as often as needed."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -63,7 +66,8 @@ class VirtualDisplayTool(
                         addProperty("type", "string")
                         addProperty(
                             "description",
-                            "status | start | stop | preview | script | tap | swipe | text | key | launch",
+                            "status | start | stop | restart | preview | screenshot | filter | " +
+                                "script | tap | swipe | text | key | launch | record_*",
                         )
                     },
                 )
@@ -144,7 +148,9 @@ class VirtualDisplayTool(
             "status" -> status()
             "start" -> start(params)
             "stop" -> stop()
-            "preview" -> preview(params)
+            "restart" -> restart()
+            "preview", "screenshot" -> preview(params)
+            "filter" -> filter(params)
             "script" -> run(
                 VirtualDisplayScript.parse(params.stringOrNull("script").orEmpty()),
                 action,
@@ -181,6 +187,7 @@ class VirtualDisplayTool(
             "record_cancel" -> recordCancel()
             "record_list" -> recordList()
             "record_get" -> recordGet(params)
+            "record_save" -> recordSave(params)
             "record_play" -> recordPlay(params)
             "record_delete" -> recordDelete(params)
             else -> ToolResult.Error("Unknown action: $action")
@@ -236,6 +243,59 @@ class VirtualDisplayTool(
             )
 
             is VirtualDisplayUseCase.Result.Failed -> ToolResult.Error(result.message)
+        }
+    }
+
+    private suspend fun restart(): ToolResult =
+        when (val result = virtualDisplayUseCase.restart()) {
+            is VirtualDisplayUseCase.Result.Ready -> ToolResult.text(
+                "virtual display restarted (display ${result.displayId})",
+                JsonObject().apply {
+                    addProperty("action", "restart")
+                    addProperty("ok", true)
+                    addProperty("display_id", result.displayId)
+                },
+            )
+
+            is VirtualDisplayUseCase.Result.ShizukuUnavailable -> ToolResult.Error(
+                "Shizuku is not available: install it and grant LogFox access",
+            )
+
+            is VirtualDisplayUseCase.Result.Failed -> ToolResult.Error(result.message)
+        }
+
+    private suspend fun filter(params: JsonObject): ToolResult {
+        val levels = params.getAsJsonArray("levels")
+            ?.mapNotNull { element -> runCatching { element.asString }.getOrNull() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            .orEmpty()
+
+        val query = params.stringOrNull("query")?.takeIf { it.isNotBlank() }
+        val caseSensitive = params.get("case_sensitive")
+            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
+            ?: true
+
+        val filter = VirtualDisplayFilter(
+            levels = levels,
+            query = query,
+            caseSensitive = caseSensitive,
+        )
+
+        val ok = runCatching { virtualDisplayUseCase.updateFilter(filter) }.getOrDefault(false)
+
+        val structured = JsonObject().apply {
+            addProperty("action", "filter")
+            addProperty("ok", ok)
+            add("levels", JsonArray().apply { levels.forEach { add(it) } })
+            query?.let { addProperty("query", it) }
+            addProperty("case_sensitive", caseSensitive)
+        }
+
+        return if (ok) {
+            ToolResult.text("filter applied to the virtual display log window", structured)
+        } else {
+            ToolResult.Error("no virtual display is running")
         }
     }
 
@@ -402,6 +462,29 @@ class VirtualDisplayTool(
             "recorded ${recording.actions.size} step(s) as '${recording.name}' (id ${recording.id})",
             JsonObject().apply {
                 addProperty("action", "record_stop")
+                addProperty("ok", true)
+                addProperty("id", recording.id)
+                addProperty("name", recording.name)
+                addProperty("steps", recording.actions.size)
+                addProperty("script", recording.toScript())
+            },
+        )
+    }
+
+    private fun recordSave(params: JsonObject): ToolResult {
+        val steps = VirtualDisplayScript.parse(params.stringOrNull("script").orEmpty())
+
+        if (steps.isEmpty()) return ToolResult.Error("nothing to save: no valid step was parsed")
+
+        val name = params.stringOrNull("name")?.takeIf { it.isNotBlank() }
+
+        val recording = recorder.save(name, steps)
+            ?: return ToolResult.Error("could not save the recording")
+
+        return ToolResult.text(
+            "saved ${recording.actions.size} step(s) as '${recording.name}' (id ${recording.id})",
+            JsonObject().apply {
+                addProperty("action", "record_save")
                 addProperty("ok", true)
                 addProperty("id", recording.id)
                 addProperty("name", recording.name)

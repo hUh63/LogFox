@@ -44,6 +44,8 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
      */
     private var lastStepAt = 0L
 
+    private val idCounter = java.util.concurrent.atomic.AtomicLong()
+
     /** False while a playback runs, so it does not record itself. */
     @Volatile
     private var capturing = true
@@ -93,8 +95,21 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         // A recording without steps is a mistap, not a recording
         if (actions.isEmpty()) return null
 
+        return persist(name, actions)
+    }
+
+    override fun save(name: String?, actions: List<VirtualDisplayAction>): VirtualDisplayRecording? {
+        if (actions.isEmpty()) return null
+
+        return persist(name?.takeIf { it.isNotBlank() } ?: defaultName(), actions.toList())
+    }
+
+    /** Builds the recording, keeps the list ordered and bounded, and writes it once. */
+    private fun persist(name: String, actions: List<VirtualDisplayAction>): VirtualDisplayRecording {
         val recording = VirtualDisplayRecording(
-            id = System.currentTimeMillis().toString(),
+            // Two saves in the same millisecond used to share an id, which made get() return
+            // the wrong one and delete() remove both
+            id = System.currentTimeMillis().toString() + "-" + idCounter.incrementAndGet(),
             name = name,
             createdAt = System.currentTimeMillis(),
             actions = actions,

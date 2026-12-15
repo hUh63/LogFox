@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.ScrollView
 import android.widget.TextView
@@ -53,6 +54,11 @@ class OverlayLogService : LifecycleService() {
         // Positive, and different from the LoggingService id so both can run side by side
         private const val NOTIFICATION_ID = 0x10F2
         private const val MAX_LINES = 300
+
+        /** Rows painted before the panel has been measured (finish the first frame quickly). */
+        private const val DEFAULT_VISIBLE_LINES = 60
+        private const val MIN_VISIBLE_LINES = 8
+
         private const val TAP_SLOP_DP = 6f
 
         // The buffer can update faster than anyone can read it; rebuilding the tail string on
@@ -103,6 +109,13 @@ class OverlayLogService : LifecycleService() {
 
     /** Snapshot last painted; a repeated emission of the same instance needs no repaint. */
     private var lastRenderedLines: List<LogLine>? = null
+
+    /**
+     * True while the newest line should stay in view. Every tick used to force the scroll to
+     * the bottom, so scrolling up to read an earlier line was undone 120 ms later.
+     */
+    private var followTail = true
+    private var scrollWatcher: ViewTreeObserver.OnScrollChangedListener? = null
 
     /** Reused across frames: a fresh builder per tick was pure garbage for a 300-row tail. */
     private val renderBuilder = StringBuilder(MAX_LINES * 64)
@@ -232,6 +245,17 @@ class OverlayLogService : LifecycleService() {
         panelScroll = view.findViewById(R.id.panelScroll)
         pauseButton = view.findViewById(R.id.pauseButton)
 
+        panelScroll?.let { scroll ->
+            val watcher = ViewTreeObserver.OnScrollChangedListener {
+                val child = scroll.getChildAt(0) ?: return@OnScrollChangedListener
+
+                followTail = child.height - scroll.height - scroll.scrollY <= dp(24)
+            }
+
+            scrollWatcher = watcher
+            scroll.viewTreeObserver.addOnScrollChangedListener(watcher)
+        }
+
         view.findViewById<TextView>(R.id.closeButton).setOnClickListener {
             stopSelf()
         }
@@ -281,6 +305,10 @@ class OverlayLogService : LifecycleService() {
 
     private fun hidePanel() {
         val view = panelView ?: return
+        scrollWatcher?.let { watcher ->
+            runCatching { panelScroll?.viewTreeObserver?.removeOnScrollChangedListener(watcher) }
+        }
+        scrollWatcher = null
         panelView = null
         panelText = null
         panelScroll = null
@@ -594,10 +622,12 @@ class OverlayLogService : LifecycleService() {
 
         lastRenderedLines = lines
 
-        // Only the tail is rendered: a 60k-row buffer rebuilt into one string per tick would
-        // burn the UI thread for no visible benefit (the panel shows a few dozen rows)
-        val tail = if (lines.size > MAX_LINES) {
-            lines.subList(lines.size - MAX_LINES, lines.size)
+        // Only what fits the panel is rendered: a 60k-row buffer rebuilt into one string per
+        // tick would burn the UI thread for no visible benefit, and even the old 300-row tail
+        // was several screens of text to measure and lay out every 120 ms
+        val capacity = visibleLineCount(text)
+        val tail = if (lines.size > capacity) {
+            lines.subList(lines.size - capacity, lines.size)
         } else {
             lines
         }
@@ -619,9 +649,21 @@ class OverlayLogService : LifecycleService() {
 
         text.text = builder.toString()
 
-        panelScroll?.post {
-            runCatching { panelScroll?.fullScroll(View.FOCUS_DOWN) }
+        if (followTail) {
+            panelScroll?.post {
+                runCatching { panelScroll?.fullScroll(View.FOCUS_DOWN) }
+            }
         }
+    }
+
+    /** How many rows fit the current panel height, with slack for a partially visible one. */
+    private fun visibleLineCount(text: TextView): Int {
+        val height = panelScroll?.height ?: 0
+        val lineHeight = text.lineHeight
+
+        if (height <= 0 || lineHeight <= 0) return DEFAULT_VISIBLE_LINES
+
+        return (height / lineHeight + 2).coerceIn(MIN_VISIBLE_LINES, MAX_LINES)
     }
 
     private fun dp(value: Int): Int =

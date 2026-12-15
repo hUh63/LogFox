@@ -104,4 +104,12 @@ interface VirtualDisplayUseCase {
 
     /** Releases the display. Safe to call when nothing is running. */
     suspend fun stop()
+
+    /**
+     * Stops and starts again with the filter and geometry the last [start] used.
+     *
+     * The preview dialog's Restart button used to call [start] with defaults, so a display
+     * that mirrored a level filter silently came back unfiltered.
+     */
+    suspend fun restart(): Result
 }

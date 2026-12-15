@@ -335,6 +335,7 @@
     <string name="virtual_display_record_saved">已保存 %1$d 个动作</string>
     <string name="virtual_display_record_empty">没有录到动作</string>
     <string name="virtual_display_record_replay">回放</string>
+    <string name="virtual_display_record_save">保存为录制</string>
     <string name="virtual_display_record_played">已回放 %1$d 个动作</string>
     <string name="virtual_display_record_replay_failed">回放失败（录制了 %1$d 个动作）</string>
     <string name="virtual_display_record_none">还没有录制</string>
