@@ -120,6 +120,13 @@ public class VdMain {
                     System.out.println("FATAL: " + e);
                     e.printStackTrace(System.out);
                 }
+
+                // The main thread is parked in Looper.loop() below and never returns. Without
+                // this exit the process outlived its display: `pgrep` kept finding a host that
+                // had already released everything, so the app's stop sequence waited out its
+                // whole timeout and the next start could leave a ghost process behind.
+                System.out.flush();
+                System.exit(0);
             }
         });
         t.start();
@@ -578,6 +585,7 @@ public class VdMain {
             File st = new File(BASE + "/vdisplay.state");
             st.delete();
             System.out.println("VD_STOPPED");
+            System.out.flush();
             return;
         }
 
