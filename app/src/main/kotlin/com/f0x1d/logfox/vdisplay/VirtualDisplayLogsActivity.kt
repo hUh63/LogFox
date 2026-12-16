@@ -24,6 +24,10 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
+import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
+import com.f0x1d.logfox.feature.filters.api.model.UserFilter
+import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
@@ -57,6 +61,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     @Inject
     lateinit var getLogsFlowUseCase: GetLogsFlowUseCase
 
+    @Inject
+    lateinit var getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase
+
     private lateinit var statusView: TextView
     private lateinit var listView: RecyclerView
     private lateinit var displayManager: DisplayManager
@@ -78,6 +85,14 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private var levelFilter: Set<LogLevel> = emptySet()
     private var query: String? = null
     private var caseSensitive = true
+
+    /**
+     * The user filters enabled in the app. The window used to ignore them, so lines the list
+     * hides (excluded tags/packages, include-only filters) still scrolled by on the display.
+     * Compiled once per change, not per line.
+     */
+    private var enabledFilters: List<UserFilter> = emptyList()
+    private var filterMatcher: LogFilterMatcher? = null
 
     /**
      * Sent by [VirtualDisplayUseCase.stop] before the host releases the display: closing the
@@ -184,6 +199,17 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                 getLogsFlowUseCase().collect { lines -> scheduleRender(lines) }
             }
         }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                getAllEnabledFiltersFlowUseCase().collect { filters ->
+                    enabledFilters = filters
+                    filterMatcher = filters.compileMatcher()
+
+                    if (latestLines.isNotEmpty()) scheduleRender(latestLines)
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -253,7 +279,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     private fun render(lines: List<LogLine>) {
-        val visible = if (levelFilter.isEmpty() && query == null) {
+        val visible = if (levelFilter.isEmpty() && query == null && enabledFilters.isEmpty()) {
             if (lines.size > MAX_ROWS) lines.subList(lines.size - MAX_ROWS, lines.size) else lines
         } else {
             matchingTail(lines)
@@ -295,6 +321,8 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
     private fun matches(line: LogLine): Boolean {
         if (levelFilter.isNotEmpty() && line.level !in levelFilter) return false
+
+        if (enabledFilters.isNotEmpty() && filterMatcher?.matches(line) != true) return false
 
         val query = query ?: return true
         val ignoreCase = !caseSensitive

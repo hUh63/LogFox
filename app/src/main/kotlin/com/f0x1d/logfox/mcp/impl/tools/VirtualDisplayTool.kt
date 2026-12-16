@@ -18,6 +18,12 @@ import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -40,20 +46,43 @@ class VirtualDisplayTool(
     private val playRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
 ) : McpTool {
 
+    /**
+     * A repeating playback can run for minutes; one MCP request should not have to stay open
+     * (and get cut by a client timeout, which cancels the coroutine mid-round). Started with
+     * `background: true`, polled with `record_play_status`, stopped with `record_play_stop`.
+     */
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var backgroundPlay: BackgroundPlay? = null
+
+    private class BackgroundPlay(val id: String) {
+        @Volatile
+        var job: Job? = null
+
+        @Volatile
+        var finished: Boolean = false
+
+        @Volatile
+        var success: Boolean = false
+    }
+
     override val name: String = "virtual_display"
 
     override val description: String =
         "Operate LogFox's hidden virtual display. Actions: status, start, stop, restart, preview " +
             "(alias screenshot), filter, script, tap, swipe, text, key, launch, record_start, " +
             "record_stop, record_cancel, record_list, record_get, record_save, record_play, " +
-            "record_delete. A virtual display is invisible, so use preview to see it, then " +
+            "record_play_status, record_play_stop, record_delete. A virtual display is invisible, so use preview to see it, then " +
             "tap/swipe/text/key/launch (or a whole script) to drive it. restart reuses the " +
             "filter and size of the last start; filter sets levels/query mirrored by the log " +
             "window on the display. script takes one step per line: tap X Y | swipe X1 Y1 X2 Y2 " +
             "[ms] | key BACK | text hello | start com.android.settings/.Settings | wait 500. " +
             "record_start/record_stop capture the steps you drive in between, record_save stores " +
             "a script as a named recording, and record_play replays a recording (speed > 1 " +
-            "shortens the waits) - record once, replay as often as needed."
+            "shortens the waits, repeat/interval_ms run rounds; pass background=true to return " +
+            "immediately and poll record_play_status / stop with record_play_stop) - record once, " +
+            "replay as often as needed."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -139,6 +168,8 @@ class VirtualDisplayTool(
         "path" to prop("string"),
         "size" to prop("integer"),
         "preview_base64" to prop("string"),
+        "width" to prop("integer"),
+        "height" to prop("integer"),
         "message" to prop("string"),
     )
 
@@ -189,6 +220,8 @@ class VirtualDisplayTool(
             "record_get" -> recordGet(params)
             "record_save" -> recordSave(params)
             "record_play" -> recordPlay(params)
+            "record_play_status" -> recordPlayStatus()
+            "record_play_stop" -> recordPlayStop()
             "record_delete" -> recordDelete(params)
             else -> ToolResult.Error("Unknown action: $action")
         }
@@ -323,8 +356,8 @@ class VirtualDisplayTool(
         // Re-encoding every frame to an 8-bit PNG was the slowest part of this tool (decode +
         // scale + PNG-compress, several hundred ms and megabytes of garbage).
         val prepared = prepareImage(frame, MAX_PREVIEW_WIDTH)
-        val imageBytes = prepared?.first ?: frame
-        val mimeType = prepared?.second ?: "image/jpeg"
+        val imageBytes = prepared?.bytes ?: frame
+        val mimeType = prepared?.mimeType ?: "image/jpeg"
 
         val extension = if (mimeType == "image/png") "png" else "jpg"
         val file = File(context.filesDir, "virtual_display/preview.$extension")
@@ -340,6 +373,13 @@ class VirtualDisplayTool(
             addProperty("ok", true)
             addProperty("path", if (file.isFile) file.absolutePath else "")
             addProperty("size", frame.size)
+
+            // The preview is downscaled to 720 px, but taps are in display pixels: without the
+            // display size an agent has to read it from status/start or guess the scale
+            prepared?.let { image ->
+                addProperty("width", image.width)
+                addProperty("height", image.height)
+            }
         }
 
         val text = buildString {
@@ -370,7 +410,14 @@ class VirtualDisplayTool(
      * (zero decode, zero re-encode). Anything else is downscaled and re-encoded, as JPEG when
      * the source is already smaller than the limit but PNG (lossless) when we had to scale.
      */
-    private fun prepareImage(frame: ByteArray, maxWidth: Int): Pair<ByteArray, String>? = runCatching {
+    private data class PreparedImage(
+        val bytes: ByteArray,
+        val mimeType: String,
+        val width: Int,
+        val height: Int,
+    )
+
+    private fun prepareImage(frame: ByteArray, maxWidth: Int): PreparedImage? = runCatching {
         val isJpeg = frame.size > 2 && frame[0] == 0xFF.toByte() && frame[1] == 0xD8.toByte()
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -378,7 +425,9 @@ class VirtualDisplayTool(
 
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        if (isJpeg && bounds.outWidth <= maxWidth) return frame to "image/jpeg"
+        if (isJpeg && bounds.outWidth <= maxWidth) {
+            return PreparedImage(frame, "image/jpeg", bounds.outWidth, bounds.outHeight)
+        }
 
         val sample = (bounds.outWidth / maxWidth).coerceAtLeast(1)
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -398,10 +447,13 @@ class VirtualDisplayTool(
 
         scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
 
+        val width = scaled.width
+        val height = scaled.height
+
         if (scaled !== decoded) decoded.recycle()
         scaled.recycle()
 
-        out.toByteArray() to "image/jpeg"
+        PreparedImage(out.toByteArray(), "image/jpeg", width, height)
     }.getOrNull()
 
     private suspend fun run(actions: List<VirtualDisplayAction>, action: String): ToolResult {
@@ -573,6 +625,16 @@ class VirtualDisplayTool(
         val repeat = (params.intOrNull("repeat") ?: 1).coerceAtLeast(1)
         val intervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
 
+        if (params.get("background")?.asBoolean == true) {
+            val current = backgroundPlay
+
+            if (current != null && current.job?.isActive == true) {
+                return ToolResult.Error("a background replay is already running: ${current.id}")
+            }
+
+            return startBackgroundPlay(id, speed, repeat, intervalMs)
+        }
+
         val played = playRecordingUseCase(id, speed, repeat, intervalMs)
 
         return ToolResult.text(
@@ -588,6 +650,80 @@ class VirtualDisplayTool(
                 addProperty("speed", speed)
                 addProperty("repeat", repeat)
                 addProperty("interval_ms", intervalMs)
+            },
+        )
+    }
+
+    private fun startBackgroundPlay(
+        recordingId: String,
+        speed: Float,
+        repeat: Int,
+        intervalMs: Long,
+    ): ToolResult {
+        val play = BackgroundPlay("play-" + System.currentTimeMillis())
+
+        play.job = backgroundScope.launch {
+            val played = runCatching {
+                playRecordingUseCase(recordingId, speed, repeat, intervalMs)
+            }.getOrDefault(false)
+
+            play.success = played
+            play.finished = true
+        }
+
+        backgroundPlay = play
+
+        return ToolResult.text(
+            "replaying recording $recordingId in the background (task ${play.id})",
+            JsonObject().apply {
+                addProperty("action", "record_play")
+                addProperty("ok", true)
+                addProperty("background", true)
+                addProperty("task", play.id)
+                addProperty("recording_id", recordingId)
+                addProperty("repeat", repeat)
+                addProperty("interval_ms", intervalMs)
+            },
+        )
+    }
+
+    private fun recordPlayStatus(): ToolResult {
+        val play = backgroundPlay
+        val running = play?.job?.isActive == true
+
+        val text = when {
+            play == null -> "no background replay has been started"
+            running -> "background replay ${play.id} is running"
+            play.success -> "background replay ${play.id} finished ok"
+            else -> "background replay ${play.id} stopped (cancelled or a round failed)"
+        }
+
+        return ToolResult.text(
+            text,
+            JsonObject().apply {
+                addProperty("action", "record_play_status")
+                addProperty("running", running)
+                play?.let { current ->
+                    addProperty("task", current.id)
+                    addProperty("finished", current.finished)
+                    addProperty("success", current.success)
+                }
+            },
+        )
+    }
+
+    private fun recordPlayStop(): ToolResult {
+        val play = backgroundPlay
+        val wasRunning = play?.job?.isActive == true
+
+        play?.job?.cancel()
+        backgroundPlay = null
+
+        return ToolResult.text(
+            if (wasRunning) "background replay stopped" else "no background replay is running",
+            JsonObject().apply {
+                addProperty("action", "record_play_stop")
+                addProperty("ok", wasRunning)
             },
         )
     }

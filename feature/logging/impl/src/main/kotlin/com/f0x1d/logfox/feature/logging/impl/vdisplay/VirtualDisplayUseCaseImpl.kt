@@ -58,6 +58,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private val lifecycleMutex = Mutex()
 
     /**
+     * One capture at a time: the preview dialog and an MCP client can ask at the same moment,
+     * and both requests touch the same request/preview files - the second `rm` wiped the file
+     * the first was about to read.
+     */
+    private val captureMutex = Mutex()
+
+    /** Input steps are serialised so a replay and a manual tap never interleave mid-script. */
+    private val actionMutex = Mutex()
+
+    /**
      * Display id of a host this process started.
      *
      * [runningDisplayId] is polled from `onResume`, and every poll is a privileged `cat` -
@@ -282,6 +292,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
+        captureMutex.withLock {
         // runningDisplayId serves the cached id in O(1) and verifies it once it is suspect
         val displayId = runningDisplayId() ?: return@withContext null
 
@@ -317,6 +328,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         frame
+        }
     }
 
     /**
@@ -393,11 +405,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun tap(x: Int, y: Int): Boolean = withContext(ioDispatcher) {
-        val displayId = activeDisplayId() ?: return@withContext false
+        actionMutex.withLock {
+            val displayId = activeDisplayId() ?: return@withContext false
 
-        runCatching {
-            shizukuTerminal.executeNow("sh", "-c", "input -d $displayId tap $x $y")
-        }.onFailure { Timber.w(it, "Tapping display $displayId failed") }.isSuccess
+            runCatching {
+                shizukuTerminal.executeNow("sh", "-c", "input -d $displayId tap $x $y")
+            }.onFailure { Timber.w(it, "Tapping display $displayId failed") }.isSuccess
+        }
     }
 
     override suspend fun swipe(
@@ -407,18 +421,21 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         toY: Int,
         durationMs: Int,
     ): Boolean = withContext(ioDispatcher) {
-        val displayId = activeDisplayId() ?: return@withContext false
+        actionMutex.withLock {
+            val displayId = activeDisplayId() ?: return@withContext false
 
-        runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "input -d $displayId swipe $fromX $fromY $toX $toY $durationMs",
-            )
-        }.onFailure { Timber.w(it, "Swiping display $displayId failed") }.isSuccess
+            runCatching {
+                shizukuTerminal.executeNow(
+                    "sh",
+                    "-c",
+                    "input -d $displayId swipe $fromX $fromY $toX $toY $durationMs",
+                )
+            }.onFailure { Timber.w(it, "Swiping display $displayId failed") }.isSuccess
+        }
     }
 
     override suspend fun perform(actions: List<VirtualDisplayAction>): Boolean = withContext(ioDispatcher) {
+        actionMutex.withLock {
         if (actions.isEmpty()) return@withContext false
 
         val displayId = activeDisplayId() ?: return@withContext false
@@ -470,6 +487,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         flushBatch()
 
         ranAny && allOk
+        }
     }
 
     private fun VirtualDisplayAction.toShellCommand(): String? = when (this) {
@@ -551,13 +569,28 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private suspend fun deployHost(asset: String, jarPath: String): String? {
         val bytes = assetBytes(asset)
 
-        val existing = runCatching {
-            shizukuTerminal.executeNow("sh", "-c", "wc -c < $jarPath 2>/dev/null")
-                .output.trim()
-                .toIntOrNull()
-        }.getOrNull()
+        // Compare content, not only size: a rebuild that happens to keep the same byte count
+        // (a comment tweak in VdMain) used to leave the old jar deployed on the device
+        val localHash = sha256Hex(bytes)
 
-        if (existing == bytes.size) return null
+        val remoteHash = runCatching {
+            shizukuTerminal.executeNow("sh", "-c", "sha256sum $jarPath 2>/dev/null")
+                .output.trim()
+                .substringBefore(' ')
+        }.getOrNull().orEmpty()
+
+        if (remoteHash.equals(localHash, ignoreCase = true)) return null
+
+        // No sha256sum (old toybox): fall back to the size check the old code used
+        if (remoteHash.isEmpty() || remoteHash.startsWith("sha256sum")) {
+            val existing = runCatching {
+                shizukuTerminal.executeNow("sh", "-c", "wc -c < $jarPath 2>/dev/null")
+                    .output.trim()
+                    .toIntOrNull()
+            }.getOrNull()
+
+            if (existing == bytes.size) return null
+        }
 
         // One argument through `echo`: the Shizuku user service splits its argument string on a
         // unit separator, so raw binary would not survive the transport
@@ -582,6 +615,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { byte -> "%02x".format(byte) }
+
     private fun assetBytes(asset: String): ByteArray = context.assets.open(asset).use { input ->
         ByteArrayOutputStream(32 * 1024).also { output -> input.copyTo(output) }.toByteArray()
     }
@@ -595,7 +633,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
-                "rm -f $STATE_PATH $LOG_PATH $STOP_PATH; " +
+                "rm -f $STATE_PATH $LOG_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH; " +
                     "CLASSPATH=$jarPath setsid app_process -Djava.class.path=$jarPath " +
                     "/system/bin vd.VdMain --serve" + (size?.let { " --size=$it" } ?: "") + " " +
                     "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
@@ -675,7 +713,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 "-c",
                 "touch $STOP_PATH; i=0; while pgrep -f 'vd[.]VdMai[n]' >/dev/null 2>&1 && " +
                     "[ \$i -lt $STOP_WAIT_CHECKS ]; do sleep 0.1; i=\$((i+1)); done; " +
-                    "pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH; " +
+                    "pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH; " +
                     "echo STOPPED",
             )
         }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
