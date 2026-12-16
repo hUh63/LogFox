@@ -245,6 +245,8 @@ class OverlayLogService : LifecycleService() {
         panelScroll = view.findViewById(R.id.panelScroll)
         pauseButton = view.findViewById(R.id.pauseButton)
 
+        followTail = true
+
         panelScroll?.let { scroll ->
             val watcher = ViewTreeObserver.OnScrollChangedListener {
                 val child = scroll.getChildAt(0) ?: return@OnScrollChangedListener

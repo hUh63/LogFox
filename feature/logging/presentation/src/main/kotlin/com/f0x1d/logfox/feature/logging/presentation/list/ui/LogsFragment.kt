@@ -531,12 +531,20 @@ internal class LogsFragment :
             }
         }
 
+        refreshVirtualDisplayState()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Registered once per Fragment: doing this in onResume added another lifecycle
+        // observer on every resume
         childFragmentManager.setFragmentResultListener(
             VirtualDisplayPreviewDialog.RESULT_CHANGED,
-            viewLifecycleOwner,
-        ) { _, _ -> refreshVirtualDisplayState() }
-
-        refreshVirtualDisplayState()
+            this,
+        ) { _, _ ->
+            if (view != null) refreshVirtualDisplayState()
+        }
     }
 
     /**
