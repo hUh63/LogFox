@@ -96,48 +96,83 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var lastEmptyStateAt = 0L
 
+    /** A successful --probe in this process: the next start of the same jar can skip it. */
+    @Volatile
+    private var adaptiveProbeOk = false
+
     override suspend fun isSupported(): Boolean =
         runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
 
     override suspend fun runningDisplayId(): Int? = withContext(ioDispatcher) {
         val known = knownDisplayId
 
+        // Fast path: an id this process started (or verified) while nothing looks broken.
         if (known != null && !hostSuspectDead) return@withContext known
 
         if (known == null && !hostSuspectDead) {
             val now = SystemClock.elapsedRealtime()
 
             // "Nothing running" is cached briefly: the menu refresh and a failing preview both
-            // poll this, and each miss used to cost a privileged `cat` of the state file
-            if (now - lastEmptyStateAt < EMPTY_STATE_CACHE_MS) return@withContext null
-
-            val stateId = readState()
-
-            if (stateId == null) {
-                lastEmptyStateAt = now
+            // poll this, and each miss used to cost a privileged `cat` of the state file.
+            // Guarded with != 0 so a device that just booted (elapsedRealtime < 2 s) does not
+            // mistake the initial value for a fresh cached answer.
+            if (lastEmptyStateAt != 0L && now - lastEmptyStateAt < EMPTY_STATE_CACHE_MS) {
                 return@withContext null
             }
 
-            knownDisplayId = stateId
-            return@withContext stateId
+            return@withContext when (val probe = probeState()) {
+                is StateProbe.Running -> {
+                    knownDisplayId = probe.displayId
+                    probe.displayId
+                }
+
+                StateProbe.None -> {
+                    lastEmptyStateAt = now
+                    null
+                }
+
+                // A failed query says nothing about the display. Treating it as "not running"
+                // is what showed "The virtual display is not running" while the host was
+                // drawing fine and the log window had just been started on it.
+                StateProbe.Unknown -> null
+            }
         }
 
-        // The cached id is suspect: verify the host really answers before reporting it
-        val stateId = readState()
+        // The cached id is suspect: verify the host before reporting it. A query that fails
+        // (Unknown) keeps the previous answer and never kills a host.
+        val stateId = when (val probe = probeState()) {
+            is StateProbe.Running -> probe.displayId
+            StateProbe.None -> null
+            StateProbe.Unknown -> return@withContext known
+        }
 
-        if (stateId != null && hostAlive()) {
-            knownDisplayId = stateId
+        if (stateId == null) {
+            knownDisplayId = null
             hostSuspectDead = false
-            return@withContext stateId
+            lastEmptyStateAt = SystemClock.elapsedRealtime()
+
+            return@withContext null
         }
 
-        if (stateId != null) runCatching { stopHost() }
+        return@withContext when (probeHostAlive()) {
+            HostProbe.Alive -> {
+                knownDisplayId = stateId
+                hostSuspectDead = false
+                stateId
+            }
 
-        knownDisplayId = null
-        hostSuspectDead = false
-        lastEmptyStateAt = SystemClock.elapsedRealtime()
+            HostProbe.Gone -> {
+                runCatching { stopHost() }
+                knownDisplayId = null
+                hostSuspectDead = false
+                lastEmptyStateAt = SystemClock.elapsedRealtime()
 
-        null
+                null
+            }
+
+            // Could not check: keep reporting the display instead of inventing a failure
+            HostProbe.Unknown -> stateId
+        }
     }
 
     override suspend fun start(
@@ -148,65 +183,83 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         lastSize = size
 
         return lifecycleMutex.withLock {
-        withContext(ioDispatcher) {
-            if (!isSupported()) {
-                // Starting a display is an explicit action (menu, preview dialog, MCP): ask
-                // for the Shizuku grant interactively once, instead of failing without ever
-                // showing the permission prompt
-                val granted = runCatching { shizukuTerminal.ensureAccess() }.getOrDefault(false)
+            withContext(ioDispatcher) {
+                if (!isSupported()) {
+                    // Starting a display is an explicit action (menu, preview dialog, MCP):
+                    // ask for the Shizuku grant interactively once instead of failing
+                    // without ever showing the permission prompt
+                    val granted = runCatching { shizukuTerminal.ensureAccess() }.getOrDefault(false)
 
-                if (!granted) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
-            }
-
-            readState()?.let { existing ->
-                knownDisplayId = existing
-
-                if (hostAlive()) return@withContext launchOn(existing, filter)
-
-                // The state file outlives a host that crashed or was killed: adopting it would
-                // report a display that does not exist, so every window launch and every
-                // capture failed until the app was restarted
-                Timber.w("Stale virtual display state for display $existing, restarting the host")
-                stopHost()
-                knownDisplayId = null
-            }
-
-            if (!isAdaptiveDisabled()) {
-                // Preferred build: display size/density read from the real main display
-                val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = size)
-
-                if (adaptiveId != null) {
-                    knownDisplayId = adaptiveId
-                    hostCaptureBlockedUntil = 0L
-                    captureFailures = 0
-                    hostSuspectDead = false
-                    lastEmptyStateAt = 0L
-
-                    return@withContext launchOn(adaptiveId, filter)
+                    if (!granted) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
                 }
 
-                // That build could not start here (old ART, hidden-API enforcement, ...).
-                // Remember it so the next start does not pay another timeout, and fall back
-                // to the known-good 720x1280 host.
-                disableAdaptive(lastHostFailure ?: "no display id")
-                stopHost()
-            }
+                val existing = when (val probe = probeState()) {
+                    is StateProbe.Running -> probe.displayId
+                    StateProbe.None -> null
+                    StateProbe.Unknown -> {
+                        // A transient binder failure must not start a second host on top of
+                        // a running one: retry the probe once before giving up
+                        when (val retry = probeState()) {
+                            is StateProbe.Running -> retry.displayId
+                            StateProbe.None -> null
+                            StateProbe.Unknown -> return@withContext VirtualDisplayUseCase.Result.Failed(
+                                "Could not read the virtual display state (Shizuku did not answer)",
+                            )
+                        }
+                    }
+                }
 
-            // No probe for the bundled host: it predates `--probe`, and running it with an
-            // unknown argument would create a display and then idle for five minutes
-            // The bundled host has a fixed geometry: a requested size cannot be honoured
-            val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH, probe = false, size = null)
-                ?: return@withContext VirtualDisplayUseCase.Result.Failed(
-                    lastHostFailure ?: "the host did not report a display id",
-                )
+                if (existing != null) {
+                    knownDisplayId = existing
 
-            knownDisplayId = legacyId
-            hostCaptureBlockedUntil = 0L
-            captureFailures = 0
-            hostSuspectDead = false
-            lastEmptyStateAt = 0L
+                    // Unknown counts as alive here: starting a second host on top of a live
+                    // one would leave two displays and one state file
+                    if (probeHostAlive() != HostProbe.Gone) {
+                        return@withContext launchOn(existing, filter)
+                    }
 
-            launchOn(legacyId, filter)
+                    // The state file outlives a host that crashed or was killed
+                    Timber.w("Stale virtual display state for display $existing, restarting the host")
+                    stopHost()
+                    knownDisplayId = null
+                }
+
+                if (!isAdaptiveDisabled()) {
+                    // Preferred build: display size/density read from the real main display
+                    val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = size)
+
+                    if (adaptiveId != null) {
+                        knownDisplayId = adaptiveId
+                        hostCaptureBlockedUntil = 0L
+                        captureFailures = 0
+                        hostSuspectDead = false
+                        lastEmptyStateAt = 0L
+
+                        return@withContext launchOn(adaptiveId, filter)
+                    }
+
+                    // That build could not start here (old ART, hidden-API enforcement, ...).
+                    // Remember it so the next start does not pay another timeout, and fall
+                    // back to the known-good 720x1280 host.
+                    disableAdaptive(lastHostFailure ?: "no display id")
+                    stopHost()
+                }
+
+                // No probe for the bundled host: it predates `--probe`, and running it with
+                // an unknown argument would create a display and then idle for five minutes.
+                // The bundled host has a fixed geometry: a requested size cannot be honoured
+                val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH, probe = false, size = null)
+                    ?: return@withContext VirtualDisplayUseCase.Result.Failed(
+                        lastHostFailure ?: "the host did not report a display id",
+                    )
+
+                knownDisplayId = legacyId
+                hostCaptureBlockedUntil = 0L
+                captureFailures = 0
+                hostSuspectDead = false
+                lastEmptyStateAt = 0L
+
+                launchOn(legacyId, filter)
             }
         }
     }
@@ -250,10 +303,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // runtime rejects, hidden-API blocked createVirtualDisplay) fails in under a second and
         // used to be indistinguishable from "the display took 15 s to appear". Probe first: it
         // turns a 15 s wait plus a tombstone into one quick, explainable failure.
-        if (probe && !probeHost(jarPath)) {
-            lastHostFailure = "probe failed: ${hostLogTail() ?: "no host log"}"
+        // The probe spawns app_process for ~1 s; a previous successful probe in this process
+        // means the same jar + same runtime still passes, so a restart skips it
+        if (probe && !adaptiveProbeOk) {
+            if (!probeHost(jarPath)) {
+                lastHostFailure = "probe failed: ${hostLogTail() ?: "no host log"}"
 
-            return null
+                return null
+            }
+
+            adaptiveProbeOk = true
         }
 
         val displayId = startHost(jarPath, size)
@@ -298,7 +357,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         val now = SystemClock.elapsedRealtime()
 
-        val fromHost = if (now >= hostCaptureBlockedUntil) {
+        val hostAttempted = now >= hostCaptureBlockedUntil
+
+        val fromHost = if (hostAttempted) {
             val bytes = requestHostCapture()
 
             if (bytes != null) {
@@ -316,12 +377,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             ?: captureWithScreencap(displayId)?.takeIf(::isImageBytes)
 
         if (frame == null) {
-            captureFailures++
+            // Only a failed capture counts when a host capture was really attempted. During
+            // the cooldown the host is skipped by design (e.g. the legacy host without a
+            // capture protocol) and counting those skips marked a healthy host as dead after
+            // one miss - then the "suspect" check could stop a perfectly running display.
+            if (hostAttempted) captureFailures++
 
-            // Two misses in a row with an id we believe in usually mean the host is gone
-            // (crashed, killed, Shizuku restarted): let runningDisplayId verify next round
-            // instead of reporting "capture failed" forever for a display that does not exist
-            if (captureFailures >= 2) hostSuspectDead = true
+            if (captureFailures >= MAX_CAPTURE_FAILURES) hostSuspectDead = true
         } else {
             captureFailures = 0
             hostSuspectDead = false
@@ -562,6 +624,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // to be cleared either way so the next start does not adopt a ghost display.
             runCatching { stopHost() }
 
+            lastEmptyStateAt = SystemClock.elapsedRealtime()
+
             Unit
         }
     }
@@ -746,27 +810,84 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * Display id for an action: the cached one when this process started the host, otherwise
      * the state file. Saves one privileged `cat` per tap/swipe/script step.
      */
-    private suspend fun activeDisplayId(): Int? = knownDisplayId ?: readState()?.also { knownDisplayId = it }
+    private suspend fun activeDisplayId(): Int? = runningDisplayId()
 
-    /** True when the host process from the state file is still running. */
-    private suspend fun hostAlive(): Boolean = runCatching {
-        shizukuTerminal.executeNow(
-            "sh",
-            "-c",
-            "pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1 && echo ALIVE || echo GONE",
-        ).output.contains("ALIVE")
-    }.getOrDefault(false)
+    private enum class HostProbe { Alive, Gone, Unknown }
 
-    /** Display id of the running host, or null when the state file is missing/empty. */
-    private suspend fun readState(): Int? = runCatching {
-        shizukuTerminal.executeNow("sh", "-c", "cat $STATE_PATH 2>/dev/null")
-            .output
-            .lineSequence()
+    /**
+     * Whether the host process is still running - three ways round on purpose.
+     *
+     * The old Boolean check returned false whenever the Shizuku call itself failed (timeout,
+     * user service reset), and that false was taken as proof of a dead host: the display was
+     * killed and the dialog said "not running" while everything was fine.
+     */
+    private suspend fun probeHostAlive(): HostProbe {
+        val result = runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1 && echo VD_HOST_ALIVE || echo VD_HOST_GONE",
+            )
+        }.getOrNull() ?: return HostProbe.Unknown
+
+        val output = result.output
+
+        return when {
+            output.contains("VD_HOST_ALIVE") -> HostProbe.Alive
+            output.contains("VD_HOST_GONE") -> HostProbe.Gone
+            else -> HostProbe.Unknown
+        }
+    }
+
+    private sealed interface StateProbe {
+        data class Running(val displayId: Int, val size: String?) : StateProbe
+
+        /** The state file is absent or empty: no host started by this or an earlier process. */
+        data object None : StateProbe
+
+        /** The privileged query failed; says nothing about whether a display is running. */
+        data object Unknown : StateProbe
+    }
+
+    /**
+     * Reads the host state file with an explicit "no state" marker.
+     *
+     * `cat 2>/dev/null` returned empty both for "file missing" and for "the Shizuku call
+     * failed", so a single failed binder round trip was indistinguishable from a stopped
+     * display - which is exactly how the UI ended up showing "not running" right after a
+     * successful start, and how starting again created a second host on top of the first.
+     */
+    private suspend fun probeState(): StateProbe {
+        val result = runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "if [ -s $STATE_PATH ]; then cat $STATE_PATH; else echo VD_NO_STATE; fi",
+            )
+        }.getOrNull() ?: return StateProbe.Unknown
+
+        val output = result.output
+
+        if (output.isBlank()) return StateProbe.Unknown
+
+        if (output.contains("VD_NO_STATE")) return StateProbe.None
+
+        val lines = output.lineSequence().toList()
+
+        val displayId = lines
             .firstOrNull { it.startsWith("display=") }
             ?.removePrefix("display=")
             ?.trim()
-            ?.toIntOrNull()
-    }.getOrNull()
+            ?.toIntOrNull() ?: return StateProbe.None
+
+        val size = lines
+            .firstOrNull { it.startsWith("size=") }
+            ?.removePrefix("size=")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        return StateProbe.Running(displayId, size)
+    }
 
     private companion object {
         const val BASE_PATH = "/data/local/tmp"
@@ -790,7 +911,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** "No display" answers are reused this long to avoid a privileged cat on every poll. */
         const val EMPTY_STATE_CACHE_MS = 2_000L
-        const val STOP_WAIT_CHECKS = 20
+
+        /** Real host capture misses in a row before the host is treated as suspect. */
+        const val MAX_CAPTURE_FAILURES = 3
+
+        /** 10 x 100 ms: the host exits itself on stop now, the wait is only a short grace. */
+        const val STOP_WAIT_CHECKS = 10
         const val ASSET_LEGACY = "vdisplay/vd.jar"
         const val ASSET_ADAPTIVE = "vdisplay/vd-adaptive.jar"
 

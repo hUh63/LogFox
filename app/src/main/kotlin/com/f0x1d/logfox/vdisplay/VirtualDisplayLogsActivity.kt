@@ -35,8 +35,10 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -194,20 +196,41 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             stopReceiverRegistered = true
         }
 
+        // A single failing emission used to end these collectors for good: the window then
+        // froze while the display stayed up (the same "silent dead subscription" pattern as
+        // the main list). Re-subscribe on failure instead.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                getLogsFlowUseCase().collect { lines -> scheduleRender(lines) }
+                getLogsFlowUseCase()
+                    .retryWhen { cause, _ ->
+                        if (cause is CancellationException) return@retryWhen false
+
+                        android.util.Log.w(LOGS_TAG, "virtual display log stream failed, resubscribing", cause)
+                        delay(RESUBSCRIBE_DELAY_MS)
+
+                        true
+                    }
+                    .collect { lines -> scheduleRender(lines) }
             }
         }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                getAllEnabledFiltersFlowUseCase().collect { filters ->
-                    enabledFilters = filters
-                    filterMatcher = filters.compileMatcher()
+                getAllEnabledFiltersFlowUseCase()
+                    .retryWhen { cause, _ ->
+                        if (cause is CancellationException) return@retryWhen false
 
-                    if (latestLines.isNotEmpty()) scheduleRender(latestLines)
-                }
+                        android.util.Log.w(LOGS_TAG, "virtual display filter stream failed, resubscribing", cause)
+                        delay(RESUBSCRIBE_DELAY_MS)
+
+                        true
+                    }
+                    .collect { filters ->
+                        enabledFilters = filters
+                        filterMatcher = filters.compileMatcher()
+
+                        if (latestLines.isNotEmpty()) scheduleRender(latestLines)
+                    }
             }
         }
     }
@@ -510,6 +533,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         /** At most five list refreshes a second, whatever logcat's rate is. */
         const val MIN_RENDER_INTERVAL_MS = 200L
+
+        /** Pause before re-subscribing a failed flow, so a hard failure cannot spin. */
+        const val RESUBSCRIBE_DELAY_MS = 1_000L
+
+        const val LOGS_TAG = "VirtualDisplayLogs"
 
         const val PADDING_PX = 10
         const val BACKGROUND = 0xFF000000.toInt()

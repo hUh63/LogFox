@@ -153,6 +153,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
                 if (!ok && isAdded) {
                     statusView.text = getString(Strings.virtual_display_preview_failed)
+                } else if (isAdded) {
+                    refreshPreviewNow()
                 }
             }
         }
@@ -210,6 +212,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                         if (ok) Strings.virtual_display_actions_done else Strings.virtual_display_actions_failed,
                         steps.size,
                     )
+
+                    if (ok) refreshPreviewNow()
                 }
             }
         }
@@ -350,19 +354,31 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             Button(context).apply {
                 text = context.getString(Strings.virtual_display_restart)
                 setOnClickListener {
+                    messageView.text = context.getString(Strings.virtual_display_restarting)
+
                     lifecycleScope.launch {
                         runCatching { recorder.cancel() }
-                        runCatching { virtualDisplayUseCase.stop() }
 
+                        // restart() stops the display itself: calling stop() here first ran the
+                        // whole stop sequence twice and made a restart take seconds longer
                         when (val result = runCatching { virtualDisplayUseCase.restart() }.getOrNull()) {
                             is VirtualDisplayUseCase.Result.Ready -> if (isAdded) {
-                                messageView.text = getString(Strings.virtual_display_started, result.displayId)
+                                // The live status line now names the display; a leftover
+                                // "running on display N" next to "not running" is what confused
+                                // the state after a restart
+                                messageView.text = ""
+                            }
+
+                            is VirtualDisplayUseCase.Result.Failed -> if (isAdded) {
+                                messageView.text = getString(Strings.virtual_display_failed, result.message)
                             }
 
                             else -> if (isAdded) {
                                 messageView.text = getString(Strings.virtual_display_not_running)
                             }
                         }
+
+                        if (isAdded) refreshPreviewNow()
                     }
                 }
             },
@@ -377,11 +393,15 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                     // belong to a display that no longer exists
                     runCatching { recorder.cancel() }
 
+                    messageView.text = context.getString(Strings.virtual_display_stopping)
+
                     lifecycleScope.launch {
                         runCatching { virtualDisplayUseCase.stop() }
 
                         if (isAdded) {
                             messageView.text = getString(Strings.virtual_display_stopped)
+                            // Show the stopped state now instead of one capture interval later
+                            refreshPreviewNow()
                         }
                     }
                 }
@@ -416,52 +436,94 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     override fun onStart() {
         super.onStart()
 
+        startCaptureLoop()
+    }
+
+    private fun startCaptureLoop() {
         captureJob?.cancel()
+
         captureJob = lifecycleScope.launch {
             while (isActive) {
-                val frame = runCatching { virtualDisplayUseCase.capturePreview() }.getOrNull()
-                val bitmap = frame?.let(::decodePreview)
-
-                if (bitmap != null) {
-                    frameWidth = bitmap.width
-                    frameHeight = bitmap.height
-                    imageView.setImageBitmap(bitmap)
-                    statusView.text = getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
-                } else {
-                    // Say which half failed: "capture failed" while the display is gone reads
-                    // like a capture bug, and the fix is to start the display again. The last
-                    // line of the host log is appended so a failure can be reported without
-                    // pulling logs first (throttled: the tail is a privileged call).
-                    val running = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull() != null
-
-                    if (running) {
-                        val now = SystemClock.elapsedRealtime()
-
-                        if (now - lastHostLogAt >= HOST_LOG_INTERVAL_MS) {
-                            lastHostLogAt = now
-                            lastHostLog = runCatching { virtualDisplayUseCase.hostLogTail() }.getOrNull()
-                                ?.lineSequence()
-                                ?.lastOrNull { it.isNotBlank() }
-                                ?.take(120)
-                                .orEmpty()
-                        }
-                    } else {
-                        lastHostLog = ""
-                    }
-
-                    val base = getString(
-                        if (running) Strings.virtual_display_preview_failed
-                        else Strings.virtual_display_not_running,
-                    )
-
-                    statusView.text = if (lastHostLog.isEmpty()) base else "$base · $lastHostLog"
-                }
+                val shown = captureOnce()
 
                 // Failing keeps retrying, just not at 1 Hz: each miss can cost a wait in the
                 // shell, and a 2 s spacing still recovers as soon as the host answers again
-                delay(if (bitmap != null) CAPTURE_INTERVAL_MS else CAPTURE_FAIL_RETRY_MS)
+                delay(if (shown) CAPTURE_INTERVAL_MS else CAPTURE_FAIL_RETRY_MS)
             }
         }
+    }
+
+    /** Restarts the loop so an action's result shows up right away instead of after a tick. */
+    private fun refreshPreviewNow() {
+        if (!isAdded || view == null) return
+
+        startCaptureLoop()
+    }
+
+    /** One capture + status pass. Returns true when a frame was shown. */
+    private suspend fun captureOnce(): Boolean {
+        if (view == null) return false
+
+        val frame = runCatching { virtualDisplayUseCase.capturePreview() }.getOrNull()
+        val bitmap = frame?.let(::decodePreview)
+
+        if (bitmap != null) {
+            frameWidth = bitmap.width
+            frameHeight = bitmap.height
+            imageView.setImageBitmap(bitmap)
+
+            val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+            statusView.text = if (displayId != null) {
+                getString(
+                    Strings.virtual_display_preview_live_display,
+                    bitmap.width,
+                    bitmap.height,
+                    displayId,
+                )
+            } else {
+                getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
+            }
+
+            return true
+        }
+
+        // Say which half failed: "capture failed" while the display is gone reads like a
+        // capture bug, and the fix is to start the display again. The last line of the host
+        // log is appended so a failure can be reported without pulling logs first (throttled:
+        // the tail is a privileged call).
+        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val running = displayId != null
+
+        if (running) {
+            val now = SystemClock.elapsedRealtime()
+
+            if (now - lastHostLogAt >= HOST_LOG_INTERVAL_MS) {
+                lastHostLogAt = now
+                lastHostLog = runCatching { virtualDisplayUseCase.hostLogTail() }.getOrNull()
+                    ?.lineSequence()
+                    ?.lastOrNull { it.isNotBlank() }
+                    ?.take(120)
+                    .orEmpty()
+            }
+        } else {
+            lastHostLog = ""
+
+            // The last frame must not stay on screen next to "not running": it reads as if
+            // the display were still alive
+            imageView.setImageDrawable(null)
+            frameWidth = 0
+            frameHeight = 0
+        }
+
+        val base = getString(
+            if (running) Strings.virtual_display_preview_failed
+            else Strings.virtual_display_not_running,
+        )
+
+        statusView.text = if (lastHostLog.isEmpty()) base else "$base · $lastHostLog"
+
+        return false
     }
 
     /** Decodes a frame, downsampling only when the source is wider than the screen. */

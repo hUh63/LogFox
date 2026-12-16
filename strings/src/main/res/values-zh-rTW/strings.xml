@@ -237,6 +237,7 @@
     <string name="virtual_display_stop">停止虛擬螢幕</string>
     <string name="virtual_display_preview_loading">正在擷取…</string>
     <string name="virtual_display_preview_live">即時預覽 %1$d x %2$d</string>
+    <string name="virtual_display_preview_live_display">即時預覽 %1$d x %2$d · 虛擬螢幕 %3$d</string>
     <string name="virtual_display_preview_failed">預覽無法使用（擷取失敗）</string>
     <string name="virtual_display_actions_hint">動作腳本：tap X Y / swipe X1 Y1 X2 Y2 / key BACK / text hello / start 套件/.Activity / wait 500</string>
     <string name="virtual_display_actions_run">執行動作</string>
@@ -254,6 +255,8 @@
     <string name="virtual_display_record_played">已回放 %1$d 個動作</string>
     <string name="virtual_display_record_replay_failed">回放失敗（錄製了 %1$d 個動作）</string>
     <string name="virtual_display_record_none">還沒有錄製</string>
+    <string name="virtual_display_stopping">正在停止…</string>
+    <string name="virtual_display_restarting">正在重新啟動…</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>
     <string name="virtual_display_restart">重新啟動虛擬螢幕</string>
 </resources>

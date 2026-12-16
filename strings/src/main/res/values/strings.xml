@@ -332,6 +332,7 @@
     <string name="virtual_display_stop">Stop virtual display</string>
     <string name="virtual_display_preview_loading">Capturing…</string>
     <string name="virtual_display_preview_live">Live preview %1$d x %2$d</string>
+    <string name="virtual_display_preview_live_display">Live preview %1$d x %2$d · display %3$d</string>
     <string name="virtual_display_preview_failed">Preview unavailable (capture failed)</string>
     <string name="virtual_display_actions_hint">Steps to run: tap X Y / swipe X1 Y1 X2 Y2 / key BACK / text hello / start pkg/.Activity / wait 500</string>
     <string name="virtual_display_actions_run">Run steps</string>
@@ -349,6 +350,8 @@
     <string name="virtual_display_record_played">Replayed %1$d step(s)</string>
     <string name="virtual_display_record_replay_failed">Replay failed (%1$d step(s) recorded)</string>
     <string name="virtual_display_record_none">No recording yet</string>
+    <string name="virtual_display_stopping">Stopping…</string>
+    <string name="virtual_display_restarting">Restarting…</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>
     <string name="virtual_display_restart">Restart</string>
 </resources>

@@ -108,7 +108,12 @@ it never travels back through a Shizuku binder reply, whose ~1 MB transaction li
 preview as soon as the screen had content (the first blank frame was tiny and worked, every
 later one failed). Unchanged frames come from the host's frame cache, so a still display keeps
 previewing. Stopping closes the log window first and waits for the host to release the display
-before force-killing it, so the window is never reparented onto the main screen. A tap on the frame is injected at the same display
+before force-killing it, so the window is never reparented onto the main screen; the host
+process now exits by itself once its serve loop ends (it used to stay parked in `Looper.loop()`
+as a ghost process `pgrep` kept finding). Display state is read with three outcomes (running /
+no state file / query failed) so a failed Shizuku call is never mistaken for "not running" and
+never kills a live host. The preview refreshes immediately after an action, a stop or a
+restart, and the status line names the display (`Live preview 720 x 1584 · display 24`). A tap on the frame is injected at the same display
 coordinates, a fling becomes a swipe, and the two text fields run a step script or open an
 arbitrary activity on the display:
 
