@@ -28,10 +28,12 @@ import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -617,7 +619,12 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         if (view == null) return false
 
         val frame = runCatching { virtualDisplayUseCase.capturePreview() }.getOrNull()
-        val bitmap = frame?.let(::decodePreview)
+
+        // JPEG decode is ~10-30 ms per frame: doing it on the main thread every live frame
+        // stalled the dialog's own input for that long
+        val bitmap = frame?.let { bytes ->
+            withContext(Dispatchers.Default) { decodePreview(bytes) }
+        }
 
         if (bitmap != null) {
             frameWidth = bitmap.width

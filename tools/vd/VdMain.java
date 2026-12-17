@@ -4,7 +4,10 @@ import android.app.ActivityOptions;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
@@ -80,6 +83,21 @@ public class VdMain {
 
     /** Serialises the file write: the reader thread and the serve loop can both encode. */
     static final Object WRITE_LOCK = new Object();
+
+    /**
+     * Reused scratch surfaces for the capture pipeline.
+     *
+     * A 1272x2800 display needs a ~14 MB ARGB bitmap to decode one frame into; allocating and
+     * recycling that per capture was ~70 MB/s of garbage at a live preview's ~5 fps. The same
+     * bitmaps are kept and redrawn while the geometry keeps matching.
+     */
+    static Bitmap reusedPadded;
+    static int reusedPaddedW = -1, reusedPaddedH = -1;
+    static Bitmap reusedCropped;
+    static int reusedCroppedW = -1, reusedCroppedH = -1;
+    static Bitmap reusedScaled;
+    static int reusedScaledW = -1, reusedScaledH = -1;
+    static final Paint SCALE_PAINT = new Paint(Paint.FILTER_BITMAP_FLAG);
 
     /**
      * The newest frame, kept as raw RGBA (at most every [CACHE_INTERVAL_MS]).
@@ -309,34 +327,62 @@ public class VdMain {
      */
     static boolean writeJpeg(int width, int height, int rowStride, int pixelStride,
                              ByteBuffer buffer, int maxWidth) {
-        Bitmap padded = null;
-        Bitmap cropped = null;
-        Bitmap scaled = null;
-
         try {
             synchronized (WRITE_LOCK) {
                 int requestedWidth = maxWidth > 0 ? maxWidth : DEFAULT_PREVIEW_WIDTH;
                 int targetWidth = Math.min(requestedWidth, width);
 
                 int rowPadding = rowStride - pixelStride * width;
+                int paddedWidth = width + rowPadding / pixelStride;
 
                 // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
                 // created wide enough to absorb the padding and then cropped
-                padded = Bitmap.createBitmap(
-                        width + rowPadding / pixelStride,
-                        height,
-                        Bitmap.Config.ARGB_8888
-                );
+                if (reusedPadded == null || reusedPaddedW != paddedWidth || reusedPaddedH != height) {
+                    if (reusedPadded != null) reusedPadded.recycle();
+                    reusedPadded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888);
+                    reusedPaddedW = paddedWidth;
+                    reusedPaddedH = height;
+                }
+
+                Bitmap padded = reusedPadded;
                 buffer.position(0);
                 padded.copyPixelsFromBuffer(buffer);
 
-                cropped = padded.getWidth() == width ? padded : Bitmap.createBitmap(padded, 0, 0, width, height);
+                Bitmap cropped;
+                if (paddedWidth == width) {
+                    cropped = padded;
+                } else {
+                    if (reusedCropped == null || reusedCroppedW != width || reusedCroppedH != height) {
+                        if (reusedCropped != null) reusedCropped.recycle();
+                        reusedCropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                        reusedCroppedW = width;
+                        reusedCroppedH = height;
+                    }
 
-                Bitmap out = cropped;
+                    new Canvas(reusedCropped).drawBitmap(padded, 0, 0, null);
+                    cropped = reusedCropped;
+                }
+
+                Bitmap out;
                 if (targetWidth < width) {
                     int targetHeight = Math.max(1, (int) ((long) height * targetWidth / width));
-                    scaled = Bitmap.createScaledBitmap(cropped, targetWidth, targetHeight, true);
-                    out = scaled;
+
+                    if (reusedScaled == null || reusedScaledW != targetWidth || reusedScaledH != targetHeight) {
+                        if (reusedScaled != null) reusedScaled.recycle();
+                        reusedScaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
+                        reusedScaledW = targetWidth;
+                        reusedScaledH = targetHeight;
+                    }
+
+                    new Canvas(reusedScaled).drawBitmap(
+                            cropped,
+                            null,
+                            new Rect(0, 0, targetWidth, targetHeight),
+                            SCALE_PAINT
+                    );
+                    out = reusedScaled;
+                } else {
+                    out = cropped;
                 }
 
                 File tmp = new File(PREVIEW_TMP);
@@ -367,10 +413,6 @@ public class VdMain {
         } catch (Throwable t) {
             System.out.println("CAPTURE_FAIL " + t);
             return false;
-        } finally {
-            if (scaled != null) scaled.recycle();
-            if (cropped != null && cropped != padded) cropped.recycle();
-            if (padded != null) padded.recycle();
         }
     }
 
