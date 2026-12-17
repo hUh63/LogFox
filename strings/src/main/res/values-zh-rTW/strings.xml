@@ -260,6 +260,10 @@
     <string name="virtual_display_log_window_hidden">日誌視窗已隱藏（虛擬屏繼續執行）</string>
     <string name="virtual_display_log_window_shown">日誌視窗已顯示在虛擬屏上</string>
     <string name="virtual_display_log_window_failed">無法切換日誌視窗</string>
+    <string name="virtual_display_view_smaller">縮小</string>
+    <string name="virtual_display_view_reset">自適應</string>
+    <string name="virtual_display_view_larger">放大</string>
+    <string name="virtual_display_view_scale">視圖大小：自適應尺寸的 %1$d%%</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重新啟動…</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>

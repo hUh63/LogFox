@@ -345,6 +345,10 @@
     <string name="virtual_display_log_window_hidden">日志窗口已隐藏（虚拟屏继续运行）</string>
     <string name="virtual_display_log_window_shown">日志窗口已显示在虚拟屏上</string>
     <string name="virtual_display_log_window_failed">无法切换日志窗口</string>
+    <string name="virtual_display_view_smaller">缩小</string>
+    <string name="virtual_display_view_reset">自适应</string>
+    <string name="virtual_display_view_larger">放大</string>
+    <string name="virtual_display_view_scale">视图大小：自适应尺寸的 %1$d%%</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重启…</string>
     <string name="virtual_display_not_running">虚拟屏未运行</string>

@@ -355,6 +355,10 @@
     <string name="virtual_display_log_window_hidden">Log window hidden (display keeps running)</string>
     <string name="virtual_display_log_window_shown">Log window shown on the display</string>
     <string name="virtual_display_log_window_failed">Could not change the log window</string>
+    <string name="virtual_display_view_smaller">Smaller</string>
+    <string name="virtual_display_view_reset">Fit screen</string>
+    <string name="virtual_display_view_larger">Larger</string>
+    <string name="virtual_display_view_scale">View size: %1$d%% of the adaptive size</string>
     <string name="virtual_display_stopping">Stopping…</string>
     <string name="virtual_display_restarting">Restarting…</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>

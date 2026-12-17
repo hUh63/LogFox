@@ -83,6 +83,12 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private lateinit var logWindowButton: Button
 
+    /**
+     * User's view-size factor on top of the screen-adaptive preview height (1.0 = adaptive
+     * default). Persisted so a chosen size survives reopening the dialog.
+     */
+    private var viewScale = 1f
+
     private var lastTouch: Pair<Float, Float> = -1f to -1f
 
     private var gestureDetector: GestureDetector? = null
@@ -116,7 +122,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         }
 
         // The preview is sized from the phone screen itself (portrait / landscape), not from a
-        // fixed 45 % cap: it fills the dialog width and as much height as the screen allows
+        // fixed 45 % cap: it fills the dialog width and as much height as the screen allows;
+        // a custom size chosen with the view buttons is restored on top of the adaptive base
+        restoreViewScale()
         applyAdaptivePreviewHeight()
 
         gestureDetector = GestureDetector(
@@ -354,6 +362,43 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         recordingRow.addView(recordButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         recordingRow.addView(replayButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
+        // View size: adaptive by default, adjustable by the user; the choice is remembered
+        val viewRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+
+        fun describeScale(): String = getString(
+            Strings.virtual_display_view_scale,
+            (viewScale * 100).toInt(),
+        )
+
+        val smallerButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_view_smaller)
+            setOnClickListener {
+                setViewScale(viewScale - VIEW_SCALE_STEP)
+                messageView.text = describeScale()
+            }
+        }
+
+        val resetViewButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_view_reset)
+            setOnClickListener {
+                setViewScale(1f)
+                messageView.text = describeScale()
+            }
+        }
+
+        val largerButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_view_larger)
+            setOnClickListener {
+                setViewScale(viewScale + VIEW_SCALE_STEP)
+                messageView.text = describeScale()
+            }
+        }
+
+        viewRow.addView(smallerButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        viewRow.addView(resetViewButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        viewRow.addView(largerButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        root.addView(viewRow)
         root.addView(recordingRow)
         root.addView(actionsInput)
         root.addView(runActions)
@@ -523,9 +568,35 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val fraction = if (landscape) 0.85f else 0.58f
+        val screenHeight = resources.displayMetrics.heightPixels
+        val base = screenHeight * fraction
 
-        imageView.maxHeight = (resources.displayMetrics.heightPixels * fraction).toInt()
+        // Default is the adaptive height; a custom scale shrinks/grows it within the screen
+        val target = (base * viewScale)
+            .coerceIn(resources.displayMetrics.density * MIN_PREVIEW_HEIGHT_DP, screenHeight.toFloat())
+
+        imageView.maxHeight = target.toInt()
         imageView.requestLayout()
+    }
+
+    private fun viewsPrefs() = requireContext()
+        .getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+
+    private fun restoreViewScale() {
+        viewScale = runCatching { viewsPrefs().getFloat(PREF_VIEW_SCALE, 1f) }
+            .getOrDefault(1f)
+            .takeIf { it.isFinite() && it > 0f }
+            ?: 1f
+    }
+
+    private fun setViewScale(scale: Float) {
+        viewScale = scale.coerceIn(MIN_VIEW_SCALE, MAX_VIEW_SCALE)
+
+        runCatching {
+            viewsPrefs().edit().putFloat(PREF_VIEW_SCALE, viewScale).apply()
+        }
+
+        applyAdaptivePreviewHeight()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -710,6 +781,13 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         /** Target interval between live frames; the loop self-paces against capture cost. */
         const val LIVE_INTERVAL_MS = 200L
         const val CAPTURE_FAIL_RETRY_MS = 1_500L
+
+        const val PREFS_NAME = "vdisplay_preview"
+        const val PREF_VIEW_SCALE = "view_scale"
+        const val VIEW_SCALE_STEP = 0.15f
+        const val MIN_VIEW_SCALE = 0.4f
+        const val MAX_VIEW_SCALE = 2.0f
+        const val MIN_PREVIEW_HEIGHT_DP = 80f
         const val MAX_PREVIEW_WIDTH = 1080
 
         /** The host log is a privileged call: one tail every few seconds while failing is plenty. */
