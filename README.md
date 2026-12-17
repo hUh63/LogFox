@@ -102,7 +102,8 @@ The preview dialog's **Restart** reproduces the last start (same filter and `siz
 **Save as recording** turns the script field into a named recording that replays like a finger
 recording. MCP exposes both as `restart` and `record_save`, plus `filter` for the mirrored log
 filter and `screenshot` as an alias of `preview`. The log window on the display also applies the
-user filters enabled in the app (the lines the list hides are hidden there too), and a long
+user filters enabled in the app (the lines the list hides are hidden there too) and mirrors the
+main list's text size preference (6–24 sp), and a long
 repeating replay can run in the background (`record_play` with `background: true`, polled via
 `record_play_status`).
 

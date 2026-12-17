@@ -33,6 +33,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
@@ -68,6 +69,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
     @Inject
     lateinit var virtualDisplayUseCase: VirtualDisplayUseCase
+
+    /** Mirrors the main list's text size so the window on the display reads the same. */
+    @Inject
+    lateinit var getLogsTextSizeFlowUseCase: GetLogsTextSizeFlowUseCase
 
     private lateinit var statusView: TextView
     private lateinit var listView: RecyclerView
@@ -242,6 +247,25 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                     }
             }
         }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                getLogsTextSizeFlowUseCase()
+                    .retryWhen { cause, _ ->
+                        if (cause is CancellationException) return@retryWhen false
+
+                        android.util.Log.w(LOGS_TAG, "virtual display text size stream failed, resubscribing", cause)
+                        delay(RESUBSCRIBE_DELAY_MS)
+
+                        true
+                    }
+                    .collect { size ->
+                        linesAdapter.setTextSize(
+                            size.coerceIn(MIN_TEXT_SIZE_SP.toInt(), MAX_TEXT_SIZE_SP.toInt()).toFloat(),
+                        )
+                    }
+            }
+        }
     }
 
     override fun onResume() {
@@ -392,6 +416,17 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         private val lines = ArrayList<LogLine>(CACHED_LINES)
 
+        /** Text size in sp, mirrored from the main list preference (default matches the old look). */
+        private var textSizeSp = TEXT_SIZE_SP
+
+        fun setTextSize(sp: Float) {
+            if (sp == textSizeSp) return
+
+            textSizeSp = sp
+            // Bind applies the new size to visible holders; this also rebinds off-screen ones
+            notifyItemRangeChanged(0, lines.size)
+        }
+
         class RowResult(val count: Int, val appended: Boolean)
 
         fun submit(newLines: List<LogLine>): RowResult {
@@ -470,7 +505,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LineHolder {
             val view = TextView(parent.context).apply {
                 typeface = Typeface.MONOSPACE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, TEXT_SIZE_SP)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
                 setTextColor(TEXT)
                 setPadding(PADDING_PX, 1, PADDING_PX, 1)
                 gravity = Gravity.START
@@ -480,14 +515,22 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(holder: LineHolder, position: Int) {
-            holder.bind(lines[position], TIME_FORMAT)
+            holder.bind(lines[position], TIME_FORMAT, textSizeSp)
         }
 
         class LineHolder(private val view: TextView) : RecyclerView.ViewHolder(view) {
 
             private val builder = SpannableStringBuilder()
 
-            fun bind(line: LogLine, timeFormat: SimpleDateFormat) {
+            /** TextView.setTextSize re-lays out even for the same value: only apply changes. */
+            private var appliedTextSize = TEXT_SIZE_SP
+
+            fun bind(line: LogLine, timeFormat: SimpleDateFormat, textSizeSp: Float) {
+                if (appliedTextSize != textSizeSp) {
+                    appliedTextSize = textSizeSp
+                    view.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+                }
+
                 builder.clear()
 
                 builder.append(timeFormat.format(Date(line.dateAndTime)))
@@ -523,7 +566,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             val TIME_FORMAT = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
             const val CACHED_LINES = 512
-            const val TEXT_SIZE_SP = 9f
+            const val TEXT_SIZE_SP = 12f
             const val PADDING_PX = 10
 
             const val TEXT = 0xFFCFD8DC.toInt()
@@ -552,6 +595,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         const val RESUBSCRIBE_DELAY_MS = 1_000L
 
         const val LOGS_TAG = "VirtualDisplayLogs"
+
+        const val MIN_TEXT_SIZE_SP = 6f
+        const val MAX_TEXT_SIZE_SP = 24f
 
         const val PADDING_PX = 10
         const val BACKGROUND = 0xFF000000.toInt()
