@@ -66,6 +66,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     @Inject
     lateinit var getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase
 
+    @Inject
+    lateinit var virtualDisplayUseCase: VirtualDisplayUseCase
+
     private lateinit var statusView: TextView
     private lateinit var listView: RecyclerView
     private lateinit var displayManager: DisplayManager
@@ -182,10 +185,16 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         setContentView(root)
 
+        // The display can run without this window; whoever asks (preview dialog, MCP) learns
+        // from here whether the window is on it right now
+        virtualDisplayUseCase.setLogWindowVisible(true)
+
         displayManager.registerDisplayListener(displayListener, displayHandler)
 
         runCatching {
-            val filter = IntentFilter(VirtualDisplayUseCase.ACTION_STOPPING)
+            val filter = IntentFilter(VirtualDisplayUseCase.ACTION_STOPPING).apply {
+                addAction(VirtualDisplayUseCase.ACTION_FINISH_LOGS)
+            }
 
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(stopReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -247,6 +256,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { virtualDisplayUseCase.setLogWindowVisible(false) }
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
 
         if (stopReceiverRegistered) {

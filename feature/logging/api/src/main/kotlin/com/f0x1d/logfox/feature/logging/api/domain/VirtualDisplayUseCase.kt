@@ -16,6 +16,12 @@ interface VirtualDisplayUseCase {
          * when the display disappears.
          */
         const val ACTION_STOPPING = "com.f0x1d.logfox.action.VIRTUAL_DISPLAY_STOPPING"
+
+        /**
+         * Broadcast that finishes the log window on the display while leaving the display (and
+         * whatever is on it) running. This is how the display can exist on its own.
+         */
+        const val ACTION_FINISH_LOGS = "com.f0x1d.logfox.action.VIRTUAL_DISPLAY_FINISH_LOGS"
     }
 
     sealed interface Result {
@@ -53,7 +59,32 @@ interface VirtualDisplayUseCase {
          * smaller display is cheaper to capture.
          */
         size: String? = null,
+        /**
+         * Whether the log window is opened on the new display. False starts the display alone
+         * (an empty background display that MCP scripts, launched apps or the preview can use),
+         * which is what "start the virtual display without the log window" means. Call
+         * [launchLogWindow] later to bring the window up on the same display.
+         */
+        showLogWindow: Boolean = true,
     ): Result
+
+    /**
+     * Opens the log window on the running display (with [filter]) without restarting the
+     * display. Returns false when nothing is running or the window could not be started.
+     */
+    suspend fun launchLogWindow(filter: VirtualDisplayFilter = VirtualDisplayFilter.NONE): Boolean = false
+
+    /**
+     * Finishes the log window on the running display while keeping the display itself alive.
+     * Returns false when nothing is running.
+     */
+    suspend fun closeLogWindow(): Boolean = false
+
+    /** Reported by the log window itself when it appears / goes away. */
+    fun setLogWindowVisible(visible: Boolean) {}
+
+    /** Whether the log window is currently on the display (process-local, updated by the activity). */
+    fun isLogWindowVisible(): Boolean = false
 
     /**
      * Re-applies [filter] to the window that is already on the display.
@@ -118,4 +149,17 @@ interface VirtualDisplayUseCase {
      * that mirrored a level filter silently came back unfiltered.
      */
     suspend fun restart(): Result
+}
+
+/**
+ * Parses the host state geometry `WxH@DPI` (e.g. `1080x2400@440`) into the display's pixel
+ * width and height, or null when the value is missing or malformed.
+ */
+fun parseVirtualDisplayGeometry(size: String?): Pair<Int, Int>? {
+    val geometry = size?.substringBefore('@')?.trim().orEmpty()
+    val parts = geometry.split('x')
+    if (parts.size != 2) return null
+    val width = parts[0].trim().toIntOrNull() ?: return null
+    val height = parts[1].trim().toIntOrNull() ?: return null
+    return if (width > 0 && height > 0) width to height else null
 }

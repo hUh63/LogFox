@@ -23,6 +23,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
@@ -67,9 +68,19 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     /** Last text put on the status line: setText with the same text still re-lays out. */
     private var lastStatusText: String? = null
 
-    /** Size of the last captured frame, i.e. the display's own pixel size. */
+    /** Size of the last captured frame (the host JPEG is downscaled, e.g. 720 px wide). */
     private var frameWidth = 0
     private var frameHeight = 0
+
+    /**
+     * The running display's own pixel size (`WxH@DPI` state geometry). The frame is a downscaled
+     * thumbnail, so tapping has to scale frame pixels up to these before `input -d` runs -
+     * without this a tap landed at roughly half the intended coordinates.
+     */
+    private var displayWidth = 0
+    private var displayHeight = 0
+
+    private lateinit var logWindowButton: Button
 
     private var lastTouch: Pair<Float, Float> = -1f to -1f
 
@@ -412,6 +423,42 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
 
+        // The display and the log window are independent: the window can be hidden and the
+        // display stays up for scripts, launched apps and the preview, then brought back with
+        // the filter it had. Toggling never restarts the display.
+        logWindowButton = Button(context).apply {
+            text = logWindowButtonText()
+
+            setOnClickListener {
+                val hide = virtualDisplayUseCase.isLogWindowVisible()
+
+                lifecycleScope.launch {
+                    val ok = runCatching {
+                        if (hide) virtualDisplayUseCase.closeLogWindow()
+                        else virtualDisplayUseCase.launchLogWindow()
+                    }.getOrDefault(false)
+
+                    if (isAdded) {
+                        messageView.text = getString(
+                            when {
+                                !ok -> Strings.virtual_display_log_window_failed
+                                hide -> Strings.virtual_display_log_window_hidden
+                                else -> Strings.virtual_display_log_window_shown
+                            },
+                        )
+                        text = logWindowButtonText()
+
+                        if (ok) refreshPreviewNow()
+                    }
+                }
+            }
+        }
+
+        root.addView(
+            logWindowButton,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
         root.addView(
             Button(context).apply {
                 text = context.getString(Strings.close)
@@ -477,18 +524,32 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
             val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
+            parseVirtualDisplayGeometry(
+                runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
+            )?.let { (width, height) ->
+                displayWidth = width
+                displayHeight = height
+            }
+
+            // Report the display's own pixels when known: that is the coordinate space of
+            // taps/swipes, the frame's downscaled size only describes the thumbnail
+            val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
+            val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
+
             setStatusText(
                 if (displayId != null) {
                     getString(
                         Strings.virtual_display_preview_live_display,
-                        bitmap.width,
-                        bitmap.height,
+                        shownWidth,
+                        shownHeight,
                         displayId,
                     )
                 } else {
-                    getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
+                    getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
                 },
             )
+
+            logWindowButton.text = logWindowButtonText()
 
             return true
         }
@@ -519,6 +580,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             imageView.setImageDrawable(null)
             frameWidth = 0
             frameHeight = 0
+            displayWidth = 0
+            displayHeight = 0
         }
 
         val base = getString(
@@ -572,7 +635,17 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         super.onDestroyView()
     }
 
-    /** View coordinates to display pixels; (-1, -1) when the frame is not drawn yet. */
+    private fun logWindowButtonText(): CharSequence = getString(
+        if (virtualDisplayUseCase.isLogWindowVisible()) Strings.virtual_display_hide_log_window
+        else Strings.virtual_display_show_log_window,
+    )
+
+    /**
+     * View coordinates to display pixels; (-1, -1) when the frame is not drawn yet.
+     *
+     * The inverse image matrix lands in frame pixels, which are the thumbnail's pixels when the
+     * host downscaled the frame; they are scaled onto the display geometry before injection.
+     */
     private fun toDisplayPoint(viewX: Float, viewY: Float): IntArray {
         val width = frameWidth
         val height = frameHeight
@@ -586,9 +659,17 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         inverse.mapPoints(point)
 
+        val frameX = point[0]
+        val frameY = point[1]
+
+        if (frameX < 0f || frameY < 0f || frameX > width || frameY > height) return intArrayOf(-1, -1)
+
+        val targetWidth = displayWidth.takeIf { it > 0 } ?: width
+        val targetHeight = displayHeight.takeIf { it > 0 } ?: height
+
         return intArrayOf(
-            point[0].toInt().coerceIn(0, width - 1),
-            point[1].toInt().coerceIn(0, height - 1),
+            (frameX * targetWidth / width).toInt().coerceIn(0, targetWidth - 1),
+            (frameY * targetHeight / height).toInt().coerceIn(0, targetHeight - 1),
         )
     }
 

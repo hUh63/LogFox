@@ -903,8 +903,12 @@ internal class McpHttpServer(
     private suspend fun virtualDisplayJson(): JsonObject {
         val now = SystemClock.elapsedRealtime()
 
+        val windowVisible = runCatching { virtualDisplayUseCase.isLogWindowVisible() }.getOrDefault(false)
+
         virtualDisplayCache?.let { (at, value) ->
-            if (now - at < RESOURCE_CACHE_MS) return value
+            // A log-window toggle is local and instant: never serve the pre-toggle state
+            val cachedWindow = runCatching { value.get("log_window")?.asBoolean }.getOrNull()
+            if (now - at < RESOURCE_CACHE_MS && cachedWindow == windowVisible) return value
         }
 
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
@@ -918,6 +922,7 @@ internal class McpHttpServer(
             addProperty("running", displayId != null)
             displayId?.let { addProperty("display_id", it) }
             size?.let { addProperty("size", it) }
+            addProperty("log_window", displayId != null && windowVisible)
         }
 
         virtualDisplayCache = now to json

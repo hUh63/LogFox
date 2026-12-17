@@ -73,6 +73,14 @@ Two hosts ship inside the APK and are deployed to `/data/local/tmp` on first use
   size and density and creates the virtual display reflectively, so the mirror matches the phone;
 * `vd.jar` is the fixed 720x1280 host and is the fallback.
 
+The display and the log window are independent: the preview dialog's log-window button hides the
+window while the display keeps running (a bare display for launched apps, scripts and the
+preview), then brings it back with the same filter - `restart` keeps that mode too. MCP does the
+same with `start` (`show_logs: false`) and `log_window` (`show: true/false`). Taps and swipes on
+the preview are scaled from the downscaled frame (720 px) onto the display's own geometry
+(`WxH@DPI`), so a tap lands where it was aimed; MCP `preview` reports the display `width`/`height`
+for the same reason.
+
 The preview dialog's **Restart** reproduces the last start (same filter and `size`), and
 **Save as recording** turns the script field into a named recording that replays like a finger
 recording. MCP exposes both as `restart` and `record_save`, plus `filter` for the mirrored log

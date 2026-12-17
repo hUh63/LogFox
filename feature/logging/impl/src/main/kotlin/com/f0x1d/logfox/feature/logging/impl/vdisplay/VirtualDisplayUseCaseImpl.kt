@@ -83,6 +83,18 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var lastSize: String? = null
 
+    /** Whether the last start asked for the log window; [restart] reproduces it too. */
+    @Volatile
+    private var lastShowLogWindow = true
+
+    /** Whether the log window activity currently lives on the display (updated by it). */
+    @Volatile
+    private var logWindowVisible = false
+
+    /** Display id whose size was already probed without a result (legacy host has no size line). */
+    @Volatile
+    private var sizeProbedFor: Int? = null
+
     /**
      * Set after repeated capture failures: an id we still believe in may belong to a host that
      * crashed or was killed, and every surface used to keep reporting that ghost as running.
@@ -186,7 +198,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun runningDisplaySize(): String? = withContext(ioDispatcher) {
         knownSize?.let { return@withContext it }
 
-        if (knownDisplayId == null) return@withContext null
+        val id = knownDisplayId ?: return@withContext null
+
+        // A host that never reports a size (the bundled legacy one) would otherwise be probed
+        // on every preview capture - one privileged `cat` per second
+        if (sizeProbedFor == id) return@withContext null
+        sizeProbedFor = id
 
         (probeState() as? StateProbe.Running)?.size?.also { knownSize = it }
     }
@@ -201,9 +218,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun start(
         filter: VirtualDisplayFilter,
         size: String?,
+        showLogWindow: Boolean,
     ): VirtualDisplayUseCase.Result {
         lastFilter = filter
         lastSize = size
+        lastShowLogWindow = showLogWindow
 
         return lifecycleMutex.withLock {
             withContext(ioDispatcher) {
@@ -236,7 +255,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     // Unknown counts as alive here: starting a second host on top of a live
                     // one would leave two displays and one state file
                     if (probeHostAlive() != HostProbe.Gone) {
-                        return@withContext launchOn(existing, filter)
+                        return@withContext launchOn(existing, filter, showLogWindow)
                     }
 
                     // The state file outlives a host that crashed or was killed
@@ -252,12 +271,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     if (adaptiveId != null) {
                         knownDisplayId = adaptiveId
                         knownSize = null
+                        sizeProbedFor = null
                         hostCaptureBlockedUntil = 0L
                         captureFailures = 0
                         hostSuspectDead = false
                         lastEmptyStateAt = 0L
 
-                        return@withContext launchOn(adaptiveId, filter)
+                        return@withContext launchOn(adaptiveId, filter, showLogWindow)
                     }
 
                     // That build could not start here (old ART, hidden-API enforcement, ...).
@@ -277,12 +297,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 knownDisplayId = legacyId
                 knownSize = null
+                sizeProbedFor = null
                 hostCaptureBlockedUntil = 0L
                 captureFailures = 0
                 hostSuspectDead = false
                 lastEmptyStateAt = 0L
 
-                launchOn(legacyId, filter)
+                launchOn(legacyId, filter, showLogWindow)
             }
         }
     }
@@ -290,13 +311,21 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun restart(): VirtualDisplayUseCase.Result {
         stop()
 
-        return start(lastFilter, lastSize)
+        return start(lastFilter, lastSize, lastShowLogWindow)
     }
 
     private suspend fun launchOn(
         displayId: Int,
         filter: VirtualDisplayFilter,
+        showLogWindow: Boolean = true,
     ): VirtualDisplayUseCase.Result {
+        if (!showLogWindow) {
+            // Bare display mode: the display exists on its own, no log window on top of it
+            if (logWindowVisible) closeLogWindow()
+
+            return VirtualDisplayUseCase.Result.Ready(displayId)
+        }
+
         if (!showOnDisplay(displayId, filter)) {
             return VirtualDisplayUseCase.Result.Failed(
                 "Display $displayId was created but the log window could not be started on it.",
@@ -305,6 +334,38 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         return VirtualDisplayUseCase.Result.Ready(displayId)
     }
+
+    override suspend fun launchLogWindow(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
+        lifecycleMutex.withLock {
+            val displayId = activeDisplayId() ?: return@withContext false
+
+            // No explicit filter: bring the window back the way the display was started,
+            // instead of dropping the mirrored levels/query
+            val effective = if (filter == VirtualDisplayFilter.NONE) lastFilter else filter
+
+            showOnDisplay(displayId, effective)
+        }
+    }
+
+    override suspend fun closeLogWindow(): Boolean = withContext(ioDispatcher) {
+        if (activeDisplayId() == null) return@withContext false
+
+        val sent = runCatching {
+            context.sendBroadcast(
+                Intent(VirtualDisplayUseCase.ACTION_FINISH_LOGS).setPackage(context.packageName),
+            )
+        }.isSuccess
+
+        if (sent) logWindowVisible = false
+
+        sent
+    }
+
+    override fun setLogWindowVisible(visible: Boolean) {
+        logWindowVisible = visible
+    }
+
+    override fun isLogWindowVisible(): Boolean = logWindowVisible
 
     /** Deploys [asset] to [jarPath], optionally probes it and starts it; null on failure. */
     private suspend fun startWith(
@@ -368,7 +429,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
+        lastFilter = filter
+
         val displayId = activeDisplayId() ?: return@withContext false
+
+        // A bare display has no window to update: re-launching the activity here would make the
+        // hidden window pop back up just because the main list's filter changed
+        if (!logWindowVisible) return@withContext false
 
         showOnDisplay(displayId, filter)
     }
@@ -629,6 +696,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         withContext(ioDispatcher) {
             knownDisplayId = null
             knownSize = null
+            sizeProbedFor = null
+            logWindowVisible = false
             hostCaptureBlockedUntil = 0L
             captureFailures = 0
             hostSuspectDead = false
@@ -780,7 +849,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         command.addAll(listOf("--ez", VirtualDisplayFilter.EXTRA_CASE_SENSITIVE, filter.caseSensitive.toString()))
 
-        shizukuTerminal.executeNow(*command.toTypedArray()).isSuccessful
+        val started = shizukuTerminal.executeNow(*command.toTypedArray()).isSuccessful
+
+        if (started) logWindowVisible = true
+
+        started
     }.getOrElse { throwable ->
         Timber.w(throwable, "Launching the log window on display $displayId failed")
 

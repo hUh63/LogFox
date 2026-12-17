@@ -10,6 +10,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
 import com.f0x1d.logfox.feature.logging.api.domain.toScriptLine
 import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -71,7 +72,7 @@ class VirtualDisplayTool(
 
     override val description: String =
         "Operate LogFox's hidden virtual display. Actions: status, start, stop, restart, preview " +
-            "(alias screenshot), filter, script, tap, swipe, text, key, launch, record_start, " +
+            "(alias screenshot), filter, log_window, script, tap, swipe, text, key, launch, record_start, " +
             "record_stop, record_cancel, record_list, record_get, record_save, record_play, " +
             "record_play_status, record_play_stop, record_delete. A virtual display is invisible, so use preview to see it, then " +
             "tap/swipe/text/key/launch (or a whole script) to drive it. restart reuses the " +
@@ -82,7 +83,9 @@ class VirtualDisplayTool(
             "a script as a named recording, and record_play replays a recording (speed > 1 " +
             "shortens the waits, repeat/interval_ms run rounds; pass background=true to return " +
             "immediately and poll record_play_status / stop with record_play_stop) - record once, " +
-            "replay as often as needed."
+            "replay as often as needed. The display can also run on its own: start with " +
+            "show_logs=false for a bare display, and log_window (show=true/false) shows or hides " +
+            "the log window on a running display without restarting it."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -96,7 +99,7 @@ class VirtualDisplayTool(
                         addProperty(
                             "description",
                             "status | start | stop | restart | preview | screenshot | filter | " +
-                                "script | tap | swipe | text | key | launch | record_*",
+                                "log_window | script | tap | swipe | text | key | launch | record_*",
                         )
                     },
                 )
@@ -129,6 +132,28 @@ class VirtualDisplayTool(
                 add(
                     "size",
                     stringProp("action=start: display geometry WxH@DPI (default: match the main display)"),
+                )
+                add(
+                    "show_logs",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "action=start: put the log window on the display (default true); " +
+                                "false starts a bare display for scripts, apps and preview",
+                        )
+                    },
+                )
+                add(
+                    "show",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "action=log_window: true shows the log window on the running display, " +
+                                "false hides it while the display keeps running (default true)",
+                        )
+                    },
                 )
                 add("name", stringProp("action=record_start: recording name (default: timestamp)"))
                 add("recording_id", stringProp("action=record_play / record_get / record_delete"))
@@ -182,6 +207,7 @@ class VirtualDisplayTool(
             "restart" -> restart()
             "preview", "screenshot" -> preview(params)
             "filter" -> filter(params)
+            "log_window" -> logWindow(params)
             "script" -> run(
                 VirtualDisplayScript.parse(params.stringOrNull("script").orEmpty()),
                 action,
@@ -245,14 +271,18 @@ class VirtualDisplayTool(
             "not running"
         }
         val shizuku = if (supported) "available" else "unavailable"
+        val windowVisible = displayId != null &&
+            runCatching { virtualDisplayUseCase.isLogWindowVisible() }.getOrDefault(false)
+        val windowState = if (windowVisible) "shown" else "hidden"
 
         return ToolResult.text(
-            "virtual display: $state (Shizuku $shizuku)",
+            "virtual display: $state (log window $windowState, Shizuku $shizuku)",
             JsonObject().apply {
                 addProperty("action", "status")
                 addProperty("supported", supported)
                 displayId?.let { addProperty("display_id", it) }
                 size?.let { addProperty("size", it) }
+                addProperty("log_window", windowVisible)
             },
         )
     }
@@ -270,14 +300,20 @@ class VirtualDisplayTool(
         )
 
         val size = params.stringOrNull("size")?.takeIf { it.isNotBlank() }
+        val showLogs = params.get("show_logs")
+            ?.takeIf { !it.isJsonNull }
+            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
+            ?: true
 
-        return when (val result = virtualDisplayUseCase.start(filter, size)) {
+        return when (val result = virtualDisplayUseCase.start(filter, size, showLogs)) {
             is VirtualDisplayUseCase.Result.Ready -> ToolResult.text(
-                "virtual display started (display ${result.displayId})",
+                if (showLogs) "virtual display started (display ${result.displayId})"
+                else "virtual display started bare, log window hidden (display ${result.displayId})",
                 JsonObject().apply {
                     addProperty("action", "start")
                     addProperty("ok", true)
                     addProperty("display_id", result.displayId)
+                    addProperty("log_window", showLogs)
                 },
             )
 
@@ -286,6 +322,59 @@ class VirtualDisplayTool(
             )
 
             is VirtualDisplayUseCase.Result.Failed -> ToolResult.Error(result.message)
+        }
+    }
+
+    private suspend fun logWindow(params: JsonObject): ToolResult {
+        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+            ?: return ToolResult.Error("the virtual display is not running")
+
+        val show = params.get("show")
+            ?.takeIf { !it.isJsonNull }
+            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
+            ?: true
+
+        if (show) {
+            val levels = params.getAsJsonArray("levels")
+                ?.mapNotNull { element -> runCatching { element.asString }.getOrNull() }
+                ?.filter { it.isNotBlank() }
+                ?.toSet()
+                .orEmpty()
+            val filter = VirtualDisplayFilter(
+                levels = levels,
+                query = params.stringOrNull("query")?.takeIf { it.isNotBlank() },
+            )
+            val ok = runCatching { virtualDisplayUseCase.launchLogWindow(filter) }.getOrDefault(false)
+
+            return if (ok) {
+                ToolResult.text(
+                    "log window shown on display $displayId",
+                    JsonObject().apply {
+                        addProperty("action", "log_window")
+                        addProperty("ok", true)
+                        addProperty("display_id", displayId)
+                        addProperty("log_window", true)
+                    },
+                )
+            } else {
+                ToolResult.Error("could not start the log window on display $displayId")
+            }
+        }
+
+        val ok = runCatching { virtualDisplayUseCase.closeLogWindow() }.getOrDefault(false)
+
+        return if (ok) {
+            ToolResult.text(
+                "log window hidden (display $displayId keeps running)",
+                JsonObject().apply {
+                    addProperty("action", "log_window")
+                    addProperty("ok", true)
+                    addProperty("display_id", displayId)
+                    addProperty("log_window", false)
+                },
+            )
+        } else {
+            ToolResult.Error("could not hide the log window on display $displayId")
         }
     }
 
@@ -384,11 +473,17 @@ class VirtualDisplayTool(
             addProperty("path", if (file.isFile) file.absolutePath else "")
             addProperty("size", frame.size)
 
-            // The preview is downscaled to 720 px, but taps are in display pixels: without the
-            // display size an agent has to read it from status/start or guess the scale
+            // Taps are in display pixels while the attached frame is downscaled (720 px):
+            // width/height are the display geometry a client has to tap in, the frame's own
+            // pixels are reported separately so no one taps using the preview's coordinates
+            val geometry = parseVirtualDisplayGeometry(
+                runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
+            )
             prepared?.let { image ->
-                addProperty("width", image.width)
-                addProperty("height", image.height)
+                addProperty("width", geometry?.first ?: image.width)
+                addProperty("height", geometry?.second ?: image.height)
+                addProperty("preview_width", image.width)
+                addProperty("preview_height", image.height)
             }
         }
 
