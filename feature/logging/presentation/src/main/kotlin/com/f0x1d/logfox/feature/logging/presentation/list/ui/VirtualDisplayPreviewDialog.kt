@@ -79,6 +79,18 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     private val decodeBuffers = arrayOfNulls<android.graphics.Bitmap>(2)
     private var decodeBufferIndex = 0
 
+    /** Live frame rate over a one-second window, shown in the status line. */
+    private var fpsWindowStart = 0L
+    private var fpsFrames = 0
+    private var currentFps = 0
+
+    /**
+     * Display id / geometry are privileged lookups; at stream frame rates they do not need to
+     * run on every frame - once per window is plenty for a status line and tap mapping.
+     */
+    private var cachedDisplayId: Int? = null
+    private var lastGeometryRefreshAt = 0L
+
     /**
      * The running display's own pixel size (`WxH@DPI` state geometry). The frame is a downscaled
      * thumbnail, so tapping has to scale frame pixels up to these before `input -d` runs -
@@ -650,22 +662,40 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         frameHeight = bitmap.height
         imageView.setImageBitmap(bitmap)
 
-        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val now = SystemClock.elapsedRealtime()
 
-        parseVirtualDisplayGeometry(
-            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
-        )?.let { (width, height) ->
-            displayWidth = width
-            displayHeight = height
+        if (lastGeometryRefreshAt == 0L || now - lastGeometryRefreshAt >= GEOMETRY_REFRESH_MS) {
+            lastGeometryRefreshAt = now
+            cachedDisplayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+            parseVirtualDisplayGeometry(
+                runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
+            )?.let { (width, height) ->
+                displayWidth = width
+                displayHeight = height
+            }
+        }
+
+        val displayId = cachedDisplayId
+
+        // fps over a one-second window
+        if (fpsWindowStart == 0L) fpsWindowStart = now
+        fpsFrames++
+
+        if (now - fpsWindowStart >= FPS_WINDOW_MS) {
+            currentFps = (fpsFrames * 1000L / (now - fpsWindowStart)).toInt()
+            fpsFrames = 0
+            fpsWindowStart = now
         }
 
         // Report the display's own pixels when known: that is the coordinate space of
         // taps/swipes, the frame's downscaled size only describes the thumbnail
         val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
         val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
+        val fpsSuffix = if (currentFps > 0) " · $currentFps fps" else ""
 
         setStatusText(
-            if (displayId != null) {
+            (if (displayId != null) {
                 getString(
                     Strings.virtual_display_preview_live_display,
                     shownWidth,
@@ -674,7 +704,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 )
             } else {
                 getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
-            },
+            }) + fpsSuffix,
         )
 
         val windowLabel = logWindowButtonText()
@@ -738,6 +768,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     private fun refreshPreviewNow() {
         if (!isAdded || view == null) return
 
+        // A restart/stop may have changed the display id or geometry: re-read on the next frame
+        lastGeometryRefreshAt = 0L
         startCaptureLoop()
     }
 
@@ -763,8 +795,10 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         // capture bug, and the fix is to start the display again. The last line of the host
         // log is appended so a failure can be reported without pulling logs first (throttled:
         // the tail is a privileged call).
+        lastGeometryRefreshAt = 0L
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
         val running = displayId != null
+        cachedDisplayId = displayId
 
         if (running) {
             val now = SystemClock.elapsedRealtime()
@@ -929,6 +963,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         const val VIEW_HEIGHT_STEP_DP = 40
         const val MIN_PREVIEW_HEIGHT_DP = 80f
         const val MAX_CUSTOM_HEIGHT_DP = 4000
+
+        const val FPS_WINDOW_MS = 1_000L
+        const val GEOMETRY_REFRESH_MS = 750L
 
         /** Width asked from the host for streamed frames. */
         const val STREAM_WIDTH = 480

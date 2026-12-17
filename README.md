@@ -83,7 +83,8 @@ host encoder (tens of fps) instead of a shell round trip per frame. A static scr
 The host runs a two-stage pipeline: a scaler thread decodes+scales the newest frame into one of
 two scratch slots while a second thread JPEG-encodes the previous one and writes it to the FIFO,
 so scale and encode overlap and frame rate follows the display's own refresh instead of the sum
-of both stages. When the host cannot stream (legacy jar) or the stream ends,
+of both stages. The preview status line shows the measured live fps; display id/geometry are
+re-read at most every 750 ms instead of on every frame. When the host cannot stream (legacy jar) or the stream ends,
 the dialog falls back to the self-pacing request loop (target 200 ms, host request poll 25 ms,
 app poll 50 ms, backoff on failure). The image view is sized from the phone screen (portrait
 58 % / landscape 85 %) by default and follows rotation; **Smaller / Fit screen / Larger /
