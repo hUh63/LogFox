@@ -75,6 +75,10 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     private var frameWidth = 0
     private var frameHeight = 0
 
+    /** Two reusable decode targets (ping-pong) so a live stream allocates no bitmap per frame. */
+    private val decodeBuffers = arrayOfNulls<android.graphics.Bitmap>(2)
+    private var decodeBufferIndex = 0
+
     /**
      * The running display's own pixel size (`WxH@DPI` state geometry). The frame is a downscaled
      * thumbnail, so tapping has to scale frame pixels up to these before `input -d` runs -
@@ -791,7 +795,13 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         statusView.text = text
     }
 
-    /** Decodes a frame, downsampling only when the source is wider than the screen. */
+    /**
+     * Decodes a frame, downsampling only when the source is wider than the screen.
+     *
+     * Two decode targets are reused alternately via inBitmap: at tens of frames a second a
+     * fresh 480x1080 bitmap per frame was tens of MB of garbage per second, and alternating
+     * keeps the decoder from writing into the bitmap the ImageView is currently drawing.
+     */
     private fun decodePreview(bytes: ByteArray): android.graphics.Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -799,8 +809,41 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= MAX_PREVIEW_WIDTH) sample *= 2
 
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        val targetWidth = (bounds.outWidth / sample).coerceAtLeast(1)
+        val targetHeight = (bounds.outHeight / sample).coerceAtLeast(1)
+
+        val slot = decodeBufferIndex
+        val buffer = decodeBuffers[slot]
+
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+
+            if (buffer != null &&
+                !buffer.isRecycled &&
+                buffer.width == targetWidth &&
+                buffer.height == targetHeight &&
+                buffer.config == android.graphics.Bitmap.Config.ARGB_8888
+            ) {
+                inMutable = true
+                inBitmap = buffer
+            }
+        }
+
+        val decoded = runCatching {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        }.getOrNull() ?: BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+
+        if (decoded != null && decoded.config == android.graphics.Bitmap.Config.ARGB_8888) {
+            decodeBuffers[slot] = decoded
+            decodeBufferIndex = 1 - slot
+        }
+
+        decoded
     }.getOrNull()
 
     override fun onStop() {

@@ -77,8 +77,9 @@ The preview is live: the host **streams** frames. While a preview is open the ho
 frame it gets (480 px wide JPEG, reused decode/scale bitmaps so a 1272x2800 display does not
 allocate ~14 MB per capture) and pushes it length-prefixed into a FIFO
 (`/data/local/tmp/vdisplay.fifo`); the app keeps one long-lived `cat` on that FIFO and decodes
-each frame off the main thread, so the frame rate follows the host encoder (tens of fps) instead
-of a shell round trip per frame. When the host cannot stream (legacy jar) or the stream ends,
+each frame off the main thread into a reused ping-pong bitmap pair, so the frame rate follows the
+host encoder (tens of fps) instead of a shell round trip per frame. A static screen gets a
+700 ms heartbeat (last/cached frame replayed), so an idle display still opens the preview. When the host cannot stream (legacy jar) or the stream ends,
 the dialog falls back to the self-pacing request loop (target 200 ms, host request poll 25 ms,
 app poll 50 ms, backoff on failure). The image view is sized from the phone screen (portrait
 58 % / landscape 85 %) by default and follows rotation; **Smaller / Fit screen / Larger /

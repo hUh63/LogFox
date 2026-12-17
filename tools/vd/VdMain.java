@@ -120,6 +120,11 @@ public class VdMain {
     static final ByteArrayOutputStream JPEG_BUFFER = new ByteArrayOutputStream(256 * 1024);
     static final int MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
 
+    /** Last frame pushed on the stream: replayed as a heartbeat while the screen is static. */
+    static volatile byte[] lastStreamJpeg = null;
+    static volatile long lastStreamPushAt = 0L;
+    static final long STREAM_HEARTBEAT_MS = 700L;
+
     /**
      * The newest frame, kept as raw RGBA (at most every [CACHE_INTERVAL_MS]).
      *
@@ -498,6 +503,34 @@ public class VdMain {
         }
     }
 
+    /** Encodes the cached raw frame (screen not drawing) to a stream JPEG; null if none. */
+    static byte[] encodeFromCache() {
+        Frame frame = lastFrame;
+        if (frame == null) return null;
+
+        try {
+            synchronized (WRITE_LOCK) {
+                Bitmap out = decodeInto(
+                        frame.width,
+                        frame.height,
+                        frame.rowStride,
+                        frame.pixelStride,
+                        ByteBuffer.wrap(frame.pixels),
+                        streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
+                );
+
+                if (out == null) return null;
+
+                JPEG_BUFFER.reset();
+                boolean ok = out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, JPEG_BUFFER);
+
+                return ok ? JPEG_BUFFER.toByteArray() : null;
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     static void writeFifoFrame(byte[] jpeg) {
         if (jpeg == null || jpeg.length == 0 || jpeg.length > MAX_STREAM_FRAME_BYTES) return;
 
@@ -533,7 +566,7 @@ public class VdMain {
                 OutputStream ready = pendingFifo;
                 if (ready != null) {
                     pendingFifo = null;
-                    if (streamingRequested) {
+                    if (streamingRequested && fifoOut == null) {
                         fifoOut = ready;
                     } else {
                         try {
@@ -564,7 +597,19 @@ public class VdMain {
                 try {
                     img = reader.acquireLatestImage();
                     if (img == null) {
-                        Thread.sleep(2);
+                        // Static screen (no new frame): replay the last streamed frame - or the
+                        // cached one when the stream has not sent anything yet - as a heartbeat,
+                        // so an idle display still opens the preview instead of timing out
+                        long now = SystemClock.uptimeMillis();
+                        if (fifoOut != null && now - lastStreamPushAt >= STREAM_HEARTBEAT_MS) {
+                            byte[] heartbeat = lastStreamJpeg;
+                            if (heartbeat == null) heartbeat = encodeFromCache();
+                            if (heartbeat != null) {
+                                writeFifoFrame(heartbeat);
+                                lastStreamPushAt = now;
+                            }
+                        }
+                        Thread.sleep(5);
                         continue;
                     }
 
@@ -592,7 +637,11 @@ public class VdMain {
                         jpeg = ok ? JPEG_BUFFER.toByteArray() : null;
                     }
 
-                    writeFifoFrame(jpeg);
+                    if (jpeg != null) {
+                        lastStreamJpeg = jpeg;
+                        writeFifoFrame(jpeg);
+                        lastStreamPushAt = SystemClock.uptimeMillis();
+                    }
                 } finally {
                     if (img != null) img.close();
                 }
