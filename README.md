@@ -79,7 +79,11 @@ allocate ~14 MB per capture) and pushes it length-prefixed into a FIFO
 (`/data/local/tmp/vdisplay.fifo`); the app keeps one long-lived `cat` on that FIFO and decodes
 each frame off the main thread into a reused ping-pong bitmap pair, so the frame rate follows the
 host encoder (tens of fps) instead of a shell round trip per frame. A static screen gets a
-700 ms heartbeat (last/cached frame replayed), so an idle display still opens the preview. When the host cannot stream (legacy jar) or the stream ends,
+700 ms heartbeat (last/cached frame replayed), so an idle display still opens the preview.
+The host runs a two-stage pipeline: a scaler thread decodes+scales the newest frame into one of
+two scratch slots while a second thread JPEG-encodes the previous one and writes it to the FIFO,
+so scale and encode overlap and frame rate follows the display's own refresh instead of the sum
+of both stages. When the host cannot stream (legacy jar) or the stream ends,
 the dialog falls back to the self-pacing request loop (target 200 ms, host request poll 25 ms,
 app poll 50 ms, backoff on failure). The image view is sized from the phone screen (portrait
 58 % / landscape 85 %) by default and follows rotation; **Smaller / Fit screen / Larger /

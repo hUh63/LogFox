@@ -89,6 +89,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private lateinit var logWindowButton: Button
 
+    /** Last label applied to [logWindowButton]: setText re-lays out even for identical text. */
+    private var lastLogWindowLabel: CharSequence? = null
+
     /**
      * User's absolute preview height in dp; 0 means the screen-adaptive default. A custom size
      * is an absolute height (not a ratio), persisted across dialog opens.
@@ -516,6 +519,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         // the filter it had. Toggling never restarts the display.
         logWindowButton = Button(context).apply {
             text = logWindowButtonText()
+            lastLogWindowLabel = text
 
             setOnClickListener {
                 val hide = virtualDisplayUseCase.isLogWindowVisible()
@@ -534,7 +538,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                                 else -> Strings.virtual_display_log_window_shown
                             },
                         )
-                        text = logWindowButtonText()
+                        val label = logWindowButtonText()
+                        lastLogWindowLabel = label
+                        text = label
 
                         if (ok) refreshPreviewNow()
                     }
@@ -671,7 +677,12 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             },
         )
 
-        logWindowButton.text = logWindowButtonText()
+        val windowLabel = logWindowButtonText()
+
+        if (windowLabel != lastLogWindowLabel) {
+            lastLogWindowLabel = windowLabel
+            logWindowButton.text = windowLabel
+        }
     }
 
     /**

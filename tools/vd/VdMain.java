@@ -87,19 +87,42 @@ public class VdMain {
     static final Object WRITE_LOCK = new Object();
 
     /**
-     * Reused scratch surfaces for the capture pipeline.
+     * Reusable scratch surfaces for the capture pipeline.
      *
      * A 1272x2800 display needs a ~14 MB ARGB bitmap to decode one frame into; allocating and
-     * recycling that per capture was ~70 MB/s of garbage at a live preview's ~5 fps. The same
-     * bitmaps are kept and redrawn while the geometry keeps matching.
+     * recycling that per capture was ~70 MB/s of garbage at a live preview's ~5 fps. Each
+     * pipeline stage owns its own Scratch and redraws into the same bitmaps while the geometry
+     * keeps matching.
      */
-    static Bitmap reusedPadded;
-    static int reusedPaddedW = -1, reusedPaddedH = -1;
-    static Bitmap reusedCropped;
-    static int reusedCroppedW = -1, reusedCroppedH = -1;
-    static Bitmap reusedScaled;
-    static int reusedScaledW = -1, reusedScaledH = -1;
+    static final class Scratch {
+        Bitmap padded;
+        int paddedW = -1, paddedH = -1;
+        Bitmap cropped;
+        int croppedW = -1, croppedH = -1;
+        Bitmap scaled;
+        int scaledW = -1, scaledH = -1;
+    }
+
+    static final Scratch CAPTURE_SCRATCH = new Scratch();
     static final Paint SCALE_PAINT = new Paint(Paint.FILTER_BITMAP_FLAG);
+
+    /**
+     * Two-stage stream pipeline: the scaler thread decodes+scales the newest frame into one of
+     * two Scratch slots while the encoder thread compresses the previous one to JPEG and writes
+     * it to the FIFO, so scale and JPEG encode of consecutive frames overlap. With only two
+     * slots a slow encoder simply drops frames instead of building a backlog.
+     */
+    static final class StreamJob {
+        final Scratch scratch = new Scratch();
+        volatile Bitmap out;
+    }
+
+    static final java.util.concurrent.ArrayBlockingQueue<StreamJob> STREAM_FREE =
+            new java.util.concurrent.ArrayBlockingQueue<StreamJob>(2);
+    static final java.util.concurrent.ArrayBlockingQueue<StreamJob> STREAM_READY =
+            new java.util.concurrent.ArrayBlockingQueue<StreamJob>(1);
+    static final ByteArrayOutputStream STREAM_JPEG_BUFFER = new ByteArrayOutputStream(256 * 1024);
+    static boolean streamPipelineStarted = false;
 
     /**
      * Live frame streaming: when `/data/local/tmp/vdisplay.stream` exists the host encodes
@@ -352,7 +375,7 @@ public class VdMain {
      * Caller must hold [WRITE_LOCK]. The returned bitmap is owned by the host and must not be
      * recycled by the caller.
      */
-    static Bitmap decodeInto(int width, int height, int rowStride, int pixelStride,
+    static Bitmap decodeInto(Scratch sc, int width, int height, int rowStride, int pixelStride,
                              ByteBuffer buffer, int maxWidth) {
         int requestedWidth = maxWidth > 0 ? maxWidth : DEFAULT_PREVIEW_WIDTH;
         int targetWidth = Math.min(requestedWidth, width);
@@ -362,14 +385,14 @@ public class VdMain {
 
         // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
         // created wide enough to absorb the padding and then cropped
-        if (reusedPadded == null || reusedPaddedW != paddedWidth || reusedPaddedH != height) {
-            if (reusedPadded != null) reusedPadded.recycle();
-            reusedPadded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888);
-            reusedPaddedW = paddedWidth;
-            reusedPaddedH = height;
+        if (sc.padded == null || sc.paddedW != paddedWidth || sc.paddedH != height) {
+            if (sc.padded != null) sc.padded.recycle();
+            sc.padded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888);
+            sc.paddedW = paddedWidth;
+            sc.paddedH = height;
         }
 
-        Bitmap padded = reusedPadded;
+        Bitmap padded = sc.padded;
         buffer.position(0);
         padded.copyPixelsFromBuffer(buffer);
 
@@ -377,35 +400,35 @@ public class VdMain {
         if (paddedWidth == width) {
             cropped = padded;
         } else {
-            if (reusedCropped == null || reusedCroppedW != width || reusedCroppedH != height) {
-                if (reusedCropped != null) reusedCropped.recycle();
-                reusedCropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                reusedCroppedW = width;
-                reusedCroppedH = height;
+            if (sc.cropped == null || sc.croppedW != width || sc.croppedH != height) {
+                if (sc.cropped != null) sc.cropped.recycle();
+                sc.cropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                sc.croppedW = width;
+                sc.croppedH = height;
             }
 
-            new Canvas(reusedCropped).drawBitmap(padded, 0, 0, null);
-            cropped = reusedCropped;
+            new Canvas(sc.cropped).drawBitmap(padded, 0, 0, null);
+            cropped = sc.cropped;
         }
 
         Bitmap out;
         if (targetWidth < width) {
             int targetHeight = Math.max(1, (int) ((long) height * targetWidth / width));
 
-            if (reusedScaled == null || reusedScaledW != targetWidth || reusedScaledH != targetHeight) {
-                if (reusedScaled != null) reusedScaled.recycle();
-                reusedScaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
-                reusedScaledW = targetWidth;
-                reusedScaledH = targetHeight;
+            if (sc.scaled == null || sc.scaledW != targetWidth || sc.scaledH != targetHeight) {
+                if (sc.scaled != null) sc.scaled.recycle();
+                sc.scaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
+                sc.scaledW = targetWidth;
+                sc.scaledH = targetHeight;
             }
 
-            new Canvas(reusedScaled).drawBitmap(
+            new Canvas(sc.scaled).drawBitmap(
                     cropped,
                     null,
                     new Rect(0, 0, targetWidth, targetHeight),
                     SCALE_PAINT
             );
-            out = reusedScaled;
+            out = sc.scaled;
         } else {
             out = cropped;
         }
@@ -421,7 +444,7 @@ public class VdMain {
                              ByteBuffer buffer, int maxWidth) {
         try {
             synchronized (WRITE_LOCK) {
-                Bitmap out = decodeInto(width, height, rowStride, pixelStride, buffer, maxWidth);
+                Bitmap out = decodeInto(CAPTURE_SCRATCH, width, height, rowStride, pixelStride, buffer, maxWidth);
                 if (out == null) return false;
 
                 File tmp = new File(PREVIEW_TMP);
@@ -511,6 +534,7 @@ public class VdMain {
         try {
             synchronized (WRITE_LOCK) {
                 Bitmap out = decodeInto(
+                        CAPTURE_SCRATCH,
                         frame.width,
                         frame.height,
                         frame.rowStride,
@@ -555,12 +579,67 @@ public class VdMain {
     }
 
     /**
-     * Stream thread: while a preview is attached, encode the newest frame and push it into the
-     * FIFO as fast as the encoder allows (the frame rate is bounded by encode time, not by a
-     * shell round trip). Without a reader the frame is acquired and dropped so the display
-     * never stalls on a full ImageReader.
+     * Encoder half of the stream pipeline: compresses a scaled frame to JPEG and writes it to
+     * the FIFO, then hands the slot back to the scaler. Runs on its own thread so JPEG encoding
+     * overlaps the decoding+scaling of the next frame.
+     */
+    static void streamEncodeLoop() {
+        while (true) {
+            StreamJob job = null;
+            try {
+                job = STREAM_READY.take();
+
+                Bitmap out = job.out;
+                byte[] jpeg = null;
+
+                if (out != null) {
+                    STREAM_JPEG_BUFFER.reset();
+
+                    if (out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, STREAM_JPEG_BUFFER)) {
+                        jpeg = STREAM_JPEG_BUFFER.toByteArray();
+                    }
+                }
+
+                if (jpeg != null) {
+                    lastStreamJpeg = jpeg;
+                    writeFifoFrame(jpeg);
+                    lastStreamPushAt = SystemClock.uptimeMillis();
+                }
+            } catch (InterruptedException e) {
+                return;
+            } catch (Throwable t) {
+                System.out.println("STREAM_ENCODE_FAIL " + t);
+            } finally {
+                if (job != null) {
+                    job.out = null;
+                    STREAM_FREE.offer(job);
+                }
+            }
+        }
+    }
+
+    /**
+     * Scaler half of the stream pipeline: while a preview is attached, decode+scale the newest
+     * frame into a free slot and hand it to the encoder. Without a reader the frame is acquired
+     * and dropped so the display never stalls on a full ImageReader.
      */
     static void streamLoop(ImageReader reader) {
+        if (!streamPipelineStarted) {
+            streamPipelineStarted = true;
+
+            for (int i = 0; i < 2; i++) {
+                STREAM_FREE.offer(new StreamJob());
+            }
+
+            Thread encoder = new Thread(new Runnable() {
+                public void run() {
+                    streamEncodeLoop();
+                }
+            }, "vencode");
+            encoder.setDaemon(true);
+            encoder.start();
+        }
+
         while (true) {
             try {
                 OutputStream ready = pendingFifo;
@@ -593,10 +672,45 @@ public class VdMain {
                     continue;
                 }
 
+                StreamJob job = STREAM_FREE.poll();
+                if (job == null) {
+                    // Both slots are in flight (slow encoder): drop this frame instead of
+                    // queueing it - the next acquireLatestImage already skips stale frames
+                    Thread.sleep(1);
+                    continue;
+                }
+
+                boolean handed = false;
                 Image img = null;
                 try {
                     img = reader.acquireLatestImage();
-                    if (img == null) {
+                    if (img != null) {
+                        frames++;
+
+                        if (fifoOut != null) {
+                            Image.Plane plane = img.getPlanes()[0];
+
+                            job.out = decodeInto(
+                                    job.scratch,
+                                    img.getWidth(),
+                                    img.getHeight(),
+                                    plane.getRowStride(),
+                                    plane.getPixelStride(),
+                                    plane.getBuffer(),
+                                    streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
+                            );
+
+                            // Replace an older frame the encoder has not taken yet
+                            StreamJob older = STREAM_READY.poll();
+                            if (older != null) {
+                                older.out = null;
+                                STREAM_FREE.offer(older);
+                            }
+
+                            STREAM_READY.offer(job);
+                            handed = true;
+                        }
+                    } else {
                         // Static screen (no new frame): replay the last streamed frame - or the
                         // cached one when the stream has not sent anything yet - as a heartbeat,
                         // so an idle display still opens the preview instead of timing out
@@ -610,40 +724,13 @@ public class VdMain {
                             }
                         }
                         Thread.sleep(5);
-                        continue;
-                    }
-
-                    frames++;
-
-                    if (fifoOut == null) continue;
-
-                    Image.Plane plane = img.getPlanes()[0];
-                    byte[] jpeg = null;
-
-                    synchronized (WRITE_LOCK) {
-                        Bitmap out = decodeInto(
-                                img.getWidth(),
-                                img.getHeight(),
-                                plane.getRowStride(),
-                                plane.getPixelStride(),
-                                plane.getBuffer(),
-                                streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
-                        );
-
-                        if (out == null) continue;
-
-                        JPEG_BUFFER.reset();
-                        boolean ok = out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, JPEG_BUFFER);
-                        jpeg = ok ? JPEG_BUFFER.toByteArray() : null;
-                    }
-
-                    if (jpeg != null) {
-                        lastStreamJpeg = jpeg;
-                        writeFifoFrame(jpeg);
-                        lastStreamPushAt = SystemClock.uptimeMillis();
                     }
                 } finally {
                     if (img != null) img.close();
+                    if (!handed) {
+                        job.out = null;
+                        STREAM_FREE.offer(job);
+                    }
                 }
             } catch (Throwable t) {
                 closeFifo();
