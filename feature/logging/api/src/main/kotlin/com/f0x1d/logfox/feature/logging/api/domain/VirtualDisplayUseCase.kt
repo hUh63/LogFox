@@ -1,5 +1,8 @@
 package com.f0x1d.logfox.feature.logging.api.domain
 
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+
 /**
  * Brings up a hidden virtual display and keeps a live log window on it.
  *
@@ -103,6 +106,16 @@ interface VirtualDisplayUseCase {
      * has to capture it explicitly.
      */
     suspend fun capturePreview(): ByteArray?
+
+    /**
+     * Live frames pushed by the host over a pipe (one persistent shell reader), instead of one
+     * shell process per frame. Emits JPEG frames as fast as the host encodes them, so the
+     * preview follows the display's own frame rate rather than the request round trip.
+     *
+     * [width] is the maximum JPEG width (0 = host default). Completes without emitting when
+     * nothing is running, the host does not support streaming (legacy jar), or the stream stops.
+     */
+    fun previewStream(width: Int = 0): Flow<ByteArray> = emptyFlow()
 
     /**
      * Taps the running display at [x]/[y] in display pixels.

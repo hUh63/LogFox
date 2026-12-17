@@ -13,12 +13,20 @@ import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.channelFlow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -481,6 +489,91 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         frame
         }
+    }
+
+    override fun previewStream(width: Int): Flow<ByteArray> = channelFlow {
+        if (runningDisplayId() == null) return@channelFlow
+
+        val streamWidth = width.coerceIn(120, CAPTURE_WIDTH)
+
+        // One long-lived shell reader on the FIFO; the host sees vdisplay.stream and starts
+        // encoding frames into it. `exec cat` replaces the shell so destroying the process
+        // closes the only reader.
+        val script =
+            "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
+                "echo $streamWidth > $STREAM_PATH; exec cat $FIFO_PATH"
+
+        val process = withContext(ioDispatcher) {
+            runCatching { shizukuTerminal.execute("sh", "-c", script) }.getOrNull()
+        } ?: return@channelFlow
+
+        val input = process.output
+        val frames = Channel<ByteArray>(Channel.CONFLATED)
+
+        val readerJob = launch(ioDispatcher) {
+            try {
+                while (isActive) {
+                    val frame = readStreamFrame(input) ?: break
+                    frames.trySend(frame)
+                }
+            } finally {
+                frames.close()
+            }
+        }
+
+        try {
+            // No frame in the window: not a streaming host (legacy jar) or the display is
+            // frozen - end quietly so the caller falls back to the per-frame capture path
+            val first = withTimeoutOrNull(STREAM_FIRST_FRAME_TIMEOUT_MS) {
+                frames.receiveCatching().getOrNull()
+            } ?: return@channelFlow
+
+            send(first)
+
+            for (frame in frames) {
+                send(frame)
+            }
+        } finally {
+            readerJob.cancel()
+            runCatching { input.close() }
+            runCatching { process.destroy() }
+
+            // NonCancellable: when the caller cancels the flow the finally block runs in a
+            // cancelled context, where a plain withContext would throw before telling the host
+            // to stop streaming
+            withContext(NonCancellable + ioDispatcher) {
+                runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+            }
+        }
+    }
+
+    /** Reads one length-prefixed JPEG frame from the stream, or null on EOF / bad data. */
+    private fun readStreamFrame(input: InputStream): ByteArray? {
+        val header = ByteArray(4)
+        if (!readFully(input, header)) return null
+
+        val length = ((header[0].toInt() and 0xFF) shl 24) or
+            ((header[1].toInt() and 0xFF) shl 16) or
+            ((header[2].toInt() and 0xFF) shl 8) or
+            (header[3].toInt() and 0xFF)
+
+        if (length <= 0 || length > MAX_STREAM_FRAME_BYTES) return null
+
+        val frame = ByteArray(length)
+
+        return if (readFully(input, frame)) frame else null
+    }
+
+    private fun readFully(input: InputStream, buffer: ByteArray): Boolean {
+        var offset = 0
+
+        while (offset < buffer.size) {
+            val read = runCatching { input.read(buffer, offset, buffer.size - offset) }.getOrDefault(-1)
+            if (read < 0) return false
+            offset += read
+        }
+
+        return true
     }
 
     /**
@@ -999,6 +1092,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val PREVIEW_PATH = "$BASE_PATH/vdisplay-preview.jpg"
         const val CAPTURE_PATH = "$BASE_PATH/vdisplay.capture"
         const val LAUNCH_PATH = "$BASE_PATH/vdisplay.launch"
+        const val STREAM_PATH = "$BASE_PATH/vdisplay.stream"
+        const val FIFO_PATH = "$BASE_PATH/vdisplay.fifo"
+
+        /** Time a streaming preview waits for its first frame before falling back to polling. */
+        const val STREAM_FIRST_FRAME_TIMEOUT_MS = 2_500L
+        const val MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024
 
         /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */
         const val CAPTURE_WIDTH = 720

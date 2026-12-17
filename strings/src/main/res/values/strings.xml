@@ -358,7 +358,10 @@
     <string name="virtual_display_view_smaller">Smaller</string>
     <string name="virtual_display_view_reset">Fit screen</string>
     <string name="virtual_display_view_larger">Larger</string>
-    <string name="virtual_display_view_scale">View size: %1$d%% of the adaptive size</string>
+    <string name="virtual_display_view_height">View height: %1$d dp</string>
+    <string name="virtual_display_view_custom">Custom</string>
+    <string name="virtual_display_view_custom_hint">View height in dp (leave empty for adaptive)</string>
+    <string name="virtual_display_view_auto_message">View: adaptive to the phone screen</string>
     <string name="virtual_display_stopping">Stopping…</string>
     <string name="virtual_display_restarting">Restarting…</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>

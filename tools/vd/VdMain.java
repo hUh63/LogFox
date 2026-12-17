@@ -21,9 +21,11 @@ import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Surface;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.lang.reflect.Method;
 
@@ -98,6 +100,25 @@ public class VdMain {
     static Bitmap reusedScaled;
     static int reusedScaledW = -1, reusedScaledH = -1;
     static final Paint SCALE_PAINT = new Paint(Paint.FILTER_BITMAP_FLAG);
+
+    /**
+     * Live frame streaming: when `/data/local/tmp/vdisplay.stream` exists the host encodes
+     * every frame it gets straight into a FIFO that a single long-lived `cat` on the app side
+     * reads, prefixed by a 4-byte big-endian length. This removes the per-frame shell spawn
+     * (request file + poll + cat) that capped the old preview at a few frames per second.
+     */
+    static final String STREAM_FILE = BASE + "/vdisplay.stream";
+    static final String FIFO_FILE = BASE + "/vdisplay.fifo";
+    static final int STREAM_DEFAULT_WIDTH = 480;
+    static final int STREAM_JPEG_QUALITY = 75;
+
+    static volatile boolean streamingRequested = false;
+    static volatile int streamWidth = 0;
+    static OutputStream fifoOut = null;
+    static volatile boolean fifoOpening = false;
+    static volatile OutputStream pendingFifo = null;
+    static final ByteArrayOutputStream JPEG_BUFFER = new ByteArrayOutputStream(256 * 1024);
+    static final int MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
 
     /**
      * The newest frame, kept as raw RGBA (at most every [CACHE_INTERVAL_MS]).
@@ -322,6 +343,72 @@ public class VdMain {
     }
 
     /**
+     * Decodes an RGBA frame into a reused bitmap scaled to no wider than [maxWidth].
+     * Caller must hold [WRITE_LOCK]. The returned bitmap is owned by the host and must not be
+     * recycled by the caller.
+     */
+    static Bitmap decodeInto(int width, int height, int rowStride, int pixelStride,
+                             ByteBuffer buffer, int maxWidth) {
+        int requestedWidth = maxWidth > 0 ? maxWidth : DEFAULT_PREVIEW_WIDTH;
+        int targetWidth = Math.min(requestedWidth, width);
+
+        int rowPadding = rowStride - pixelStride * width;
+        int paddedWidth = width + rowPadding / pixelStride;
+
+        // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
+        // created wide enough to absorb the padding and then cropped
+        if (reusedPadded == null || reusedPaddedW != paddedWidth || reusedPaddedH != height) {
+            if (reusedPadded != null) reusedPadded.recycle();
+            reusedPadded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888);
+            reusedPaddedW = paddedWidth;
+            reusedPaddedH = height;
+        }
+
+        Bitmap padded = reusedPadded;
+        buffer.position(0);
+        padded.copyPixelsFromBuffer(buffer);
+
+        Bitmap cropped;
+        if (paddedWidth == width) {
+            cropped = padded;
+        } else {
+            if (reusedCropped == null || reusedCroppedW != width || reusedCroppedH != height) {
+                if (reusedCropped != null) reusedCropped.recycle();
+                reusedCropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                reusedCroppedW = width;
+                reusedCroppedH = height;
+            }
+
+            new Canvas(reusedCropped).drawBitmap(padded, 0, 0, null);
+            cropped = reusedCropped;
+        }
+
+        Bitmap out;
+        if (targetWidth < width) {
+            int targetHeight = Math.max(1, (int) ((long) height * targetWidth / width));
+
+            if (reusedScaled == null || reusedScaledW != targetWidth || reusedScaledH != targetHeight) {
+                if (reusedScaled != null) reusedScaled.recycle();
+                reusedScaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
+                reusedScaledW = targetWidth;
+                reusedScaledH = targetHeight;
+            }
+
+            new Canvas(reusedScaled).drawBitmap(
+                    cropped,
+                    null,
+                    new Rect(0, 0, targetWidth, targetHeight),
+                    SCALE_PAINT
+            );
+            out = reusedScaled;
+        } else {
+            out = cropped;
+        }
+
+        return out;
+    }
+
+    /**
      * Encodes the RGBA buffer to a JPEG no wider than [maxWidth] and replaces the preview file
      * atomically (write a temp file, then rename), so the app never reads a half-written frame.
      */
@@ -329,61 +416,8 @@ public class VdMain {
                              ByteBuffer buffer, int maxWidth) {
         try {
             synchronized (WRITE_LOCK) {
-                int requestedWidth = maxWidth > 0 ? maxWidth : DEFAULT_PREVIEW_WIDTH;
-                int targetWidth = Math.min(requestedWidth, width);
-
-                int rowPadding = rowStride - pixelStride * width;
-                int paddedWidth = width + rowPadding / pixelStride;
-
-                // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
-                // created wide enough to absorb the padding and then cropped
-                if (reusedPadded == null || reusedPaddedW != paddedWidth || reusedPaddedH != height) {
-                    if (reusedPadded != null) reusedPadded.recycle();
-                    reusedPadded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888);
-                    reusedPaddedW = paddedWidth;
-                    reusedPaddedH = height;
-                }
-
-                Bitmap padded = reusedPadded;
-                buffer.position(0);
-                padded.copyPixelsFromBuffer(buffer);
-
-                Bitmap cropped;
-                if (paddedWidth == width) {
-                    cropped = padded;
-                } else {
-                    if (reusedCropped == null || reusedCroppedW != width || reusedCroppedH != height) {
-                        if (reusedCropped != null) reusedCropped.recycle();
-                        reusedCropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                        reusedCroppedW = width;
-                        reusedCroppedH = height;
-                    }
-
-                    new Canvas(reusedCropped).drawBitmap(padded, 0, 0, null);
-                    cropped = reusedCropped;
-                }
-
-                Bitmap out;
-                if (targetWidth < width) {
-                    int targetHeight = Math.max(1, (int) ((long) height * targetWidth / width));
-
-                    if (reusedScaled == null || reusedScaledW != targetWidth || reusedScaledH != targetHeight) {
-                        if (reusedScaled != null) reusedScaled.recycle();
-                        reusedScaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
-                        reusedScaledW = targetWidth;
-                        reusedScaledH = targetHeight;
-                    }
-
-                    new Canvas(reusedScaled).drawBitmap(
-                            cropped,
-                            null,
-                            new Rect(0, 0, targetWidth, targetHeight),
-                            SCALE_PAINT
-                    );
-                    out = reusedScaled;
-                } else {
-                    out = cropped;
-                }
+                Bitmap out = decodeInto(width, height, rowStride, pixelStride, buffer, maxWidth);
+                if (out == null) return false;
 
                 File tmp = new File(PREVIEW_TMP);
                 boolean compressed;
@@ -413,6 +447,163 @@ public class VdMain {
         } catch (Throwable t) {
             System.out.println("CAPTURE_FAIL " + t);
             return false;
+        }
+    }
+
+    /** Host streaming setup: make sure the FIFO exists before any reader opens it. */
+    static void prepareFifo() {
+        try {
+            File fifo = new File(FIFO_FILE);
+            if (!fifo.exists()) {
+                Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", "mkfifo " + FIFO_FILE});
+                p.waitFor();
+            }
+            System.out.println("FIFO_READY " + fifo.exists());
+        } catch (Throwable t) {
+            System.out.println("FIFO_FAIL " + t);
+        }
+    }
+
+    /**
+     * Opens the FIFO for writing on a helper thread: the blocking `open` waits for a reader,
+     * and blocking the frame loop on that would stall the display when no preview is attached.
+     */
+    static void ensureFifoOpened() {
+        if (fifoOut != null || fifoOpening) return;
+
+        fifoOpening = true;
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    pendingFifo = new FileOutputStream(FIFO_FILE);
+                } catch (Throwable ignored) {
+                    // the next loop iteration starts another attempt
+                } finally {
+                    fifoOpening = false;
+                }
+            }
+        }, "fifo-open");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static void closeFifo() {
+        OutputStream out = fifoOut;
+        fifoOut = null;
+        if (out != null) {
+            try {
+                out.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    static void writeFifoFrame(byte[] jpeg) {
+        if (jpeg == null || jpeg.length == 0 || jpeg.length > MAX_STREAM_FRAME_BYTES) return;
+
+        try {
+            OutputStream out = fifoOut;
+            if (out == null) return;
+
+            synchronized (out) {
+                byte[] header = new byte[4];
+                header[0] = (byte) (jpeg.length >>> 24);
+                header[1] = (byte) (jpeg.length >>> 16);
+                header[2] = (byte) (jpeg.length >>> 8);
+                header[3] = (byte) jpeg.length;
+                out.write(header);
+                out.write(jpeg);
+                out.flush();
+            }
+        } catch (Throwable t) {
+            // Reader went away: drop the writer; the next stream attaches a fresh one
+            closeFifo();
+        }
+    }
+
+    /**
+     * Stream thread: while a preview is attached, encode the newest frame and push it into the
+     * FIFO as fast as the encoder allows (the frame rate is bounded by encode time, not by a
+     * shell round trip). Without a reader the frame is acquired and dropped so the display
+     * never stalls on a full ImageReader.
+     */
+    static void streamLoop(ImageReader reader) {
+        while (true) {
+            try {
+                OutputStream ready = pendingFifo;
+                if (ready != null) {
+                    pendingFifo = null;
+                    if (streamingRequested) {
+                        fifoOut = ready;
+                    } else {
+                        try {
+                            ready.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+
+                if (!streamingRequested) {
+                    Thread.sleep(15);
+                    continue;
+                }
+
+                if (fifoOut == null) {
+                    ensureFifoOpened();
+                    Thread.sleep(5);
+                }
+
+                // A one-shot capture request (preview action / MCP) has priority over the live
+                // stream: let the ImageReader listener take the next frame for it
+                if (captureRequested) {
+                    Thread.sleep(2);
+                    continue;
+                }
+
+                Image img = null;
+                try {
+                    img = reader.acquireLatestImage();
+                    if (img == null) {
+                        Thread.sleep(2);
+                        continue;
+                    }
+
+                    frames++;
+
+                    if (fifoOut == null) continue;
+
+                    Image.Plane plane = img.getPlanes()[0];
+                    byte[] jpeg = null;
+
+                    synchronized (WRITE_LOCK) {
+                        Bitmap out = decodeInto(
+                                img.getWidth(),
+                                img.getHeight(),
+                                plane.getRowStride(),
+                                plane.getPixelStride(),
+                                plane.getBuffer(),
+                                streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
+                        );
+
+                        if (out == null) continue;
+
+                        JPEG_BUFFER.reset();
+                        boolean ok = out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, JPEG_BUFFER);
+                        jpeg = ok ? JPEG_BUFFER.toByteArray() : null;
+                    }
+
+                    writeFifoFrame(jpeg);
+                } finally {
+                    if (img != null) img.close();
+                }
+            } catch (Throwable t) {
+                closeFifo();
+                System.out.println("STREAM_FAIL " + t);
+                try {
+                    Thread.sleep(20);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -552,6 +743,13 @@ public class VdMain {
                 Image img = null;
                 boolean wantCapture = captureRequested;
                 boolean saved = false;
+
+                // The stream thread owns frame acquisition while a live preview is attached
+                if (streamingRequested && !wantCapture) {
+                    frames++;
+                    return;
+                }
+
                 try {
                     img = r.acquireLatestImage();
                     if (img != null) {
@@ -581,6 +779,16 @@ public class VdMain {
         boolean serve = contains(args, "--serve");
 
         if (serve) {
+            prepareFifo();
+
+            Thread streamThread = new Thread(new Runnable() {
+                public void run() {
+                    streamLoop(reader);
+                }
+            }, "vstream");
+            streamThread.setDaemon(true);
+            streamThread.start();
+
             FileWriter fw = new FileWriter(BASE + "/vdisplay.state");
             fw.write("display=" + id + "\n");
             fw.write("pid=" + android.os.Process.myPid() + "\n");
@@ -591,7 +799,17 @@ public class VdMain {
             File stop = new File(BASE + "/vdisplay.stop");
             File capture = new File(BASE + "/vdisplay.capture");
             File launch = new File(BASE + "/vdisplay.launch");
+            File stream = new File(STREAM_FILE);
             while (!stop.exists()) {
+                if (stream.exists()) {
+                    // Live preview attached: remember its width; the stream thread encodes
+                    streamWidth = parseWidth(readRequest(stream, 32));
+                    streamingRequested = true;
+                } else if (streamingRequested) {
+                    streamingRequested = false;
+                    closeFifo();
+                }
+
                 if (capture.exists()) {
                     // Read the requested width before deleting the request file
                     String request = readRequest(capture, 64);

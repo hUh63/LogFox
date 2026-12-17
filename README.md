@@ -73,13 +73,16 @@ Two hosts ship inside the APK and are deployed to `/data/local/tmp` on first use
   size and density and creates the virtual display reflectively, so the mirror matches the phone;
 * `vd.jar` is the fixed 720x1280 host and is the fallback.
 
-The preview is live: the dialog re-captures in a self-pacing loop (target 200 ms between frames,
-at most ~4-5 fps, backing off on a slow/failed capture) and its image view is sized from the phone
-screen (portrait / landscape), so the frame always fits the screen and follows rotation. The
-view is adaptive by default and adjustable with the **Smaller / Fit screen / Larger** row
-(persisted across dialog opens, scaled from the adaptive height). The host answers a capture
-request within ~25 ms and the request poll runs at 50 ms, cutting the request -> frame round trip
-that a live preview waits on.
+The preview is live: the host **streams** frames. While a preview is open the host encodes every
+frame it gets (480 px wide JPEG, reused decode/scale bitmaps so a 1272x2800 display does not
+allocate ~14 MB per capture) and pushes it length-prefixed into a FIFO
+(`/data/local/tmp/vdisplay.fifo`); the app keeps one long-lived `cat` on that FIFO and decodes
+each frame off the main thread, so the frame rate follows the host encoder (tens of fps) instead
+of a shell round trip per frame. When the host cannot stream (legacy jar) or the stream ends,
+the dialog falls back to the self-pacing request loop (target 200 ms, host request poll 25 ms,
+app poll 50 ms, backoff on failure). The image view is sized from the phone screen (portrait
+58 % / landscape 85 %) by default and follows rotation; **Smaller / Fit screen / Larger /
+Custom** set an absolute height in dp (persisted across dialog opens).
 
 The display and the log window are independent: the preview dialog's log-window button hides the
 window while the display keeps running (a bare display for launched apps, scripts and the

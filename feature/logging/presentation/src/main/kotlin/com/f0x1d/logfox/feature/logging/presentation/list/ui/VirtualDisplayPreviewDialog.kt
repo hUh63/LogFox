@@ -86,10 +86,10 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     private lateinit var logWindowButton: Button
 
     /**
-     * User's view-size factor on top of the screen-adaptive preview height (1.0 = adaptive
-     * default). Persisted so a chosen size survives reopening the dialog.
+     * User's absolute preview height in dp; 0 means the screen-adaptive default. A custom size
+     * is an absolute height (not a ratio), persisted across dialog opens.
      */
-    private var viewScale = 1f
+    private var customHeightDp = 0
 
     private var lastTouch: Pair<Float, Float> = -1f to -1f
 
@@ -126,7 +126,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         // The preview is sized from the phone screen itself (portrait / landscape), not from a
         // fixed 45 % cap: it fills the dialog width and as much height as the screen allows;
         // a custom size chosen with the view buttons is restored on top of the adaptive base
-        restoreViewScale()
+        restoreCustomHeight()
         applyAdaptivePreviewHeight()
 
         gestureDetector = GestureDetector(
@@ -364,41 +364,77 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         recordingRow.addView(recordButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         recordingRow.addView(replayButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        // View size: adaptive by default, adjustable by the user; the choice is remembered
+        // View size: adaptive by default; + / - and the custom entry set an absolute height in
+        // dp (not a ratio), persisted across dialog opens
         val viewRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
 
-        fun describeScale(): String = getString(
-            Strings.virtual_display_view_scale,
-            (viewScale * 100).toInt(),
-        )
+        fun currentHeightDp(): Int = if (customHeightDp > 0) {
+            customHeightDp
+        } else {
+            (imageView.maxHeight / resources.displayMetrics.density).toInt()
+        }
+
+        fun showHeightMessage() {
+            messageView.text = if (customHeightDp > 0) {
+                getString(Strings.virtual_display_view_height, customHeightDp)
+            } else {
+                getString(Strings.virtual_display_view_auto_message)
+            }
+        }
 
         val smallerButton = Button(context).apply {
             text = context.getString(Strings.virtual_display_view_smaller)
             setOnClickListener {
-                setViewScale(viewScale - VIEW_SCALE_STEP)
-                messageView.text = describeScale()
+                setCustomHeightDp(currentHeightDp() - VIEW_HEIGHT_STEP_DP)
+                showHeightMessage()
             }
         }
 
         val resetViewButton = Button(context).apply {
             text = context.getString(Strings.virtual_display_view_reset)
             setOnClickListener {
-                setViewScale(1f)
-                messageView.text = describeScale()
+                setCustomHeightDp(0)
+                showHeightMessage()
             }
         }
 
         val largerButton = Button(context).apply {
             text = context.getString(Strings.virtual_display_view_larger)
             setOnClickListener {
-                setViewScale(viewScale + VIEW_SCALE_STEP)
-                messageView.text = describeScale()
+                setCustomHeightDp(currentHeightDp() + VIEW_HEIGHT_STEP_DP)
+                showHeightMessage()
+            }
+        }
+
+        val customViewButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_view_custom)
+            setOnClickListener {
+                val input = EditText(context).apply {
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                    hint = context.getString(Strings.virtual_display_view_custom_hint)
+                    setText(currentHeightDp().toString())
+                    selectAll()
+                }
+
+                MaterialAlertDialogBuilder(context)
+                    .setTitle(Strings.virtual_display_view_custom)
+                    .setMessage(Strings.virtual_display_view_custom_hint)
+                    .setView(input)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        val dp = input.text.toString().trim().toIntOrNull()
+
+                        setCustomHeightDp(if (dp == null || dp <= 0) 0 else dp)
+                        showHeightMessage()
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
             }
         }
 
         viewRow.addView(smallerButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         viewRow.addView(resetViewButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         viewRow.addView(largerButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        viewRow.addView(customViewButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         root.addView(viewRow)
         root.addView(recordingRow)
@@ -538,64 +574,140 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     }
 
     /**
-     * Live capture loop: after a frame the next request is sent as soon as [LIVE_INTERVAL_MS]
-     * has passed since the previous one started. Pacing against the measured round trip (not
-     * a fixed sleep on top of it) keeps the preview as close to real time as the privileged
-     * capture path allows, and backs off when a capture is slow or fails.
+     * Live loop. First tries the host stream (`previewStream`): one persistent shell reader on
+     * the FIFO the host pushes JPEG frames into, so the frame rate follows the host's encoder
+     * (tens of fps) instead of a shell round trip per frame. When the host does not stream
+     * (legacy jar) or the stream ends, falls back to the per-frame request loop, which paces
+     * itself against the measured capture cost.
      */
     private fun startCaptureLoop() {
         captureJob?.cancel()
 
         captureJob = lifecycleScope.launch {
-            while (isActive) {
-                val startedAt = SystemClock.elapsedRealtime()
-                val shown = captureOnce()
-                val elapsed = SystemClock.elapsedRealtime() - startedAt
+            var allowStream = true
 
-                if (shown) {
-                    delay((LIVE_INTERVAL_MS - elapsed).coerceAtLeast(0L))
-                } else {
-                    delay(CAPTURE_FAIL_RETRY_MS)
+            while (isActive) {
+                if (allowStream) {
+                    var streamedFrames = 0
+
+                    runCatching {
+                        virtualDisplayUseCase.previewStream(STREAM_WIDTH).collect { frame ->
+                            streamedFrames++
+                            onStreamFrame(frame)
+                        }
+                    }
+
+                    if (!isActive) break
+
+                    if (streamedFrames > 0) {
+                        // The stream stopped after working (display restarted / host reloaded):
+                        // reconnect shortly instead of dropping to slow polling
+                        delay(STREAM_RESTART_DELAY_MS)
+                        continue
+                    }
+
+                    // Nothing streamed: not supported by this host or nothing is running
+                    allowStream = false
+                }
+
+                while (isActive) {
+                    val startedAt = SystemClock.elapsedRealtime()
+                    val shown = captureOnce()
+                    val elapsed = SystemClock.elapsedRealtime() - startedAt
+
+                    if (shown) {
+                        delay((LIVE_INTERVAL_MS - elapsed).coerceAtLeast(0L))
+                    } else {
+                        delay(CAPTURE_FAIL_RETRY_MS)
+                    }
                 }
             }
         }
     }
 
+    /** One pushed stream frame: decode off the main thread and show it. */
+    private suspend fun onStreamFrame(frame: ByteArray) {
+        if (view == null) return
+
+        val bitmap = withContext(Dispatchers.Default) { decodePreview(frame) } ?: return
+
+        displayFrame(bitmap)
+    }
+
+    /** Puts a decoded frame on screen and refreshes geometry + live status. */
+    private suspend fun displayFrame(bitmap: android.graphics.Bitmap) {
+        frameWidth = bitmap.width
+        frameHeight = bitmap.height
+        imageView.setImageBitmap(bitmap)
+
+        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+        parseVirtualDisplayGeometry(
+            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
+        )?.let { (width, height) ->
+            displayWidth = width
+            displayHeight = height
+        }
+
+        // Report the display's own pixels when known: that is the coordinate space of
+        // taps/swipes, the frame's downscaled size only describes the thumbnail
+        val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
+        val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
+
+        setStatusText(
+            if (displayId != null) {
+                getString(
+                    Strings.virtual_display_preview_live_display,
+                    shownWidth,
+                    shownHeight,
+                    displayId,
+                )
+            } else {
+                getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
+            },
+        )
+
+        logWindowButton.text = logWindowButtonText()
+    }
+
     /**
-     * Sizes the frame view for the phone screen: full dialog width, and a height allowance that
-     * follows the current orientation so rotation / fold / split screen keeps the preview fitted.
+     * Sizes the frame view: full dialog width, and either the screen-adaptive height (58 % of
+     * the screen in portrait, 85 % in landscape) or the user's absolute height in dp. Rotation
+     * / fold / split screen re-applies it.
      */
     private fun applyAdaptivePreviewHeight() {
         if (!::imageView.isInitialized) return
 
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val fraction = if (landscape) 0.85f else 0.58f
+        val density = resources.displayMetrics.density
         val screenHeight = resources.displayMetrics.heightPixels
-        val base = screenHeight * fraction
+        val target = if (customHeightDp > 0) {
+            customHeightDp * density
+        } else {
+            screenHeight * fraction
+        }
 
-        // Default is the adaptive height; a custom scale shrinks/grows it within the screen
-        val target = (base * viewScale)
-            .coerceIn(resources.displayMetrics.density * MIN_PREVIEW_HEIGHT_DP, screenHeight.toFloat())
-
-        imageView.maxHeight = target.toInt()
+        imageView.maxHeight = target
+            .coerceIn(density * MIN_PREVIEW_HEIGHT_DP, screenHeight.toFloat())
+            .toInt()
         imageView.requestLayout()
     }
 
     private fun viewsPrefs() = requireContext()
         .getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
 
-    private fun restoreViewScale() {
-        viewScale = runCatching { viewsPrefs().getFloat(PREF_VIEW_SCALE, 1f) }
-            .getOrDefault(1f)
-            .takeIf { it.isFinite() && it > 0f }
-            ?: 1f
+    private fun restoreCustomHeight() {
+        customHeightDp = runCatching { viewsPrefs().getInt(PREF_VIEW_HEIGHT_DP, 0) }
+            .getOrDefault(0)
+            .coerceAtLeast(0)
     }
 
-    private fun setViewScale(scale: Float) {
-        viewScale = scale.coerceIn(MIN_VIEW_SCALE, MAX_VIEW_SCALE)
+    private fun setCustomHeightDp(dp: Int) {
+        customHeightDp = if (dp <= 0) 0 else dp.coerceIn(MIN_PREVIEW_HEIGHT_DP.toInt(), MAX_CUSTOM_HEIGHT_DP)
 
         runCatching {
-            viewsPrefs().edit().putFloat(PREF_VIEW_SCALE, viewScale).apply()
+            viewsPrefs().edit().putInt(PREF_VIEW_HEIGHT_DP, customHeightDp).apply()
         }
 
         applyAdaptivePreviewHeight()
@@ -627,38 +739,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         }
 
         if (bitmap != null) {
-            frameWidth = bitmap.width
-            frameHeight = bitmap.height
-            imageView.setImageBitmap(bitmap)
-
-            val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-
-            parseVirtualDisplayGeometry(
-                runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
-            )?.let { (width, height) ->
-                displayWidth = width
-                displayHeight = height
-            }
-
-            // Report the display's own pixels when known: that is the coordinate space of
-            // taps/swipes, the frame's downscaled size only describes the thumbnail
-            val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
-            val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
-
-            setStatusText(
-                if (displayId != null) {
-                    getString(
-                        Strings.virtual_display_preview_live_display,
-                        shownWidth,
-                        shownHeight,
-                        displayId,
-                    )
-                } else {
-                    getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
-                },
-            )
-
-            logWindowButton.text = logWindowButtonText()
+            displayFrame(bitmap)
 
             return true
         }
@@ -790,11 +871,14 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         const val CAPTURE_FAIL_RETRY_MS = 1_500L
 
         const val PREFS_NAME = "vdisplay_preview"
-        const val PREF_VIEW_SCALE = "view_scale"
-        const val VIEW_SCALE_STEP = 0.15f
-        const val MIN_VIEW_SCALE = 0.4f
-        const val MAX_VIEW_SCALE = 2.0f
+        const val PREF_VIEW_HEIGHT_DP = "view_height_dp"
+        const val VIEW_HEIGHT_STEP_DP = 40
         const val MIN_PREVIEW_HEIGHT_DP = 80f
+        const val MAX_CUSTOM_HEIGHT_DP = 4000
+
+        /** Width asked from the host for streamed frames. */
+        const val STREAM_WIDTH = 480
+        const val STREAM_RESTART_DELAY_MS = 800L
         const val MAX_PREVIEW_WIDTH = 1080
 
         /** The host log is a privileged call: one tail every few seconds while failing is plenty. */

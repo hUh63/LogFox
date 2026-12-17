@@ -263,7 +263,10 @@
     <string name="virtual_display_view_smaller">縮小</string>
     <string name="virtual_display_view_reset">自適應</string>
     <string name="virtual_display_view_larger">放大</string>
-    <string name="virtual_display_view_scale">視圖大小：自適應尺寸的 %1$d%%</string>
+    <string name="virtual_display_view_height">視圖高度：%1$d dp</string>
+    <string name="virtual_display_view_custom">自訂</string>
+    <string name="virtual_display_view_custom_hint">輸入視圖高度（dp，留空恢復自適應）</string>
+    <string name="virtual_display_view_auto_message">視圖：自適應手機螢幕</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重新啟動…</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>
