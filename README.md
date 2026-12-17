@@ -73,6 +73,12 @@ Two hosts ship inside the APK and are deployed to `/data/local/tmp` on first use
   size and density and creates the virtual display reflectively, so the mirror matches the phone;
 * `vd.jar` is the fixed 720x1280 host and is the fallback.
 
+The preview is live: the dialog re-captures in a self-pacing loop (target 200 ms between frames,
+at most ~4-5 fps, backing off on a slow/failed capture) and its image view is sized from the phone
+screen (portrait / landscape), so the frame always fits the screen and follows rotation. The host
+answers a capture request within ~25 ms and the request poll runs at 50 ms, cutting the
+request -> frame round trip that a live preview waits on.
+
 The display and the log window are independent: the preview dialog's log-window button hides the
 window while the display keeps running (a bare display for launched apps, scripts and the
 preview), then brings it back with the same filter - `restart` keeps that mode too. MCP does the

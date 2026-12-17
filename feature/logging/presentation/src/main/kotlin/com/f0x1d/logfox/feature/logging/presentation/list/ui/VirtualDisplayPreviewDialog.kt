@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.logging.presentation.list.ui
 
 import android.app.Dialog
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.view.GestureDetector
@@ -108,15 +109,15 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             adjustViewBounds = true
             scaleType = ImageView.ScaleType.FIT_CENTER
 
-            // A 1272x2800 frame at full dialog width would be ~2.2x taller than the dialog and
-            // push every control below the fold; cap it so the status and buttons stay in view
-            maxHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt()
-
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
+
+        // The preview is sized from the phone screen itself (portrait / landscape), not from a
+        // fixed 45 % cap: it fills the dialog width and as much height as the screen allows
+        applyAdaptivePreviewHeight()
 
         gestureDetector = GestureDetector(
             context,
@@ -489,18 +490,48 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         startCaptureLoop()
     }
 
+    /**
+     * Live capture loop: after a frame the next request is sent as soon as [LIVE_INTERVAL_MS]
+     * has passed since the previous one started. Pacing against the measured round trip (not
+     * a fixed sleep on top of it) keeps the preview as close to real time as the privileged
+     * capture path allows, and backs off when a capture is slow or fails.
+     */
     private fun startCaptureLoop() {
         captureJob?.cancel()
 
         captureJob = lifecycleScope.launch {
             while (isActive) {
+                val startedAt = SystemClock.elapsedRealtime()
                 val shown = captureOnce()
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
 
-                // Failing keeps retrying, just not at 1 Hz: each miss can cost a wait in the
-                // shell, and a 2 s spacing still recovers as soon as the host answers again
-                delay(if (shown) CAPTURE_INTERVAL_MS else CAPTURE_FAIL_RETRY_MS)
+                if (shown) {
+                    delay((LIVE_INTERVAL_MS - elapsed).coerceAtLeast(0L))
+                } else {
+                    delay(CAPTURE_FAIL_RETRY_MS)
+                }
             }
         }
+    }
+
+    /**
+     * Sizes the frame view for the phone screen: full dialog width, and a height allowance that
+     * follows the current orientation so rotation / fold / split screen keeps the preview fitted.
+     */
+    private fun applyAdaptivePreviewHeight() {
+        if (!::imageView.isInitialized) return
+
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val fraction = if (landscape) 0.85f else 0.58f
+
+        imageView.maxHeight = (resources.displayMetrics.heightPixels * fraction).toInt()
+        imageView.requestLayout()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+
+        applyAdaptivePreviewHeight()
     }
 
     /** Restarts the loop so an action's result shows up right away instead of after a tick. */
@@ -676,8 +707,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     companion object {
         const val RESULT_CHANGED = "virtual_display_preview_changed"
 
-        const val CAPTURE_INTERVAL_MS = 1_000L
-        const val CAPTURE_FAIL_RETRY_MS = 2_000L
+        /** Target interval between live frames; the loop self-paces against capture cost. */
+        const val LIVE_INTERVAL_MS = 200L
+        const val CAPTURE_FAIL_RETRY_MS = 1_500L
         const val MAX_PREVIEW_WIDTH = 1080
 
         /** The host log is a privileged call: one tail every few seconds while failing is plenty. */

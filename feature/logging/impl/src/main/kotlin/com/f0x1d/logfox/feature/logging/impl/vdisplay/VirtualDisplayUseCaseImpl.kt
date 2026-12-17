@@ -494,10 +494,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * no such limit.
      */
     private fun requestHostCapture(): ByteArray? {
+        // 50 ms poll (was 100 ms): the request -> frame round trip is what a live preview
+        // waits on; the host itself answers within ~30 ms, so a 100 ms granularity used to be
+        // the largest single latency in the loop
         val script =
             "rm -f $PREVIEW_PATH; echo $CAPTURE_WIDTH > $CAPTURE_PATH; " +
                 "i=0; while [ \$i -lt $CAPTURE_WAIT_CHECKS ]; do [ -s $PREVIEW_PATH ] && break; " +
-                "sleep 0.1; i=\$((i+1)); done; [ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
+                "sleep 0.05; i=\$((i+1)); done; [ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
 
         return streamCommand(script, CAPTURE_TIMEOUT_MS)
     }
@@ -999,7 +1002,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */
         const val CAPTURE_WIDTH = 720
-        const val CAPTURE_WAIT_CHECKS = 30
+        // 60 x 50 ms = 3 s, the same budget the 30 x 100 ms loop had
+        const val CAPTURE_WAIT_CHECKS = 60
         const val CAPTURE_TIMEOUT_MS = 6_000L
         const val SCREENCAP_TIMEOUT_MS = 8_000L
 

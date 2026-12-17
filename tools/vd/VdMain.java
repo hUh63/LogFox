@@ -576,7 +576,9 @@ public class VdMain {
                     if (component.contains("/")) launchComponent(ctx, id, component);
                 }
 
-                Thread.sleep(80);
+                // 25 ms (was 80 ms): one loop iteration is the host's share of the
+                // request -> frame round trip a live preview waits for
+                Thread.sleep(25);
             }
 
             stop.delete();
