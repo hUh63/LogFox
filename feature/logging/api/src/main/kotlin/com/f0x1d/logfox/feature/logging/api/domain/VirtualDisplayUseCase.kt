@@ -34,6 +34,12 @@ interface VirtualDisplayUseCase {
     suspend fun runningDisplayId(): Int?
 
     /**
+     * Geometry of the running display (`WxH@DPI` from the state file), or null when unknown.
+     * Status output uses it so a client knows the coordinate range before tapping.
+     */
+    suspend fun runningDisplaySize(): String? = null
+
+    /**
      * Deploys the host if needed, starts it, and puts the log window on the new display.
      *
      * [filter] is forwarded to the window, so the remote view mirrors the current level chips

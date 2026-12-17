@@ -265,6 +265,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         setIntent(intent)
         readFilter(intent)
         statusView.text = describeFilter(0)
+
+        // Re-render with the new filter right away instead of waiting for the next log batch
+        // (with logging paused the old subset stayed on screen)
+        scheduleRender(latestLines)
     }
 
     private fun readFilter(intent: Intent) {

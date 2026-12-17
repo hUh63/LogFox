@@ -180,7 +180,9 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         return true
     }
 
-    private fun defaultName(): String = NAME_FORMAT.format(Date())
+    // A fresh formatter per call: SimpleDateFormat is not thread-safe and this is called from
+    // the UI (dialog) as well as from MCP tool threads (record_stop / record_save)
+    private fun defaultName(): String = SimpleDateFormat(NAME_FORMAT_PATTERN, Locale.getDefault()).format(Date())
 
     private fun read(): List<VirtualDisplayRecording> = runCatching {
         val source = file
@@ -330,6 +332,6 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         /** Gaps shorter than this are input jitter, not intent. */
         const val MIN_STEP_GAP_MS = 80L
 
-        val NAME_FORMAT = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+        const val NAME_FORMAT_PATTERN = "MM-dd HH:mm:ss"
     }
 }

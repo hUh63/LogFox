@@ -68,9 +68,20 @@ class SharedPreferencesSideEffectPersistence(
 
         pendingJson = json
 
+        // Coalesce: while a queued write has not started yet, one task is enough - it reads
+        // the latest snapshot. Before this every call queued its own write, so a burst of
+        // effects wrote the same newest JSON to disk several times.
+        if (!writeScheduled.compareAndSet(false, true)) return
+
         runCatching {
             writer.execute {
+                writeScheduled.set(false)
+
                 val snapshot = pendingJson
+
+                if (snapshot == lastWritten) return@execute
+
+                lastWritten = snapshot
 
                 if (snapshot == null) {
                     preferences.edit().remove(preferenceKey).apply()
@@ -78,8 +89,13 @@ class SharedPreferencesSideEffectPersistence(
                     preferences.edit().putString(preferenceKey, snapshot).apply()
                 }
             }
-        }
+        }.onFailure { writeScheduled.set(false) }
     }
+
+    private val writeScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    @Volatile
+    private var lastWritten: String? = null
 
     private fun buildJson(items: List<PersistedSideEffect>): String {
         val array = JSONArray()

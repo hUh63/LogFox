@@ -100,6 +100,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var adaptiveProbeOk = false
 
+    /** Geometry from the last state probe (`WxH@DPI`), for status/info callers. */
+    @Volatile
+    private var knownSize: String? = null
+
     override suspend fun isSupported(): Boolean =
         runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
 
@@ -123,6 +127,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             return@withContext when (val probe = probeState()) {
                 is StateProbe.Running -> {
                     knownDisplayId = probe.displayId
+                    knownSize = probe.size
                     probe.displayId
                 }
 
@@ -141,7 +146,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // The cached id is suspect: verify the host before reporting it. A query that fails
         // (Unknown) keeps the previous answer and never kills a host.
         val stateId = when (val probe = probeState()) {
-            is StateProbe.Running -> probe.displayId
+            is StateProbe.Running -> {
+                knownSize = probe.size
+                probe.displayId
+            }
             StateProbe.None -> null
             StateProbe.Unknown -> return@withContext known
         }
@@ -175,6 +183,21 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
+    override suspend fun runningDisplaySize(): String? = withContext(ioDispatcher) {
+        knownSize?.let { return@withContext it }
+
+        if (knownDisplayId == null) return@withContext null
+
+        (probeState() as? StateProbe.Running)?.size?.also { knownSize = it }
+    }
+
+    /** Probes the state once more when the first query failed (a single binder blip). */
+    private suspend fun probeStateWithRetry(): StateProbe {
+        val first = probeState()
+
+        return if (first is StateProbe.Unknown) probeState() else first
+    }
+
     override suspend fun start(
         filter: VirtualDisplayFilter,
         size: String?,
@@ -193,21 +216,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     if (!granted) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
                 }
 
-                val existing = when (val probe = probeState()) {
-                    is StateProbe.Running -> probe.displayId
-                    StateProbe.None -> null
-                    StateProbe.Unknown -> {
-                        // A transient binder failure must not start a second host on top of
-                        // a running one: retry the probe once before giving up
-                        when (val retry = probeState()) {
-                            is StateProbe.Running -> retry.displayId
-                            StateProbe.None -> null
-                            StateProbe.Unknown -> return@withContext VirtualDisplayUseCase.Result.Failed(
-                                "Could not read the virtual display state (Shizuku did not answer)",
-                            )
-                        }
-                    }
+                // A transient binder failure must not start a second host on top of a
+                // running one: retry the probe once before giving up
+                val existingProbe = probeStateWithRetry()
+
+                if (existingProbe is StateProbe.Unknown) {
+                    return@withContext VirtualDisplayUseCase.Result.Failed(
+                        "Could not read the virtual display state (Shizuku did not answer)",
+                    )
                 }
+
+                val existing = (existingProbe as? StateProbe.Running)?.displayId
+
+                if (existingProbe is StateProbe.Running) knownSize = existingProbe.size
 
                 if (existing != null) {
                     knownDisplayId = existing
@@ -230,6 +251,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                     if (adaptiveId != null) {
                         knownDisplayId = adaptiveId
+                        knownSize = null
                         hostCaptureBlockedUntil = 0L
                         captureFailures = 0
                         hostSuspectDead = false
@@ -254,6 +276,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     )
 
                 knownDisplayId = legacyId
+                knownSize = null
                 hostCaptureBlockedUntil = 0L
                 captureFailures = 0
                 hostSuspectDead = false
@@ -605,6 +628,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun stop() = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
             knownDisplayId = null
+            knownSize = null
             hostCaptureBlockedUntil = 0L
             captureFailures = 0
             hostSuspectDead = false

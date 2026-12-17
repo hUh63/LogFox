@@ -232,9 +232,18 @@ class VirtualDisplayTool(
 
     private suspend fun status(): ToolResult {
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val size = if (displayId != null) {
+            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull()
+        } else {
+            null
+        }
         val supported = runCatching { virtualDisplayUseCase.isSupported() }.getOrDefault(false)
 
-        val state = if (displayId != null) "running (display $displayId)" else "not running"
+        val state = if (displayId != null) {
+            "running (display $displayId${size?.let { ", $it" } ?: ""})"
+        } else {
+            "not running"
+        }
         val shizuku = if (supported) "available" else "unavailable"
 
         return ToolResult.text(
@@ -243,6 +252,7 @@ class VirtualDisplayTool(
                 addProperty("action", "status")
                 addProperty("supported", supported)
                 displayId?.let { addProperty("display_id", it) }
+                size?.let { addProperty("size", it) }
             },
         )
     }

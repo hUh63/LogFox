@@ -79,7 +79,7 @@ can cache them instead of spending a tool call on "what is in the buffer right n
 | `logfox://status` | Same payload as `server_info`: version, endpoints, counters, enabled filters |
 | `logfox://buffer` | `size`, `first_id`, `last_id` - pass `last_id` as `since_id` to `read_logs` |
 | `logfox://notes` | The 20 most recent notes, one line each |
-| `logfox://virtual_display` | Whether the hidden virtual display is running, and its `display_id` |
+| `logfox://virtual_display` | Whether the hidden virtual display is running, its `display_id` and its geometry (`size`, e.g. `1272x2800@560`) |
 
 ## Client configuration
 

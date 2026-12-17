@@ -64,6 +64,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private var captureJob: Job? = null
 
+    /** Last text put on the status line: setText with the same text still re-lays out. */
+    private var lastStatusText: String? = null
+
     /** Size of the last captured frame, i.e. the display's own pixel size. */
     private var frameWidth = 0
     private var frameHeight = 0
@@ -152,7 +155,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 val ok = runCatching { virtualDisplayUseCase.tap(displayX, displayY) }.getOrDefault(false)
 
                 if (!ok && isAdded) {
-                    statusView.text = getString(Strings.virtual_display_preview_failed)
+                    setStatusText(getString(Strings.virtual_display_preview_failed))
                 } else if (isAdded) {
                     refreshPreviewNow()
                 }
@@ -474,16 +477,18 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
             val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
-            statusView.text = if (displayId != null) {
-                getString(
-                    Strings.virtual_display_preview_live_display,
-                    bitmap.width,
-                    bitmap.height,
-                    displayId,
-                )
-            } else {
-                getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
-            }
+            setStatusText(
+                if (displayId != null) {
+                    getString(
+                        Strings.virtual_display_preview_live_display,
+                        bitmap.width,
+                        bitmap.height,
+                        displayId,
+                    )
+                } else {
+                    getString(Strings.virtual_display_preview_live, bitmap.width, bitmap.height)
+                },
+            )
 
             return true
         }
@@ -521,9 +526,16 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             else Strings.virtual_display_not_running,
         )
 
-        statusView.text = if (lastHostLog.isEmpty()) base else "$base · $lastHostLog"
+        setStatusText(if (lastHostLog.isEmpty()) base else "$base · $lastHostLog")
 
         return false
+    }
+
+    private fun setStatusText(text: String) {
+        if (text == lastStatusText) return
+
+        lastStatusText = text
+        statusView.text = text
     }
 
     /** Decodes a frame, downsampling only when the source is wider than the screen. */

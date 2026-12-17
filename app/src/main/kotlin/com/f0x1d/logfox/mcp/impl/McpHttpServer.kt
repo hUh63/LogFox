@@ -908,10 +908,16 @@ internal class McpHttpServer(
         }
 
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val size = if (displayId != null) {
+            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull()
+        } else {
+            null
+        }
 
         val json = JsonObject().apply {
             addProperty("running", displayId != null)
             displayId?.let { addProperty("display_id", it) }
+            size?.let { addProperty("size", it) }
         }
 
         virtualDisplayCache = now to json

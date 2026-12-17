@@ -26,7 +26,7 @@ fun Toolbar.setupBackButtonForNavController() {
     setupBackButton {
         val now = SystemClock.elapsedRealtime()
 
-        if (now - lastClickAt < BACK_CLICK_DEBOUNCE_MS) return@setupBackButton
+        if (lastClickAt != 0L && now - lastClickAt < BACK_CLICK_DEBOUNCE_MS) return@setupBackButton
 
         lastClickAt = now
 
