@@ -321,7 +321,6 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }.onFailure { throwable ->
         Timber.w(throwable, "Writing virtual display recordings failed")
     }.getOrDefault(false)
-}
 
     private companion object {
         const val DIR_NAME = "virtual_display"
