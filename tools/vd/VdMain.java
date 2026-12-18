@@ -852,9 +852,11 @@ public class VdMain {
             String[] parts = component.trim().split("/");
             if (parts.length != 2) throw new IllegalArgumentException("bad component " + component);
 
+            // NEW_TASK | MULTIPLE_TASK: an app already open on the phone must not have its
+            // phone task pulled to the front; the copy started here belongs to this display
             Intent i = new Intent(Intent.ACTION_MAIN)
                     .setClassName(parts[0], parts[1])
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
             Bundle b = ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle();
             ctx.startActivity(i, b);
             System.out.println("LAUNCH_HOST_OK " + component);
@@ -993,7 +995,7 @@ public class VdMain {
 
             String[] component = arg.split("/");
             Intent i = new Intent(Intent.ACTION_MAIN).setClassName(component[0], component[1])
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
             Bundle b = ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle();
             try {
                 ctx.startActivity(i, b);
