@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.firstOrNull
@@ -169,7 +170,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         }
     }
 
-    private suspend fun runRecording(filter: VirtualDisplayFilter, baselineId: Long) {
+    private suspend fun runRecording(filter: VirtualDisplayFilter, baselineId: Long) = coroutineScope {
         val levelFilter = filter.levels
             .mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
             .toSet()
