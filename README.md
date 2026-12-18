@@ -59,6 +59,26 @@ Retrace: import mapping.txt** stores a `mapping.txt` (class + method + line rang
 `Caused by:` headers included) and every crash log is retraced before it is shown, copied,
 shared or exported. **Retrace: forget mapping** removes it again.
 
+## Surviving process kills
+
+When another app eats all memory, lmkd kills processes by priority - a foreground service is
+still a candidate once cached apps are gone - and everything LogFox had only in memory (the
+rolling log buffer, an in-progress crash detection) dies with it.
+
+Two layers keep the logs of such a gap:
+
+* **Detached survival sink** (`/data/local/tmp/logfox-sink/logcat`): while a privileged backend
+  (Shizuku or root) is available, LogFox starts a `nohup logcat -v uid -v epoch -f ...` writer
+  through that terminal. Its parent is the Shizuku/su daemon rather than LogFox, so it keeps
+  writing into a bounded 3 x 1 MB ring after LogFox is killed (root also lowers the writer's OOM
+  score). On the next collection start LogFox tails the ring, feeds the lines through the normal
+  pipeline (rolling buffer, crash detection + storage, recordings, broadcasts) and continues the
+  live stream from the last recovered timestamp. The writer is stopped again on explicit exit
+  or stop-logging - a system kill never takes that path, which is why it survives.
+* **Sticky service**: `LoggingService` returns `START_STICKY`, so the system recreates it when
+  memory frees up; the collector then resumes and recovers the gap from the ring. Explicit exit
+  paths call `stopSelf()`/`exitProcess()`, which cancels the sticky restart.
+
 ## Virtual display
 
 **Logs → ⋮ → Tools → Virtual display** creates a hidden 720x1280 display through Shizuku's

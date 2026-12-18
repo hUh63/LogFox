@@ -71,7 +71,7 @@ internal class RootTerminal @Inject constructor(
     }
 
     override suspend fun executeNow(vararg command: String): TerminalResult = withContext(ioDispatcher) {
-        Shell.cmd(command.joinToString(" ")).exec().run {
+        Shell.cmd(command.joinToString(" ") { it.shellQuote() }).exec().run {
             TerminalResult(
                 exitCode = code,
                 output = out.joinToString("\n"),
@@ -89,7 +89,7 @@ internal class RootTerminal @Inject constructor(
 
         return runCatching {
             process.outputStream.run {
-                write(commands.joinToString(" ").encodeToByteArray())
+                write(commands.joinToString(" ") { it.shellQuote() }.encodeToByteArray())
                 write('\n'.code)
                 flush()
             }
@@ -128,6 +128,19 @@ internal class RootTerminal @Inject constructor(
         Shell.getShell().waitAndClose()
     }
 }
+
+/**
+ * Quotes one argument for the `su` shell. Arguments were previously joined with a bare space,
+ * so `executeNow("sh", "-c", "script with spaces")` reached `sh` as several unrelated words
+ * (and `&`, `;`, redirections in a script were parsed by the outer shell). Safe tokens are left
+ * untouched; everything else is wrapped in single quotes with embedded quotes escaped.
+ */
+private fun String.shellQuote(): String =
+    if (isNotEmpty() && all { it.isLetterOrDigit() || it in "_./:=@%+,-" }) {
+        this
+    } else {
+        "'" + replace("'", "'\\''") + "'"
+    }
 
 /** Bounded wait for the root dialog: a probe must never outlive the start-up path. */
 private const val ROOT_PROBE_TIMEOUT_MS = 5_000L

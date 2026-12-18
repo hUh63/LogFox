@@ -12,6 +12,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLastLogUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.StartLoggingUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.SurvivalLogSink
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsUpdateIntervalUseCase
@@ -54,6 +55,7 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     private val getLogsUpdateIntervalUseCase: GetLogsUpdateIntervalUseCase,
     private val shouldFallbackToDefaultTerminalUseCase: ShouldFallbackToDefaultTerminalUseCase,
     private val broadcastLogEventUseCase: BroadcastLogEventUseCase,
+    private val survivalLogSink: SurvivalLogSink,
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : EffectHandler<LoggingServiceSideEffect, LoggingServiceCommand> {
@@ -117,11 +119,55 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                     var cancelled = false
                     var receivedAny = false
 
+                    // One failing step (full disk, broken recording file, dead receiver)
+                    // used to abort the whole collection flow, which stopped logging for good
+                    suspend fun processLine(logLine: LogLine) {
+                        receivedAny = true
+
+                        step("store") { addLogLineUseCase(logLine) }
+                        step("crashes") { processLogLineCrashesUseCase(logLine) }
+                        step("recording") { processLogLineRecordingUseCase(logLine) }
+                        step("broadcast") { broadcastLogEventUseCase(logLine) }
+                    }
+
+                    var collectionId = startingId
+                    var resumeTime = lastLog?.dateAndTime
+
+                    // Survival sink: a shell/root-hosted logcat ring that keeps writing when
+                    // the system kills LogFox under memory pressure. Start/reuse it and feed
+                    // what arrived while nobody was reading through the same pipeline before
+                    // the live collector starts, so ids stay contiguous and crashes from the
+                    // gap are detected and stored.
+                    val sinkUp = runCatching {
+                        survivalLogSink.ensureStarted(effect.terminal)
+                    }.getOrDefault(false)
+
+                    if (sinkUp) {
+                        try {
+                            survivalLogSink.recentLines(
+                                terminal = effect.terminal,
+                                startingId = collectionId,
+                                afterTime = lastLog?.dateAndTime,
+                            ).collect { line ->
+                                if (resumeTime == null || line.dateAndTime > resumeTime) {
+                                    resumeTime = line.dateAndTime
+                                }
+
+                                collectionId = line.id + 1
+                                processLine(line)
+                            }
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (throwable: Throwable) {
+                            Timber.w(throwable, "Recovering lines from the survival log sink failed")
+                        }
+                    }
+
                     try {
                         startLoggingUseCase(
                             terminal = effect.terminal,
-                            startingId = startingId,
-                            lastLogTime = lastLog?.dateAndTime,
+                            startingId = collectionId,
+                            lastLogTime = resumeTime,
                         ).catch { throwable ->
                             // Cancellation must stay cancellation, otherwise a normal stop
                             // was reported as an error and triggered an extra restart
@@ -136,20 +182,11 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                                 )
                             )
                         }.collect { logLine ->
-                            receivedAny = true
-
                             // The flow already runs on the IO dispatcher (flowOn in the
                             // repository) and every use case below either touches memory, a
                             // file or the database. The old `withContext(defaultDispatcher)`
                             // here moved every single log line across threads for nothing.
-                            //
-                            // One failing step (full disk, broken recording file, dead
-                            // receiver) used to abort the whole collection flow, which
-                            // stopped logging for good
-                            step("store") { addLogLineUseCase(logLine) }
-                            step("crashes") { processLogLineCrashesUseCase(logLine) }
-                            step("recording") { processLogLineRecordingUseCase(logLine) }
-                            step("broadcast") { broadcastLogEventUseCase(logLine) }
+                            processLine(logLine)
                         }
                     } catch (cancellationException: CancellationException) {
                         cancelled = true
@@ -245,6 +282,12 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 Timber.d("Stopping log collection")
                 logCollectionJob?.cancel()
                 logCollectionJob = null
+
+                // Explicit stop (stop logging / exit): the detached writer must not keep
+                // running behind the user's back. A system kill never comes through here,
+                // which is exactly why the writer survives it.
+                runCatching { survivalLogSink.stopActive() }
+                    .onFailure { Timber.w(it, "Failed to stop the survival log sink") }
             }
 
             is LoggingServiceSideEffect.EnsureLogCollection -> {

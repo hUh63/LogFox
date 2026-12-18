@@ -63,6 +63,21 @@ internal class LoggingRepositoryImpl @Inject constructor(
         )
     }.flowOn(ioDispatcher)
 
+    override fun parseDump(
+        terminal: Terminal,
+        command: Array<String>,
+        startingId: Long,
+    ): Flow<LogLine> = flow {
+        emitLines(
+            terminal = terminal,
+            command = command,
+            startingId = startingId,
+            readLineTimeout = 1.seconds,
+            // The producer is a finite dump (tail/sh): a silent window means it is done
+            idleRetries = 1,
+        )
+    }.flowOn(ioDispatcher)
+
     private suspend fun FlowCollector<LogLine>.emitLines(
         terminal: Terminal,
         command: Array<String>,

@@ -19,4 +19,16 @@ interface LoggingRepository {
     ): Flow<LogLine>
 
     fun dumpLogs(terminal: Terminal): Flow<LogLine>
+
+    /**
+     * Parses the output of an arbitrary logcat-format dump [command] (e.g. a saved ring file
+     * read with `tail`) the same way [startLogging] does: continuation lines are folded into
+     * the preceding record, internal diagnostic lines are dropped, and ids start at
+     * [startingId]. The flow completes when the command exits.
+     */
+    fun parseDump(
+        terminal: Terminal,
+        command: Array<String>,
+        startingId: Long = 0L,
+    ): Flow<LogLine>
 }

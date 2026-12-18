@@ -14,11 +14,13 @@ import com.f0x1d.logfox.core.context.makeServicePendingIntent
 import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.core.tea.Store
 import com.f0x1d.logfox.core.ui.icons.Icons
+import com.f0x1d.logfox.feature.logging.api.domain.SurvivalLogSink
 import com.f0x1d.logfox.feature.notifications.api.LOGGING_STATUS_CHANNEL_ID
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import javax.inject.Inject
 import kotlin.system.exitProcess
@@ -36,6 +38,9 @@ class LoggingService : LifecycleService() {
 
         // Must be positive: -1 is rejected by some OEM implementations of startForeground
         private const val NOTIFICATION_ID = 0x10F0
+
+        /** Upper bound for stopping the detached writer during exit. */
+        private const val KILL_SINK_TIMEOUT_MS = 1_200L
     }
 
     private val binder = LocalBinder()
@@ -45,6 +50,9 @@ class LoggingService : LifecycleService() {
 
     @Inject
     internal lateinit var storeFactory: LoggingServiceStoreFactory
+
+    @Inject
+    internal lateinit var survivalLogSink: SurvivalLogSink
 
     private lateinit var store: Store<LoggingServiceState, LoggingServiceCommand, LoggingServiceSideEffect>
 
@@ -95,7 +103,12 @@ class LoggingService : LifecycleService() {
             null -> store.send(LoggingServiceCommand.StartLogging)
         }
 
-        return START_NOT_STICKY
+        // STICKY: when the process is reaped under memory pressure (another app eating all
+        // RAM makes lmkd kill everything it can) the system recreates the service once memory
+        // frees up. The collector restarts and the shell-side survival sink fills the gap.
+        // Explicit stop paths (exit action, "stop on back exit") call stopSelf/exitProcess,
+        // which cancels a sticky restart.
+        return START_STICKY
     }
 
     private fun ensureForeground() {
@@ -115,7 +128,7 @@ class LoggingService : LifecycleService() {
         store.send(LoggingServiceCommand.ClearLogs)
     }
 
-    private fun handleSideEffect(sideEffect: LoggingServiceSideEffect) {
+    private suspend fun handleSideEffect(sideEffect: LoggingServiceSideEffect) {
         when (sideEffect) {
             is LoggingServiceSideEffect.ShowToast -> {
                 toast(sideEffect.message)
@@ -144,10 +157,17 @@ class LoggingService : LifecycleService() {
         )
         .build()
 
-    private fun killApp() {
+    private suspend fun killApp() {
         Timber.d("killing app")
 
         try {
+            // The exit is explicit: stop the detached survival writer too (bounded so the
+            // exit never waits on a dead binder)
+            withTimeoutOrNull(KILL_SINK_TIMEOUT_MS) {
+                runCatching { survivalLogSink.stopActive() }
+                    .onFailure { Timber.w(it, "Failed to stop the survival log sink on exit") }
+            }
+
             // Every step is isolated and the store is cancelled last. Cancelling it first
             // closed the side effect channel, so an exception from finishAndRemoveTask()
             // or stopForeground() (OEM/Android 14 security checks) left a foreground
