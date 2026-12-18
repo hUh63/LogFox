@@ -4,6 +4,8 @@ import android.os.SystemClock
 
 import android.util.Log
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
@@ -71,6 +73,7 @@ internal class McpHttpServer(
     private val getLogsFlowUseCase: GetLogsFlowUseCase,
     // Lets a resource report whether the hidden display is up, so an agent stops guessing
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
+    private val virtualDisplayLogRecorder: VirtualDisplayLogRecorder,
 ) {
 
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -904,11 +907,19 @@ internal class McpHttpServer(
         val now = SystemClock.elapsedRealtime()
 
         val windowVisible = runCatching { virtualDisplayUseCase.isLogWindowVisible() }.getOrDefault(false)
+        val logRecording = virtualDisplayLogRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
 
         virtualDisplayCache?.let { (at, value) ->
-            // A log-window toggle is local and instant: never serve the pre-toggle state
+            // A log-window toggle or a recording start/stop is local and instant: never serve
+            // the pre-change state from the cache
             val cachedWindow = runCatching { value.get("log_window")?.asBoolean }.getOrNull()
-            if (now - at < RESOURCE_CACHE_MS && cachedWindow == windowVisible) return value
+            val cachedRecording = runCatching { value.get("log_recording")?.asBoolean }.getOrNull()
+            if (now - at < RESOURCE_CACHE_MS &&
+                cachedWindow == windowVisible &&
+                cachedRecording == logRecording
+            ) {
+                return value
+            }
         }
 
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
@@ -923,6 +934,7 @@ internal class McpHttpServer(
             displayId?.let { addProperty("display_id", it) }
             size?.let { addProperty("size", it) }
             addProperty("log_window", displayId != null && windowVisible)
+            addProperty("log_recording", logRecording)
         }
 
         virtualDisplayCache = now to json

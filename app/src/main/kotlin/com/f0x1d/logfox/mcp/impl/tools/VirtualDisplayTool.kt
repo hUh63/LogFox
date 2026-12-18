@@ -299,15 +299,18 @@ class VirtualDisplayTool(
         val windowVisible = displayId != null &&
             runCatching { virtualDisplayUseCase.isLogWindowVisible() }.getOrDefault(false)
         val windowState = if (windowVisible) "shown" else "hidden"
+        val logRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
 
         return ToolResult.text(
-            "virtual display: $state (log window $windowState, Shizuku $shizuku)",
+            "virtual display: $state (log window $windowState, Shizuku $shizuku" +
+                (if (logRecording) ", log recording on" else "") + ")",
             JsonObject().apply {
                 addProperty("action", "status")
                 addProperty("supported", supported)
                 displayId?.let { addProperty("display_id", it) }
                 size?.let { addProperty("size", it) }
                 addProperty("log_window", windowVisible)
+                addProperty("log_recording", logRecording)
             },
         )
     }

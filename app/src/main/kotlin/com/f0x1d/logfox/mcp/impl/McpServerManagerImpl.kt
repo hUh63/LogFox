@@ -152,6 +152,7 @@ class McpServerManagerImpl @Inject constructor(
                 tools = preparedTools,
                 getLogsFlowUseCase = getLogsFlowUseCase,
                 virtualDisplayUseCase = virtualDisplayUseCase,
+                virtualDisplayLogRecorder = virtualDisplayLogRecorder,
             )
 
             // Publish the instance *before* starting: start() suspends on IO while binding,

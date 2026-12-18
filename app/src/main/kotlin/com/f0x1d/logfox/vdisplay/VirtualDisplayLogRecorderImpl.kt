@@ -33,7 +33,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -84,6 +87,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     }
 
     private var recordingFile: File? = null
+    private var writer: BufferedWriter? = null
     private var recordingTime = 0L
     private var recordingTitle = ""
     private var writtenLines = 0
@@ -99,6 +103,8 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     .format(Date(recordingTime))
                 val file = uniqueRecordingFile("$baseName$FILE_SUFFIX")
                 recordingFile = file
+                // One writer per session instead of open/append/close per log batch
+                writer = BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8))
                 recordingTitle = "${context.getString(Strings.virtual_display_log_record_title)} " +
                     "${formatTimestamp(recordingTime)}"
 
@@ -121,6 +127,8 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             throw cancellation
         } catch (throwable: Throwable) {
             Log.w(TAG, "could not start virtual display log recording", throwable)
+            runCatching { writer?.close() }
+            writer = null
             recordingFile = null
             stateValue.value = VirtualDisplayLogRecordingState.IDLE
             false
@@ -138,6 +146,9 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         // Wait for the collector (and any in-flight append) to actually finish before the row is
         // inserted: the row must not point at a file that is still being written
         job?.cancelAndJoin()
+
+        runCatching { withContext(ioDispatcher) { writer?.close() } }
+        writer = null
 
         try {
             withContext(ioDispatcher) {
@@ -162,6 +173,8 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 )
             }
         } finally {
+            runCatching { withContext(ioDispatcher) { writer?.close() } }
+            writer = null
             recordingFile = null
             recordingTitle = ""
             recordingTime = 0L
@@ -255,20 +268,23 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     }
 
     private suspend fun appendChunk(text: String) {
-        val file = recordingFile ?: return
+        val out = writer ?: return
 
         var attempt = 0
         while (attempt < 3) {
-            val written = runCatching { file.appendText(text, Charsets.UTF_8) }.isSuccess
+            val written = runCatching {
+                out.write(text)
+                out.flush()
+            }.isSuccess
             if (written) return
 
             attempt++
             if (attempt < 3) {
-                runCatching { kotlinx.coroutines.delay(50L * attempt) }
+                kotlinx.coroutines.delay(50L * attempt)
             }
         }
 
-        Log.w(TAG, "could not append ${text.length} chars to ${file.absolutePath}")
+        Log.w(TAG, "could not append ${text.length} chars to ${recordingFile?.absolutePath}")
     }
 
     private fun formatTimestamp(time: Long): String =

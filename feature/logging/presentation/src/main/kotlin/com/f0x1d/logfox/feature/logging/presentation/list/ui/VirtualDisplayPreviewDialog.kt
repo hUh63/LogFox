@@ -76,6 +76,13 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private var captureJob: Job? = null
 
+    /** True while the host FIFO stream is actively delivering frames (polling fallback is off). */
+    @Volatile
+    private var streamActive = false
+
+    /** Signature of the last status line: rebuilding identical text at 30+ fps allocated per frame. */
+    private var lastStatusSignature = ""
+
     /** Last text put on the status line: setText with the same text still re-lays out. */
     private var lastStatusText: String? = null
 
@@ -113,6 +120,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     /** Last label applied to [logWindowButton]: setText re-lays out even for identical text. */
     private var lastLogWindowLabel: CharSequence? = null
+
+    /** Last window visibility reflected by [logWindowButton], so a frame does not rebuild its text. */
+    private var lastLogWindowVisible = true
 
     /**
      * User's absolute preview height in dp; 0 means the screen-adaptive default. A custom size
@@ -579,6 +589,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         logWindowButton = Button(context).apply {
             text = logWindowButtonText()
             lastLogWindowLabel = text
+            lastLogWindowVisible = virtualDisplayUseCase.isLogWindowVisible()
 
             setOnClickListener {
                 val hide = virtualDisplayUseCase.isLogWindowVisible()
@@ -599,6 +610,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                         )
                         val label = logWindowButtonText()
                         lastLogWindowLabel = label
+                        lastLogWindowVisible = virtualDisplayUseCase.isLogWindowVisible()
                         text = label
 
                         if (ok) refreshPreviewNow()
@@ -630,6 +642,16 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             )
         }
 
+        // Keep the log-record button in sync when the display's recording is started/stopped
+        // elsewhere (MCP, or finalized because the display stopped). Registered once with the
+        // view: onStart runs on every foreground return, and launching here again stacked one
+        // more collector per resume.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                logRecorder.state.collect { refreshLogRecordLabel() }
+            }
+        }
+
         return MaterialAlertDialogBuilder(context)
             .setTitle(Strings.virtual_display)
             .setView(scroll)
@@ -640,14 +662,6 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         super.onStart()
 
         startCaptureLoop()
-
-        // Keep the log-record button in sync when the display's recording is started/stopped
-        // elsewhere (MCP, or finalized because the display stopped)
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                logRecorder.state.collect { refreshLogRecordLabel() }
-            }
-        }
     }
 
     /**
@@ -666,13 +680,17 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             while (isActive) {
                 if (allowStream) {
                     var streamedFrames = 0
+                    streamActive = false
 
                     runCatching {
                         virtualDisplayUseCase.previewStream(STREAM_WIDTH).collect { frame ->
                             streamedFrames++
+                            streamActive = true
                             onStreamFrame(frame)
                         }
                     }
+
+                    streamActive = false
 
                     if (!isActive) break
 
@@ -747,24 +765,31 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         // taps/swipes, the frame's downscaled size only describes the thumbnail
         val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
         val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
-        val fpsSuffix = if (currentFps > 0) " · $currentFps fps" else ""
+        val signature = "$displayId|$shownWidth|$shownHeight|$currentFps"
 
-        setStatusText(
-            (if (displayId != null) {
-                getString(
-                    Strings.virtual_display_preview_live_display,
-                    shownWidth,
-                    shownHeight,
-                    displayId,
-                )
-            } else {
-                getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
-            }) + fpsSuffix,
-        )
+        if (signature != lastStatusSignature) {
+            lastStatusSignature = signature
+            val fpsSuffix = if (currentFps > 0) " · $currentFps fps" else ""
 
-        val windowLabel = logWindowButtonText()
+            setStatusText(
+                (if (displayId != null) {
+                    getString(
+                        Strings.virtual_display_preview_live_display,
+                        shownWidth,
+                        shownHeight,
+                        displayId,
+                    )
+                } else {
+                    getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
+                }) + fpsSuffix,
+            )
+        }
 
-        if (windowLabel != lastLogWindowLabel) {
+        val windowVisible = virtualDisplayUseCase.isLogWindowVisible()
+
+        if (windowVisible != lastLogWindowVisible) {
+            lastLogWindowVisible = windowVisible
+            val windowLabel = logWindowButtonText()
             lastLogWindowLabel = windowLabel
             logWindowButton.text = windowLabel
         }
@@ -825,7 +850,11 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         // A restart/stop may have changed the display id or geometry: re-read on the next frame
         lastGeometryRefreshAt = 0L
-        startCaptureLoop()
+
+        // While the live stream is delivering frames the effect of an action arrives on its
+        // own. Restarting the loop would tear down the FIFO reader and the host's writer for
+        // every tap, costing a full reattach; only the polling fallback needs an extra frame.
+        if (!streamActive) startCaptureLoop()
     }
 
     /** One capture + status pass. Returns true when a frame was shown. */
@@ -949,6 +978,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     override fun onStop() {
         captureJob?.cancel()
         captureJob = null
+        streamActive = false
 
         super.onStop()
     }
@@ -962,8 +992,11 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     }
 
     override fun onDestroyView() {
-        // Drop the last frame: a 720x1280 bitmap is a few MB and the dialog is gone
+        // Drop the frames: a 720x1280 bitmap is a few MB and the dialog is gone. The two
+        // ping-pong decode buffers were kept forever until the fragment itself was collected.
         imageView.setImageDrawable(null)
+        decodeBuffers.fill(null)
+        lastStatusSignature = ""
 
         super.onDestroyView()
     }
