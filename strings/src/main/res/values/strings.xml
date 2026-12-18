@@ -368,6 +368,7 @@
     <string name="virtual_display_log_record_saved">Log recording saved: %1$s</string>
     <string name="virtual_display_log_record_empty">No active log recording</string>
     <string name="virtual_display_log_record_error">Log recording failed</string>
+    <string name="virtual_display_log_record_title">Virtual display recording</string>
     <string name="virtual_display_stopping">Stopping…</string>
     <string name="virtual_display_restarting">Restarting…</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>

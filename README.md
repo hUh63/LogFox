@@ -103,10 +103,14 @@ The preview dialog's **Restart** reproduces the last start (same filter and `siz
 recording. MCP exposes both as `restart` and `record_save`, plus `filter` for the mirrored log
 filter and `screenshot` as an alias of `preview`. The log window on the display also applies the
 user filters enabled in the app (the lines the list hides are hidden there too) and mirrors the
-main list's text size preference (6–24 sp). The display can drive LogFox's own log recording:
-the preview dialog has a **Record logs / Stop** button, MCP has `log_record` (`start`/`stop`/
-`status`) and `start` accepts `record_logs=true`, and the window's status line shows `● REC`
-while a recording is running - so a bare background display can record logs with the phone idle. and a long
+main list's text size preference (6–24 sp). The display has its **own log recording**, separate
+from the app's global recording: an independent session with its own state and file that captures
+the lines passing the display's filter (levels/query plus the enabled user filters), runs
+alongside the global recording without interfering with it, saves into the Recordings list when
+stopped, and is finalized automatically when the display stops. The preview dialog has a
+**Record logs / Stop** button, MCP has `log_record` (`start`/`stop`/`status`) and `start` accepts
+`record_logs=true`, and the window's status line shows `● REC` while that session is running - so
+a bare background display can record logs with the phone idle. and a long
 repeating replay can run in the background (`record_play` with `background: true`, polled via
 `record_play_status`).
 

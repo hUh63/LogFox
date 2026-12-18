@@ -23,14 +23,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
-import com.f0x1d.logfox.feature.recordings.api.data.RecordingState
-import com.f0x1d.logfox.feature.recordings.api.domain.EndRecordingUseCase
-import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
-import com.f0x1d.logfox.feature.recordings.api.domain.StartRecordingUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
@@ -62,13 +61,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     lateinit var playRecordingUseCase: PlayVirtualDisplayRecordingUseCase
 
     @Inject
-    lateinit var startRecordingUseCase: StartRecordingUseCase
-
-    @Inject
-    lateinit var endRecordingUseCase: EndRecordingUseCase
-
-    @Inject
-    lateinit var getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase
+    lateinit var logRecorder: VirtualDisplayLogRecorder
 
     private lateinit var imageView: ImageView
     private lateinit var statusView: TextView
@@ -396,8 +389,9 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             }
         }
 
-        // LogFox's own log recording driven from the virtual display: start/stop writing the
-        // live log stream to a recording file while the display runs in the background
+        // Virtual display's own log recording: start/stop writing the lines that pass the
+        // display filter (levels + query + enabled user filters) to its own recording file,
+        // independent of the app's global recording session
         logRecordButton = Button(context).apply {
             text = logRecordButtonText()
 
@@ -408,11 +402,13 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                     var savedTitle: String? = null
 
                     if (active) {
-                        val result = runCatching { endRecordingUseCase() }
+                        val result = runCatching { logRecorder.stop() }
                         failed = result.isFailure
                         savedTitle = result.getOrNull()?.title
                     } else {
-                        failed = runCatching { startRecordingUseCase() }.isFailure
+                        val filter = runCatching { virtualDisplayUseCase.currentFilter() }
+                            .getOrDefault(VirtualDisplayFilter.NONE)
+                        failed = !runCatching { logRecorder.start(filter) }.getOrDefault(false)
                     }
 
                     if (isAdded) {
@@ -645,11 +641,11 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         startCaptureLoop()
 
-        // Keep the log-record button in sync when recording is started/stopped elsewhere
-        // (main screen, notification, MCP)
+        // Keep the log-record button in sync when the display's recording is started/stopped
+        // elsewhere (MCP, or finalized because the display stopped)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                getRecordingStateFlowUseCase().collect { refreshLogRecordLabel() }
+                logRecorder.state.collect { refreshLogRecordLabel() }
             }
         }
     }
@@ -977,11 +973,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         else Strings.virtual_display_show_log_window,
     )
 
-    private fun isLogRecordingActive(): Boolean {
-        val state = runCatching { getRecordingStateFlowUseCase().value }.getOrNull()
-
-        return state == RecordingState.RECORDING || state == RecordingState.PAUSED
-    }
+    private fun isLogRecordingActive(): Boolean =
+        logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
 
     private fun logRecordButtonText(): CharSequence = getString(
         if (isLogRecordingActive()) Strings.virtual_display_log_record_stop

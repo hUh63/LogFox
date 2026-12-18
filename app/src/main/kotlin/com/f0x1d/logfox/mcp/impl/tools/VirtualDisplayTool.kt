@@ -7,15 +7,13 @@ import android.util.Base64
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
 import com.f0x1d.logfox.feature.logging.api.domain.toScriptLine
-import com.f0x1d.logfox.feature.recordings.api.data.RecordingState
-import com.f0x1d.logfox.feature.recordings.api.domain.EndRecordingUseCase
-import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
-import com.f0x1d.logfox.feature.recordings.api.domain.StartRecordingUseCase
 import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
@@ -49,9 +47,7 @@ class VirtualDisplayTool(
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
     private val recorder: VirtualDisplayRecorder,
     private val playRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
-    private val startRecordingUseCase: StartRecordingUseCase,
-    private val endRecordingUseCase: EndRecordingUseCase,
-    private val getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase,
+    private val logRecorder: VirtualDisplayLogRecorder,
 ) : McpTool {
 
     /**
@@ -90,9 +86,13 @@ class VirtualDisplayTool(
             "a script as a named recording, and record_play replays a recording (speed > 1 " +
             "shortens the waits, repeat/interval_ms run rounds; pass background=true to return " +
             "immediately and poll record_play_status / stop with record_play_stop) - record once, " +
-            "replay as often as needed. log_record (command=start|stop|status) starts/stops " +
-            "LogFox's own log recording (saved under Recordings) while the display runs; start " +
-            "also takes record_logs=true to begin recording right after the display comes up. " +
+            "replay as often as needed. log_record (command=start|stop|status) drives the " +
+            "virtual display's own log recording: an independent session (own file, own state, " +
+            "runs alongside LogFox's global recording) that captures the lines passing the " +
+            "display's filter (levels/query + enabled user filters) and is saved under " +
+            "Recordings when stopped - it is also finalized automatically when the display " +
+            "stops; start also takes record_logs=true to begin recording right after the " +
+            "display comes up. " +
             "The display can also run on its own: start with " +
             "show_logs=false for a bare display, and log_window (show=true/false) shows or hides " +
             "the log window on a running display without restarting it."
@@ -336,7 +336,7 @@ class VirtualDisplayTool(
 
         return when (val result = virtualDisplayUseCase.start(filter, size, showLogs)) {
             is VirtualDisplayUseCase.Result.Ready -> {
-                val logRecording = recordLogs && ensureLogRecording()
+                val logRecording = recordLogs && ensureLogRecording(filter)
 
                 ToolResult.text(
                     (if (showLogs) "virtual display started (display ${result.displayId})"
@@ -413,12 +413,10 @@ class VirtualDisplayTool(
         }
     }
 
-    private suspend fun ensureLogRecording(): Boolean {
-        val state = runCatching { getRecordingStateFlowUseCase().value }.getOrNull()
+    private suspend fun ensureLogRecording(filter: VirtualDisplayFilter): Boolean {
+        if (logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING) return true
 
-        if (state == RecordingState.RECORDING || state == RecordingState.PAUSED) return true
-
-        return runCatching { startRecordingUseCase() }.isSuccess
+        return runCatching { logRecorder.start(filter) }.getOrDefault(false)
     }
 
     private suspend fun logRecord(params: JsonObject): ToolResult {
@@ -426,7 +424,9 @@ class VirtualDisplayTool(
 
         return when (command) {
             "start" -> {
-                val ok = ensureLogRecording()
+                val filter = runCatching { virtualDisplayUseCase.currentFilter() }
+                    .getOrDefault(VirtualDisplayFilter.NONE)
+                val ok = ensureLogRecording(filter)
 
                 if (ok) {
                     ToolResult.text(
@@ -444,18 +444,19 @@ class VirtualDisplayTool(
             }
 
             "stop" -> {
-                val recording = runCatching { endRecordingUseCase() }.getOrNull()
+                val recording = runCatching { logRecorder.stop() }.getOrNull()
 
                 if (recording != null) {
                     ToolResult.text(
-                        "log recording saved: ${recording.title} (${recording.file.absolutePath})",
+                        "log recording saved: ${recording.title} (${recording.path}, ${recording.lines} lines)",
                         JsonObject().apply {
                             addProperty("action", "log_record")
                             addProperty("ok", true)
                             addProperty("command", "stop")
                             addProperty("recording", false)
                             addProperty("title", recording.title)
-                            addProperty("path", recording.file.absolutePath)
+                            addProperty("path", recording.path)
+                            addProperty("lines", recording.lines)
                         },
                     )
                 } else {
@@ -472,15 +473,16 @@ class VirtualDisplayTool(
             }
 
             else -> {
-                val state = runCatching { getRecordingStateFlowUseCase().value }.getOrNull()
+                val state = logRecorder.state.value
 
                 ToolResult.text(
-                    "log recording state: ${state?.name?.lowercase() ?: "unknown"}",
+                    "log recording state: ${state.name.lowercase()}",
                     JsonObject().apply {
                         addProperty("action", "log_record")
                         addProperty("ok", true)
                         addProperty("command", "status")
-                        state?.let { addProperty("state", it.name.lowercase()) }
+                        addProperty("state", state.name.lowercase())
+                        addProperty("independent", true)
                     },
                 )
             }
@@ -541,13 +543,16 @@ class VirtualDisplayTool(
     }
 
     private suspend fun stop(): ToolResult {
+        val wasRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
+
         virtualDisplayUseCase.stop()
 
         return ToolResult.text(
-            "virtual display stopped",
+            "virtual display stopped" + if (wasRecording) ", log recording saved" else "",
             JsonObject().apply {
                 addProperty("action", "stop")
                 addProperty("ok", true)
+                if (wasRecording) addProperty("log_recording_saved", true)
             },
         )
     }

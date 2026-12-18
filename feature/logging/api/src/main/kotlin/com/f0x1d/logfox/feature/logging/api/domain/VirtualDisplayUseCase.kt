@@ -100,6 +100,14 @@ interface VirtualDisplayUseCase {
     suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean
 
     /**
+     * Filter most recently applied to the display (last [start] / [updateFilter]).
+     *
+     * Used by the display's own log recorder so a recording started later mirrors what the
+     * window on the display is showing instead of "everything".
+     */
+    suspend fun currentFilter(): VirtualDisplayFilter = VirtualDisplayFilter.NONE
+
+    /**
      * One PNG frame of the running display, or null when nothing is running / capture failed.
      *
      * This is how the hidden display becomes visible: the phone never shows it, so a preview

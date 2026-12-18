@@ -273,6 +273,7 @@
     <string name="virtual_display_log_record_saved">日誌已錄製：%1$s</string>
     <string name="virtual_display_log_record_empty">沒有進行中的日誌錄製</string>
     <string name="virtual_display_log_record_error">日誌錄製失敗</string>
+    <string name="virtual_display_log_record_title">虛擬屏錄製</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重新啟動…</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>

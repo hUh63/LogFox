@@ -30,12 +30,12 @@ import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
-import com.f0x1d.logfox.feature.recordings.api.data.RecordingState
-import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
@@ -78,7 +78,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
     /** Shows an indicator while LogFox is recording logs (started from preview / MCP). */
     @Inject
-    lateinit var getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase
+    lateinit var virtualDisplayLogRecorder: VirtualDisplayLogRecorder
 
     private lateinit var statusView: TextView
     private lateinit var listView: RecyclerView
@@ -110,7 +110,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private var enabledFilters: List<UserFilter> = emptyList()
     private var filterMatcher: LogFilterMatcher? = null
 
-    /** Whether a log recording is currently running, mirrored into the window's status line. */
+    /** Whether the display's own log recording is running, mirrored into the window's status line. */
     private var recordingActive = false
 
     /**
@@ -278,7 +278,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                getRecordingStateFlowUseCase()
+                virtualDisplayLogRecorder.state
                     .retryWhen { cause, _ ->
                         if (cause is CancellationException) return@retryWhen false
 
@@ -288,7 +288,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                         true
                     }
                     .collect { state ->
-                        val active = state == RecordingState.RECORDING
+                        val active = state == VirtualDisplayLogRecordingState.RECORDING
 
                         if (active != recordingActive) {
                             recordingActive = active

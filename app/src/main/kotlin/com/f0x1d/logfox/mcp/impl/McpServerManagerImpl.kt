@@ -7,6 +7,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
@@ -17,9 +18,6 @@ import com.f0x1d.logfox.feature.notes.domain.GetLogNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
-import com.f0x1d.logfox.feature.recordings.api.domain.EndRecordingUseCase
-import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
-import com.f0x1d.logfox.feature.recordings.api.domain.StartRecordingUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -57,9 +55,7 @@ class McpServerManagerImpl @Inject constructor(
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
     private val virtualDisplayRecorder: VirtualDisplayRecorder,
     private val playVirtualDisplayRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
-    private val startRecordingUseCase: StartRecordingUseCase,
-    private val endRecordingUseCase: EndRecordingUseCase,
-    private val getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase,
+    private val virtualDisplayLogRecorder: VirtualDisplayLogRecorder,
     private val clearLogsUseCase: ClearLogsUseCase,
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val updateQueryUseCase: UpdateQueryUseCase,
@@ -323,9 +319,7 @@ class McpServerManagerImpl @Inject constructor(
                 virtualDisplayUseCase = virtualDisplayUseCase,
                 recorder = virtualDisplayRecorder,
                 playRecordingUseCase = playVirtualDisplayRecordingUseCase,
-                startRecordingUseCase = startRecordingUseCase,
-                endRecordingUseCase = endRecordingUseCase,
-                getRecordingStateFlowUseCase = getRecordingStateFlowUseCase,
+                logRecorder = virtualDisplayLogRecorder,
             ),
             ServerInfoTool(
                 context = context,

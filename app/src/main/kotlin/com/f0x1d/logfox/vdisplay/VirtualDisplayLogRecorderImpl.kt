@@ -1,0 +1,291 @@
+package com.f0x1d.logfox.vdisplay
+
+import android.content.Context
+import android.util.Log
+import com.f0x1d.logfox.core.di.IODispatcher
+import com.f0x1d.logfox.feature.database.api.data.LogRecordingDataSource
+import com.f0x1d.logfox.feature.database.api.entity.LogRecordingEntity
+import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
+import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
+import com.f0x1d.logfox.feature.filters.api.model.UserFilter
+import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
+import com.f0x1d.logfox.feature.logging.api.data.LogLineFormatterRepository
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecording
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
+import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.strings.Strings
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Independent log recorder for the virtual display (see [VirtualDisplayLogRecorder]).
+ *
+ * Instead of borrowing the app's single global recording session, this owns its own session:
+ *
+ * - own file in the same `recordings/` directory, claimed atomically with `createNewFile`
+ *   (name suffixed with `-vd`, never colliding with a global recording started in the same
+ *   second),
+ * - own state ([VirtualDisplayLogRecordingState]) so the display's REC indicator and buttons
+ *   follow this session, not the global one,
+ * - own filter: the display's level mask + query (case sensitivity included) plus the user
+ *   filters enabled in the app, so the file matches what the window on the display shows,
+ * - own database row inserted into the Recordings list when the session ends (opened, shared
+ *   and deleted like any other recording),
+ * - closed automatically by [com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase.stop],
+ *   so stopping the display (or restarting it) always finalizes what was recorded.
+ */
+@Singleton
+class VirtualDisplayLogRecorderImpl @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val getLogsFlowUseCase: GetLogsFlowUseCase,
+    private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
+    private val logLineFormatterRepository: LogLineFormatterRepository,
+    private val logRecordingDataSource: LogRecordingDataSource,
+    @IODispatcher private val ioDispatcher: CoroutineDispatcher,
+) : VirtualDisplayLogRecorder {
+
+    private companion object {
+        const val TAG = "VirtualDisplayLogRec"
+        const val FILE_SUFFIX = "-vd"
+    }
+
+    private val stateValue = MutableStateFlow(VirtualDisplayLogRecordingState.IDLE)
+    override val state: StateFlow<VirtualDisplayLogRecordingState> = stateValue
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val sessionMutex = Mutex()
+
+    private val recordingsDir = File("${context.filesDir.absolutePath}/recordings").apply {
+        if (!exists()) mkdirs()
+    }
+
+    private var recordingFile: File? = null
+    private var recordingTime = 0L
+    private var recordingTitle = ""
+    private var writtenLines = 0
+    private var recordingJob: Job? = null
+
+    override suspend fun start(filter: VirtualDisplayFilter): Boolean = sessionMutex.withLock {
+        if (stateValue.value == VirtualDisplayLogRecordingState.RECORDING) return true
+
+        try {
+            val started = withContext(ioDispatcher) {
+                recordingTime = System.currentTimeMillis()
+                val baseName = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
+                    .format(Date(recordingTime))
+                val file = uniqueRecordingFile("$baseName$FILE_SUFFIX")
+                recordingFile = file
+                recordingTitle = "${context.getString(Strings.virtual_display_log_record_title)} " +
+                    "${formatTimestamp(recordingTime)}"
+
+                // Lines already in the buffer belong to "before this recording": only lines with
+                // an id greater than the newest one at start are written.
+                val baselineId = getLogsFlowUseCase()
+                    .firstOrNull()
+                    ?.lastOrNull()
+                    ?.id ?: 0L
+
+                writtenLines = 0
+                stateValue.value = VirtualDisplayLogRecordingState.RECORDING
+                recordingJob = scope.launch {
+                    runRecording(filter, baselineId)
+                }
+                true
+            }
+            started
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "could not start virtual display log recording", throwable)
+            recordingFile = null
+            stateValue.value = VirtualDisplayLogRecordingState.IDLE
+            false
+        }
+    }
+
+    override suspend fun stop(): VirtualDisplayLogRecording? = sessionMutex.withLock {
+        val file = recordingFile
+        if (file == null && stateValue.value != VirtualDisplayLogRecordingState.RECORDING) {
+            return null
+        }
+
+        val job = recordingJob
+        recordingJob = null
+        // Wait for the collector (and any in-flight append) to actually finish before the row is
+        // inserted: the row must not point at a file that is still being written
+        job?.cancelAndJoin()
+
+        try {
+            withContext(ioDispatcher) {
+                val target = recordingFile ?: return@withContext null
+                val title = recordingTitle
+                val lines = writtenLines
+                val time = recordingTime
+
+                val entity = LogRecordingEntity(
+                    title = title,
+                    dateAndTime = time,
+                    file = target,
+                    isCacheRecording = false,
+                )
+                runCatching { logRecordingDataSource.insert(entity) }
+                    .onFailure { Log.w(TAG, "could not save virtual display log recording row", it) }
+
+                VirtualDisplayLogRecording(
+                    title = title,
+                    path = target.absolutePath,
+                    lines = lines,
+                )
+            }
+        } finally {
+            recordingFile = null
+            recordingTitle = ""
+            recordingTime = 0L
+            writtenLines = 0
+            stateValue.value = VirtualDisplayLogRecordingState.IDLE
+        }
+    }
+
+    private suspend fun runRecording(filter: VirtualDisplayFilter, baselineId: Long) {
+        val levelFilter = filter.levels
+            .mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
+            .toSet()
+        val query = filter.query?.takeIf { it.isNotEmpty() }
+        val ignoreCase = !filter.caseSensitive
+
+        // Enabled user filters are a stream themselves; read through an immutable holder because
+        // the collector and the filter collector can run on different IO threads
+        val filtersHolder = AtomicReference<Pair<List<UserFilter>, LogFilterMatcher?>>(
+            emptyList<UserFilter>() to null,
+        )
+
+        val filtersJob = launch {
+            try {
+                getAllEnabledFiltersFlowUseCase().collect { filters ->
+                    filtersHolder.set(filters to filters.compileMatcher())
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                Log.w(TAG, "virtual display user filters stream failed", throwable)
+            }
+        }
+
+        var lastId = baselineId
+
+        try {
+            getLogsFlowUseCase().collect { lines ->
+                val (filters, matcher) = filtersHolder.get()
+
+                val chunk = StringBuilder()
+                var count = 0
+
+                for (index in findStartIndex(lines, lastId) until lines.size) {
+                    val line = lines[index]
+                    if (line.id <= lastId) continue
+                    lastId = line.id
+
+                    if (!matches(line, levelFilter, query, ignoreCase, filters, matcher)) continue
+
+                    if (chunk.isNotEmpty()) chunk.append('\n')
+                    chunk.append(logLineFormatterRepository.formatForExport(line))
+                    count++
+                }
+
+                if (count > 0) {
+                    appendChunk(chunk.toString() + "\n")
+                    writtenLines += count
+                }
+            }
+        } finally {
+            filtersJob.cancel()
+        }
+    }
+
+    /**
+     * Index of the first line with `id > lastId`. The buffer only grows at the tail and shrinks
+     * at the head, so ids ascend: walking from the tail costs O(new lines), not O(buffer).
+     */
+    private fun findStartIndex(lines: List<LogLine>, lastId: Long): Int {
+        var index = lines.size
+        while (index > 0 && lines[index - 1].id > lastId) index--
+        return index
+    }
+
+    private fun matches(
+        line: LogLine,
+        levelFilter: Set<LogLevel>,
+        query: String?,
+        ignoreCase: Boolean,
+        filters: List<UserFilter>,
+        matcher: LogFilterMatcher?,
+    ): Boolean {
+        if (levelFilter.isNotEmpty() && line.level !in levelFilter) return false
+
+        if (filters.isNotEmpty() && matcher?.matches(line) != true) return false
+
+        if (query == null) return true
+
+        return line.tag.contains(query, ignoreCase = ignoreCase) ||
+            line.content.contains(query, ignoreCase = ignoreCase)
+    }
+
+    private suspend fun appendChunk(text: String) {
+        val file = recordingFile ?: return
+
+        var attempt = 0
+        while (attempt < 3) {
+            val written = runCatching { file.appendText(text, Charsets.UTF_8) }.isSuccess
+            if (written) return
+
+            attempt++
+            if (attempt < 3) {
+                runCatching { kotlinx.coroutines.delay(50L * attempt) }
+            }
+        }
+
+        Log.w(TAG, "could not append ${text.length} chars to ${file.absolutePath}")
+    }
+
+    private fun formatTimestamp(time: Long): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(time))
+
+    private fun uniqueRecordingFile(baseName: String): File {
+        var index = 0
+
+        while (true) {
+            val candidate = File(
+                recordingsDir,
+                if (index == 0) "$baseName.log" else "$baseName-$index.log",
+            )
+
+            // createNewFile is the atomic claim: it returns false when the name is taken
+            if (runCatching { candidate.createNewFile() }.getOrDefault(false)) return candidate
+
+            index++
+        }
+    }
+}

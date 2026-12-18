@@ -8,6 +8,7 @@ import android.util.Base64
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
@@ -46,6 +47,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @ApplicationContext private val context: Context,
     @ShizukuTerminal private val shizukuTerminal: Terminal,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
+    private val virtualDisplayLogRecorder: VirtualDisplayLogRecorder,
 ) : VirtualDisplayUseCase {
 
     /** Why the last host start failed, so [start] can say it instead of "it did not start". */
@@ -436,9 +438,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         false
     }
 
+    override suspend fun currentFilter(): VirtualDisplayFilter = lastFilter
+
     override suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
         lastFilter = filter
-
         val displayId = activeDisplayId() ?: return@withContext false
 
         // A bare display has no window to update: re-launching the activity here would make the
@@ -790,6 +793,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     override suspend fun stop() = lifecycleMutex.withLock {
         withContext(ioDispatcher) {
+            // The display's own log recording belongs to the display session: finish and save
+            // it before the session is torn down so nothing stays half-open (and a restart
+            // starts a fresh session instead of appending to the old file)
+            runCatching { virtualDisplayLogRecorder.stop() }
+                .onFailure { Timber.w(it, "Failed to finish virtual display log recording on stop") }
+
             knownDisplayId = null
             knownSize = null
             sizeProbedFor = null

@@ -358,6 +358,7 @@
     <string name="virtual_display_log_record_saved">日志已录制：%1$s</string>
     <string name="virtual_display_log_record_empty">没有进行中的日志录制</string>
     <string name="virtual_display_log_record_error">日志录制失败</string>
+    <string name="virtual_display_log_record_title">虚拟屏录制</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重启…</string>
     <string name="virtual_display_not_running">虚拟屏未运行</string>
