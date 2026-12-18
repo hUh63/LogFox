@@ -149,7 +149,8 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                                 startingId = collectionId,
                                 afterTime = lastLog?.dateAndTime,
                             ).collect { line ->
-                                if (resumeTime == null || line.dateAndTime > resumeTime) {
+                                val currentResume = resumeTime
+                                if (currentResume == null || line.dateAndTime > currentResume) {
                                     resumeTime = line.dateAndTime
                                 }
 
