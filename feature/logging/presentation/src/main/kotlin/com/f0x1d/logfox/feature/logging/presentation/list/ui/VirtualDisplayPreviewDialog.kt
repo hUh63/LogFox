@@ -4,6 +4,8 @@ import android.app.Dialog
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -18,6 +20,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.widget.NestedScrollView
@@ -986,16 +989,17 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             val density = resources.displayMetrics.density
             val pm = ctx.packageManager
             val icons = HashMap<String, android.graphics.drawable.Drawable?>()
+            var shown = apps
 
-            val adapter = object : BaseAdapter() {
-                override fun getCount(): Int = apps.size
+            val appAdapter = object : BaseAdapter() {
+                override fun getCount(): Int = shown.size
 
-                override fun getItem(position: Int): Any = apps[position]
+                override fun getItem(position: Int): Any = shown[position]
 
                 override fun getItemId(position: Int): Long = position.toLong()
 
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                    val app = apps[position]
+                    val app = shown[position]
 
                     val row = convertView as? LinearLayout ?: LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -1029,29 +1033,81 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 }
             }
 
-            MaterialAlertDialogBuilder(ctx)
+            val searchInput = EditText(ctx).apply {
+                hint = ctx.getString(Strings.virtual_display_apps_search_hint)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                isSingleLine = true
+                val hPad = (16 * density).toInt()
+                val vPad = (8 * density).toInt()
+                setPadding(hPad, vPad, hPad, vPad)
+            }
+
+            val listView = ListView(ctx).apply {
+                adapter = appAdapter
+                dividerHeight = 0
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (320 * density).toInt(),
+                )
+            }
+
+            val container = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(
+                    searchInput,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+                )
+                addView(listView)
+            }
+
+            val dialog = MaterialAlertDialogBuilder(ctx)
                 .setTitle(Strings.virtual_display_apps_title)
-                .setAdapter(adapter) { _, which ->
-                    val app = apps[which]
-
-                    lifecycleScope.launch {
-                        val ok = runCatching {
-                            virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Start(app.component)))
-                        }.getOrDefault(false)
-
-                        if (isAdded) {
-                            messageView.text = if (ok) {
-                                getString(Strings.virtual_display_app_launched, app.label)
-                            } else {
-                                getString(Strings.virtual_display_app_launch_failed, app.label)
-                            }
-
-                            if (ok) refreshPreviewNow()
-                        }
-                    }
-                }
+                .setView(container)
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
+
+            searchInput.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+
+                override fun afterTextChanged(s: Editable?) {
+                    val query = s?.toString()?.trim()?.lowercase().orEmpty()
+
+                    shown = if (query.isEmpty()) {
+                        apps
+                    } else {
+                        apps.filter { app ->
+                            app.label.lowercase().contains(query) ||
+                                app.packageName.lowercase().contains(query)
+                        }
+                    }
+
+                    appAdapter.notifyDataSetChanged()
+                }
+            })
+
+            listView.setOnItemClickListener { _, _, position, _ ->
+                val app = shown.getOrNull(position) ?: return@setOnItemClickListener
+
+                dialog.dismiss()
+
+                lifecycleScope.launch {
+                    val ok = runCatching {
+                        virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Start(app.component)))
+                    }.getOrDefault(false)
+
+                    if (isAdded) {
+                        messageView.text = if (ok) {
+                            getString(Strings.virtual_display_app_launched, app.label)
+                        } else {
+                            getString(Strings.virtual_display_app_launch_failed, app.label)
+                        }
+
+                        if (ok) refreshPreviewNow()
+                    }
+                }
+            }
         }
     }
 

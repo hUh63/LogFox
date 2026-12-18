@@ -276,6 +276,7 @@
     <string name="virtual_display_log_record_title">虛擬屏錄製</string>
     <string name="virtual_display_apps_open">開啟應用</string>
     <string name="virtual_display_apps_title">在虛擬屏中開啟應用</string>
+    <string name="virtual_display_apps_search_hint">搜尋應用</string>
     <string name="virtual_display_apps_loading">正在載入應用…</string>
     <string name="virtual_display_apps_empty">沒有可啟動的應用</string>
     <string name="virtual_display_app_launched">已在虛擬屏啟動：%1$s</string>

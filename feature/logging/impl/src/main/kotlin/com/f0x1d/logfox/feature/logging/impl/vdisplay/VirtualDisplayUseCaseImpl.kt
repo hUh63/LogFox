@@ -463,8 +463,18 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         showOnDisplay(displayId, filter)
     }
 
+    /** Short-lived cache: package queries + label loading are not free and both the picker and MCP ask often. */
+    @Volatile
+    private var launchableAppsCache: Pair<Long, List<VirtualDisplayApp>>? = null
+
     override suspend fun launchableApps(): List<VirtualDisplayApp> = withContext(ioDispatcher) {
-        runCatching {
+        val now = SystemClock.elapsedRealtime()
+
+        launchableAppsCache?.let { (at, cached) ->
+            if (now - at < APPS_CACHE_MS) return@withContext cached
+        }
+
+        val apps = runCatching {
             val pm = context.packageManager
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
 
@@ -487,6 +497,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 .sortedBy { it.label.lowercase() }
         }.onFailure { Timber.w(it, "Listing launchable apps failed") }
             .getOrDefault(emptyList())
+
+        if (apps.isNotEmpty()) launchableAppsCache = now to apps
+
+        apps
     }
 
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
@@ -1226,6 +1240,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** "No display" answers are reused this long to avoid a privileged cat on every poll. */
         const val EMPTY_STATE_CACHE_MS = 2_000L
+
+        /** How long the launchable-app list is reused before querying the package manager again. */
+        const val APPS_CACHE_MS = 10_000L
 
         /** Real host capture misses in a row before the host is treated as suspect. */
         const val MAX_CAPTURE_FAILURES = 3
