@@ -18,13 +18,19 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.widget.NestedScrollView
 import androidx.fragment.app.DialogFragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
+import com.f0x1d.logfox.feature.recordings.api.data.RecordingState
+import com.f0x1d.logfox.feature.recordings.api.domain.EndRecordingUseCase
+import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
+import com.f0x1d.logfox.feature.recordings.api.domain.StartRecordingUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
@@ -54,6 +60,15 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     @Inject
     lateinit var playRecordingUseCase: PlayVirtualDisplayRecordingUseCase
+
+    @Inject
+    lateinit var startRecordingUseCase: StartRecordingUseCase
+
+    @Inject
+    lateinit var endRecordingUseCase: EndRecordingUseCase
+
+    @Inject
+    lateinit var getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase
 
     private lateinit var imageView: ImageView
     private lateinit var statusView: TextView
@@ -100,6 +115,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
     private var displayHeight = 0
 
     private lateinit var logWindowButton: Button
+
+    private lateinit var logRecordButton: Button
 
     /** Last label applied to [logWindowButton]: setText re-lays out even for identical text. */
     private var lastLogWindowLabel: CharSequence? = null
@@ -379,9 +396,37 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             }
         }
 
+        // LogFox's own log recording driven from the virtual display: start/stop writing the
+        // live log stream to a recording file while the display runs in the background
+        logRecordButton = Button(context).apply {
+            text = logRecordButtonText()
+
+            setOnClickListener {
+                lifecycleScope.launch {
+                    val active = isLogRecordingActive()
+                    val result = runCatching {
+                        if (active) endRecordingUseCase() else startRecordingUseCase()
+                    }
+
+                    if (isAdded) {
+                        messageView.text = when {
+                            result.isFailure -> getString(Strings.virtual_display_log_record_error)
+                            !active -> getString(Strings.virtual_display_log_record_started)
+                            else -> result.getOrNull()?.let { recording ->
+                                getString(Strings.virtual_display_log_record_saved, recording.title)
+                            } ?: getString(Strings.virtual_display_log_record_empty)
+                        }
+
+                        refreshLogRecordLabel()
+                    }
+                }
+            }
+        }
+
         val recordingRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         recordingRow.addView(recordButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         recordingRow.addView(replayButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        recordingRow.addView(logRecordButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         // View size: adaptive by default; + / - and the custom entry set an absolute height in
         // dp (not a ratio), persisted across dialog opens
@@ -593,6 +638,14 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         super.onStart()
 
         startCaptureLoop()
+
+        // Keep the log-record button in sync when recording is started/stopped elsewhere
+        // (main screen, notification, MCP)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                getRecordingStateFlowUseCase().collect { refreshLogRecordLabel() }
+            }
+        }
     }
 
     /**
@@ -917,6 +970,25 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         if (virtualDisplayUseCase.isLogWindowVisible()) Strings.virtual_display_hide_log_window
         else Strings.virtual_display_show_log_window,
     )
+
+    private fun isLogRecordingActive(): Boolean {
+        val state = runCatching { getRecordingStateFlowUseCase().value }.getOrNull()
+
+        return state == RecordingState.RECORDING || state == RecordingState.PAUSED
+    }
+
+    private fun logRecordButtonText(): CharSequence = getString(
+        if (isLogRecordingActive()) Strings.virtual_display_log_record_stop
+        else Strings.virtual_display_log_record_start,
+    )
+
+    private fun refreshLogRecordLabel() {
+        if (!::logRecordButton.isInitialized) return
+
+        val label = logRecordButtonText()
+
+        if (logRecordButton.text != label) logRecordButton.text = label
+    }
 
     /**
      * View coordinates to display pixels; (-1, -1) when the frame is not drawn yet.

@@ -267,6 +267,12 @@
     <string name="virtual_display_view_custom">自訂</string>
     <string name="virtual_display_view_custom_hint">輸入視圖高度（dp，留空恢復自適應）</string>
     <string name="virtual_display_view_auto_message">視圖：自適應手機螢幕</string>
+    <string name="virtual_display_log_record_start">錄製日誌</string>
+    <string name="virtual_display_log_record_stop">停止錄製</string>
+    <string name="virtual_display_log_record_started">已開始錄製日誌</string>
+    <string name="virtual_display_log_record_saved">日誌已錄製：%1$s</string>
+    <string name="virtual_display_log_record_empty">沒有進行中的日誌錄製</string>
+    <string name="virtual_display_log_record_error">日誌錄製失敗</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重新啟動…</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>

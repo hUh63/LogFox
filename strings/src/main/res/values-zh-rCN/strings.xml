@@ -352,6 +352,12 @@
     <string name="virtual_display_view_custom">自定义</string>
     <string name="virtual_display_view_custom_hint">输入视图高度（dp，留空恢复自适应）</string>
     <string name="virtual_display_view_auto_message">视图：自适应手机屏幕</string>
+    <string name="virtual_display_log_record_start">录制日志</string>
+    <string name="virtual_display_log_record_stop">停止录制</string>
+    <string name="virtual_display_log_record_started">已开始录制日志</string>
+    <string name="virtual_display_log_record_saved">日志已录制：%1$s</string>
+    <string name="virtual_display_log_record_empty">没有进行中的日志录制</string>
+    <string name="virtual_display_log_record_error">日志录制失败</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重启…</string>
     <string name="virtual_display_not_running">虚拟屏未运行</string>

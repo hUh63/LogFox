@@ -362,6 +362,12 @@
     <string name="virtual_display_view_custom">Custom</string>
     <string name="virtual_display_view_custom_hint">View height in dp (leave empty for adaptive)</string>
     <string name="virtual_display_view_auto_message">View: adaptive to the phone screen</string>
+    <string name="virtual_display_log_record_start">Record logs</string>
+    <string name="virtual_display_log_record_stop">Stop</string>
+    <string name="virtual_display_log_record_started">Log recording started</string>
+    <string name="virtual_display_log_record_saved">Log recording saved: %1$s</string>
+    <string name="virtual_display_log_record_empty">No active log recording</string>
+    <string name="virtual_display_log_record_error">Log recording failed</string>
     <string name="virtual_display_stopping">Stopping…</string>
     <string name="virtual_display_restarting">Restarting…</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>

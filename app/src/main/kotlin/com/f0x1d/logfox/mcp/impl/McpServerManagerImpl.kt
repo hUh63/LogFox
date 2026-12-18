@@ -17,6 +17,9 @@ import com.f0x1d.logfox.feature.notes.domain.GetLogNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
+import com.f0x1d.logfox.feature.recordings.api.domain.EndRecordingUseCase
+import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
+import com.f0x1d.logfox.feature.recordings.api.domain.StartRecordingUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -54,6 +57,9 @@ class McpServerManagerImpl @Inject constructor(
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
     private val virtualDisplayRecorder: VirtualDisplayRecorder,
     private val playVirtualDisplayRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
+    private val startRecordingUseCase: StartRecordingUseCase,
+    private val endRecordingUseCase: EndRecordingUseCase,
+    private val getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase,
     private val clearLogsUseCase: ClearLogsUseCase,
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val updateQueryUseCase: UpdateQueryUseCase,
@@ -317,6 +323,9 @@ class McpServerManagerImpl @Inject constructor(
                 virtualDisplayUseCase = virtualDisplayUseCase,
                 recorder = virtualDisplayRecorder,
                 playRecordingUseCase = playVirtualDisplayRecordingUseCase,
+                startRecordingUseCase = startRecordingUseCase,
+                endRecordingUseCase = endRecordingUseCase,
+                getRecordingStateFlowUseCase = getRecordingStateFlowUseCase,
             ),
             ServerInfoTool(
                 context = context,

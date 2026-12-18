@@ -34,6 +34,8 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
+import com.f0x1d.logfox.feature.recordings.api.data.RecordingState
+import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
@@ -74,6 +76,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     @Inject
     lateinit var getLogsTextSizeFlowUseCase: GetLogsTextSizeFlowUseCase
 
+    /** Shows an indicator while LogFox is recording logs (started from preview / MCP). */
+    @Inject
+    lateinit var getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase
+
     private lateinit var statusView: TextView
     private lateinit var listView: RecyclerView
     private lateinit var displayManager: DisplayManager
@@ -103,6 +109,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
      */
     private var enabledFilters: List<UserFilter> = emptyList()
     private var filterMatcher: LogFilterMatcher? = null
+
+    /** Whether a log recording is currently running, mirrored into the window's status line. */
+    private var recordingActive = false
 
     /**
      * Sent by [VirtualDisplayUseCase.stop] before the host releases the display: closing the
@@ -266,6 +275,28 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                     }
             }
         }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                getRecordingStateFlowUseCase()
+                    .retryWhen { cause, _ ->
+                        if (cause is CancellationException) return@retryWhen false
+
+                        android.util.Log.w(LOGS_TAG, "virtual display recording state stream failed, resubscribing", cause)
+                        delay(RESUBSCRIBE_DELAY_MS)
+
+                        true
+                    }
+                    .collect { state ->
+                        val active = state == RecordingState.RECORDING
+
+                        if (active != recordingActive) {
+                            recordingActive = active
+                            statusView.text = describeFilter(linesAdapter.itemCount)
+                        }
+                    }
+            }
+        }
     }
 
     override fun onResume() {
@@ -405,6 +436,8 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         }
 
         query?.let { append(" · ").append('"').append(it).append('"') }
+
+        if (recordingActive) append(" · ● REC")
     }
 
     /**

@@ -12,6 +12,10 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
 import com.f0x1d.logfox.feature.logging.api.domain.toScriptLine
+import com.f0x1d.logfox.feature.recordings.api.data.RecordingState
+import com.f0x1d.logfox.feature.recordings.api.domain.EndRecordingUseCase
+import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingStateFlowUseCase
+import com.f0x1d.logfox.feature.recordings.api.domain.StartRecordingUseCase
 import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
@@ -45,6 +49,9 @@ class VirtualDisplayTool(
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
     private val recorder: VirtualDisplayRecorder,
     private val playRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
+    private val startRecordingUseCase: StartRecordingUseCase,
+    private val endRecordingUseCase: EndRecordingUseCase,
+    private val getRecordingStateFlowUseCase: GetRecordingStateFlowUseCase,
 ) : McpTool {
 
     /**
@@ -83,7 +90,10 @@ class VirtualDisplayTool(
             "a script as a named recording, and record_play replays a recording (speed > 1 " +
             "shortens the waits, repeat/interval_ms run rounds; pass background=true to return " +
             "immediately and poll record_play_status / stop with record_play_stop) - record once, " +
-            "replay as often as needed. The display can also run on its own: start with " +
+            "replay as often as needed. log_record (command=start|stop|status) starts/stops " +
+            "LogFox's own log recording (saved under Recordings) while the display runs; start " +
+            "also takes record_logs=true to begin recording right after the display comes up. " +
+            "The display can also run on its own: start with " +
             "show_logs=false for a bare display, and log_window (show=true/false) shows or hides " +
             "the log window on a running display without restarting it."
 
@@ -99,7 +109,7 @@ class VirtualDisplayTool(
                         addProperty(
                             "description",
                             "status | start | stop | restart | preview | screenshot | filter | " +
-                                "log_window | script | tap | swipe | text | key | launch | record_*",
+                                "log_window | log_record | script | tap | swipe | text | key | launch | record_*",
                         )
                     },
                 )
@@ -143,6 +153,20 @@ class VirtualDisplayTool(
                                 "false starts a bare display for scripts, apps and preview",
                         )
                     },
+                )
+                add(
+                    "record_logs",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "action=start: also start LogFox's log recording once the display is up",
+                        )
+                    },
+                )
+                add(
+                    "command",
+                    stringProp("action=log_record: start | stop | status (default status)"),
                 )
                 add(
                     "show",
@@ -208,6 +232,7 @@ class VirtualDisplayTool(
             "preview", "screenshot" -> preview(params)
             "filter" -> filter(params)
             "log_window" -> logWindow(params)
+            "log_record" -> logRecord(params)
             "script" -> run(
                 VirtualDisplayScript.parse(params.stringOrNull("script").orEmpty()),
                 action,
@@ -304,18 +329,28 @@ class VirtualDisplayTool(
             ?.takeIf { !it.isJsonNull }
             ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
             ?: true
+        val recordLogs = params.get("record_logs")
+            ?.takeIf { !it.isJsonNull }
+            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
+            ?: false
 
         return when (val result = virtualDisplayUseCase.start(filter, size, showLogs)) {
-            is VirtualDisplayUseCase.Result.Ready -> ToolResult.text(
-                if (showLogs) "virtual display started (display ${result.displayId})"
-                else "virtual display started bare, log window hidden (display ${result.displayId})",
-                JsonObject().apply {
-                    addProperty("action", "start")
-                    addProperty("ok", true)
-                    addProperty("display_id", result.displayId)
-                    addProperty("log_window", showLogs)
-                },
-            )
+            is VirtualDisplayUseCase.Result.Ready -> {
+                val logRecording = recordLogs && ensureLogRecording()
+
+                ToolResult.text(
+                    (if (showLogs) "virtual display started (display ${result.displayId})"
+                    else "virtual display started bare, log window hidden (display ${result.displayId})") +
+                        if (logRecording) ", log recording started" else "",
+                    JsonObject().apply {
+                        addProperty("action", "start")
+                        addProperty("ok", true)
+                        addProperty("display_id", result.displayId)
+                        addProperty("log_window", showLogs)
+                        if (recordLogs) addProperty("log_recording", logRecording)
+                    },
+                )
+            }
 
             is VirtualDisplayUseCase.Result.ShizukuUnavailable -> ToolResult.Error(
                 "Shizuku is not available: install it and grant LogFox access",
@@ -375,6 +410,80 @@ class VirtualDisplayTool(
             )
         } else {
             ToolResult.Error("could not hide the log window on display $displayId")
+        }
+    }
+
+    private suspend fun ensureLogRecording(): Boolean {
+        val state = runCatching { getRecordingStateFlowUseCase().value }.getOrNull()
+
+        if (state == RecordingState.RECORDING || state == RecordingState.PAUSED) return true
+
+        return runCatching { startRecordingUseCase() }.isSuccess
+    }
+
+    private suspend fun logRecord(params: JsonObject): ToolResult {
+        val command = params.stringOrNull("command")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "status"
+
+        return when (command) {
+            "start" -> {
+                val ok = ensureLogRecording()
+
+                if (ok) {
+                    ToolResult.text(
+                        "log recording started",
+                        JsonObject().apply {
+                            addProperty("action", "log_record")
+                            addProperty("ok", true)
+                            addProperty("command", "start")
+                            addProperty("recording", true)
+                        },
+                    )
+                } else {
+                    ToolResult.Error("could not start log recording")
+                }
+            }
+
+            "stop" -> {
+                val recording = runCatching { endRecordingUseCase() }.getOrNull()
+
+                if (recording != null) {
+                    ToolResult.text(
+                        "log recording saved: ${recording.title} (${recording.file.absolutePath})",
+                        JsonObject().apply {
+                            addProperty("action", "log_record")
+                            addProperty("ok", true)
+                            addProperty("command", "stop")
+                            addProperty("recording", false)
+                            addProperty("title", recording.title)
+                            addProperty("path", recording.file.absolutePath)
+                        },
+                    )
+                } else {
+                    ToolResult.text(
+                        "no active log recording",
+                        JsonObject().apply {
+                            addProperty("action", "log_record")
+                            addProperty("ok", false)
+                            addProperty("command", "stop")
+                            addProperty("recording", false)
+                        },
+                    )
+                }
+            }
+
+            else -> {
+                val state = runCatching { getRecordingStateFlowUseCase().value }.getOrNull()
+
+                ToolResult.text(
+                    "log recording state: ${state?.name?.lowercase() ?: "unknown"}",
+                    JsonObject().apply {
+                        addProperty("action", "log_record")
+                        addProperty("ok", true)
+                        addProperty("command", "status")
+                        state?.let { addProperty("state", it.name.lowercase()) }
+                    },
+                )
+            }
         }
     }
 
