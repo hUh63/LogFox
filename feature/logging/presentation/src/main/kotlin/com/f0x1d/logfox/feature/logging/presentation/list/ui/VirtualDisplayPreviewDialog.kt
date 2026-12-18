@@ -404,17 +404,23 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
             setOnClickListener {
                 lifecycleScope.launch {
                     val active = isLogRecordingActive()
-                    val result = runCatching {
-                        if (active) endRecordingUseCase() else startRecordingUseCase()
+                    var failed = false
+                    var savedTitle: String? = null
+
+                    if (active) {
+                        val result = runCatching { endRecordingUseCase() }
+                        failed = result.isFailure
+                        savedTitle = result.getOrNull()?.title
+                    } else {
+                        failed = runCatching { startRecordingUseCase() }.isFailure
                     }
 
                     if (isAdded) {
                         messageView.text = when {
-                            result.isFailure -> getString(Strings.virtual_display_log_record_error)
+                            failed -> getString(Strings.virtual_display_log_record_error)
                             !active -> getString(Strings.virtual_display_log_record_started)
-                            else -> result.getOrNull()?.let { recording ->
-                                getString(Strings.virtual_display_log_record_saved, recording.title)
-                            } ?: getString(Strings.virtual_display_log_record_empty)
+                            savedTitle != null -> getString(Strings.virtual_display_log_record_saved, savedTitle)
+                            else -> getString(Strings.virtual_display_log_record_empty)
                         }
 
                         refreshLogRecordLabel()
