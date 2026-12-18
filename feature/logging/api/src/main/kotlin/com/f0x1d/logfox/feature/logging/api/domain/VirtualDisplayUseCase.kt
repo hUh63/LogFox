@@ -108,6 +108,14 @@ interface VirtualDisplayUseCase {
     suspend fun currentFilter(): VirtualDisplayFilter = VirtualDisplayFilter.NONE
 
     /**
+     * Launchable apps (MAIN/LAUNCHER activities) of this device, sorted by label.
+     *
+     * Used by the preview's app picker and the MCP `apps` action so an app can be started on
+     * the hidden display, leaving what the phone is showing untouched.
+     */
+    suspend fun launchableApps(): List<VirtualDisplayApp> = emptyList()
+
+    /**
      * One PNG frame of the running display, or null when nothing is running / capture failed.
      *
      * This is how the hidden display becomes visible: the phone never shows it, so a preview

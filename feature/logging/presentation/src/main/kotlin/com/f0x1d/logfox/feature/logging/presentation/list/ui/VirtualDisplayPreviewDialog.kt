@@ -5,11 +5,14 @@ import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.view.GestureDetector
+import android.view.Gravity
 import android.view.MotionEvent
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.TypedValue
+import android.view.View
 import android.view.ViewGroup
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
@@ -520,6 +523,31 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         root.addView(launchInput)
         root.addView(launchButton)
 
+        // Apps running on the display stay on the display: launching one here and tapping the
+        // live frame drives it entirely through the hidden display, so the phone keeps showing
+        // whatever was open on it while the app runs (and is operated) in the background
+        val appsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val openAppButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_apps_open)
+            setOnClickListener { showAppPicker() }
+        }
+
+        val backButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_key_back)
+            setOnClickListener {
+                lifecycleScope.launch {
+                    runCatching {
+                        virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Key("BACK")))
+                    }
+                }
+            }
+        }
+
+        appsRow.addView(openAppButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        appsRow.addView(backButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(appsRow)
+
         // Management actions live inside the scroll view instead of the dialog's button row.
         // Three buttons (Close / Stop / Restart) next to each other in that row were clipped on
         // a phone screen - their text did not fit, and the dialog has no way to scroll a button
@@ -844,6 +872,103 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         super.onConfigurationChanged(newConfig)
 
         applyAdaptivePreviewHeight()
+    }
+
+    /**
+     * Lists installed launchable apps and starts the chosen one on the virtual display.
+     *
+     * The app starts in its own task on the hidden display (NEW_TASK | MULTIPLE_TASK), so an
+     * instance already open on the phone is neither reused nor brought to front - the phone's
+     * screen is not touched, and taps on the live frame keep going to the display only.
+     */
+    private fun showAppPicker() {
+        val ctx = context ?: return
+        messageView.text = ctx.getString(Strings.virtual_display_apps_loading)
+
+        lifecycleScope.launch {
+            val apps = withContext(Dispatchers.IO) {
+                runCatching { virtualDisplayUseCase.launchableApps() }.getOrDefault(emptyList())
+            }
+
+            if (!isAdded) return@launch
+
+            if (apps.isEmpty()) {
+                messageView.text = getString(Strings.virtual_display_apps_empty)
+                return@launch
+            }
+
+            messageView.text = ""
+
+            val density = resources.displayMetrics.density
+            val pm = ctx.packageManager
+            val icons = HashMap<String, android.graphics.drawable.Drawable?>()
+
+            val adapter = object : BaseAdapter() {
+                override fun getCount(): Int = apps.size
+
+                override fun getItem(position: Int): Any = apps[position]
+
+                override fun getItemId(position: Int): Long = position.toLong()
+
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                    val app = apps[position]
+
+                    val row = convertView as? LinearLayout ?: LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        val hPad = (16 * density).toInt()
+                        val vPad = (10 * density).toInt()
+                        setPadding(hPad, vPad, hPad, vPad)
+
+                        val icon = ImageView(ctx)
+                        val iconSize = (28 * density).toInt()
+                        addView(icon, LinearLayout.LayoutParams(iconSize, iconSize))
+
+                        val label = TextView(ctx)
+                        label.setPadding((12 * density).toInt(), 0, 0, 0)
+                        addView(
+                            label,
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                        )
+                    }
+
+                    val iconView = row.getChildAt(0) as ImageView
+                    val labelView = row.getChildAt(1) as TextView
+
+                    val icon = icons.getOrPut(app.packageName) {
+                        runCatching { pm.getApplicationIcon(app.packageName) }.getOrNull()
+                    }
+                    iconView.setImageDrawable(icon)
+                    labelView.text = app.label
+
+                    return row
+                }
+            }
+
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(Strings.virtual_display_apps_title)
+                .setAdapter(adapter) { _, which ->
+                    val app = apps[which]
+
+                    lifecycleScope.launch {
+                        val ok = runCatching {
+                            virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Start(app.component)))
+                        }.getOrDefault(false)
+
+                        if (isAdded) {
+                            messageView.text = if (ok) {
+                                getString(Strings.virtual_display_app_launched, app.label)
+                            } else {
+                                getString(Strings.virtual_display_app_launch_failed, app.label)
+                            }
+
+                            if (ok) refreshPreviewNow()
+                        }
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
     }
 
     /** Restarts the loop so an action's result shows up right away instead of after a tick. */

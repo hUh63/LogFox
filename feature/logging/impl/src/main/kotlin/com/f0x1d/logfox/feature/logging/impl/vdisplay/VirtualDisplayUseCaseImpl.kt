@@ -7,6 +7,7 @@ import android.preference.PreferenceManager
 import android.util.Base64
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayApp
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
@@ -462,6 +463,32 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         showOnDisplay(displayId, filter)
     }
 
+    override suspend fun launchableApps(): List<VirtualDisplayApp> = withContext(ioDispatcher) {
+        runCatching {
+            val pm = context.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, 0)
+                .mapNotNull { info ->
+                    val activity = info.activityInfo ?: return@mapNotNull null
+                    val label = runCatching { info.loadLabel(pm).toString() }
+                        .getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: activity.packageName
+
+                    VirtualDisplayApp(
+                        packageName = activity.packageName,
+                        label = label,
+                        component = "${activity.packageName}/${activity.name}",
+                    )
+                }
+                .distinctBy { it.component }
+                .sortedBy { it.label.lowercase() }
+        }.onFailure { Timber.w(it, "Listing launchable apps failed") }
+            .getOrDefault(emptyList())
+    }
+
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
         captureMutex.withLock {
         // runningDisplayId serves the cached id in O(1) and verifies it once it is suspect
@@ -791,7 +818,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // The component is single-quoted: a `$` inside a nested class name would
                 // otherwise be expanded by the shell. If `am start --display` is refused (some
                 // ROMs restrict it), ask the host to do it from its shell context instead.
-                "am start --display \$D -n '$component' >/dev/null 2>&1 || " +
+                // NEW_TASK | MULTIPLE_TASK: a singleTask/singleInstance app already open on
+                // the phone must not have its phone task brought to front (that is what made
+                // the phone jump to the app while it was being opened on the hidden display)
+                "am start --display \$D -f 0x10800000 -n '$component' >/dev/null 2>&1 || " +
                     "{ echo '$component' > $LAUNCH_PATH; sleep 0.4; }"
             } else {
                 null
@@ -810,6 +840,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             runCatching { virtualDisplayLogRecorder.stop() }
                 .onFailure { Timber.w(it, "Failed to finish virtual display log recording on stop") }
 
+            val stoppedDisplayId = knownDisplayId
+
             knownDisplayId = null
             knownSize = null
             sizeProbedFor = null
@@ -818,6 +850,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             captureFailures = 0
             hostSuspectDead = false
             lastEmptyStateAt = SystemClock.elapsedRealtime()
+
+            // Apps left open on the display would be reparented onto the phone's screen when
+            // the display is released: finish them first so nothing jumps in front of the user
+            stoppedDisplayId?.let { displayId -> runCatching { finishTasksOnDisplay(displayId) } }
 
             // Close the log window BEFORE the display goes away. When the display is removed
             // first, the system reparents its task onto the main display and the log page
@@ -976,6 +1012,31 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         false
     }
 
+    /**
+     * Finishes every task hosted on [displayId].
+     *
+     * A virtual display's tasks are reparented to the default display when the display goes
+     * away; the log window was handled with its finish broadcast, but any third-party app
+     * launched on the display used to pop onto the phone's screen at that moment.
+     */
+    private suspend fun finishTasksOnDisplay(displayId: Int) {
+        val listing = runCatching {
+            shizukuTerminal.executeNow("sh", "-c", "am stack list 2>/dev/null").output
+        }.getOrNull() ?: return
+
+        val taskIds = parseTasksOnDisplay(listing, displayId)
+
+        if (taskIds.isEmpty()) return
+
+        runCatching {
+            shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                taskIds.joinToString("; ") { id -> "am task remove $id" } + " >/dev/null 2>&1",
+            )
+        }.onFailure { Timber.w(it, "Finishing tasks on display $displayId failed") }
+    }
+
     /** Last lines of the host log, so a failure message says why instead of "it did not start". */
     private suspend fun stopHost() {
         // The host polls for this file, so touching it is an orderly shutdown that releases the
@@ -1103,6 +1164,37 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     private companion object {
+        private val STACK_DISPLAY_REGEX = Regex("displayId=([0-9]+)")
+        private val STACK_TASK_REGEX = Regex("taskId=([0-9]+)")
+
+        /**
+         * Task ids belonging to [displayId], parsed from `am stack list`.
+         *
+         * Lines are grouped by each root task header (`... displayId=N ...`) and the `taskId=N`
+         * rows that follow it. Anything that does not parse is ignored: finishing tasks is a
+         * best-effort safety step and must never touch a task on another display.
+         */
+        internal fun parseTasksOnDisplay(listing: String, displayId: Int): List<Long> {
+            var currentDisplay = -1
+            val ids = ArrayList<Long>()
+
+            for (line in listing.lineSequence()) {
+                val displayMatch = STACK_DISPLAY_REGEX.find(line)
+
+                if (displayMatch != null) {
+                    currentDisplay = displayMatch.groupValues[1].toIntOrNull() ?: -1
+                    continue
+                }
+
+                if (currentDisplay != displayId) continue
+
+                val taskMatch = STACK_TASK_REGEX.find(line) ?: continue
+                taskMatch.groupValues[1].toLongOrNull()?.let(ids::add)
+            }
+
+            return ids.distinct()
+        }
+
         const val BASE_PATH = "/data/local/tmp"
         const val LEGACY_JAR_PATH = "$BASE_PATH/vd.jar"
         const val ADAPTIVE_JAR_PATH = "$BASE_PATH/vd-adaptive.jar"

@@ -369,6 +369,13 @@
     <string name="virtual_display_log_record_empty">No active log recording</string>
     <string name="virtual_display_log_record_error">Log recording failed</string>
     <string name="virtual_display_log_record_title">Virtual display recording</string>
+    <string name="virtual_display_apps_open">Open app</string>
+    <string name="virtual_display_apps_title">Apps on the virtual display</string>
+    <string name="virtual_display_apps_loading">Loading apps…</string>
+    <string name="virtual_display_apps_empty">No launchable apps</string>
+    <string name="virtual_display_app_launched">Launched on the virtual display: %1$s</string>
+    <string name="virtual_display_app_launch_failed">Could not launch %1$s on the virtual display</string>
+    <string name="virtual_display_key_back">Back</string>
     <string name="virtual_display_stopping">Stopping…</string>
     <string name="virtual_display_restarting">Restarting…</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>

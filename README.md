@@ -98,7 +98,12 @@ the preview are scaled from the downscaled frame (720 px) onto the display's own
 (`WxH@DPI`), so a tap lands where it was aimed; MCP `preview` reports the display `width`/`height`
 for the same reason.
 
-The preview dialog's **Restart** reproduces the last start (same filter and `size`), and
+The preview dialog's **Open app / Back** buttons start any installed app inside the display
+(its own task on the display, `NEW_TASK | MULTIPLE_TASK` so an instance open on the phone is
+not reused and nothing comes to the fore on the phone) and tap/swipe on the live frame drive it
+there, so a background app can be operated without leaving what the phone is showing; when the
+display stops, tasks left on it are finished first so they are not reparented onto the phone's
+screen. Its **Restart** reproduces the last start (same filter and `size`), and
 **Save as recording** turns the script field into a named recording that replays like a finger
 recording. MCP exposes both as `restart` and `record_save`, plus `filter` for the mirrored log
 filter and `screenshot` as an alias of `preview`. The log window on the display also applies the

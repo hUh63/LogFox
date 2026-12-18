@@ -77,8 +77,11 @@ class VirtualDisplayTool(
         "Operate LogFox's hidden virtual display. Actions: status, start, stop, restart, preview " +
             "(alias screenshot), filter, log_window, script, tap, swipe, text, key, launch, record_start, " +
             "record_stop, record_cancel, record_list, record_get, record_save, record_play, " +
-            "record_play_status, record_play_stop, record_delete. A virtual display is invisible, so use preview to see it, then " +
-            "tap/swipe/text/key/launch (or a whole script) to drive it. restart reuses the " +
+            "record_play_status, record_play_stop, record_delete, apps. A virtual display is invisible, so use preview to see it, then " +
+            "tap/swipe/text/key/launch (or a whole script) to drive it. apps lists launchable apps; " +
+            "launch accepts component or package (resolved via apps) and starts the app in its " +
+            "own task on the display (NEW_TASK|MULTIPLE_TASK), so it runs and is driven there " +
+            "without bringing anything to the phone's screen. restart reuses the " +
             "filter and size of the last start; filter sets levels/query mirrored by the log " +
             "window on the display. script takes one step per line: tap X Y | swipe X1 Y1 X2 Y2 " +
             "[ms] | key BACK | text hello | start com.android.settings/.Settings | wait 500. " +
@@ -107,9 +110,8 @@ class VirtualDisplayTool(
                     JsonObject().apply {
                         addProperty("type", "string")
                         addProperty(
-                            "description",
-                            "status | start | stop | restart | preview | screenshot | filter | " +
-                                "log_window | log_record | script | tap | swipe | text | key | launch | record_*",
+                                    "status | start | stop | restart | preview | screenshot | filter | " +
+                                "log_window | log_record | script | tap | swipe | text | key | launch | apps | record_*",
                         )
                     },
                 )
@@ -125,6 +127,14 @@ class VirtualDisplayTool(
                 add(
                     "component",
                     stringProp("package/activity for action=launch, e.g. com.android.settings/.Settings"),
+                )
+                add(
+                    "package",
+                    stringProp("action=launch: launch this app's launcher activity instead of an explicit component"),
+                )
+                add(
+                    "query",
+                    stringProp("action=apps: only list apps whose label or package contains this text"),
                 )
                 add("script", stringProp("one step per line, see the tool description"))
                 add(
@@ -260,10 +270,8 @@ class VirtualDisplayTool(
             )
             "text" -> run(listOf(VirtualDisplayAction.Text(params.stringOrNull("text").orEmpty())), action)
             "key" -> run(listOf(VirtualDisplayAction.Key(params.stringOrNull("key").orEmpty())), action)
-            "launch" -> run(
-                listOf(VirtualDisplayAction.Start(params.stringOrNull("component").orEmpty())),
-                action,
-            )
+            "launch" -> launch(params)
+            "apps" -> apps(params)
             "record_start" -> recordStart(params)
             "record_stop" -> recordStop()
             "record_cancel" -> recordCancel()
@@ -414,6 +422,67 @@ class VirtualDisplayTool(
         } else {
             ToolResult.Error("could not hide the log window on display $displayId")
         }
+    }
+
+    private suspend fun launch(params: JsonObject): ToolResult {
+        val component = params.stringOrNull("component")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: params.stringOrNull("package")?.trim()?.takeIf { it.isNotEmpty() }?.let { pkg ->
+                runCatching {
+                    virtualDisplayUseCase.launchableApps()
+                        .firstOrNull { it.packageName == pkg }
+                        ?.component
+                }.getOrNull()
+            }
+
+        if (component == null) {
+            return ToolResult.Error("launch needs component (package/activity) or package (see action=apps)")
+        }
+
+        return run(listOf(VirtualDisplayAction.Start(component)), "launch")
+    }
+
+    private suspend fun apps(params: JsonObject): ToolResult {
+        val query = params.stringOrNull("query")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val all = runCatching { virtualDisplayUseCase.launchableApps() }.getOrDefault(emptyList())
+        val apps = if (query == null) {
+            all
+        } else {
+            all.filter { app ->
+                app.label.lowercase().contains(query) || app.packageName.lowercase().contains(query)
+            }
+        }
+
+        val array = JsonArray().apply {
+            apps.forEach { app ->
+                add(
+                    JsonObject().apply {
+                        addProperty("package", app.packageName)
+                        addProperty("label", app.label)
+                        addProperty("component", app.component)
+                    },
+                )
+            }
+        }
+
+        val text = buildString {
+            append(apps.size).append(" launchable app(s)")
+            if (query != null) append(" matching \"").append(query).append('"')
+            append('\n')
+            apps.forEach { app ->
+                append(app.label).append(" (").append(app.packageName).append(") ")
+                    .append(app.component).append('\n')
+            }
+        }
+
+        return ToolResult.text(
+            text,
+            JsonObject().apply {
+                addProperty("action", "apps")
+                addProperty("ok", true)
+                addProperty("count", apps.size)
+                add("apps", array)
+            },
+        )
     }
 
     private suspend fun ensureLogRecording(filter: VirtualDisplayFilter): Boolean {
