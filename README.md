@@ -107,9 +107,10 @@ main list's text size preference (6–24 sp). The display has its **own log reco
 from the app's global recording: an independent session with its own state and file that captures
 the lines passing the display's filter (levels/query plus the enabled user filters), runs
 alongside the global recording without interfering with it, saves into the Recordings list when
-stopped, and is finalized automatically when the display stops. The preview dialog has a
+stopped, and is finalized automatically when the display stops or its host disappears.
+The preview dialog has a
 **Record logs / Stop** button, MCP has `log_record` (`start`/`stop`/`status`) and `start` accepts
-`record_logs=true`, and the window's status line shows `● REC` while that session is running - so
+`record_logs=true`, and the window's and the preview dialog's status lines show `● REC` while that session is running - so
 a bare background display can record logs with the phone idle. and a long
 repeating replay can run in the background (`record_play` with `background: true`, polled via
 `record_play_status`).

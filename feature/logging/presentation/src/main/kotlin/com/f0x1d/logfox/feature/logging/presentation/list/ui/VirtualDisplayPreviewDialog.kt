@@ -765,11 +765,13 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         // taps/swipes, the frame's downscaled size only describes the thumbnail
         val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
         val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
-        val signature = "$displayId|$shownWidth|$shownHeight|$currentFps"
+        val logRecording = isLogRecordingActive()
+        val signature = "$displayId|$shownWidth|$shownHeight|$currentFps|$logRecording"
 
         if (signature != lastStatusSignature) {
             lastStatusSignature = signature
             val fpsSuffix = if (currentFps > 0) " · $currentFps fps" else ""
+            val recSuffix = if (logRecording) " · ● REC" else ""
 
             setStatusText(
                 (if (displayId != null) {
@@ -781,7 +783,7 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                     )
                 } else {
                     getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
-                }) + fpsSuffix,
+                }) + fpsSuffix + recSuffix,
             )
         }
 
@@ -1019,7 +1021,11 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         val label = logRecordButtonText()
 
-        if (logRecordButton.text != label) logRecordButton.text = label
+        if (logRecordButton.text != label) {
+            logRecordButton.text = label
+            // The status line carries the same ● REC marker: rebuild it on the next frame
+            lastStatusSignature = ""
+        }
     }
 
     /**

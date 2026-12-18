@@ -155,6 +155,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 StateProbe.None -> {
                     lastEmptyStateAt = now
+                    // A host that vanished on its own must not leave the display's log
+                    // recording open for the rest of the process
+                    finishLogRecordingIfActive()
                     null
                 }
 
@@ -180,6 +183,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             knownDisplayId = null
             hostSuspectDead = false
             lastEmptyStateAt = SystemClock.elapsedRealtime()
+            finishLogRecordingIfActive()
 
             return@withContext null
         }
@@ -196,6 +200,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 knownDisplayId = null
                 hostSuspectDead = false
                 lastEmptyStateAt = SystemClock.elapsedRealtime()
+                finishLogRecordingIfActive()
 
                 null
             }
@@ -203,6 +208,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // Could not check: keep reporting the display instead of inventing a failure
             HostProbe.Unknown -> stateId
         }
+    }
+
+    /** Finalizes the display's own log recording when the display disappeared on its own. */
+    private suspend fun finishLogRecordingIfActive() {
+        runCatching { virtualDisplayLogRecorder.stop() }
+            .onFailure { Timber.w(it, "Failed to finish virtual display log recording") }
     }
 
     override suspend fun runningDisplaySize(): String? = withContext(ioDispatcher) {

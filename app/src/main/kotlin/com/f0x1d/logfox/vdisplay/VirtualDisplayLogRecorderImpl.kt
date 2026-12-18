@@ -33,10 +33,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
-import java.io.OutputStreamWriter
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,7 +86,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     }
 
     private var recordingFile: File? = null
-    private var writer: BufferedWriter? = null
+    private var writer: OutputStream? = null
     private var recordingTime = 0L
     private var recordingTitle = ""
     private var writtenLines = 0
@@ -103,8 +102,9 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     .format(Date(recordingTime))
                 val file = uniqueRecordingFile("$baseName$FILE_SUFFIX")
                 recordingFile = file
-                // One writer per session instead of open/append/close per log batch
-                writer = BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8))
+                // One stream per session instead of open/append/close per log batch; no
+                // user-space buffering, so a failed write cannot leave half a batch behind
+                writer = FileOutputStream(file, true)
                 recordingTitle = "${context.getString(Strings.virtual_display_log_record_title)} " +
                     "${formatTimestamp(recordingTime)}"
 
@@ -229,8 +229,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     count++
                 }
 
-                if (count > 0) {
-                    appendChunk(chunk.toString() + "\n")
+                if (count > 0 && appendChunk(chunk.toString() + "\n")) {
                     writtenLines += count
                 }
             }
@@ -267,16 +266,16 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             line.content.contains(query, ignoreCase = ignoreCase)
     }
 
-    private suspend fun appendChunk(text: String) {
-        val out = writer ?: return
+    private suspend fun appendChunk(text: String): Boolean {
+        val out = writer ?: return false
 
         var attempt = 0
         while (attempt < 3) {
             val written = runCatching {
-                out.write(text)
+                out.write(text.toByteArray(Charsets.UTF_8))
                 out.flush()
             }.isSuccess
-            if (written) return
+            if (written) return true
 
             attempt++
             if (attempt < 3) {
@@ -285,6 +284,8 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         }
 
         Log.w(TAG, "could not append ${text.length} chars to ${recordingFile?.absolutePath}")
+
+        return false
     }
 
     private fun formatTimestamp(time: Long): String =
