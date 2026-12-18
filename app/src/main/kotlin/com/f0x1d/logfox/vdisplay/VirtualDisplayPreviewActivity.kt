@@ -1,0 +1,1224 @@
+package com.f0x1d.logfox.vdisplay
+
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.drawable.Drawable
+import android.os.Bundle
+import android.os.SystemClock
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.isVisible
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.f0x1d.logfox.R
+import com.f0x1d.logfox.core.context.toast
+import com.f0x1d.logfox.databinding.ActivityVirtualDisplayPreviewBinding
+import com.f0x1d.logfox.databinding.ItemVirtualDisplayAppBinding
+import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayApp
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecording
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
+import com.f0x1d.logfox.feature.strings.Strings
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import javax.inject.Inject
+
+/**
+ * Full-screen page for the hidden virtual display.
+ *
+ * Replaces the old all-in-one dialog (whose scrollable wall of buttons was hard to use): the
+ * page shows the live preview on top with a compact key/app/fullscreen toolbar, and the list of
+ * launchable apps below it, the way a remote-screen app is laid out. Less frequent actions
+ * (log window, recording, script, view size, stop) live in the toolbar overflow.
+ */
+@AndroidEntryPoint
+class VirtualDisplayPreviewActivity : AppCompatActivity() {
+
+    @Inject
+    lateinit var virtualDisplayUseCase: VirtualDisplayUseCase
+
+    @Inject
+    lateinit var recorder: VirtualDisplayRecorder
+
+    @Inject
+    lateinit var playRecordingUseCase: PlayVirtualDisplayRecordingUseCase
+
+    @Inject
+    lateinit var logRecorder: VirtualDisplayLogRecorder
+
+    private lateinit var binding: ActivityVirtualDisplayPreviewBinding
+
+    private var captureJob: Job? = null
+
+    /** True while the host FIFO stream is actively delivering frames. */
+    @Volatile
+    private var streamActive = false
+
+    /** Whether the display is currently known to be running. */
+    @Volatile
+    private var displayRunning = true
+
+    private var hasFrame = false
+    private var lastStatusSignature = ""
+
+    private var frameWidth = 0
+    private var frameHeight = 0
+    private val decodeBuffers = arrayOfNulls<Bitmap>(2)
+    private var decodeBufferIndex = 0
+
+    private var fpsWindowStart = 0L
+    private var fpsFrames = 0
+    private var currentFps = 0
+
+    private var cachedDisplayId: Int? = null
+    private var lastGeometryRefreshAt = 0L
+    private var displayWidth = 0
+    private var displayHeight = 0
+
+    private var lastTouch: Pair<Float, Float> = -1f to -1f
+    private var dragStart: Pair<Float, Float> = -1f to -1f
+    private var dragStartAt = 0L
+    private var dragHandledByFling = false
+    private var gestureDetector: GestureDetector? = null
+
+    private var fullscreen = false
+
+    private var allApps: List<VirtualDisplayApp> = emptyList()
+    private val shownApps = ArrayList<VirtualDisplayApp>()
+    private val appIcons = HashMap<String, Drawable?>()
+    private lateinit var appsAdapter: AppsAdapter
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        binding = ActivityVirtualDisplayPreviewBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.toolbar.setOnMenuItemClickListener { item -> onMenuItem(item.itemId) }
+
+        restorePreviewSize()
+        setupPreview()
+        setupActions()
+        setupApps()
+        updateMenuLabels()
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                logRecorder.state.collect {
+                    updateMenuLabels()
+                    lastStatusSignature = ""
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+
+        loadApps()
+        startCaptureLoop()
+    }
+
+    override fun onStop() {
+        captureJob?.cancel()
+        captureJob = null
+        streamActive = false
+
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        binding.previewImage.setImageDrawable(null)
+        decodeBuffers.fill(null)
+
+        super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+
+        // The preview size is expressed in weights / dp: re-apply it after a rotation
+        restorePreviewSize()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Toolbar / menu
+    // ---------------------------------------------------------------------------------------
+
+    private fun onMenuItem(itemId: Int): Boolean = when (itemId) {
+        R.id.action_restart -> {
+            restartDisplay()
+            true
+        }
+
+        R.id.action_refresh -> {
+            refreshNow(force = true)
+            true
+        }
+
+        R.id.action_log_window -> {
+            toggleLogWindow()
+            true
+        }
+
+        R.id.action_record_steps -> {
+            toggleStepRecording()
+            true
+        }
+
+        R.id.action_replay -> {
+            showReplayPicker()
+            true
+        }
+
+        R.id.action_record_logs -> {
+            toggleLogRecording()
+            true
+        }
+
+        R.id.action_script -> {
+            showScriptDialog()
+            true
+        }
+
+        R.id.action_open_component -> {
+            showComponentDialog()
+            true
+        }
+
+        R.id.action_view_size -> {
+            showViewSizeDialog()
+            true
+        }
+
+        R.id.action_stop -> {
+            stopDisplay()
+            true
+        }
+
+        else -> false
+    }
+
+    private fun updateMenuLabels() {
+        val menu = binding.toolbar.menu
+
+        menu.findItem(R.id.action_log_window)?.title = getString(
+            if (virtualDisplayUseCase.isLogWindowVisible()) {
+                Strings.virtual_display_hide_log_window
+            } else {
+                Strings.virtual_display_show_log_window
+            },
+        )
+
+        menu.findItem(R.id.action_record_steps)?.title = getString(
+            if (recorder.isRecording()) Strings.virtual_display_record_stop
+            else Strings.virtual_display_record_steps,
+        )
+
+        menu.findItem(R.id.action_record_logs)?.title = getString(
+            if (logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING) {
+                Strings.virtual_display_log_record_stop
+            } else {
+                Strings.virtual_display_log_record_start
+            },
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Preview: state, capture loop, gestures
+    // ---------------------------------------------------------------------------------------
+
+    private fun setupPreview() {
+        binding.placeholderButton.setOnClickListener {
+            if (displayRunning) {
+                refreshNow(force = true)
+            } else {
+                startDisplay()
+            }
+        }
+
+        gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onFling(
+                    first: MotionEvent?,
+                    second: MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float,
+                ): Boolean {
+                    if (first == null) return false
+
+                    dragHandledByFling = true
+
+                    val from = toDisplayPoint(first.x, first.y)
+                    val to = toDisplayPoint(second.x, second.y)
+
+                    if (from[0] < 0 || to[0] < 0) return false
+
+                    lifecycleScope.launch {
+                        runCatching {
+                            virtualDisplayUseCase.swipe(from[0], from[1], to[0], to[1])
+                        }.getOrDefault(false)
+                    }
+
+                    return true
+                }
+            },
+        )
+
+        binding.previewImage.setOnClickListener {
+            val x = lastTouch.first
+            val y = lastTouch.second
+
+            if (frameWidth <= 0 || frameHeight <= 0 || x < 0 || y < 0) return@setOnClickListener
+
+            val point = toDisplayPoint(x, y)
+
+            if (point[0] < 0 || point[1] < 0) return@setOnClickListener
+
+            lifecycleScope.launch {
+                runCatching { virtualDisplayUseCase.tap(point[0], point[1]) }
+            }
+        }
+
+        binding.previewImage.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouch = event.x to event.y
+                    dragStart = event.x to event.y
+                    dragStartAt = SystemClock.elapsedRealtime()
+                    dragHandledByFling = false
+                }
+            }
+
+            gestureDetector?.onTouchEvent(event)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_UP -> {
+                    lastTouch = event.x to event.y
+
+                    val start = dragStart
+                    dragStart = -1f to -1f
+
+                    // A slow drag used to do nothing (neither a click nor a fling): scrolling
+                    // inside an app on the display needs exactly this path
+                    if (!dragHandledByFling && start.first >= 0f) {
+                        val dx = event.x - start.first
+                        val dy = event.y - start.second
+                        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+
+                        if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                            val from = toDisplayPoint(start.first, start.second)
+                            val to = toDisplayPoint(event.x, event.y)
+
+                            if (from[0] >= 0 && to[0] >= 0) {
+                                val duration = (SystemClock.elapsedRealtime() - dragStartAt)
+                                    .coerceIn(50L, 2_000L)
+                                    .toInt()
+
+                                lifecycleScope.launch {
+                                    runCatching {
+                                        virtualDisplayUseCase.swipe(
+                                            from[0],
+                                            from[1],
+                                            to[0],
+                                            to[1],
+                                            duration,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    dragStart = -1f to -1f
+                }
+            }
+
+            false
+        }
+    }
+
+    private fun toDisplayPoint(viewX: Float, viewY: Float): IntArray {
+        val width = frameWidth
+        val height = frameHeight
+
+        if (width <= 0 || height <= 0) return intArrayOf(-1, -1)
+
+        val point = floatArrayOf(viewX, viewY)
+        val inverse = Matrix()
+
+        if (!binding.previewImage.imageMatrix.invert(inverse)) return intArrayOf(-1, -1)
+
+        inverse.mapPoints(point)
+
+        val frameX = point[0]
+        val frameY = point[1]
+
+        if (frameX < 0f || frameY < 0f || frameX > width || frameY > height) return intArrayOf(-1, -1)
+
+        val targetWidth = displayWidth.takeIf { it > 0 } ?: width
+        val targetHeight = displayHeight.takeIf { it > 0 } ?: height
+
+        return intArrayOf(
+            (frameX * targetWidth / width).toInt().coerceIn(0, targetWidth - 1),
+            (frameY * targetHeight / height).toInt().coerceIn(0, targetHeight - 1),
+        )
+    }
+
+    private fun startCaptureLoop() {
+        captureJob?.cancel()
+
+        if (!displayRunning) return
+
+        captureJob = lifecycleScope.launch {
+            var allowStream = true
+
+            while (isActive && displayRunning) {
+                if (allowStream) {
+                    var streamedFrames = 0
+                    streamActive = false
+
+                    runCatching {
+                        virtualDisplayUseCase.previewStream(STREAM_WIDTH).collect { frame ->
+                            streamedFrames++
+                            streamActive = true
+                            onStreamFrame(frame)
+                        }
+                    }
+
+                    streamActive = false
+
+                    if (!isActive || !displayRunning) break
+
+                    if (streamedFrames > 0) {
+                        delay(STREAM_RESTART_DELAY_MS)
+                        continue
+                    }
+
+                    allowStream = false
+                }
+
+                while (isActive && displayRunning) {
+                    val startedAt = SystemClock.elapsedRealtime()
+                    val shown = captureOnce()
+                    val elapsed = SystemClock.elapsedRealtime() - startedAt
+
+                    if (shown) {
+                        delay((LIVE_INTERVAL_MS - elapsed).coerceAtLeast(0L))
+                    } else {
+                        delay(CAPTURE_FAIL_RETRY_MS)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshNow(force: Boolean) {
+        // While the live stream delivers frames an action's effect arrives on its own; the
+        // polling fallback (and an explicit refresh) restarts the loop
+        if (force || !streamActive) startCaptureLoop()
+    }
+
+    private suspend fun onStreamFrame(frame: ByteArray) {
+        if (isFinishing || isDestroyed) return
+
+        val bitmap = withContext(Dispatchers.Default) { decodePreview(frame) } ?: return
+
+        displayFrame(bitmap)
+    }
+
+    private suspend fun captureOnce(): Boolean {
+        if (!displayRunning || isFinishing || isDestroyed) return false
+
+        val frame = runCatching { virtualDisplayUseCase.capturePreview() }.getOrNull()
+
+        val bitmap = frame?.let { bytes ->
+            withContext(Dispatchers.Default) { decodePreview(bytes) }
+        }
+
+        if (bitmap != null) {
+            displayFrame(bitmap)
+            return true
+        }
+
+        // Distinguish "display is gone" from "one frame failed": a stopped display must not
+        // keep the page saying "Capturing..." forever (which is exactly what the old dialog did)
+        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+        if (displayId == null) {
+            onDisplayStopped(fromLoop = true)
+            return false
+        }
+
+        cachedDisplayId = displayId
+
+        if (!hasFrame) {
+            lastStatusSignature = ""
+            binding.statusText.text = getString(Strings.virtual_display_preview_failed)
+        }
+
+        return false
+    }
+
+    private suspend fun displayFrame(bitmap: Bitmap) {
+        frameWidth = bitmap.width
+        frameHeight = bitmap.height
+        hasFrame = true
+
+        binding.placeholderBox.isVisible = false
+        binding.previewImage.isVisible = true
+        binding.previewImage.setImageBitmap(bitmap)
+
+        val now = SystemClock.elapsedRealtime()
+
+        if (lastGeometryRefreshAt == 0L || now - lastGeometryRefreshAt >= GEOMETRY_REFRESH_MS) {
+            lastGeometryRefreshAt = now
+            cachedDisplayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+            parseVirtualDisplayGeometry(
+                runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
+            )?.let { (width, height) ->
+                displayWidth = width
+                displayHeight = height
+            }
+
+            updateResolutionText()
+        }
+
+        val displayId = cachedDisplayId
+
+        if (fpsWindowStart == 0L) fpsWindowStart = now
+        fpsFrames++
+
+        if (now - fpsWindowStart >= FPS_WINDOW_MS) {
+            currentFps = (fpsFrames * 1000L / (now - fpsWindowStart)).toInt()
+            fpsFrames = 0
+            fpsWindowStart = now
+        }
+
+        val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
+        val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
+        val logRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
+        val signature = "$displayId|$shownWidth|$shownHeight|$currentFps|$logRecording"
+
+        if (signature != lastStatusSignature) {
+            lastStatusSignature = signature
+
+            val fpsSuffix = if (currentFps > 0) " · $currentFps fps" else ""
+            val recSuffix = if (logRecording) " · ● REC" else ""
+
+            binding.statusText.text = (if (displayId != null) {
+                getString(
+                    Strings.virtual_display_preview_live_display,
+                    shownWidth,
+                    shownHeight,
+                    displayId,
+                )
+            } else {
+                getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
+            }) + fpsSuffix + recSuffix
+        }
+    }
+
+    private fun updateResolutionText() {
+        binding.resolutionText.text = if (displayWidth > 0 && displayHeight > 0) {
+            getString(Strings.virtual_display_resolution, displayWidth, displayHeight)
+        } else {
+            ""
+        }
+    }
+
+    private fun decodePreview(bytes: ByteArray): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= MAX_PREVIEW_WIDTH) sample *= 2
+
+        val targetWidth = (bounds.outWidth / sample).coerceAtLeast(1)
+        val targetHeight = (bounds.outHeight / sample).coerceAtLeast(1)
+
+        val slot = decodeBufferIndex
+        val buffer = decodeBuffers[slot]
+
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+
+            if (buffer != null &&
+                !buffer.isRecycled &&
+                buffer.width == targetWidth &&
+                buffer.height == targetHeight &&
+                buffer.config == Bitmap.Config.ARGB_8888
+            ) {
+                inMutable = true
+                inBitmap = buffer
+            }
+        }
+
+        val decoded = runCatching {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        }.getOrNull() ?: BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+
+        if (decoded != null && decoded.config == Bitmap.Config.ARGB_8888) {
+            decodeBuffers[slot] = decoded
+            decodeBufferIndex = 1 - slot
+        }
+
+        decoded
+    }.getOrNull()
+
+    // ---------------------------------------------------------------------------------------
+    // Display lifecycle
+    // ---------------------------------------------------------------------------------------
+
+    private fun startDisplay() {
+        binding.statusText.text = getString(Strings.virtual_display_starting)
+
+        lifecycleScope.launch {
+            val filter = runCatching { virtualDisplayUseCase.currentFilter() }
+                .getOrDefault(VirtualDisplayFilter.NONE)
+
+            when (val result = runCatching { virtualDisplayUseCase.start(filter) }.getOrNull()) {
+                is VirtualDisplayUseCase.Result.Ready -> onDisplayStarted(result.displayId)
+
+                is VirtualDisplayUseCase.Result.Failed ->
+                    toast(getString(Strings.virtual_display_failed, result.message))
+
+                is VirtualDisplayUseCase.Result.ShizukuUnavailable ->
+                    toast(getString(Strings.virtual_display_shizuku_unavailable))
+
+                null -> toast(getString(Strings.virtual_display_failed, "unknown"))
+            }
+        }
+    }
+
+    private fun onDisplayStarted(displayId: Int) {
+        displayRunning = true
+        cachedDisplayId = displayId
+        hasFrame = false
+        lastGeometryRefreshAt = 0L
+        lastStatusSignature = ""
+        binding.statusText.text = getString(Strings.virtual_display_preview_loading)
+        showPlaceholder(
+            text = getString(Strings.virtual_display_preview_placeholder),
+            buttonText = getString(Strings.virtual_display_preview_refresh),
+        )
+
+        startCaptureLoop()
+    }
+
+    private fun onDisplayStopped(fromLoop: Boolean = false) {
+        displayRunning = false
+        streamActive = false
+
+        if (!fromLoop) {
+            captureJob?.cancel()
+            captureJob = null
+        }
+
+        hasFrame = false
+        cachedDisplayId = null
+        displayWidth = 0
+        displayHeight = 0
+        frameWidth = 0
+        frameHeight = 0
+        lastGeometryRefreshAt = 0L
+        lastStatusSignature = ""
+
+        binding.previewImage.setImageDrawable(null)
+        binding.statusText.text = getString(Strings.virtual_display_not_running)
+        binding.resolutionText.text = ""
+        showPlaceholder(
+            text = getString(Strings.virtual_display_not_running),
+            buttonText = getString(Strings.virtual_display_preview_start),
+        )
+    }
+
+    private fun showPlaceholder(text: String, buttonText: String) {
+        binding.placeholderText.text = text
+        binding.placeholderButton.text = buttonText
+        binding.placeholderBox.isVisible = true
+        binding.previewImage.isVisible = false
+    }
+
+    private fun stopDisplay() {
+        binding.statusText.text = getString(Strings.virtual_display_stopping)
+
+        captureJob?.cancel()
+        captureJob = null
+        streamActive = false
+
+        lifecycleScope.launch {
+            runCatching { virtualDisplayUseCase.stop() }
+            onDisplayStopped()
+            toast(getString(Strings.virtual_display_stopped))
+        }
+    }
+
+    private fun restartDisplay() {
+        binding.statusText.text = getString(Strings.virtual_display_restarting)
+        runCatching { recorder.cancel() }
+
+        captureJob?.cancel()
+        captureJob = null
+        streamActive = false
+
+        lifecycleScope.launch {
+            when (val result = runCatching { virtualDisplayUseCase.restart() }.getOrNull()) {
+                is VirtualDisplayUseCase.Result.Ready -> onDisplayStarted(result.displayId)
+
+                is VirtualDisplayUseCase.Result.Failed -> {
+                    onDisplayStopped()
+                    toast(getString(Strings.virtual_display_failed, result.message))
+                }
+
+                is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
+                    onDisplayStopped()
+                    toast(getString(Strings.virtual_display_shizuku_unavailable))
+                }
+
+                null -> {
+                    onDisplayStopped()
+                    toast(getString(Strings.virtual_display_failed, "unknown"))
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Quick actions: keys, apps, fullscreen, text
+    // ---------------------------------------------------------------------------------------
+
+    private fun setupActions() {
+        binding.buttonBackKey.setOnClickListener { sendKey("BACK") }
+        binding.buttonHomeKey.setOnClickListener { sendKey("HOME") }
+        binding.buttonRecentsKey.setOnClickListener { sendKey("APP_SWITCH") }
+
+        binding.buttonApps.setOnClickListener {
+            if (fullscreen) toggleFullscreen()
+
+            binding.appSearch.requestFocus()
+        }
+
+        binding.buttonFullscreen.setOnClickListener { toggleFullscreen() }
+
+        binding.textSend.setOnClickListener {
+            val text = binding.textInput.text.toString()
+
+            if (text.isNotEmpty()) {
+                runScript(listOf(VirtualDisplayAction.Text(text)))
+                binding.textInput.setText("")
+            }
+        }
+    }
+
+    private fun toggleFullscreen() {
+        fullscreen = !fullscreen
+        binding.bottomPanel.isVisible = !fullscreen
+    }
+
+    private fun sendKey(key: String) {
+        lifecycleScope.launch {
+            val ok = runCatching {
+                virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Key(key)))
+            }.getOrDefault(false)
+
+            if (ok) refreshNow(force = false)
+        }
+    }
+
+    private fun runScript(steps: List<VirtualDisplayAction>) {
+        if (steps.isEmpty()) {
+            toast(getString(Strings.virtual_display_actions_failed, 0))
+            return
+        }
+
+        lifecycleScope.launch {
+            val ok = runCatching { virtualDisplayUseCase.perform(steps) }.getOrDefault(false)
+
+            toast(
+                getString(
+                    if (ok) Strings.virtual_display_actions_done
+                    else Strings.virtual_display_actions_failed,
+                    steps.size,
+                ),
+            )
+
+            if (ok) refreshNow(force = false)
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // App list
+    // ---------------------------------------------------------------------------------------
+
+    private fun setupApps() {
+        appsAdapter = AppsAdapter()
+        binding.appList.layoutManager = LinearLayoutManager(this)
+        binding.appList.adapter = appsAdapter
+
+        binding.appSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+
+            override fun afterTextChanged(s: Editable?) = filterApps()
+        })
+    }
+
+    private fun loadApps() {
+        lifecycleScope.launch {
+            val apps = withContext(Dispatchers.IO) {
+                runCatching { virtualDisplayUseCase.launchableApps() }.getOrDefault(emptyList())
+            }
+
+            if (isFinishing || isDestroyed) return@launch
+
+            allApps = apps
+            filterApps()
+
+            binding.appsHint.text = getString(
+                if (apps.isEmpty()) Strings.virtual_display_apps_empty
+                else Strings.virtual_display_apps_list_hint,
+            )
+        }
+    }
+
+    private fun filterApps() {
+        val query = binding.appSearch.text?.toString()?.trim()?.lowercase().orEmpty()
+
+        shownApps.clear()
+
+        if (query.isEmpty()) {
+            shownApps.addAll(allApps)
+        } else {
+            allApps.forEach { app ->
+                if (app.label.lowercase().contains(query) ||
+                    app.packageName.lowercase().contains(query)
+                ) {
+                    shownApps.add(app)
+                }
+            }
+        }
+
+        if (::appsAdapter.isInitialized) appsAdapter.notifyDataSetChanged()
+    }
+
+    private fun launchApp(app: VirtualDisplayApp) {
+        lifecycleScope.launch {
+            val ok = runCatching {
+                virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Start(app.component)))
+            }.getOrDefault(false)
+
+            toast(
+                getString(
+                    if (ok) Strings.virtual_display_app_launched
+                    else Strings.virtual_display_app_launch_failed,
+                    app.label,
+                ),
+            )
+
+            if (ok) refreshNow(force = false)
+        }
+    }
+
+    private inner class AppsAdapter : RecyclerView.Adapter<AppsAdapter.Holder>() {
+
+        inner class Holder(val itemBinding: ItemVirtualDisplayAppBinding) :
+            RecyclerView.ViewHolder(itemBinding.root)
+
+        override fun getItemCount(): Int = shownApps.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+            val inflater = android.view.LayoutInflater.from(parent.context)
+            return Holder(ItemVirtualDisplayAppBinding.inflate(inflater, parent, false))
+        }
+
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            val app = shownApps[position]
+
+            holder.itemBinding.appLabel.text = app.label
+            holder.itemBinding.appPackage.text = app.packageName
+
+            val icon = appIcons.getOrPut(app.packageName) {
+                runCatching { packageManager.getApplicationIcon(app.packageName) }.getOrNull()
+            }
+            holder.itemBinding.appIcon.setImageDrawable(icon)
+            holder.itemBinding.root.setOnClickListener { launchApp(app) }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Overflow actions: log window, step recording, replay, log recording, script, component
+    // ---------------------------------------------------------------------------------------
+
+    private fun toggleLogWindow() {
+        lifecycleScope.launch {
+            val hide = virtualDisplayUseCase.isLogWindowVisible()
+
+            val ok = if (hide) {
+                runCatching { virtualDisplayUseCase.closeLogWindow() }.getOrDefault(false)
+            } else {
+                val filter = runCatching { virtualDisplayUseCase.currentFilter() }
+                    .getOrDefault(VirtualDisplayFilter.NONE)
+                runCatching { virtualDisplayUseCase.launchLogWindow(filter) }.getOrDefault(false)
+            }
+
+            toast(
+                getString(
+                    when {
+                        !ok -> Strings.virtual_display_log_window_failed
+                        hide -> Strings.virtual_display_log_window_hidden
+                        else -> Strings.virtual_display_log_window_shown
+                    },
+                ),
+            )
+
+            updateMenuLabels()
+        }
+    }
+
+    private fun toggleStepRecording() {
+        if (recorder.isRecording()) {
+            val recording = runCatching { recorder.stop() }.getOrNull()
+
+            toast(
+                if (recording != null) {
+                    getString(Strings.virtual_display_record_saved, recording.actions.size)
+                } else {
+                    getString(Strings.virtual_display_record_empty)
+                },
+            )
+        } else {
+            recorder.start(null)
+            toast(getString(Strings.virtual_display_record_started))
+        }
+
+        updateMenuLabels()
+    }
+
+    private fun showReplayPicker() {
+        val recordings = runCatching { recorder.list() }.getOrDefault(emptyList())
+
+        if (recordings.isEmpty()) {
+            toast(getString(Strings.virtual_display_record_none))
+            return
+        }
+
+        val labels = recordings.map { "${it.name} · ${it.actions.size}" }.toTypedArray()
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.virtual_display_record_replay)
+            .setItems(labels) { _, which -> playRecording(recordings[which]) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun playRecording(recording: VirtualDisplayRecording) {
+        lifecycleScope.launch {
+            val played = runCatching { playRecordingUseCase(recording.id) }.getOrDefault(false)
+
+            toast(
+                getString(
+                    if (played) Strings.virtual_display_record_played
+                    else Strings.virtual_display_record_replay_failed,
+                    recording.actions.size,
+                ),
+            )
+
+            if (played) refreshNow(force = false)
+        }
+    }
+
+    private fun toggleLogRecording() {
+        lifecycleScope.launch {
+            if (logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING) {
+                val recording = runCatching { logRecorder.stop() }.getOrNull()
+
+                toast(
+                    if (recording != null) {
+                        getString(Strings.virtual_display_log_record_saved, recording.title)
+                    } else {
+                        getString(Strings.virtual_display_log_record_empty)
+                    },
+                )
+            } else {
+                val filter = runCatching { virtualDisplayUseCase.currentFilter() }
+                    .getOrDefault(VirtualDisplayFilter.NONE)
+                val ok = runCatching { logRecorder.start(filter) }.getOrDefault(false)
+
+                toast(
+                    getString(
+                        if (ok) Strings.virtual_display_log_record_started
+                        else Strings.virtual_display_log_record_error,
+                    ),
+                )
+            }
+
+            updateMenuLabels()
+        }
+    }
+
+    private fun showScriptDialog() {
+        val input = EditText(this).apply {
+            hint = getString(Strings.virtual_display_actions_hint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isSingleLine = false
+            maxLines = 6
+            setText("tap 540 1200\nkey BACK")
+        }
+
+        val padding = (20 * resources.displayMetrics.density).toInt()
+        val container = FrameLayout(this).apply {
+            setPadding(padding, padding / 2, padding, 0)
+            addView(input)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.virtual_display_script)
+            .setView(container)
+            .setPositiveButton(Strings.virtual_display_actions_run) { _, _ ->
+                runScript(VirtualDisplayScript.parse(input.text.toString()))
+            }
+            .setNeutralButton(Strings.virtual_display_record_save) { _, _ ->
+                val steps = VirtualDisplayScript.parse(input.text.toString())
+                val saved = if (steps.isEmpty()) {
+                    null
+                } else {
+                    runCatching { recorder.save(null, steps) }.getOrNull()
+                }
+
+                toast(
+                    if (saved != null) {
+                        getString(Strings.virtual_display_record_saved, saved.actions.size)
+                    } else {
+                        getString(Strings.virtual_display_record_empty)
+                    },
+                )
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showComponentDialog() {
+        val input = EditText(this).apply {
+            hint = getString(Strings.virtual_display_launch_hint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isSingleLine = true
+        }
+
+        val padding = (20 * resources.displayMetrics.density).toInt()
+        val container = FrameLayout(this).apply {
+            setPadding(padding, padding / 2, padding, 0)
+            addView(input)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.virtual_display_open_component)
+            .setView(container)
+            .setPositiveButton(Strings.virtual_display_launch_run) { _, _ ->
+                val component = input.text.toString().trim()
+
+                if (component.isNotEmpty()) {
+                    runScript(listOf(VirtualDisplayAction.Start(component)))
+                } else {
+                    toast(getString(Strings.virtual_display_launch_hint))
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Preview size
+    // ---------------------------------------------------------------------------------------
+
+    private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun restorePreviewSize() {
+        val p = prefs()
+        applyPreviewSize(p.getString(PREF_VIEW_MODE, MODE_ADAPTIVE) ?: MODE_ADAPTIVE, p.getInt(PREF_VIEW_HEIGHT_DP, 0))
+    }
+
+    private fun savePreviewSize(mode: String, dp: Int) {
+        prefs().edit()
+            .putString(PREF_VIEW_MODE, mode)
+            .putInt(PREF_VIEW_HEIGHT_DP, dp)
+            .apply()
+    }
+
+    private fun applyPreviewSize(mode: String, dp: Int) {
+        val previewLp = binding.previewContainer.layoutParams as LinearLayout.LayoutParams
+        val panelLp = binding.bottomPanel.layoutParams as LinearLayout.LayoutParams
+
+        when (mode) {
+            MODE_SMALL -> {
+                previewLp.height = 0
+                previewLp.weight = 0.65f
+                panelLp.height = 0
+                panelLp.weight = 1f
+            }
+
+            MODE_LARGE -> {
+                previewLp.height = 0
+                previewLp.weight = 1.8f
+                panelLp.height = 0
+                panelLp.weight = 1f
+            }
+
+            MODE_CUSTOM -> {
+                val px = (dp * resources.displayMetrics.density).toInt()
+
+                if (dp > 0 && px > 0) {
+                    previewLp.height = px
+                    previewLp.weight = 0f
+                    panelLp.height = 0
+                    panelLp.weight = 1f
+                } else {
+                    previewLp.height = 0
+                    previewLp.weight = 1f
+                    panelLp.height = 0
+                    panelLp.weight = 1f
+                }
+            }
+
+            else -> {
+                previewLp.height = 0
+                previewLp.weight = 1f
+                panelLp.height = 0
+                panelLp.weight = 1f
+            }
+        }
+
+        binding.previewContainer.layoutParams = previewLp
+        binding.bottomPanel.layoutParams = panelLp
+    }
+
+    private fun showViewSizeDialog() {
+        val options = arrayOf(
+            getString(Strings.virtual_display_view_smaller),
+            getString(Strings.virtual_display_view_reset),
+            getString(Strings.virtual_display_view_larger),
+            getString(Strings.virtual_display_view_custom),
+        )
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.virtual_display_view_size)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        applyPreviewSize(MODE_SMALL, 0)
+                        savePreviewSize(MODE_SMALL, 0)
+                    }
+
+                    1 -> {
+                        applyPreviewSize(MODE_ADAPTIVE, 0)
+                        savePreviewSize(MODE_ADAPTIVE, 0)
+                    }
+
+                    2 -> {
+                        applyPreviewSize(MODE_LARGE, 0)
+                        savePreviewSize(MODE_LARGE, 0)
+                    }
+
+                    else -> promptCustomHeight()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun promptCustomHeight() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = getString(Strings.virtual_display_view_custom_hint)
+        }
+
+        val padding = (20 * resources.displayMetrics.density).toInt()
+        val container = FrameLayout(this).apply {
+            setPadding(padding, padding / 2, padding, 0)
+            addView(input)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.virtual_display_view_size)
+            .setView(container)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val dp = input.text.toString().trim().toIntOrNull()
+
+                if (dp == null || dp <= 0) {
+                    applyPreviewSize(MODE_ADAPTIVE, 0)
+                    savePreviewSize(MODE_ADAPTIVE, 0)
+                    toast(getString(Strings.virtual_display_view_auto_message))
+                } else {
+                    val clamped = dp.coerceIn(MIN_VIEW_HEIGHT_DP, MAX_VIEW_HEIGHT_DP)
+                    applyPreviewSize(MODE_CUSTOM, clamped)
+                    savePreviewSize(MODE_CUSTOM, clamped)
+                    toast(getString(Strings.virtual_display_view_height, clamped))
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private companion object {
+        const val LIVE_INTERVAL_MS = 200L
+        const val CAPTURE_FAIL_RETRY_MS = 1_500L
+        const val STREAM_RESTART_DELAY_MS = 800L
+        const val STREAM_WIDTH = 720
+        const val MAX_PREVIEW_WIDTH = 1080
+        const val GEOMETRY_REFRESH_MS = 750L
+        const val FPS_WINDOW_MS = 1_000L
+
+        const val PREFS_NAME = "vdisplay_preview"
+        const val PREF_VIEW_MODE = "view_mode"
+        const val PREF_VIEW_HEIGHT_DP = "view_height_dp"
+        const val MODE_ADAPTIVE = "adaptive"
+        const val MODE_SMALL = "small"
+        const val MODE_LARGE = "large"
+        const val MODE_CUSTOM = "custom"
+        const val MIN_VIEW_HEIGHT_DP = 80
+        const val MAX_VIEW_HEIGHT_DP = 4000
+    }
+}

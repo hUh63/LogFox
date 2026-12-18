@@ -63,6 +63,14 @@
         <!-- Started by the shell with an explicit display id (see VirtualDisplayUseCase), so it
              has to be exported. It only renders the buffered log lines and takes no input. -->
         <activity
+            android:name=".vdisplay.VirtualDisplayPreviewActivity"
+            android:exported="false"
+            android:label="@string/virtual_display"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name=".vdisplay.VirtualDisplayLogsActivity"
             android:excludeFromRecents="true"
             android:exported="true"

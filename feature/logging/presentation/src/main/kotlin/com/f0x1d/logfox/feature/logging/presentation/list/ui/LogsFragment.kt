@@ -534,17 +534,14 @@ internal class LogsFragment :
         refreshVirtualDisplayState()
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        // Registered once per Fragment: doing this in onResume added another lifecycle
-        // observer on every resume
-        childFragmentManager.setFragmentResultListener(
-            VirtualDisplayPreviewDialog.RESULT_CHANGED,
-            this,
-        ) { _, _ ->
-            if (view != null) refreshVirtualDisplayState()
-        }
+    private fun openVirtualDisplayPreview() {
+        val context = context ?: return
+        val intent = Intent().setClassName(
+            context.packageName,
+            "com.f0x1d.logfox.vdisplay.VirtualDisplayPreviewActivity",
+        )
+        runCatching { startActivity(intent) }
+            .onFailure { Log.w(LOGS_LOG_TAG, "opening the virtual display preview failed", it) }
     }
 
     /**
@@ -682,12 +679,9 @@ internal class LogsFragment :
             val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
             if (displayId != null) {
-                // Running: show the frame instead of silently stopping - the preview dialog's
-                // negative button is what releases the display
-                if (childFragmentManager.findFragmentByTag(TAG_VIRTUAL_DISPLAY_PREVIEW) == null) {
-                    VirtualDisplayPreviewDialog()
-                        .show(childFragmentManager, TAG_VIRTUAL_DISPLAY_PREVIEW)
-                }
+                // Running: open the full-screen preview page; stopping lives in its toolbar
+                // overflow, so the menu entry never silently kills the display
+                openVirtualDisplayPreview()
 
                 return@launch
             }
@@ -710,10 +704,7 @@ internal class LogsFragment :
 
                     // The display is invisible by design, so show what is on it right away:
                     // a start that only informs "running" looks like nothing happened
-                    if (childFragmentManager.findFragmentByTag(TAG_VIRTUAL_DISPLAY_PREVIEW) == null) {
-                        VirtualDisplayPreviewDialog()
-                            .show(childFragmentManager, TAG_VIRTUAL_DISPLAY_PREVIEW)
-                    }
+                    openVirtualDisplayPreview()
                 }
 
                 VirtualDisplayUseCase.Result.ShizukuUnavailable -> if (isAdded) {
@@ -1318,7 +1309,6 @@ internal class LogsFragment :
 // Diagnostics: visible in logcat (and in LogFox itself) for release builds too
 private const val LOGS_LOG_TAG = "LogFoxLogs"
 
-private const val TAG_VIRTUAL_DISPLAY_PREVIEW = "virtual-display-preview"
 
 /** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"

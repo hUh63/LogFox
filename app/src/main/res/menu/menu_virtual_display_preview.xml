@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_restart"
+        android:icon="@drawable/ic_vd_bolt"
+        android:title="@string/virtual_display_restart"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/action_refresh"
+        android:icon="@drawable/ic_vd_refresh"
+        android:title="@string/virtual_display_refresh"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/action_log_window"
+        android:title="@string/virtual_display_hide_log_window"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_record_steps"
+        android:title="@string/virtual_display_record_steps"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_replay"
+        android:title="@string/virtual_display_record_replay"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_record_logs"
+        android:title="@string/virtual_display_log_record_start"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_script"
+        android:title="@string/virtual_display_script"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_open_component"
+        android:title="@string/virtual_display_open_component"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_view_size"
+        android:title="@string/virtual_display_view_size"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_stop"
+        android:title="@string/virtual_display_stop"
+        app:showAsAction="never" />
+</menu>
