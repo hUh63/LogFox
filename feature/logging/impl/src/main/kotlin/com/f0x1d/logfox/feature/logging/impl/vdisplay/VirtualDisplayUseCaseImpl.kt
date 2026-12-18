@@ -840,7 +840,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             runCatching { virtualDisplayLogRecorder.stop() }
                 .onFailure { Timber.w(it, "Failed to finish virtual display log recording on stop") }
 
+            // After a process restart the display id is only in the state file: probe it so the
+            // task cleanup below still finds the display's tasks
             val stoppedDisplayId = knownDisplayId
+                ?: runCatching { (probeState() as? StateProbe.Running)?.displayId }.getOrNull()
 
             knownDisplayId = null
             knownSize = null

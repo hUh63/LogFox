@@ -376,6 +376,8 @@
     <string name="virtual_display_app_launched">Launched on the virtual display: %1$s</string>
     <string name="virtual_display_app_launch_failed">Could not launch %1$s on the virtual display</string>
     <string name="virtual_display_key_back">Back</string>
+    <string name="virtual_display_type_hint">Text to type on the display</string>
+    <string name="virtual_display_type_send">Type</string>
     <string name="virtual_display_stopping">Stopping…</string>
     <string name="virtual_display_restarting">Restarting…</string>
     <string name="virtual_display_not_running">The virtual display is not running</string>

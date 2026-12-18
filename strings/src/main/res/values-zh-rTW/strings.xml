@@ -281,6 +281,8 @@
     <string name="virtual_display_app_launched">已在虛擬屏啟動：%1$s</string>
     <string name="virtual_display_app_launch_failed">無法在虛擬屏啟動 %1$s</string>
     <string name="virtual_display_key_back">返回鍵</string>
+    <string name="virtual_display_type_hint">向虛擬屏輸入文字</string>
+    <string name="virtual_display_type_send">輸入</string>
     <string name="virtual_display_stopping">正在停止…</string>
     <string name="virtual_display_restarting">正在重新啟動…</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>

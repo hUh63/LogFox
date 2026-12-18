@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.TypedValue
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
@@ -42,6 +43,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import javax.inject.Inject
 
 /**
@@ -135,6 +137,11 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
     private var lastTouch: Pair<Float, Float> = -1f to -1f
 
+    /** Slow drag: like onFling, a drag across the frame becomes a swipe on the display. */
+    private var dragStart: Pair<Float, Float> = -1f to -1f
+    private var dragStartAt = 0L
+    private var dragHandledByFling = false
+
     private var gestureDetector: GestureDetector? = null
 
     /** Last host-log line, refreshed at most every few seconds while capturing fails. */
@@ -182,6 +189,8 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
                 ): Boolean {
                     if (first == null) return false
 
+                    dragHandledByFling = true
+
                     val from = toDisplayPoint(first.x, first.y)
                     val to = toDisplayPoint(second.x, second.y)
 
@@ -228,11 +237,61 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
 
         imageView.setOnTouchListener { view, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> lastTouch = event.x to event.y
-                MotionEvent.ACTION_UP -> lastTouch = event.x to event.y
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouch = event.x to event.y
+                    dragStart = event.x to event.y
+                    dragStartAt = SystemClock.elapsedRealtime()
+                    dragHandledByFling = false
+                }
             }
 
+            // The detector first: a fling is recognised inside ACTION_UP processing, and its
+            // flag decides whether the slow-drag path below must stay out of the way
             gestureDetector?.onTouchEvent(event)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_UP -> {
+                    lastTouch = event.x to event.y
+
+                    val start = dragStart
+                    dragStart = -1f to -1f
+
+                    // A slow drag used to do nothing at all (neither a click nor a fling):
+                    // scrolling a list inside an app on the display needs exactly this path
+                    if (!dragHandledByFling && start.first >= 0f) {
+                        val dx = event.x - start.first
+                        val dy = event.y - start.second
+                        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+                        if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                            val from = toDisplayPoint(start.first, start.second)
+                            val to = toDisplayPoint(event.x, event.y)
+
+                            if (from[0] >= 0 && to[0] >= 0) {
+                                val duration = (SystemClock.elapsedRealtime() - dragStartAt)
+                                    .coerceIn(50L, 2_000L)
+                                    .toInt()
+
+                                lifecycleScope.launch {
+                                    runCatching {
+                                        virtualDisplayUseCase.swipe(
+                                            from[0],
+                                            from[1],
+                                            to[0],
+                                            to[1],
+                                            duration,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    dragStart = -1f to -1f
+                }
+            }
 
             // false: the click listener above still receives the gesture
             false
@@ -547,6 +606,31 @@ class VirtualDisplayPreviewDialog : DialogFragment() {
         appsRow.addView(openAppButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         appsRow.addView(backButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(appsRow)
+
+        // Type into whatever has focus on the display (search fields, chat boxes, ...)
+        val typeRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val typeInput = EditText(context).apply {
+            hint = context.getString(Strings.virtual_display_type_hint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isSingleLine = true
+        }
+
+        val typeButton = Button(context).apply {
+            text = context.getString(Strings.virtual_display_type_send)
+            setOnClickListener {
+                val text = typeInput.text.toString()
+
+                if (text.isNotEmpty()) {
+                    runScript(listOf(VirtualDisplayAction.Text(text)))
+                    typeInput.setText("")
+                }
+            }
+        }
+
+        typeRow.addView(typeInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        typeRow.addView(typeButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(typeRow)
 
         // Management actions live inside the scroll view instead of the dialog's button row.
         // Three buttons (Close / Stop / Restart) next to each other in that row were clipped on
