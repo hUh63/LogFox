@@ -110,7 +110,8 @@ class VirtualDisplayTool(
                     JsonObject().apply {
                         addProperty("type", "string")
                         addProperty(
-                                    "status | start | stop | restart | preview | screenshot | filter | " +
+                            "description",
+                            "status | start | stop | restart | preview | screenshot | filter | " +
                                 "log_window | log_record | script | tap | swipe | text | key | launch | apps | record_*",
                         )
                     },
