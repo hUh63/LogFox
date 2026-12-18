@@ -30,8 +30,10 @@ import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -77,6 +79,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     /** Input steps are serialised so a replay and a manual tap never interleave mid-script. */
     private val actionMutex = Mutex()
+
+    /**
+     * Readers for [streamCommand]. A single privileged capture needs a thread the timeout can
+     * abandon (a blocking pipe read ignores coroutine cancellation), but creating a fresh
+     * executor per frame spawned a thread for every polled preview frame. One cached pool reuses
+     * idle threads; the timed-out thread is released as soon as its process is destroyed.
+     */
+    private val captureReaders: ExecutorService = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "vdisplay-capture").apply { isDaemon = true }
+    }
 
     /**
      * Display id of a host this process started.
@@ -564,15 +576,34 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         val input = process.output
         val frames = Channel<ByteArray>(Channel.CONFLATED)
+        val lastFrameAt = AtomicLong(SystemClock.elapsedRealtime())
 
         val readerJob = launch(ioDispatcher) {
             try {
                 while (isActive) {
                     val frame = readStreamFrame(input) ?: break
+                    lastFrameAt.set(SystemClock.elapsedRealtime())
                     frames.trySend(frame)
                 }
             } finally {
                 frames.close()
+            }
+        }
+
+        // The host replays its last frame every 700 ms while the screen is static, so a long
+        // silence means the host died or stopped encoding. A blocking read on the FIFO would
+        // otherwise keep the stream (and the preview page's "live" state) alive forever on the
+        // last frame; closing the channel ends the flow so the caller can fall back to polling
+        // and detect that the display is gone.
+        val watchdogJob = launch(ioDispatcher) {
+            while (isActive) {
+                delay(STREAM_WATCHDOG_TICK_MS)
+
+                if (SystemClock.elapsedRealtime() - lastFrameAt.get() >= STREAM_IDLE_TIMEOUT_MS) {
+                    frames.close()
+                    runCatching { process.destroy() }
+                    break
+                }
             }
         }
 
@@ -590,6 +621,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             }
         } finally {
             readerJob.cancel()
+            watchdogJob.cancel()
             runCatching { input.close() }
             runCatching { process.destroy() }
 
@@ -671,12 +703,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private fun streamCommand(script: String, timeoutMs: Long): ByteArray? = runCatching {
         val process = shizukuTerminal.execute("sh", "-c", script) ?: return@runCatching null
 
-        val reader = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "vdisplay-capture").apply { isDaemon = true }
-        }
-
         try {
-            val future = reader.submit(Callable {
+            val future = captureReaders.submit(Callable {
                 runCatching { process.output.use { it.readBytes() } }.getOrNull()
             })
 
@@ -687,7 +715,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             Timber.d(throwable, "Streaming virtual display capture failed")
             null
         } finally {
-            reader.shutdownNow()
             runCatching { process.output.close() }
             runCatching { process.destroy() }
         }
@@ -1226,6 +1253,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** Time a streaming preview waits for its first frame before falling back to polling. */
         const val STREAM_FIRST_FRAME_TIMEOUT_MS = 2_500L
+
+        /**
+         * Silence that ends a running stream: the host replays its last frame every 700 ms
+         * even when the screen is static, so 5 s without a byte means the stream is dead.
+         */
+        const val STREAM_IDLE_TIMEOUT_MS = 5_000L
+        const val STREAM_WATCHDOG_TICK_MS = 500L
         const val MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024
 
         /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */

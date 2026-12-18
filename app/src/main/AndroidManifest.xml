@@ -60,8 +60,8 @@
             </intent-filter>
         </activity>
 
-        <!-- Started by the shell with an explicit display id (see VirtualDisplayUseCase), so it
-             has to be exported. It only renders the buffered log lines and takes no input. -->
+        <!-- Full-screen preview/control page (preview, keys, app list, script/record menu). Opened
+             from the Logs menu; not exported. -->
         <activity
             android:name=".vdisplay.VirtualDisplayPreviewActivity"
             android:exported="false"
@@ -70,6 +70,8 @@
             android:theme="@style/Theme.LogFox"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- Started by the shell with an explicit display id (see VirtualDisplayUseCase), so it
+             has to be exported. It only renders the buffered log lines and takes no input. -->
         <activity
             android:name=".vdisplay.VirtualDisplayLogsActivity"
             android:excludeFromRecents="true"

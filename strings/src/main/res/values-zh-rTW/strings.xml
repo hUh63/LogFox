@@ -279,6 +279,7 @@
     <string name="virtual_display_apps_search_hint">搜尋應用</string>
     <string name="virtual_display_apps_loading">正在載入應用…</string>
     <string name="virtual_display_apps_empty">沒有可啟動的應用</string>
+    <string name="virtual_display_apps_no_match">沒有相符的應用</string>
     <string name="virtual_display_app_launched">已在虛擬屏啟動：%1$s</string>
     <string name="virtual_display_app_launch_failed">無法在虛擬屏啟動 %1$s</string>
     <string name="virtual_display_key_back">返回鍵</string>

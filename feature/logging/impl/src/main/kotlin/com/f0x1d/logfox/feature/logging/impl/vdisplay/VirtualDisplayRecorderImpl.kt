@@ -105,7 +105,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }
 
     /** Builds the recording, keeps the list ordered and bounded, and writes it once. */
-    private fun persist(name: String, actions: List<VirtualDisplayAction>): VirtualDisplayRecording {
+    private fun persist(name: String, actions: List<VirtualDisplayAction>): VirtualDisplayRecording? {
         val recording = VirtualDisplayRecording(
             // Two saves in the same millisecond used to share an id, which made get() return
             // the wrong one and delete() remove both
@@ -117,13 +117,15 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
         val existing = list()
 
-        write(
+        val stored = write(
             (existing + recording)
                 .sortedByDescending { it.createdAt }
                 .take(MAX_RECORDINGS),
         )
 
-        return recording
+        // A failed write must not report a recording that is not on disk (it would vanish on
+        // the next process start)
+        return if (stored) recording else null
     }
 
     override fun append(action: VirtualDisplayAction) {
@@ -171,13 +173,12 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         list().firstOrNull { recording -> recording.id == id }
 
     override fun delete(id: String): Boolean {
-        val remaining = list().filterNot { it.id == id }
+        val existing = list()
+        val remaining = existing.filterNot { it.id == id }
 
-        if (remaining.size == list().size) return false
+        if (remaining.size == existing.size) return false
 
-        write(remaining)
-
-        return true
+        return write(remaining)
     }
 
     // A fresh formatter per call: SimpleDateFormat is not thread-safe and this is called from
@@ -293,27 +294,34 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         }
     }
 
-    private fun write(recordings: List<VirtualDisplayRecording>) {
-        cached = recordings
+    private fun write(recordings: List<VirtualDisplayRecording>): Boolean = runCatching {
+        val target = file
+        target.parentFile?.mkdirs()
 
-        runCatching {
-            val target = file
-            target.parentFile?.mkdirs()
-
-            val json = JSONObject().apply {
-                put(
-                    KEY_RECORDINGS,
-                    JSONArray().apply { recordings.forEach { recording -> put(encodeRecording(recording)) } },
-                )
-            }
-
-            val temporary = File(target.parentFile, "${target.name}.tmp")
-            temporary.writeText(json.toString())
-            temporary.renameTo(target)
-        }.onFailure { throwable ->
-            Timber.w(throwable, "Writing virtual display recordings failed")
+        val json = JSONObject().apply {
+            put(
+                KEY_RECORDINGS,
+                JSONArray().apply { recordings.forEach { recording -> put(encodeRecording(recording)) } },
+            )
         }
-    }
+
+        val temporary = File(target.parentFile, "${target.name}.tmp")
+        temporary.writeText(json.toString())
+
+        // renameTo() refuses to replace an existing file on some file systems; fall back to
+        // removing the target first instead of silently keeping the old contents while the
+        // in-memory cache claims the new list
+        if (!temporary.renameTo(target)) {
+            if (target.exists() && !target.delete()) error("could not replace ${target.name}")
+            if (!temporary.renameTo(target)) error("could not move ${temporary.name}")
+        }
+
+        cached = recordings
+        true
+    }.onFailure { throwable ->
+        Timber.w(throwable, "Writing virtual display recordings failed")
+    }.getOrDefault(false)
+}
 
     private companion object {
         const val DIR_NAME = "virtual_display"

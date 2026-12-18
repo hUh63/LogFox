@@ -364,6 +364,7 @@
     <string name="virtual_display_apps_search_hint">搜索应用</string>
     <string name="virtual_display_apps_loading">正在加载应用…</string>
     <string name="virtual_display_apps_empty">没有可启动的应用</string>
+    <string name="virtual_display_apps_no_match">没有匹配的应用</string>
     <string name="virtual_display_app_launched">已在虚拟屏启动：%1$s</string>
     <string name="virtual_display_app_launch_failed">无法在虚拟屏启动 %1$s</string>
     <string name="virtual_display_key_back">返回键</string>

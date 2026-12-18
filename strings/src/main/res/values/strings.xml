@@ -374,6 +374,7 @@
     <string name="virtual_display_apps_search_hint">Search apps</string>
     <string name="virtual_display_apps_loading">Loading apps…</string>
     <string name="virtual_display_apps_empty">No launchable apps</string>
+    <string name="virtual_display_apps_no_match">No matching apps</string>
     <string name="virtual_display_app_launched">Launched on the virtual display: %1$s</string>
     <string name="virtual_display_app_launch_failed">Could not launch %1$s on the virtual display</string>
     <string name="virtual_display_key_back">Back</string>

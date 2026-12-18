@@ -231,6 +231,9 @@ class VirtualDisplayTool(
         "width" to prop("integer"),
         "height" to prop("integer"),
         "message" to prop("string"),
+        "log_window" to prop("boolean"),
+        "log_recording" to prop("boolean"),
+        "step_recording" to prop("boolean"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -309,10 +312,12 @@ class VirtualDisplayTool(
             runCatching { virtualDisplayUseCase.isLogWindowVisible() }.getOrDefault(false)
         val windowState = if (windowVisible) "shown" else "hidden"
         val logRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
+        val stepRecording = runCatching { recorder.isRecording() }.getOrDefault(false)
 
         return ToolResult.text(
             "virtual display: $state (log window $windowState, Shizuku $shizuku" +
-                (if (logRecording) ", log recording on" else "") + ")",
+                (if (logRecording) ", log recording on" else "") +
+                (if (stepRecording) ", step recording on" else "") + ")",
             JsonObject().apply {
                 addProperty("action", "status")
                 addProperty("supported", supported)
@@ -320,6 +325,7 @@ class VirtualDisplayTool(
                 size?.let { addProperty("size", it) }
                 addProperty("log_window", windowVisible)
                 addProperty("log_recording", logRecording)
+                addProperty("step_recording", stepRecording)
             },
         )
     }
@@ -449,7 +455,8 @@ class VirtualDisplayTool(
             all
         } else {
             all.filter { app ->
-                app.label.lowercase().contains(query) || app.packageName.lowercase().contains(query)
+                app.label.contains(query, ignoreCase = true) ||
+                    app.packageName.contains(query, ignoreCase = true)
             }
         }
 
