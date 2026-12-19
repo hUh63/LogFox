@@ -52,6 +52,9 @@ sealed interface VirtualDisplayAction {
  */
 object VirtualDisplayScript {
 
+    // Compiled once: scripts can hold dozens of steps and were recompiling the pattern per step
+    private val WHITESPACE = Regex("\\s+")
+
     fun parse(script: String): List<VirtualDisplayAction> = script
         .lineSequence()
         .map { it.trim() }
@@ -66,13 +69,13 @@ object VirtualDisplayScript {
         return runCatching {
             when (keyword) {
                 "tap", "click" -> {
-                    val parts = rest.split(Regex("\\s+"))
+                    val parts = rest.split(WHITESPACE)
 
                     VirtualDisplayAction.Tap(parts[0].toInt(), parts[1].toInt())
                 }
 
                 "swipe" -> {
-                    val parts = rest.split(Regex("\\s+"))
+                    val parts = rest.split(WHITESPACE)
 
                     VirtualDisplayAction.Swipe(
                         fromX = parts[0].toInt(),

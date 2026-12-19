@@ -118,7 +118,15 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 writtenLines = 0
                 stateValue.value = VirtualDisplayLogRecordingState.RECORDING
                 recordingJob = scope.launch {
-                    runRecording(filter, baselineId)
+                    try {
+                        runRecording(filter, baselineId)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        // An uncaught throwable on this supervisor scope would hit the default
+                        // uncaught handler and kill the process; keep the session stoppable
+                        Log.w(TAG, "virtual display log recording stopped unexpectedly", throwable)
+                    }
                 }
                 true
             }

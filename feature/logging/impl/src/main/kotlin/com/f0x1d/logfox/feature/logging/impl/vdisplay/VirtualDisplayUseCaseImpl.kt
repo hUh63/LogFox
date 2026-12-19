@@ -829,7 +829,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         is VirtualDisplayAction.Key -> {
             // Only a plain key name/code: `input` takes one token here, and anything else
             // would be a second command
-            if (key.matches(Regex("[A-Za-z0-9_]+"))) "input -d \$D keyevent $key" else null
+            if (key.matches(KEY_PATTERN)) "input -d \$D keyevent $key" else null
         }
 
         is VirtualDisplayAction.Text -> {
@@ -855,7 +855,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         is VirtualDisplayAction.Start -> {
-            if (component.matches(Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\\$]+"))) {
+            if (component.matches(COMPONENT_PATTERN)) {
                 // The component is single-quoted: a `$` inside a nested class name would
                 // otherwise be expanded by the shell. If `am start --display` is refused (some
                 // ROMs restrict it), ask the host to do it from its shell context instead.
@@ -1208,6 +1208,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     private companion object {
+        private val KEY_PATTERN = Regex("[A-Za-z0-9_]+")
+        private val COMPONENT_PATTERN = Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\\$]+")
         private val STACK_DISPLAY_REGEX = Regex("displayId=([0-9]+)")
         private val STACK_TASK_REGEX = Regex("taskId=([0-9]+)")
 

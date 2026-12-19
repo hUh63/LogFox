@@ -120,6 +120,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var allApps: List<VirtualDisplayApp> = emptyList()
     private val shownApps = ArrayList<VirtualDisplayApp>()
     private val appIcons = HashMap<String, Drawable?>()
+    private val iconRequests = HashSet<String>()
     private lateinit var appsAdapter: AppsAdapter
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -879,6 +880,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private fun setupApps() {
         appsAdapter = AppsAdapter()
         binding.appList.layoutManager = LinearLayoutManager(this)
+        // Rows rebind when an asynchronously loaded icon arrives; item animations would
+        // cross-fade a single row and flash the list while scrolling
+        binding.appList.itemAnimator = null
         binding.appList.adapter = appsAdapter
 
         binding.appSearch.addTextChangedListener(object : TextWatcher {
@@ -972,11 +976,39 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             holder.itemBinding.appLabel.text = app.label
             holder.itemBinding.appPackage.text = app.packageName
 
-            val icon = appIcons.getOrPut(app.packageName) {
-                runCatching { packageManager.getApplicationIcon(app.packageName) }.getOrNull()
+            val packageName = app.packageName
+            val cached = appIcons[packageName]
+
+            if (cached != null || appIcons.containsKey(packageName)) {
+                holder.itemBinding.appIcon.setImageDrawable(cached)
+            } else {
+                // Loading icons synchronously here called PackageManager on the main thread for
+                // every row that scrolled in (hundreds of ms of jank on a cold list)
+                holder.itemBinding.appIcon.setImageDrawable(null)
+                requestAppIcon(packageName)
             }
-            holder.itemBinding.appIcon.setImageDrawable(icon)
+
             holder.itemBinding.root.setOnClickListener { launchApp(app) }
+        }
+    }
+
+    /** Resolves one package icon off the main thread, then refreshes its row if still shown. */
+    private fun requestAppIcon(packageName: String) {
+        if (!iconRequests.add(packageName)) return
+
+        lifecycleScope.launch {
+            val icon = withContext(Dispatchers.IO) {
+                runCatching { packageManager.getApplicationIcon(packageName) }.getOrNull()
+            }
+
+            appIcons[packageName] = icon
+            iconRequests.remove(packageName)
+
+            if (isFinishing || isDestroyed || !::appsAdapter.isInitialized) return@launch
+
+            val position = shownApps.indexOfFirst { it.packageName == packageName }
+
+            if (position >= 0) appsAdapter.notifyItemChanged(position)
         }
     }
 
