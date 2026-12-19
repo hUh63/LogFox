@@ -124,8 +124,22 @@ internal class RootTerminal @Inject constructor(
         )
     }
 
+    /**
+     * Closes the cached shell without ever opening a `su` prompt.
+     *
+     * `getShell()` blocks until the user answers the root dialog; exit() runs after every
+     * stop/restart/switch-terminal, so a revoked or unanswered grant turned "stop logging"
+     * into a hung IO thread plus an unexpected root prompt. Only a granted shell is closed,
+     * and even that behind a deadline.
+     */
     override suspend fun exit() = withContext(ioDispatcher) {
-        Shell.getShell().waitAndClose()
+        if (runCatching { Shell.isAppGrantedRoot() }.getOrNull() != true) return@withContext
+
+        runCatching {
+            rootProbes.submit(
+                java.util.concurrent.Callable { runCatching { Shell.getShell().waitAndClose() } },
+            ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
     }
 }
 

@@ -83,6 +83,8 @@ class StoredLogsTool(
             params.get("list_only")?.asBoolean == true -> listFiles()
             else -> readAll(maxChars)
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP get_stored_logs failed")
         ToolResult.Error("Failed to read stored logs: ${e.message}")
@@ -233,6 +235,8 @@ class StoredLogsTool(
 
                 try {
                     builder.append(readLimited(file, minOf(MAX_FILE_CHARS, remaining)))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     builder.append("[read error] ").append(e.message)
                 }

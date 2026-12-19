@@ -9,6 +9,13 @@ private const val NO_STATE = -1
 /** Repetition bounds are expanded at compile time; this keeps the NFA small. */
 private const val MAX_REPEAT = 64
 
+/**
+ * Upper bound of NFA states. A single quantifier is capped at [MAX_REPEAT], but nested
+ * quantifiers multiply ((a{64}){64} is 4096 states, one more level is 262144) - a 20 character
+ * pattern used to compile into hundreds of MB of states and could OOM the server.
+ */
+private const val MAX_STATES = 10_000
+
 private fun unsupported(reason: String) =
     RegexUnsupportedException("Linear regex engine cannot handle $reason")
 
@@ -205,6 +212,8 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
         val out2 = ArrayList<Int>()
 
         fun add(matcher: CharMatcher? = null): Int {
+            if (matchers.size >= MAX_STATES) throw unsupported("pattern too large")
+
             matchers.add(matcher)
             out1.add(NO_STATE)
             out2.add(NO_STATE)

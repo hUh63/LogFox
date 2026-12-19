@@ -33,21 +33,34 @@ internal open class DefaultTerminal @Inject constructor(
 
         try {
             // A command that never exits used to hold the IO thread forever (there was no
-            // timeout at all) and its three streams leaked on every failure
-            withTimeoutOrNull(EXECUTE_TIMEOUT_MS) {
-                val output = async {
-                    process.inputStream.readBytes().decodeToString()
-                }
-                val error = async {
-                    process.errorStream.readBytes().decodeToString()
-                }
-                val exitCode = process.waitFor()
+            // timeout at all) and its three streams leaked on every failure.
+            // waitFor(timeout) is used instead of withTimeoutOrNull: coroutine cancellation
+            // cannot interrupt a blocking Process.waitFor(), so the old timeout never fired.
+            val output = async {
+                runCatching { process.inputStream.readBytes().decodeToString() }.getOrDefault("")
+            }
+            val error = async {
+                runCatching { process.errorStream.readBytes().decodeToString() }.getOrDefault("")
+            }
 
-                TerminalResult(exitCode, output.await(), error.await())
-            } ?: TerminalResult(
-                exitCode = -1,
-                errorOutput = "Command timed out after ${EXECUTE_TIMEOUT_MS / 1000} s",
-            )
+            if (!process.waitFor(EXECUTE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                runCatching { process.destroyForcibly() }
+                output.cancel()
+                error.cancel()
+
+                TerminalResult(
+                    exitCode = -1,
+                    errorOutput = "Command timed out after ${EXECUTE_TIMEOUT_MS / 1000} s",
+                )
+            } else {
+                val drained = STREAM_DRAIN_TIMEOUT_MS
+
+                TerminalResult(
+                    exitCode = process.exitValue(),
+                    output = withTimeoutOrNull(drained) { output.await() }.orEmpty(),
+                    errorOutput = withTimeoutOrNull(drained) { error.await() }.orEmpty(),
+                )
+            }
         } finally {
             runCatching { process.destroy() }
             runCatching { process.inputStream.close() }
@@ -58,6 +71,9 @@ internal open class DefaultTerminal @Inject constructor(
 
     private companion object {
         const val EXECUTE_TIMEOUT_MS = 30_000L
+
+        /** A child process can keep the pipes open after the parent exits. */
+        const val STREAM_DRAIN_TIMEOUT_MS = 1_500L
     }
 
     override fun execute(vararg command: String) = Runtime.getRuntime().exec(command).run {

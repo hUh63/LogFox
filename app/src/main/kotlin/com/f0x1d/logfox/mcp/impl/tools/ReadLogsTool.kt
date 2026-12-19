@@ -289,6 +289,8 @@ class ReadLogsTool(
                 },
             )
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
         ToolResult.Error("Failed to read logs: ${e.message}")

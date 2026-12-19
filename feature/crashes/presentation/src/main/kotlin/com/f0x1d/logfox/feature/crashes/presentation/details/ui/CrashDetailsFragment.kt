@@ -75,6 +75,12 @@ internal class CrashDetailsFragment :
 
     private var highlightsApplied = false
 
+    /** Log + match ranges the current highlight spans were built for (see render). */
+    private var lastHighlightKey: Pair<String, List<IntRange>>? = null
+
+    /** App whose icon was already requested; setupFor runs on every render. */
+    private var iconPackageLoaded: String? = null
+
     private val zipCrashLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip"),
     ) {
@@ -252,20 +258,36 @@ internal class CrashDetailsFragment :
             }
         }
 
+        // ApplyReplace clears the query in state; the SearchView must not keep showing the old
+        // text (the page then claimed to be searching while nothing was highlighted)
+        val searchView = binding.searchItem.actionView as? SearchView
+        if (searchView != null && state.searchQuery.isEmpty() && searchView.query.isNotEmpty()) {
+            searchView.setQuery("", false)
+        }
+
         state.crashLog?.let { log ->
             if (state.searchMatchRanges.isNotEmpty()) {
-                val span = log.toSpannable()
-                val highlightColor = requireContext().getColor(Colors.md_theme_primaryContainer)
-                state.searchMatchRanges.forEach { range ->
-                    span.setSpan(
-                        BackgroundColorSpan(highlightColor),
-                        range.first,
-                        range.last + 1,
-                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-                    )
+                // Building the spans copies the whole log (multi-megabyte ANR traces) and creates
+                // up to 1000 span objects. Do it only when the log or the matches changed: every
+                // other state change (text size, wrap, blacklist, mapping) re-rendered too.
+                val key = log to state.searchMatchRanges
+
+                if (key != lastHighlightKey) {
+                    lastHighlightKey = key
+
+                    val span = log.toSpannable()
+                    val highlightColor = requireContext().getColor(Colors.md_theme_primaryContainer)
+                    state.searchMatchRanges.forEach { range ->
+                        span.setSpan(
+                            BackgroundColorSpan(highlightColor),
+                            range.first,
+                            range.last + 1,
+                            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                    binding.logText.setText(span, TextView.BufferType.SPANNABLE)
+                    binding.logTextScrollable.setText(span, TextView.BufferType.SPANNABLE)
                 }
-                binding.logText.setText(span, TextView.BufferType.SPANNABLE)
-                binding.logTextScrollable.setText(span, TextView.BufferType.SPANNABLE)
                 highlightsApplied = true
             } else if (highlightsApplied) {
                 // Search was closed/cleared - drop the highlight spans once, otherwise
@@ -273,6 +295,7 @@ internal class CrashDetailsFragment :
                 binding.logText.setText(log, TextView.BufferType.SPANNABLE)
                 binding.logTextScrollable.setText(log, TextView.BufferType.SPANNABLE)
                 highlightsApplied = false
+                lastHighlightKey = null
             }
         }
     }
@@ -385,7 +408,13 @@ internal class CrashDetailsFragment :
         appCrash: AppCrash,
         crashLog: String?,
     ) {
-        appLogo.loadIcon(appCrash.packageName)
+        // setupFor runs on every render (each search keystroke included): re-requesting the
+        // same icon restarted the Glide request and its animation every time
+        if (iconPackageLoaded != appCrash.packageName) {
+            iconPackageLoaded = appCrash.packageName
+            appLogo.loadIcon(appCrash.packageName)
+        }
+
         appName.text = appCrash.appName ?: getString(Strings.unknown)
         appPackage.text = appCrash.packageName
 
@@ -397,6 +426,7 @@ internal class CrashDetailsFragment :
             logText.text = crashLog
             logTextScrollable.text = crashLog
             highlightsApplied = false
+            lastHighlightKey = null
         }
     }
 

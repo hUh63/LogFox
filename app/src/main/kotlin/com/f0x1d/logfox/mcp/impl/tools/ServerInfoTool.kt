@@ -84,6 +84,8 @@ class ServerInfoTool(
         }
 
         ToolResult.text(json.toString(), json)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP server_info failed")
         ToolResult.Error("Failed to read server info: ${e.message}")

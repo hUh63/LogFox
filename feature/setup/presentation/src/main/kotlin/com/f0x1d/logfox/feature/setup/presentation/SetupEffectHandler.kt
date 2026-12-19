@@ -36,11 +36,13 @@ internal class SetupEffectHandler @Inject constructor(
         onCommand: suspend (SetupCommand) -> Unit,
         failureCommand: SetupCommand,
         block: suspend () -> Boolean,
-    ): Boolean = coroutineScope {
+    ): Boolean? = coroutineScope {
+        val reported = java.util.concurrent.atomic.AtomicBoolean(false)
+
         val watchdog = launch {
             delay(GRANT_TIMEOUT_MS)
 
-            onCommand(failureCommand)
+            if (reported.compareAndSet(false, true)) onCommand(failureCommand)
         }
 
         val result = withTimeoutOrNull(GRANT_TIMEOUT_MS) {
@@ -49,7 +51,9 @@ internal class SetupEffectHandler @Inject constructor(
 
         watchdog.cancel()
 
-        result
+        // null: the watchdog already reported the failure (the blocking call returned late);
+        // returning a value would make the caller report it a second time
+        if (reported.get()) null else result
     }
 
     override suspend fun handle(
@@ -65,9 +69,11 @@ internal class SetupEffectHandler @Inject constructor(
                     failureCommand = SetupCommand.RootExecutionFailed,
                 ) { executeGrantViaRootUseCase() }
 
-                onCommand(
-                    if (granted) SetupCommand.RootExecutionSucceeded else SetupCommand.RootExecutionFailed,
-                )
+                if (granted != null) {
+                    onCommand(
+                        if (granted) SetupCommand.RootExecutionSucceeded else SetupCommand.RootExecutionFailed,
+                    )
+                }
             }
 
             is SetupSideEffect.ExecuteShizukuCommand -> {
@@ -76,9 +82,11 @@ internal class SetupEffectHandler @Inject constructor(
                     failureCommand = SetupCommand.ShizukuExecutionFailed,
                 ) { executeGrantViaShizukuUseCase() }
 
-                onCommand(
-                    if (granted) SetupCommand.ShizukuExecutionSucceeded else SetupCommand.ShizukuExecutionFailed,
-                )
+                if (granted != null) {
+                    onCommand(
+                        if (granted) SetupCommand.ShizukuExecutionSucceeded else SetupCommand.ShizukuExecutionFailed,
+                    )
+                }
             }
 
             is SetupSideEffect.SelectTerminal -> {

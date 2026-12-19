@@ -105,10 +105,17 @@ class LogStatsTool(
             val scan = LogSnapshotScan.of(lines, start, LogQuerySpec(level = levelFilter))
 
             Stats(
-                total = lines.size - start,
+                // With a level filter the totals describe the same (filtered) population as the
+                // level histogram; before, total/newest/oldest counted the whole window while
+                // `levels` counted only the matches, so the numbers contradicted each other
+                total = if (levelFilter == null) lines.size - start else scan.matched,
                 buffered = lines.size,
-                newestId = lines.lastOrNull()?.id,
-                oldestId = if (start < lines.size) lines[start].id else null,
+                newestId = if (levelFilter == null) lines.lastOrNull()?.id else scan.newestId,
+                oldestId = if (levelFilter == null) {
+                    if (start < lines.size) lines[start].id else null
+                } else {
+                    scan.oldestId
+                },
                 levels = buildLevelCounts(scan.levelCounts),
                 tags = scan.tags.entries.sortedByDescending { it.value }.take(top),
                 packages = scan.packages.entries.sortedByDescending { it.value }.take(top),
@@ -167,6 +174,8 @@ class LogStatsTool(
         }
 
         ToolResult.text(json.toString(), json)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP log_stats failed")
         ToolResult.Error("Failed to build log stats: ${e.message}")

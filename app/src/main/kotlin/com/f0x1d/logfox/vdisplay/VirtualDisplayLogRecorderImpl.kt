@@ -165,6 +165,15 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 val lines = writtenLines
                 val time = recordingTime
 
+                // A session that captured nothing (strict filter, logging paused) is not a
+                // recording: step recordings already refuse to save empty ones, and an empty
+                // row used to show up in the Recordings list with a 0-byte file
+                if (lines <= 0) {
+                    runCatching { target.delete() }
+
+                    return@withContext null
+                }
+
                 val entity = LogRecordingEntity(
                     title = title,
                     dateAndTime = time,

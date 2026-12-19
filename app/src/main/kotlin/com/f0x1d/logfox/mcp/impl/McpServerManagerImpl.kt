@@ -73,7 +73,10 @@ class McpServerManagerImpl @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : McpServerManager {
 
-    private val tools: Map<String, McpTool> by lazy { buildToolsMap() }
+    private val toolsLazy: Lazy<Map<String, McpTool>> = lazy { buildToolsMap() }
+
+    private val tools: Map<String, McpTool>
+        get() = toolsLazy.value
 
     @Volatile
     private var server: McpHttpServer? = null
@@ -109,6 +112,11 @@ class McpServerManagerImpl @Inject constructor(
     }
 
     override suspend fun start(port: Int) {
+        // Reset before taking the lock: clearing it inside startLocked raced with a stopNow()
+        // that arrived while the lock was held (its request was overwritten and the server
+        // ended up bound with no owner)
+        stopRequested.set(false)
+
         // publishState touches SharedPreferences (disk on first access), so it must not run
         // while holding the lifecycle lock
         val error = lifecycleMutex.withLock { startLocked(port) }
@@ -122,8 +130,6 @@ class McpServerManagerImpl @Inject constructor(
 
             return null
         }
-
-        stopRequested.set(false)
 
         Timber.d("[MCP] Server start requested on port $port")
         Timber.d("[MCP] Checking if port $port is free")
@@ -250,6 +256,12 @@ class McpServerManagerImpl @Inject constructor(
 
     override fun stopNow() {
         stopRequested.set(true)
+
+        // Background work owned by tools (repeating virtual display replays) stops with the
+        // server; only close tools that were actually built (never build the map here)
+        if (toolsLazy.isInitialized()) {
+            tools.values.forEach { tool -> runCatching { tool.close() } }
+        }
 
         val instance = server ?: return
 

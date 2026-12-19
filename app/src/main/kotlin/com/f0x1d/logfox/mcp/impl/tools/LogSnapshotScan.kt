@@ -41,23 +41,35 @@ internal class LogSnapshotScan private constructor(
 ) {
 
     private class Key(
-        val lines: List<LogLine>,
+        lines: List<LogLine>,
         val start: Int,
         val spec: LogQuerySpec,
         val floorTime: Long?,
     ) {
-        override fun equals(other: Any?): Boolean =
-            other is Key &&
-                lines === other.lines &&
+        // Weak: the static cache used to pin the last full buffer snapshot (up to 100k lines)
+        // after the buffer was cleared or shrank
+        private val linesRef = java.lang.ref.WeakReference(lines)
+
+        override fun equals(other: Any?): Boolean {
+            if (other !is Key) return false
+
+            val lines = linesRef.get() ?: return false
+
+            return lines === other.linesRef.get() &&
                 start == other.start &&
                 floorTime == other.floorTime &&
                 spec.level == other.spec.level &&
                 spec.tag == other.spec.tag &&
                 spec.contains == other.spec.contains &&
                 spec.regex?.source == other.spec.regex?.source
+        }
 
         // Identity on the snapshot: two equal-but-different windows must not share a scan
-        override fun hashCode(): Int = System.identityHashCode(lines) * 31 + start
+        override fun hashCode(): Int {
+            val lines = linesRef.get()
+
+            return (if (lines == null) 0 else System.identityHashCode(lines)) * 31 + start
+        }
     }
 
     companion object {

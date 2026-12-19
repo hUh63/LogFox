@@ -126,6 +126,8 @@ class LogTimelineTool(
             result.render(spec.describe()),
             result.toJson(),
         )
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP log_timeline failed")
         ToolResult.Error("Failed to build the timeline: ${e.message}")

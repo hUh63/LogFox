@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.take
@@ -70,7 +71,15 @@ internal class EditFilterEffectHandler @Inject constructor(
                 // A failing write used to leave closeRequested set, so every later back press
                 // and every later save was dropped - the screen could only be left by killing
                 // the app.
-                val saved = runCatching { save(effect.save.copy(), isFinal = true) }
+                val saved = try {
+                    Result.success(save(effect.save.copy(), isFinal = true))
+                } catch (cancellation: kotlinx.coroutines.CancellationException) {
+                    // Never swallow cancellation: the caller would report a failed save and
+                    // drop the SavedAndClose command instead of unwinding
+                    throw cancellation
+                } catch (throwable: Throwable) {
+                    Result.failure(throwable)
+                }
 
                 if (saved.isFailure) {
                     saved.exceptionOrNull()?.printStackTrace()
@@ -164,6 +173,15 @@ internal class EditFilterEffectHandler @Inject constructor(
                 )
             }
         }
+    }
+
+    /**
+     * The store is being cleared (the editor screen went away): cancel the debounce scope so a
+     * pending delayed save does not keep running and writing to the database afterwards.
+     */
+    override fun close() {
+        debounceJob?.cancel()
+        debounceScope.cancel()
     }
 
     private companion object {

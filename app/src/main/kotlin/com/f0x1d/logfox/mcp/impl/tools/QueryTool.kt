@@ -93,6 +93,8 @@ class QueryTool(
 
             else -> ToolResult.Error("Unknown action '$action'. Use get or set.")
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP query failed")
         ToolResult.Error("Failed to access the query: ${e.message}")

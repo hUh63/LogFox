@@ -171,8 +171,20 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
      */
     private fun syncDisplayState() {
         lifecycleScope.launch {
-            val displayId = withContext(Dispatchers.IO) {
+            var displayId = withContext(Dispatchers.IO) {
                 runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+            }
+
+            // One failed probe (a Shizuku binder blip) is not proof that the display is gone:
+            // confirm a null answer before flipping the page to "not running" and stopping capture
+            if (displayId == null) {
+                delay(DISPLAY_STOP_CONFIRM_DELAY_MS)
+
+                if (isFinishing || isDestroyed) return@launch
+
+                displayId = withContext(Dispatchers.IO) {
+                    runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                }
             }
 
             if (isFinishing || isDestroyed) return@launch
@@ -460,11 +472,20 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun startCaptureLoop() {
-        captureJob?.cancel()
+        val previous = captureJob
+        previous?.cancel()
 
-        if (!displayRunning) return
+        if (!displayRunning) {
+            captureJob = null
+            return
+        }
 
         captureJob = lifecycleScope.launch {
+            // Wait for the old loop's stream cleanup first: its finally block removes the
+            // stream request file, and doing that after the new stream wrote it made the host
+            // stop streaming, which permanently degraded live preview to slow per-frame polling.
+            if (previous != null) previous.join()
+
             var allowStream = true
 
             while (isActive && displayRunning) {
@@ -509,8 +530,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun refreshNow(force: Boolean) {
         // While the live stream delivers frames an action's effect arrives on its own; the
-        // polling fallback (and an explicit refresh) restarts the loop
-        if (force || !streamActive) startCaptureLoop()
+        // polling fallback restarts the loop. Restarting a live stream used to race the old
+        // loop's cleanup and could disable streaming for the rest of the session.
+        if (!streamActive) startCaptureLoop()
     }
 
     private suspend fun onStreamFrame(frame: ByteArray) {
@@ -536,15 +558,26 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         }
 
         // Distinguish "display is gone" from "one frame failed": a stopped display must not
-        // keep the page saying "Capturing..." forever (which is exactly what the old dialog did)
+        // keep the page saying "Capturing..." forever (which is exactly what the old dialog did).
+        // A failed probe is not "gone" either - confirm before stopping the capture loop.
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
         if (displayId == null) {
-            onDisplayStopped(fromLoop = true)
-            return false
-        }
+            delay(DISPLAY_STOP_CONFIRM_DELAY_MS)
 
-        cachedDisplayId = displayId
+            if (!displayRunning || isFinishing || isDestroyed) return false
+
+            val confirmed = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+            if (confirmed == null) {
+                onDisplayStopped(fromLoop = true)
+                return false
+            }
+
+            cachedDisplayId = confirmed
+        } else {
+            cachedDisplayId = displayId
+        }
 
         if (!hasFrame) {
             lastStatusSignature = ""
@@ -717,7 +750,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             buttonText = getString(Strings.virtual_display_preview_refresh),
         )
 
-        startCaptureLoop()
+        // Starting/restarting takes seconds (jar deploy + host boot): the page can go to the
+        // background meanwhile, and there will be no further onStop to cancel a loop started
+        // here. onStart -> syncDisplayState resumes capture when the page comes back.
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startCaptureLoop()
     }
 
     private fun onDisplayStopped(fromLoop: Boolean = false) {
@@ -1344,6 +1380,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private companion object {
         const val LIVE_INTERVAL_MS = 200L
+
+        /** Grace before a failed display probe is taken as "the display stopped". */
+        const val DISPLAY_STOP_CONFIRM_DELAY_MS = 250L
         const val CAPTURE_FAIL_RETRY_MS = 1_500L
         const val STREAM_RESTART_DELAY_MS = 800L
         const val STREAM_WIDTH = 720

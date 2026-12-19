@@ -131,7 +131,10 @@ internal object LogLineFastParser {
         // `(.+?)` needs at least one character before the colon
         if (colon <= index) return null
 
-        val tag = line.substring(index, colon)
+        // logcat pads the tag to 8 characters ("Tag     : ..."), and the regex path trims it;
+        // without trimEnd the padding ended up in the model, the formatted line, exports and
+        // tag filters created from a line
+        val tag = line.substring(index, colon).trimEnd()
 
         var contentStart = colon + 1
 

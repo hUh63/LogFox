@@ -328,6 +328,20 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         // Restarting the display with a different filter must change the window, not reopen
         // the old subset (singleTask keeps this instance)
         setIntent(intent)
+
+        // The instance can also be reused after the host died and the system moved the window
+        // onto the main screen: re-read the display this window is on now, otherwise the
+        // self-destruct checks keep comparing against a stale id
+        @Suppress("DEPRECATION")
+        val currentDisplayId = windowManager.defaultDisplay.displayId
+
+        if (currentDisplayId == android.view.Display.DEFAULT_DISPLAY) {
+            finish()
+            return
+        }
+
+        ownDisplayId = currentDisplayId
+
         readFilter(intent)
         statusView.text = describeFilter(0)
 
@@ -396,7 +410,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private fun matchingTail(lines: List<LogLine>): List<LogLine> {
         val result = ArrayList<LogLine>(minOf(lines.size, MAX_ROWS))
 
-        for (index in lines.lastIndex downTo 0) {
+        // A strict filter that matches almost nothing would otherwise walk the whole buffer
+        // (up to hundreds of thousands of lines) on the main thread on every render tick
+        val scanFloor = (lines.size - MAX_MATCH_SCAN_ROWS).coerceAtLeast(0)
+
+        for (index in lines.lastIndex downTo scanFloor) {
             val line = lines[index]
 
             if (!matches(line)) continue
@@ -499,6 +517,27 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             }
 
             val overlap = lines.size.coerceAtMost(newLines.size)
+
+            // The retained prefix is only reusable while the new window really continues the old
+            // one. A changed filter (levels / query / user filters) or a lowered limit produces an
+            // arbitrary subset whose ids no longer line up; trimming only the edges used to leave
+            // rows from the old filter in the middle of the list for good.
+            var diverged = false
+
+            for (index in 0 until overlap) {
+                if (lines[index].id != newLines[index].id) {
+                    diverged = true
+                    break
+                }
+            }
+
+            if (diverged) {
+                lines.clear()
+                lines.addAll(newLines)
+                notifyDataSetChanged()
+
+                return RowResult(lines.size, true)
+            }
 
             // A continuation line changes the text of the last record after it was already
             // rendered; without this the newest (and often most interesting) line stayed stale
@@ -620,6 +659,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private companion object {
         /** Rows kept in the adapter; far more than the display can show, bounded for memory. */
         const val MAX_ROWS = 600
+
+        /** Upper bound of buffered lines a filtered render walks from the tail (main thread). */
+        const val MAX_MATCH_SCAN_ROWS = 20_000
 
         /** At most five list refreshes a second, whatever logcat's rate is. */
         const val MIN_RENDER_INTERVAL_MS = 200L

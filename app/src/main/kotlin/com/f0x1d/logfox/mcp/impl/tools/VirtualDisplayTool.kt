@@ -60,6 +60,16 @@ class VirtualDisplayTool(
     @Volatile
     private var backgroundPlay: BackgroundPlay? = null
 
+    /**
+     * The server is stopping: a background replay must not keep driving the display after the
+     * MCP server is gone (it could not even be stopped any more, the next server would only
+     * know its own replay).
+     */
+    override fun close() {
+        backgroundPlay?.job?.cancel()
+        backgroundPlay = null
+    }
+
     private class BackgroundPlay(val id: String) {
         @Volatile
         var job: Job? = null
@@ -288,6 +298,8 @@ class VirtualDisplayTool(
             "record_delete" -> recordDelete(params)
             else -> ToolResult.Error("Unknown action: $action")
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP virtual_display failed")
         ToolResult.Error("virtual_display failed: ${e.message}")
@@ -650,7 +662,7 @@ class VirtualDisplayTool(
         // scale + PNG-compress, several hundred ms and megabytes of garbage).
         val prepared = prepareImage(frame, MAX_PREVIEW_WIDTH)
         val imageBytes = prepared?.bytes ?: frame
-        val mimeType = prepared?.mimeType ?: "image/jpeg"
+        val mimeType = prepared?.mimeType ?: sniffImageMime(frame)
 
         val extension = if (mimeType == "image/png") "png" else "jpg"
         val file = File(context.filesDir, "virtual_display/preview.$extension")
@@ -754,6 +766,17 @@ class VirtualDisplayTool(
 
         PreparedImage(out.toByteArray(), "image/jpeg", width, height)
     }.getOrNull()
+
+    /**
+     * Mime type of an unprocessed frame. The screencap fallback yields PNG, so claiming JPEG
+     * for it produced a mislabelled image block and a PNG written as preview.jpg.
+     */
+    private fun sniffImageMime(bytes: ByteArray): String = when {
+        bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte() -> "image/png"
+
+        else -> "image/jpeg"
+    }
 
     private suspend fun run(actions: List<VirtualDisplayAction>, action: String): ToolResult {
         if (actions.isEmpty()) {

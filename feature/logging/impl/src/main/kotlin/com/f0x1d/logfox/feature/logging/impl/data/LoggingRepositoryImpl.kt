@@ -182,10 +182,13 @@ internal class LoggingRepositoryImpl @Inject constructor(
                     idleWaits = 0
                 } else {
                     // Only hold a record for a moment: waiting a full idle window for a
-                    // continuation would delay the last line of a quiet logcat by that much
-                    line = withTimeoutOrNull(CONTINUATION_WINDOW) {
-                        lines.receiveCatching().getOrNull()
-                    }
+                    // continuation would delay the last line of a quiet logcat by that much.
+                    // tryReceive first: a withTimeoutOrNull per line used to schedule a timer
+                    // coroutine for every single logcat line even when it was already queued
+                    line = lines.tryReceive().getOrNull()
+                        ?: withTimeoutOrNull(CONTINUATION_WINDOW) {
+                            lines.receiveCatching().getOrNull()
+                        }
 
                     if (line == null) {
                         flushPending()

@@ -61,7 +61,8 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 (command.logs.lastOrNull()?.id ?: -1L) < (state.logs.lastOrNull()?.id ?: -1L)
 
             val needsPruning = headMoved &&
-                (state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty())
+                (state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty() ||
+                    state.selectAllRange != null)
 
             // Ids increase monotonically and eviction only happens at the head, so the lines
             // still in the buffer are exactly the ids in [headId, tailId]. Testing a range is
@@ -92,6 +93,18 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 if (pruned.size == state.expandedOverrides.size) state.expandedOverrides else pruned
             }
 
+            // "Select all" bounds must not leak onto lines of a new session (ids restart at 0
+            // after a clear): keep only the part that is still buffered
+            val selectAllRange = if (keptRange == null) {
+                state.selectAllRange
+            } else {
+                state.selectAllRange?.let { range ->
+                    val clipped = maxOf(range.first, keptRange.first)..minOf(range.last, keptRange.last)
+
+                    if (clipped.isEmpty()) null else clipped
+                }
+            }
+
             val newState = state.copy(
                 logs = command.logs,
                 query = command.query,
@@ -100,6 +113,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 showLogValues = command.showLogValues,
                 expandedOverrides = expandedOverrides,
                 selectedIds = selectedIds,
+                selectAllRange = selectAllRange,
                 logsChanged = true,
                 listRevision = state.listRevision + 1,
             )
@@ -374,6 +388,10 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             state.copy(
                 logs = emptyList(),
                 selectedIds = emptySet(),
+                // Leaving the select-all bounds behind kept hasSelection() true forever: the
+                // next tap toggled a line's selection instead of expanding it, and new ids that
+                // happened to fall in the stale range rendered as selected
+                selectAllRange = null,
                 expandedOverrides = emptyMap(),
                 // The export/save flows keep their own snapshot of the lines they were started
                 // with; leaving them behind meant an export started before "clear logs" still

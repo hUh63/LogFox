@@ -176,8 +176,23 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 // A failed query says nothing about the display. Treating it as "not running"
                 // is what showed "The virtual display is not running" while the host was
-                // drawing fine and the log window had just been started on it.
-                StateProbe.Unknown -> null
+                // drawing fine and the log window had just been started on it. Retry once: a
+                // single binder blip must not make callers stop their capture loop.
+                StateProbe.Unknown -> when (val retry = probeState()) {
+                    is StateProbe.Running -> {
+                        knownDisplayId = retry.displayId
+                        knownSize = retry.size
+                        retry.displayId
+                    }
+
+                    StateProbe.None -> {
+                        lastEmptyStateAt = now
+                        finishLogRecordingIfActive()
+                        null
+                    }
+
+                    StateProbe.Unknown -> null
+                }
             }
         }
 
@@ -315,9 +330,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     }
 
                     // That build could not start here (old ART, hidden-API enforcement, ...).
-                    // Remember it so the next start does not pay another timeout, and fall
-                    // back to the known-good 720x1280 host.
-                    disableAdaptive(lastHostFailure ?: "no display id")
+                    // Remember it for a while so the next start does not pay another timeout,
+                    // and fall back to the known-good 720x1280 host. A deploy failure is a
+                    // Shizuku transport hiccup, not proof that the jar is incompatible.
+                    val failure = lastHostFailure
+
+                    if (failure == null || !failure.startsWith("deploy failed")) {
+                        disableAdaptive(failure ?: "no display id")
+                    }
+
                     stopHost()
                 }
 
@@ -968,10 +989,20 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
-    private fun sha256Hex(bytes: ByteArray): String =
-        java.security.MessageDigest.getInstance("SHA-256")
-            .digest(bytes)
-            .joinToString("") { byte -> "%02x".format(byte) }
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hex = CharArray(digest.size * 2)
+
+        // A Formatter per byte ("%02x".format) cost tens of thousands of allocations per
+        // start(); the jar is hashed on every deploy check
+        for (index in digest.indices) {
+            val value = digest[index].toInt() and 0xFF
+            hex[index * 2] = HEX_DIGITS[value ushr 4]
+            hex[index * 2 + 1] = HEX_DIGITS[value and 0x0F]
+        }
+
+        return String(hex)
+    }
 
     private fun assetBytes(asset: String): ByteArray = context.assets.open(asset).use { input ->
         ByteArrayOutputStream(32 * 1024).also { output -> input.copyTo(output) }.toByteArray()
@@ -1101,18 +1132,38 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
     }
 
+    /**
+     * Whether the adaptive host failed recently.
+     *
+     * This used to be a permanent preference flag: a single transient probe failure disabled
+     * the adaptive host - and with it the requested display size - until the app's data was
+     * cleared. The same logic has a timed cooldown now, like [hostCaptureBlockedUntil].
+     */
     private fun isAdaptiveDisabled(): Boolean = runCatching {
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .getBoolean(PREF_ADAPTIVE_FAILED, false)
+        val preferences = PreferenceManager.getDefaultSharedPreferences(context)
+
+        // Old builds stored a permanent flag: drop it so those installs retry as well
+        if (preferences.getBoolean(PREF_ADAPTIVE_FAILED, false)) {
+            preferences.edit().remove(PREF_ADAPTIVE_FAILED).apply()
+
+            return@runCatching false
+        }
+
+        val failedAt = preferences.getLong(PREF_ADAPTIVE_FAILED_AT, 0L)
+        val now = SystemClock.elapsedRealtime()
+
+        // A reboot resets elapsedRealtime: a timestamp from before the boot is ignored
+        failedAt != 0L && now >= failedAt && now - failedAt < ADAPTIVE_RETRY_MS
     }.getOrDefault(false)
 
     private fun disableAdaptive(reason: String) {
-        Timber.w("Adaptive virtual display host unusable, using the legacy host: $reason")
+        Timber.w("Adaptive virtual display host unusable for now, using the legacy host: $reason")
 
         runCatching {
             PreferenceManager.getDefaultSharedPreferences(context)
                 .edit()
-                .putBoolean(PREF_ADAPTIVE_FAILED, true)
+                .putLong(PREF_ADAPTIVE_FAILED_AT, SystemClock.elapsedRealtime())
+                .remove(PREF_ADAPTIVE_FAILED)
                 .apply()
         }
     }
@@ -1288,8 +1339,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val ASSET_LEGACY = "vdisplay/vd.jar"
         const val ASSET_ADAPTIVE = "vdisplay/vd-adaptive.jar"
 
-        /** Set after the adaptive host failed once, so later starts go straight to the legacy one. */
+        /** Legacy permanent flag from old builds; only read to migrate it away. */
         const val PREF_ADAPTIVE_FAILED = "pref_vd_adaptive_failed"
+
+        const val PREF_ADAPTIVE_FAILED_AT = "pref_vd_adaptive_failed_at"
+
+        /** How long a failed adaptive host is skipped before it is tried again. */
+        const val ADAPTIVE_RETRY_MS = 10 * 60 * 1000L
+
+        const val HEX_DIGITS = "0123456789abcdef"
 
         /**
          * The window that is launched onto the display. Declared in the app module's manifest,

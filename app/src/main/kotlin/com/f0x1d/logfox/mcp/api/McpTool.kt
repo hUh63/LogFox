@@ -23,4 +23,10 @@ interface McpTool {
         get() = null
 
     suspend fun call(params: JsonObject): ToolResult
+
+    /**
+     * Called when the server is stopped. Tools that own background work (a repeating virtual
+     * display replay, ...) cancel it here so nothing keeps running without a server.
+     */
+    fun close() {}
 }

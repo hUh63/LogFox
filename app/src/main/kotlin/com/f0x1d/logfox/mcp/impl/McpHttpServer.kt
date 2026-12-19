@@ -193,7 +193,15 @@ internal class McpHttpServer(
                 var acquired = false
 
                 try {
-                    clientSemaphore.acquire()
+                    // Waiting for a slot must not be unbounded: an accept loop kept accepting
+                    // sockets while every coroutine sat in acquire() forever once all slots were
+                    // pinned, accumulating sockets until EMFILE
+                    val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
+                        clientSemaphore.acquire()
+                    } != null
+
+                    if (!admitted) return@launch
+
                     acquired = true
 
                     handleClient(client)
@@ -272,6 +280,10 @@ internal class McpHttpServer(
                 // A stream lives until the client goes away, so nothing follows it on this
                 // socket; a client that asked to close does not expect a second request either
                 if (!request.keepAlive || streaming) break
+
+                // Drop the connection after a bounded number of requests: a client that keeps
+                // polling gets a new socket, while a single connection can never pin a slot forever
+                if (++served >= MAX_REQUESTS_PER_CONNECTION) break
             }
         } catch (timeout: java.net.SocketTimeoutException) {
             // An idle keep-alive connection simply expired - not an error worth logging
@@ -815,7 +827,15 @@ internal class McpHttpServer(
 
         val arguments = params.objOrNull("arguments") ?: JsonObject()
 
-        return toolResultJson(tool.call(arguments))
+        val result = tool.call(arguments)
+
+        // A write through the notes tool must not be hidden by the resource cache: an agent
+        // that creates a note and immediately reads logfox://notes saw the old list
+        if (name == TOOL_NOTES) {
+            notesResourceCache = null
+        }
+
+        return toolResultJson(result)
     }
 
     private fun resourcesListJson(): JsonObject = JsonObject().apply {
@@ -990,7 +1010,9 @@ internal class McpHttpServer(
             TOOL_NOTES,
             JsonObject().apply {
                 addProperty("action", "list")
-                addProperty("limit", NOTES_RESOURCE_LIMIT)
+                // The notes tool reads `count` - passing `limit` silently fell back to the
+                // default (50 notes) instead of the 20 this resource promises
+                addProperty("count", NOTES_RESOURCE_LIMIT)
                 // A resource read answers "what is there", so one line per note is enough
                 addProperty("preview_length", NOTES_RESOURCE_PREVIEW)
             },
@@ -1036,13 +1058,31 @@ internal class McpHttpServer(
      * dropping an oversized structured payload loses nothing and bounds the response size.
      */
     private fun fitsStructuredBudget(structured: JsonElement): Boolean {
-        val length = structured.toString().length
+        // Measuring used to call toString() - a full serialization into a temporary String that
+        // writeJson then repeated. A counting writer measures without allocating the text.
+        val counter = CountingWriter()
+        gson.toJson(structured, counter)
+        val length = counter.count
 
         if (length <= MAX_CONTENT_CHARS) return true
 
         Log.w(TAG, "Dropping structuredContent of $length chars (budget $MAX_CONTENT_CHARS)")
 
         return false
+    }
+
+    /** Sink that only counts characters, used to measure JSON payloads without building them. */
+    private class CountingWriter : java.io.Writer() {
+        var count: Long = 0L
+            private set
+
+        override fun write(cbuf: CharArray, off: Int, len: Int) {
+            count += len
+        }
+
+        override fun flush() = Unit
+
+        override fun close() = Unit
     }
 
     private fun blocksJson(blocks: List<ContentBlock>): JsonArray = JsonArray().apply {
@@ -1442,7 +1482,18 @@ internal class McpHttpServer(
             }
         }
 
-        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+        val rawContentLength = headers["content-length"]
+
+        // An unparsable or overflowing Content-Length used to become 0: the body was left in
+        // the socket and parsed as the next request line. Refuse the request (closes the
+        // connection) instead of misreading it.
+        val contentLengthLong = rawContentLength?.trim()?.toLongOrNull()
+
+        if (rawContentLength != null && (contentLengthLong == null || contentLengthLong < 0)) {
+            return null
+        }
+
+        val contentLength = (contentLengthLong ?: 0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
         if (contentLength > MAX_BODY_BYTES) {
             // The body was not drained, so the remaining bytes would be parsed as the next
@@ -1870,6 +1921,7 @@ internal class McpHttpServer(
          * Keeps a single client from pinning a socket (and the coroutine behind it) forever while
          * still covering the realistic polling bursts an assistant generates.
          */
+        private const val MAX_REQUESTS_PER_CONNECTION = 128
         private const val MAX_CLIENTS = 32
         private const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L

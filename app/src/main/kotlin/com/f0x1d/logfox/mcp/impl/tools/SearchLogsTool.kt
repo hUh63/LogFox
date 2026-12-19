@@ -243,6 +243,8 @@ class SearchLogsTool(
             },
             structured,
         )
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP search_logs failed")
         ToolResult.Error("Failed to search logs: ${e.message}")

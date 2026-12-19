@@ -49,7 +49,9 @@ internal class SafeRegex private constructor(
          */
         @Synchronized
         fun compile(pattern: String, ignoreCase: Boolean = true): SafeRegex {
-            val key = if (ignoreCase) pattern else "!$pattern"
+            // The flags are part of the key: "x" (no ignore case) and "!x" must not collide
+            // with "!"-prefixed patterns compiled with ignoreCase (which used to share a key)
+            val key = (if (ignoreCase) "i\u0000" else "s\u0000") + pattern
 
             cache[key]?.let { return it }
 

@@ -78,10 +78,19 @@ internal class RecordingsEffectHandler @Inject constructor(
 
                 // The repository already reported the failure. Do not open a recording that
                 // was never written (it used to open a blank details screen).
-                runCatching { saveAllRecordingsUseCase() }
-                    .onSuccess { recording ->
-                        onCommand(RecordingsCommand.SaveAllCompleted(recording))
-                    }
+                val saved = try {
+                    Result.success(saveAllRecordingsUseCase())
+                } catch (cancellation: kotlinx.coroutines.CancellationException) {
+                    // runCatching turned cancellation into a "failure" and kept going; let the
+                    // coroutine unwind instead
+                    throw cancellation
+                } catch (throwable: Throwable) {
+                    Result.failure(throwable)
+                }
+
+                saved.getOrNull()?.let { recording ->
+                    onCommand(RecordingsCommand.SaveAllCompleted(recording))
+                }
             }
 
             is RecordingsSideEffect.DeleteRecording -> {

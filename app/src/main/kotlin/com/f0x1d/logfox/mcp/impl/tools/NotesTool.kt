@@ -139,6 +139,8 @@ class NotesTool(
                 "Unknown action '$action'. Use list, search, list_lines, get, get_line, create, update or delete.",
             )
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP notes failed")
         ToolResult.Error("Notes operation failed: ${e.message}")

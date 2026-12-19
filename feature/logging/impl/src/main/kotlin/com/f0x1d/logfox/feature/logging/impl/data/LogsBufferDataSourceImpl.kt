@@ -71,26 +71,25 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             revision++
 
             while (total > effectiveLimit && blocks.isNotEmpty()) {
-                val first = blocks[0]
+                var first = blocks[0]
 
+                // A live snapshot still reads the slots about to be evicted: copy the block
+                // first so nulling them cannot change a snapshot promised to be immutable
+                if (snapshot?.references(first) == true) {
+                    first = first.copyOf()
+                    blocks[0] = first
+                }
+
+                // Release the evicted line: keeping the reference pinned up to BLOCK_SIZE-1
+                // dead lines (a multi-line stack trace can be hundreds of KB)
+                first[headSkip] = null
                 headSkip++
                 total--
 
                 if (headSkip >= first.size) {
-                    if (blocks.size == 1) {
-                        // The only block is now fully evicted: reuse it instead of dropping and
-                        // reallocating a block per line
-                        headSkip = 0
-                        tailFill = 0
-                        total = 0
-
-                        break
-                    }
-
                     blocks.removeAt(0)
                     headSkip = 0
                 }
-
             }
         }
     }
@@ -133,6 +132,9 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
 
         fun shares(block: Array<LogLine?>): Boolean =
             blockRefs.isNotEmpty() && blockRefs[blockRefs.size - 1] === block
+
+        /** Whether this snapshot still reads [block] (used for copy-on-evict at the head). */
+        fun references(block: Array<LogLine?>): Boolean = blockRefs.any { it === block }
 
         /**
          * Walks the blocks instead of indexing through [get]: a full pass over a 10k-line

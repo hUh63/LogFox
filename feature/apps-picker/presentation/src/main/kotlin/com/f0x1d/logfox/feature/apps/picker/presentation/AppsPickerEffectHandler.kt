@@ -23,11 +23,13 @@ internal class AppsPickerEffectHandler @Inject constructor(
                 // A failed PackageManager call used to escape, so AppsLoaded was never sent
                 // and isLoading stayed true: the screen showed a spinner forever with no
                 // way out. Always resolve, an empty list at worst.
-                val apps = runCatching {
+                val apps = try {
                     withContext(defaultDispatcher) {
                         getInstalledAppsUseCase()
                     }
-                }.getOrElse { throwable ->
+                } catch (cancellation: kotlinx.coroutines.CancellationException) {
+                    throw cancellation
+                } catch (throwable: Throwable) {
                     throwable.printStackTrace()
                     emptyList()
                 }
@@ -35,11 +37,13 @@ internal class AppsPickerEffectHandler @Inject constructor(
             }
 
             is AppsPickerSideEffect.FilterApps -> {
-                val filteredApps = runCatching {
+                val filteredApps = try {
                     withContext(defaultDispatcher) {
                         filterAppsUseCase(effect.query, effect.apps)
                     }
-                }.getOrElse { throwable ->
+                } catch (cancellation: kotlinx.coroutines.CancellationException) {
+                    throw cancellation
+                } catch (throwable: Throwable) {
                     throwable.printStackTrace()
                     emptyList()
                 }
