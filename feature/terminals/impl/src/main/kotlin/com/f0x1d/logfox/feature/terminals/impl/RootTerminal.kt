@@ -132,13 +132,15 @@ internal class RootTerminal @Inject constructor(
      * into a hung IO thread plus an unexpected root prompt. Only a granted shell is closed,
      * and even that behind a deadline.
      */
-    override suspend fun exit() = withContext(ioDispatcher) {
-        if (runCatching { Shell.isAppGrantedRoot() }.getOrNull() != true) return@withContext
+    override suspend fun exit() {
+        withContext(ioDispatcher) {
+            if (runCatching { Shell.isAppGrantedRoot() }.getOrNull() != true) return@withContext
 
-        runCatching {
-            rootProbes.submit(
-                java.util.concurrent.Callable { runCatching { Shell.getShell().waitAndClose() } },
-            ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            runCatching {
+                rootProbes.submit(
+                    java.util.concurrent.Callable { runCatching { Shell.getShell().waitAndClose() } },
+                ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
         }
     }
 }
