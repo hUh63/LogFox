@@ -82,5 +82,9 @@ internal class RecordingDetailsReducer @Inject constructor() : Reducer<Recording
         is RecordingDetailsCommand.ExportFailed -> {
             state.withSideEffects(RecordingDetailsSideEffect.ExportFailed)
         }
+
+        is RecordingDetailsCommand.ExportSucceeded -> {
+            state.withSideEffects(RecordingDetailsSideEffect.ExportSucceeded)
+        }
     }
 }

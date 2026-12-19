@@ -91,6 +91,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     private var recordingTime = 0L
     private var recordingTitle = ""
     private var writtenLines = 0
+    private var writtenBytes = 0L
     private var recordingJob: Job? = null
 
     override suspend fun start(filter: VirtualDisplayFilter): Boolean = sessionMutex.withLock {
@@ -118,6 +119,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     ?.id ?: 0L
 
                 writtenLines = 0
+                writtenBytes = 0L
                 stateValue.value = VirtualDisplayLogRecordingState.RECORDING
                 recordingJob = scope.launch {
                     try {
@@ -198,6 +200,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             recordingTitle = ""
             recordingTime = 0L
             writtenLines = 0
+            writtenBytes = 0L
             stateValue.value = VirtualDisplayLogRecordingState.IDLE
         }
     }
@@ -233,23 +236,34 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             getLogsFlowUseCase().collect { lines ->
                 val (filters, matcher) = filtersHolder.get()
 
-                val chunk = StringBuilder()
-                var count = 0
+                val selected = ArrayList<LogLine>()
+                var chunkLastId = lastId
 
                 for (index in findStartIndex(lines, lastId) until lines.size) {
                     val line = lines[index]
                     if (line.id <= lastId) continue
-                    lastId = line.id
+                    chunkLastId = line.id
 
                     if (!matches(line, levelFilter, query, ignoreCase, filters, matcher)) continue
 
-                    if (chunk.isNotEmpty()) chunk.append('\n')
-                    chunk.append(logLineFormatterRepository.formatForExport(line))
-                    count++
+                    selected.add(line)
                 }
 
-                if (count > 0 && appendChunk(chunk.toString() + "\n")) {
-                    writtenLines += count
+                val count = selected.size
+
+                if (count > 0) {
+                    // One settings snapshot per batch instead of 8 preference reads per line
+                    val chunk = logLineFormatterRepository.formatForExport(selected).joinToString("\n")
+
+                    // Only advance lastId when the batch really hit the file: advancing before
+                    // the write dropped the whole batch silently when all retries failed
+                    if (appendChunk(chunk + "\n")) {
+                        writtenLines += count
+                        lastId = chunkLastId
+                    }
+                } else {
+                    // Every new line was filtered out: nothing to write, safe to move on
+                    lastId = chunkLastId
                 }
             }
         } finally {
@@ -287,14 +301,24 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 
     private suspend fun appendChunk(text: String): Boolean {
         val out = writer ?: return false
+        val bytes = text.toByteArray(Charsets.UTF_8)
 
         var attempt = 0
         while (attempt < 3) {
             val written = runCatching {
-                out.write(text.toByteArray(Charsets.UTF_8))
+                out.write(bytes)
                 out.flush()
             }.isSuccess
-            if (written) return true
+
+            if (written) {
+                writtenBytes += bytes.size
+                return true
+            }
+
+            // A write that failed half way (ENOSPC and friends) left a prefix of this batch in
+            // the file; retrying on top of it duplicated the prefix. Cut the file back to the
+            // last complete batch first.
+            rollbackToWritten()
 
             attempt++
             if (attempt < 3) {
@@ -305,6 +329,18 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         Log.w(TAG, "could not append ${text.length} chars to ${recordingFile?.absolutePath}")
 
         return false
+    }
+
+    /** Truncates the recording file back to the last fully written batch after a failed write. */
+    private fun rollbackToWritten() {
+        val out = writer as? FileOutputStream ?: return
+
+        runCatching {
+            out.channel.truncate(writtenBytes)
+            out.channel.position(writtenBytes)
+        }.onFailure {
+            Log.w(TAG, "could not truncate the virtual display recording after a failed write", it)
+        }
     }
 
     private fun formatTimestamp(time: Long): String =

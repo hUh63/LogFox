@@ -14,10 +14,13 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
@@ -33,6 +36,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -81,6 +85,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private val actionMutex = Mutex()
 
     /**
+     * Generation of the current [previewStream].
+     *
+     * A cancelled flow may only delete the stream marker when no newer flow has re-created it:
+     * during a configuration change the old Activity's finally block (NonCancellable, up to 5 s)
+     * ran *after* the new instance had echoed its width into the marker, so the host saw the
+     * preview disappear and fell back to 250 ms polling until its retry window.
+     */
+    private val streamGenerationLock = Any()
+    private var streamGeneration = 0
+
+    /**
      * Readers for [streamCommand]. A single privileged capture needs a thread the timeout can
      * abandon (a blocking pipe read ignores coroutine cancellation), but creating a fresh
      * executor per frame spawned a thread for every polled preview frame. One cached pool reuses
@@ -113,6 +128,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     /** Whether the log window activity currently lives on the display (updated by it). */
     @Volatile
     private var logWindowVisible = false
+
+    /** Cached answer of [detectLogWindow]: display id, elapsedRealtime, visible. */
+    @Volatile
+    private var lastLogWindowProbe: Triple<Int, Long, Boolean>? = null
 
     /** Display id whose size was already probed without a result (legacy host has no size line). */
     @Volatile
@@ -494,10 +513,40 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val displayId = activeDisplayId() ?: return@withContext false
 
         // A bare display has no window to update: re-launching the activity here would make the
-        // hidden window pop back up just because the main list's filter changed
-        if (!logWindowVisible) return@withContext false
+        // hidden window pop back up just because the main list's filter changed. After an app
+        // process restart the in-memory flag is false even though the window is still on the
+        // display (the activity that sets it never ran in this process), so probe once before
+        // giving up - otherwise every filter change after a restart was silently ignored.
+        if (!logWindowVisible && !detectLogWindow(displayId)) return@withContext false
 
         showOnDisplay(displayId, filter)
+    }
+
+    /** Whether the log window activity is on [displayId]; cached briefly to avoid a shell call per filter. */
+    private suspend fun detectLogWindow(displayId: Int): Boolean {
+        if (logWindowVisible) return true
+
+        val now = SystemClock.elapsedRealtime()
+        lastLogWindowProbe?.let { (id, at, visible) ->
+            if (id == displayId && now - at < LOG_WINDOW_PROBE_CACHE_MS) return visible
+        }
+
+        val visible = runCatching {
+            val dump = shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "dumpsys activity activities 2>/dev/null | " +
+                    "grep -E '^[[:space:]]*Display #|VirtualDisplayLogsActivity'",
+            ).output
+
+            parseLogWindowOnDisplay(dump, displayId)
+        }.getOrDefault(false)
+
+        if (visible) logWindowVisible = true
+
+        lastLogWindowProbe = Triple(displayId, now, visible)
+
+        return visible
     }
 
     /** Short-lived cache: package queries + label loading are not free and both the picker and MCP ask often. */
@@ -571,7 +620,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // the cooldown the host is skipped by design (e.g. the legacy host without a
             // capture protocol) and counting those skips marked a healthy host as dead after
             // one miss - then the "suspect" check could stop a perfectly running display.
-            if (hostAttempted) captureFailures++
+            // A cancelled capture (preview page left, MCP timeout) says nothing about the host.
+            if (hostAttempted && currentCoroutineContext().isActive) captureFailures++
 
             if (captureFailures >= MAX_CAPTURE_FAILURES) hostSuspectDead = true
         } else {
@@ -587,6 +637,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         if (runningDisplayId() == null) return@channelFlow
 
         val streamWidth = width.coerceIn(120, CAPTURE_WIDTH)
+
+        val generation = synchronized(streamGenerationLock) { ++streamGeneration }
 
         // One long-lived shell reader on the FIFO; the host sees vdisplay.stream and starts
         // encoding frames into it. `exec cat` replaces the shell so destroying the process
@@ -652,9 +704,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             // NonCancellable: when the caller cancels the flow the finally block runs in a
             // cancelled context, where a plain withContext would throw before telling the host
-            // to stop streaming
+            // to stop streaming. Only the latest generation may remove the marker - a stale
+            // flow finishing late must not cancel its successor's stream.
             withContext(NonCancellable + ioDispatcher) {
-                runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+                val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
+
+                if (isLatest) runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
             }
         }
     }
@@ -725,7 +780,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * The read is bounded by a deadline: a stuck pipe is unblocked by destroying the process,
      * because a blocking `read` does not react to coroutine cancellation.
      */
-    private fun streamCommand(script: String, timeoutMs: Long): ByteArray? = runCatching {
+    private suspend fun streamCommand(script: String, timeoutMs: Long): ByteArray? = runCatching {
         val process = shizukuTerminal.execute("sh", "-c", script) ?: return@runCatching null
 
         try {
@@ -733,10 +788,27 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 runCatching { process.output.use { it.readBytes() } }.getOrNull()
             })
 
-            val bytes = future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            // Polled with a short timeout instead of one blocking get(): a cancelled caller
+            // (preview page left, MCP request timed out) used to stay parked for the whole
+            // 6 s + 8 s fallback budget while holding captureMutex.
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            var bytes: ByteArray? = null
+
+            while (true) {
+                coroutineContext.ensureActive()
+
+                try {
+                    bytes = future.get(POLL_STEP_MS, TimeUnit.MILLISECONDS)
+                    break
+                } catch (_: TimeoutException) {
+                    if (SystemClock.elapsedRealtime() >= deadline) break
+                }
+            }
 
             bytes?.takeIf { it.isNotEmpty() }
         } catch (throwable: Throwable) {
+            if (throwable is CancellationException) throw throwable
+
             Timber.d(throwable, "Streaming virtual display capture failed")
             null
         } finally {
@@ -744,6 +816,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             runCatching { process.destroy() }
         }
     }.getOrElse { throwable ->
+        if (throwable is CancellationException) throw throwable
+
         Timber.w(throwable, "Could not stream a virtual display capture")
         null
     }
@@ -1025,7 +1099,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
-                "rm -f $STATE_PATH $LOG_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH; " +
+                "rm -f $STATE_PATH $LOG_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH $STREAM_PATH; " +
                     "CLASSPATH=$jarPath setsid app_process -Djava.class.path=$jarPath " +
                     "/system/bin vd.VdMain --serve" + (size?.let { " --size=$it" } ?: "") + " " +
                     "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
@@ -1105,11 +1179,30 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private suspend fun finishTasksOnDisplay(displayId: Int) {
         val listing = runCatching {
             shizukuTerminal.executeNow("sh", "-c", "am stack list 2>/dev/null").output
-        }.getOrNull() ?: return
+        }.getOrNull()
 
-        val taskIds = parseTasksOnDisplay(listing, displayId)
+        var taskIds = listing?.let { parseTasksOnDisplay(it, displayId) }.orEmpty()
 
-        if (taskIds.isEmpty()) return
+        // Android 11+ and several OEM ROMs print RootTask rows from `am stack list` (or
+        // dropped the subcommand); finishing the display's tasks is the only thing that stops
+        // third-party apps from being reparented onto the phone's screen, so fall back to
+        // `dumpsys activity activities` instead of silently doing nothing.
+        if (taskIds.isEmpty()) {
+            val dump = runCatching {
+                shizukuTerminal.executeNow(
+                    "sh",
+                    "-c",
+                    "dumpsys activity activities 2>/dev/null | grep -E '^[[:space:]]*Display #|Task\\{'",
+                ).output
+            }.getOrNull()
+
+            if (dump != null) taskIds = parseTasksOnDisplayDump(dump, displayId)
+        }
+
+        if (taskIds.isEmpty()) {
+            Timber.w("No tasks parsed for display $displayId: ${listing?.take(200)}")
+            return
+        }
 
         runCatching {
             shizukuTerminal.executeNow(
@@ -1134,7 +1227,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 "-c",
                 "touch $STOP_PATH; i=0; while pgrep -f 'vd[.]VdMai[n]' >/dev/null 2>&1 && " +
                     "[ \$i -lt $STOP_WAIT_CHECKS ]; do sleep 0.1; i=\$((i+1)); done; " +
-                    "pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH; " +
+                    "pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH $STREAM_PATH; " +
                     "echo STOPPED",
             )
         }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
@@ -1271,6 +1364,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         private val COMPONENT_PATTERN = Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\\$]+")
         private val STACK_DISPLAY_REGEX = Regex("displayId=([0-9]+)")
         private val STACK_TASK_REGEX = Regex("taskId=([0-9]+)")
+        private val DUMPSYS_DISPLAY_REGEX = Regex("^\\s*Display #([0-9]+)")
+        private val DUMPSYS_TASK_REGEX = Regex("Task\\{[^}]*#([0-9]+)")
 
         /**
          * Task ids belonging to [displayId], parsed from `am stack list`.
@@ -1298,6 +1393,52 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             }
 
             return ids.distinct()
+        }
+
+        /**
+         * Task ids belonging to [displayId], parsed from the compacted
+         * `dumpsys activity activities` rows (`Display #N` sections, `Task{... #ID ...}` rows).
+         */
+        internal fun parseTasksOnDisplayDump(dump: String, displayId: Int): List<Long> {
+            var currentDisplay = -1
+            val ids = ArrayList<Long>()
+
+            for (line in dump.lineSequence()) {
+                val displayMatch = DUMPSYS_DISPLAY_REGEX.find(line)
+
+                if (displayMatch != null) {
+                    currentDisplay = displayMatch.groupValues[1].toIntOrNull() ?: -1
+                    continue
+                }
+
+                if (currentDisplay != displayId) continue
+
+                val taskMatch = DUMPSYS_TASK_REGEX.find(line) ?: continue
+                taskMatch.groupValues[1].toLongOrNull()?.let(ids::add)
+            }
+
+            return ids.distinct()
+        }
+
+        /**
+         * Whether the log window activity appears under `Display #N` in the compacted
+         * `dumpsys activity activities` rows.
+         */
+        internal fun parseLogWindowOnDisplay(dump: String, displayId: Int): Boolean {
+            var currentDisplay = -1
+
+            for (line in dump.lineSequence()) {
+                val displayMatch = DUMPSYS_DISPLAY_REGEX.find(line)
+
+                if (displayMatch != null) {
+                    currentDisplay = displayMatch.groupValues[1].toIntOrNull() ?: -1
+                    continue
+                }
+
+                if (currentDisplay == displayId && line.contains("VirtualDisplayLogsActivity")) return true
+            }
+
+            return false
         }
 
         const val BASE_PATH = "/data/local/tmp"
@@ -1329,12 +1470,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val CAPTURE_WAIT_CHECKS = 60
         const val CAPTURE_TIMEOUT_MS = 6_000L
         const val SCREENCAP_TIMEOUT_MS = 8_000L
+        const val POLL_STEP_MS = 50L
 
         /** While the host capture just failed (e.g. legacy host) try it again after this. */
         const val HOST_CAPTURE_RETRY_MS = 10_000L
 
         /** "No display" answers are reused this long to avoid a privileged cat on every poll. */
         const val EMPTY_STATE_CACHE_MS = 2_000L
+        const val LOG_WINDOW_PROBE_CACHE_MS = 5_000L
 
         /** How long the launchable-app list is reused before querying the package manager again. */
         const val APPS_CACHE_MS = 10_000L

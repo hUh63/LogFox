@@ -8,6 +8,7 @@ import com.f0x1d.logfox.feature.recordings.api.domain.ExportRecordingZipUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingByIdFlowUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.UpdateRecordingTitleUseCase
 import com.f0x1d.logfox.feature.recordings.presentation.di.RecordingId
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.take
@@ -68,21 +69,35 @@ internal class RecordingDetailsEffectHandler @Inject constructor(
 
             is RecordingDetailsSideEffect.ExportFile -> {
                 val result = exportRecordingFileUseCase(recordingId, effect.uri)
-                if (result.isFailure) {
-                    onCommand(RecordingDetailsCommand.ExportFailed)
-                }
+                onCommand(
+                    if (result.isFailure) RecordingDetailsCommand.ExportFailed else RecordingDetailsCommand.ExportSucceeded,
+                )
             }
 
             is RecordingDetailsSideEffect.ExportZipFile -> {
                 val result = exportRecordingZipUseCase(recordingId, effect.uri)
-                if (result.isFailure) {
-                    onCommand(RecordingDetailsCommand.ExportFailed)
-                }
+                onCommand(
+                    if (result.isFailure) RecordingDetailsCommand.ExportFailed else RecordingDetailsCommand.ExportSucceeded,
+                )
             }
 
             is RecordingDetailsSideEffect.UpdateTitle -> {
+                // Coalesce keystrokes: typing a 30-character title used to run 30 serial Room
+                // writes. The newest title wins after a short delay.
+                pendingTitle = effect.title
+                pendingRecordingId = effect.recordingId
+
                 titleUpdateMutex.withLock {
-                    updateRecordingTitleUseCase(effect.recordingId, effect.title)
+                    delay(TITLE_UPDATE_DEBOUNCE_MS)
+
+                    val title = pendingTitle
+                    val id = pendingRecordingId
+
+                    if (title != null && id != null) {
+                        pendingTitle = null
+                        pendingRecordingId = null
+                        updateRecordingTitleUseCase(id, title)
+                    }
                 }
             }
 
@@ -92,6 +107,17 @@ internal class RecordingDetailsEffectHandler @Inject constructor(
             is RecordingDetailsSideEffect.ShareFile -> Unit
             is RecordingDetailsSideEffect.ViewFile -> Unit
             is RecordingDetailsSideEffect.ExportFailed -> Unit
+            is RecordingDetailsSideEffect.ExportSucceeded -> Unit
         }
+    }
+
+    @Volatile
+    private var pendingTitle: String? = null
+
+    @Volatile
+    private var pendingRecordingId: Long? = null
+
+    private companion object {
+        const val TITLE_UPDATE_DEBOUNCE_MS = 300L
     }
 }

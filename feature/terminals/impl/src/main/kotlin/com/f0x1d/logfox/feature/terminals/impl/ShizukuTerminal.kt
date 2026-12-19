@@ -65,6 +65,9 @@ internal class ShizukuTerminal @Inject constructor(
         private const val EXIT_CODE_FAILURE = 3
 
         private const val PERMISSION_RETRY_COOLDOWN_MS = 5 * 60 * 1000L
+
+        /** Threads (and concurrently parked binder calls) allowed at once. */
+        private const val BLOCKING_CALLS = 4
     }
 
     override val type = TerminalType.Shizuku
@@ -89,10 +92,15 @@ internal class ShizukuTerminal @Inject constructor(
      * "active" forever and no restart ever happened: the log list just stayed empty. Every
      * blocking call therefore runs here with a deadline, so a stuck binder costs one thread
      * and a restart instead of the whole pipeline.
+     *
+     * Fixed pool plus a gate: `newCachedThreadPool` never bounded anything - a thread parked
+     * in a binder transaction never becomes idle again, so each timed-out call forked another.
      */
-    private val blockingCalls = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+    private val blockingCalls = java.util.concurrent.Executors.newFixedThreadPool(BLOCKING_CALLS) { runnable ->
         Thread(runnable, "shizuku-call").apply { isDaemon = true }
     }
+
+    private val blockingGate = java.util.concurrent.Semaphore(BLOCKING_CALLS)
 
     @Volatile
     private var userService: IUserService? = null
@@ -163,12 +171,36 @@ internal class ShizukuTerminal @Inject constructor(
      * binds a fresh service instead of queueing behind the stuck one.
      */
     private fun <T> callBlocking(what: String, timeoutMs: Long, block: () -> T): T? {
-        val future = blockingCalls.submit(java.util.concurrent.Callable { block() })
+        if (!blockingGate.tryAcquire()) {
+            // Every slot is parked in a stuck binder transaction: fail fast instead of queueing
+            // another call (and leaving a dead user service bound)
+            Timber.w("Shizuku call '$what' skipped: $BLOCKING_CALLS calls are already stuck")
+            resetUserService()
+
+            return null
+        }
+
+        val future = try {
+            blockingCalls.submit(java.util.concurrent.Callable {
+                try {
+                    block()
+                } finally {
+                    blockingGate.release()
+                }
+            })
+        } catch (throwable: Throwable) {
+            blockingGate.release()
+
+            throw throwable
+        }
 
         return try {
             future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (timeout: java.util.concurrent.TimeoutException) {
-            future.cancel(true)
+            // cancel(true) returns true only when the task never started: its Callable (and
+            // therefore its finally block) will never run, so the slot has to be returned here.
+            // When it returns false the task is still running and releases the gate itself.
+            if (future.cancel(true)) blockingGate.release()
 
             Timber.w("Shizuku call '$what' timed out after $timeoutMs ms")
             resetUserService()

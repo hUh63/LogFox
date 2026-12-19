@@ -248,6 +248,7 @@
     <string name="virtual_display_record_start">錄製</string>
     <string name="virtual_display_record_stop">停止錄製</string>
     <string name="virtual_display_record_started">正在錄製：操作虛擬螢幕，完成後點「停止錄製」</string>
+    <string name="virtual_display_record_busy">已有錄製正在進行</string>
     <string name="virtual_display_record_saved">已儲存 %1$d 個動作</string>
     <string name="virtual_display_record_empty">沒有錄到動作</string>
     <string name="virtual_display_record_replay">回放</string>

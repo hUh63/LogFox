@@ -70,7 +70,9 @@ internal fun RecordingsScreenContent(
         modifier = modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             TopRecordingsBar(
-                modifier = modifier,
+                // Not the Scaffold's modifier: applying it twice double-pads / double-tags the
+                // top bar once a caller passes something other than the default Modifier
+                modifier = Modifier,
                 onClearClick = listener.onClearClick,
                 onSaveAllClick = listener.onSaveAllClick,
                 scrollBehavior = scrollBehavior,

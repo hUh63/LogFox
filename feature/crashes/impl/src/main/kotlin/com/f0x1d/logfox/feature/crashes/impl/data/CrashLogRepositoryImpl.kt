@@ -17,10 +17,10 @@ internal class CrashLogRepositoryImpl @Inject constructor(
 
         val lines = runCatching { logFile.readLines() }.getOrElse { return emptyList() }
 
-        return lines.mapIndexed { index, line ->
-            logLineParser.parse(index.toLong(), line)?.let { logLine ->
-                logLineFormatterRepository.formatOriginal(logLine)
-            } ?: line
-        }
+        val parsed = lines.mapIndexed { index, line -> line to logLineParser.parse(index.toLong(), line) }
+        // One settings snapshot for the whole log instead of 8 preference reads per line
+        val formatted = logLineFormatterRepository.formatOriginal(parsed.mapNotNull { it.second }).iterator()
+
+        return parsed.map { (raw, logLine) -> if (logLine != null) formatted.next() else raw }
     }
 }

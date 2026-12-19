@@ -8,7 +8,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.core.os.bundleOf
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import com.f0x1d.logfox.core.ui.compose.BaseComposeFragment
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
@@ -20,6 +22,7 @@ import com.f0x1d.logfox.feature.recordings.presentation.list.RecordingsSideEffec
 import com.f0x1d.logfox.feature.recordings.presentation.list.RecordingsViewModel
 import com.f0x1d.logfox.feature.recordings.presentation.list.ui.compose.RecordingsScreenContent
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @AndroidEntryPoint
@@ -32,18 +35,31 @@ internal class RecordingsFragment : BaseComposeFragment() {
         val state by viewModel.state.collectAsStateWithLifecycle()
         val snackbarHostState = remember { SnackbarHostState() }
         val scope = rememberCoroutineScope()
+        val lifecycleOwner = remember { viewLifecycleOwner }
 
-        LaunchedEffect(viewModel) {
-            viewModel.sideEffects.collect { sideEffect ->
-                when (sideEffect) {
-                    is RecordingsSideEffect.ShowSnackbar -> scope.launch {
-                        snackbarHostState.showSnackbar(sideEffect.text)
+        // repeatOnLifecycle + try/catch: a LaunchedEffect follows the composition, not the
+        // lifecycle, so a navigation effect arriving while the screen was stopped threw
+        // ("Can not perform this action after onSaveInstanceState") and killed the collector for
+        // good - the page then ignored every later side effect (clicks, snackbars) until re-opened.
+        LaunchedEffect(viewModel, lifecycleOwner) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.sideEffects.collect { sideEffect ->
+                    runCatching {
+                        when (sideEffect) {
+                            is RecordingsSideEffect.ShowSnackbar -> scope.launch {
+                                snackbarHostState.showSnackbar(sideEffect.text)
+                            }
+
+                            is RecordingsSideEffect.OpenRecording -> openDetails(sideEffect.recordingId)
+
+                            // Business logic side effects - handled by EffectHandler, ignored here
+                            else -> Unit
+                        }
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+
+                        android.util.Log.w("RecordingsFragment", "side effect failed", error)
                     }
-
-                    is RecordingsSideEffect.OpenRecording -> openDetails(sideEffect.recordingId)
-
-                    // Business logic side effects - handled by EffectHandler, ignored here
-                    else -> Unit
                 }
             }
         }

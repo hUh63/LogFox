@@ -56,6 +56,9 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
     private val anchoredStart: Boolean
     private val anchoredEnd: Boolean
 
+    /** Number of NFA states; [SafeRegex] uses it as the compiled weight of its cache. */
+    val stateCount: Int get() = nfa.matchers.size
+
     init {
         val parser = Parser(pattern)
 
@@ -65,7 +68,16 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
         anchoredEnd = parser.anchoredEnd
     }
 
-    fun containsMatchIn(text: String): Boolean = Run(text).execute()
+    /**
+     * One simulation buffer per thread, reused across calls.
+     *
+     * A fresh Run per `containsMatchIn` allocated three IntArrays sized to the state count -
+     * for a few thousand states ~50 KB per scanned log line, i.e. gigabytes of garbage on a
+     * 60 000 line buffer. The buffers are pure scratch and reset(cleared) per run.
+     */
+    private val runs = ThreadLocal.withInitial { Run() }
+
+    fun containsMatchIn(text: String): Boolean = runs.get().execute(text)
 
     /** One simulation set: consuming states of the current position plus the accept marker. */
     private class StateSet {
@@ -93,7 +105,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
      * that scans up to a hundred thousand lines. The sets are plain IntArrays with generation
      * marks now.
      */
-    private inner class Run(private val text: String) {
+    private inner class Run {
 
         private val stateCount = nfa.matchers.size
 
@@ -108,7 +120,10 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
         private var current = StateSet()
         private var next = StateSet()
 
-        fun execute(): Boolean {
+        fun execute(text: String): Boolean {
+            current.clear()
+            next.clear()
+
             val length = text.length
             var position = 0
 
@@ -413,6 +428,13 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
 
             if (char == '*' || char == '+' || char == '?' || char == '{') {
                 throw unsupported("nothing to repeat")
+            }
+
+            if (char == '^' || char == '$') {
+                // Only a leading ^ and a trailing $ are supported (handled in parse() and
+                // sequence()); a misplaced anchor used to fall through as a literal character
+                // and silently match a different set of lines than java.util.regex
+                throw unsupported("anchor inside the pattern")
             }
 
             if (char == null) throw unsupported("unexpected end")

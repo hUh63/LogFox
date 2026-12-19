@@ -152,35 +152,43 @@ class Store<State, Command, SideEffect>(
             reduced
         }
 
-        result.sideEffects.forEach { sideEffect ->
-            enqueueUiEffect(sideEffect)
+        result.sideEffects.forEach(::enqueueUiEffect)
 
-            effectHandlers.forEach { handler ->
-                val jobId = UUID.randomUUID().toString()
-                // LAZY: with Main.immediate a non-suspending handler ran to completion
-                // before the job was registered, so its finally removed nothing and the
-                // finished job stayed in `jobs` forever
-                val job = scope.launch(start = CoroutineStart.LAZY) {
-                    try {
-                        handler.handle(sideEffect) { cmd ->
-                            withContext(Dispatchers.Main) {
-                                send(cmd)
+        if (effectHandlers.isEmpty()) return
+
+        val jobId = UUID.randomUUID().toString()
+        // One effect after another, in order. Each side effect used to get its own coroutine,
+        // so "stop the collection -> cancel updates -> exit the terminal" ran concurrently and
+        // the terminal could be torn down while the stop script was still in flight (a
+        // reducer that emits several effects documents them as an ordered pipeline).
+        // LAZY: with Main.immediate a non-suspending handler ran to completion before the job
+        // was registered, so its finally removed nothing and the finished job stayed in
+        // `jobs` forever.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                for (sideEffect in result.sideEffects) {
+                    for (handler in effectHandlers) {
+                        try {
+                            handler.handle(sideEffect) { cmd ->
+                                withContext(Dispatchers.Main) {
+                                    send(cmd)
+                                }
                             }
-                        }
-                    } catch (throwable: Throwable) {
-                        if (throwable is CancellationException) throw throwable
+                        } catch (throwable: Throwable) {
+                            if (throwable is CancellationException) throw throwable
 
-                        // Without this a single failing effect silently killed the handler
-                        // chain for the rest of the screen's lifetime.
-                        onError(throwable)
-                    } finally {
-                        jobs.remove(jobId)
+                            // Without this a single failing effect silently killed the handler
+                            // chain for the rest of the screen's lifetime.
+                            onError(throwable)
+                        }
                     }
                 }
-                jobs[jobId] = job
-                job.start()
+            } finally {
+                jobs.remove(jobId)
             }
         }
+        jobs[jobId] = job
+        job.start()
     }
 
     private fun enqueueUiEffect(sideEffect: SideEffect) {

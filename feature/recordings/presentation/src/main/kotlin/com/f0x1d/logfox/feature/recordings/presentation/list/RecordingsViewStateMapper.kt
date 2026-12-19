@@ -8,12 +8,32 @@ import javax.inject.Inject
 internal class RecordingsViewStateMapper @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
 ) : ViewStateMapper<RecordingsState, RecordingsViewState> {
-    override fun map(state: RecordingsState) = RecordingsViewState(
-        recordings = state.recordings.map { recording ->
-            recording.toPresentationModel(
-                formattedDate = "${dateTimeFormatter.formatDate(recording.dateAndTime)} ${dateTimeFormatter.formatTime(recording.dateAndTime)}",
-            )
-        },
-        recordingState = state.recordingState,
-    )
+
+    /** Formatted date per recording timestamp, valid for [cachedFormatKey]. */
+    private val dateCache = HashMap<Long, String>()
+    private var cachedFormatKey: String? = null
+
+    override fun map(state: RecordingsState): RecordingsViewState {
+        val formatKey = dateTimeFormatter.formatKey
+
+        if (formatKey != cachedFormatKey || dateCache.size > MAX_CACHED_DATES) {
+            cachedFormatKey = formatKey
+            dateCache.clear()
+        }
+
+        return RecordingsViewState(
+            recordings = state.recordings.map { recording ->
+                recording.toPresentationModel(
+                    formattedDate = dateCache.getOrPut(recording.dateAndTime) {
+                        "${dateTimeFormatter.formatDate(recording.dateAndTime)} ${dateTimeFormatter.formatTime(recording.dateAndTime)}"
+                    },
+                )
+            },
+            recordingState = state.recordingState,
+        )
+    }
+
+    private companion object {
+        const val MAX_CACHED_DATES = 2_000
+    }
 }

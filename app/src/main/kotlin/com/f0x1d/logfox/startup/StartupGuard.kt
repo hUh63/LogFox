@@ -56,6 +56,15 @@ object StartupGuard {
     var isSafeMode: Boolean = false
         private set
 
+    /**
+     * Set by [markLaunched]. Before this point every uncaught exception is a failed launch;
+     * afterwards it is an ordinary runtime crash that the crashes module records itself. The
+     * handler used to count those too, so any mid-session crash made the *next* start enter
+     * safe mode and import a bogus "startup crash" row.
+     */
+    @Volatile
+    private var startupFinished: Boolean = false
+
     /** Human readable description of the last failed stage, for the UI. */
     @Volatile
     var lastFailure: String? = null
@@ -151,6 +160,7 @@ object StartupGuard {
 
     /** Called once the main screen is really up. Clears the failed-launch counter. */
     fun markLaunched() {
+        startupFinished = true
         isSafeMode = false
         runCatching {
             prefs?.edit()?.putInt(KEY_CONSECUTIVE_CRASHES, 0)?.apply()
@@ -175,6 +185,15 @@ object StartupGuard {
     @Suppress("DEPRECATION")
     private fun recordCrash(thread: Thread, error: Throwable) {
         val context = applicationContext ?: return
+
+        // A crash after the app has fully started is an ordinary crash: the crashes module
+        // records it itself. Counting it here used to turn every mid-session crash into safe
+        // mode on the next launch plus a fake "startup crash" row.
+        if (startupFinished) {
+            runCatching { Log.e(TAG, "uncaught exception after startup on ${thread.name}", error) }
+            return
+        }
+
         val stored = prefs
         val stage = currentStage
         val time = System.currentTimeMillis()

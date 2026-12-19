@@ -6,4 +6,18 @@ interface LogLineFormatterRepository {
     fun formatForExport(logLine: LogLine): String
 
     fun formatOriginal(logLine: LogLine): String
+
+    /**
+     * Formats many lines against a single snapshot of the display settings.
+     *
+     * The per-line API reads the 8 "show log ..." preferences on every call (a new flow
+     * wrapper plus a SharedPreferences lookup each), so copying or exporting 60 000 lines did
+     * half a million preference reads. The default keeps other implementations working.
+     */
+    fun formatForExport(lines: List<LogLine>): List<String> = lines.map(::formatForExport)
+
+    /** Lazy variant of [formatForExport] for streaming exports (one settings snapshot). */
+    fun formatForExportSequence(lines: Sequence<LogLine>): Sequence<String> = lines.map(::formatForExport)
+
+    fun formatOriginal(lines: List<LogLine>): List<String> = lines.map(::formatOriginal)
 }

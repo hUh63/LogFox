@@ -37,6 +37,9 @@ class UserService() : IUserService.Stub() {
 
         // Shutdown must always finish, even if a pipe coroutine is stuck in read()
         const val DESTROY_TIMEOUT_MS = 2_000L
+
+        /** After the process exited, how long to wait for its pipes to reach EOF. */
+        const val STREAM_DRAIN_TIMEOUT_MS = 5_000L
     }
 
     private val latestId = AtomicLong(0L)
@@ -87,20 +90,39 @@ class UserService() : IUserService.Stub() {
             }
 
         try {
-            withTimeoutOrNull(EXECUTE_TIMEOUT_MS) {
-                val output = async {
-                    process.inputStream.readBytes().decodeToString()
-                }
-                val error = async {
-                    process.errorStream.readBytes().decodeToString()
-                }
-                val exitCode = process.waitFor()
+            // Drain both pipes while the process runs (a full pipe would block the child).
+            // They live on the service's own scope rather than as children of this runBlocking
+            // block, so a grandchild that keeps a pipe open cannot hold the binder reply after
+            // the command itself has exited.
+            val outputJob = serviceScope.async {
+                runCatching { process.inputStream.readBytes().decodeToString() }.getOrDefault("")
+            }
+            val errorJob = serviceScope.async {
+                runCatching { process.errorStream.readBytes().decodeToString() }.getOrDefault("")
+            }
 
-                TerminalResult(exitCode, output.await(), error.await())
-            } ?: TerminalResult(
-                exitCode = -1,
-                errorOutput = "Command timed out after ${EXECUTE_TIMEOUT_MS / 1000} s",
-            )
+            // waitFor(timeout) instead of wrapping a blocking withTimeoutOrNull: coroutine
+            // cancellation cannot interrupt the blocking Process.waitFor(), so the 60 s limit
+            // never fired and a stuck command pinned a binder thread forever
+            val exited = process.waitFor(EXECUTE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+
+            if (!exited) {
+                process.tryDestroy()
+                process.tryDestroyForcibly()
+                outputJob.cancel()
+                errorJob.cancel()
+
+                return@runBlocking TerminalResult(
+                    exitCode = -1,
+                    errorOutput = "Command timed out after ${EXECUTE_TIMEOUT_MS / 1000} s",
+                )
+            }
+
+            val exitCode = process.exitValue()
+            val output = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { outputJob.await() } ?: ""
+            val error = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { errorJob.await() } ?: ""
+
+            TerminalResult(exitCode, output, error)
         } finally {
             process.tryDestroy()
         }
@@ -193,5 +215,9 @@ class UserService() : IUserService.Stub() {
 
     private fun Process.tryDestroy() = runCatching {
         destroy()
+    }
+
+    private fun Process.tryDestroyForcibly() = runCatching {
+        destroyForcibly()
     }
 }

@@ -539,9 +539,16 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun refreshNow(force: Boolean) {
         // While the live stream delivers frames an action's effect arrives on its own; the
-        // polling fallback restarts the loop. Restarting a live stream used to race the old
-        // loop's cleanup and could disable streaming for the rest of the session.
-        if (!streamActive) startCaptureLoop()
+        // polling fallback restarts the loop.
+        if (!streamActive) {
+            startCaptureLoop()
+            return
+        }
+
+        // A forced refresh (menu / placeholder button) means "show the current screen now":
+        // with a live stream running this used to be a no-op, so a wedged stream left the
+        // refresh button doing nothing. Restarting cancels the stream and joins its cleanup.
+        if (force) startCaptureLoop()
     }
 
     private suspend fun onStreamFrame(frame: ByteArray) {
@@ -802,6 +809,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun stopDisplay() {
         binding.statusText.text = getString(Strings.virtual_display_stopping)
+
+        // An in-progress step recording belongs to this display session (restartDisplay does
+        // the same): leaving it open kept the recorder in RECORDING after the display was gone,
+        // so taps on the next session were appended to the orphaned recording.
+        runCatching { recorder.cancel() }
 
         captureJob?.cancel()
         streamActive = false
@@ -1098,8 +1110,15 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         getString(Strings.virtual_display_record_empty)
                     }
                 } else {
-                    recorder.start(null)
-                    getString(Strings.virtual_display_record_started)
+                    val started = recorder.start(null)
+
+                    if (started) {
+                        getString(Strings.virtual_display_record_started)
+                    } else {
+                        // Recording is already active elsewhere (MCP / another screen): say so
+                        // instead of claiming a recording this page did not start
+                        getString(Strings.virtual_display_record_busy)
+                    }
                 }
             }
 

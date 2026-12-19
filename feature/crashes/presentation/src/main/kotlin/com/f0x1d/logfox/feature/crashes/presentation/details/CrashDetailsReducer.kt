@@ -19,6 +19,10 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
             crash = command.crash,
             crashLog = command.crashLog,
             originalCrashLog = command.crashLog,
+            // The old ranges are dropped because the text may have changed (a mapping import
+            // reloads it); keeping the query without its highlights left the search box showing
+            // a term nothing was highlighted for
+            searchQuery = "",
             searchMatchRanges = emptyList(),
             loaded = true,
         ).noSideEffects()

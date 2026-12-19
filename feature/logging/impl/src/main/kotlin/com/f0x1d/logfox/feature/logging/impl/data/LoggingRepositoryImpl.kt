@@ -235,11 +235,11 @@ internal class LoggingRepositoryImpl @Inject constructor(
             }
             lines.close()
 
-            // The reader thread exits on EOF once the process is gone; do not join it here -
-            // a stuck process must not hold up teardown of the flow.
-            if (!readerThread.isAlive) {
-                Timber.d("Reader thread finished")
-            }
+            // The reader thread exits on EOF once the process is gone; give it a bounded
+            // moment, then interrupt it. A child that survives the kill (a grandchild holding
+            // the pipe open) used to park this daemon thread forever - one per restart.
+            runCatching { readerThread.interrupt() }
+            runCatching { readerThread.join(READER_JOIN_TIMEOUT_MS) }
         }
     }
 
@@ -286,6 +286,9 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
         /** Lines buffered between the reader thread and the collector (backpressure). */
         const val READER_BUFFER = 256
+
+        /** Bounded wait for the reader thread to see EOF after the process was destroyed. */
+        const val READER_JOIN_TIMEOUT_MS = 500L
 
         /** How often a silent stream is checked for liveness (no polling, just a timeout). */
         val IDLE_POLL_INTERVAL = 30.seconds

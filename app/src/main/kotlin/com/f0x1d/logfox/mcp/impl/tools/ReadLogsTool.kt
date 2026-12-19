@@ -372,40 +372,50 @@ class ReadLogsTool(
      * shared with the app. Starting another terminal/logcat process here would
      * duplicate the logging session, so only new lines are observed.
      */
-    private suspend fun readLive(count: Int, spec: LogQuerySpec): List<LogLine> = withTimeoutOrNull(LIVE_TIMEOUT_MS) {
-        // Line ids are strictly increasing, so "new" means "id > the last id we saw". The
-        // previous implementation built a Set of every id on every tick (tens of thousands of
-        // longs, several times per second while a live read is open); walking the tail is O(new).
-        var lastId: Long? = null
+    private suspend fun readLive(count: Int, spec: LogQuerySpec): List<LogLine> {
+        // The timeout only ends the wait: the lines collected so far are the answer.
+        // `withTimeoutOrNull { ...take(count).toList() } ?: emptyList()` threw them away, and
+        // since `take(count)` only completes when `count` matches arrived, a quiet 5 s window
+        // with the default count=100 practically always returned an empty list.
+        val collected = ArrayList<LogLine>(minOf(count, 64))
 
-        getLogsFlowUseCase()
-            .map { lines ->
-                val last = lastId
+        withTimeoutOrNull(LIVE_TIMEOUT_MS) {
+            // Line ids are strictly increasing, so "new" means "id > the last id we saw". The
+            // previous implementation built a Set of every id on every tick (tens of thousands of
+            // longs, several times per second while a live read is open); walking the tail is O(new).
+            var lastId: Long? = null
 
-                if (last == null) {
-                    lastId = lines.lastOrNull()?.id
+            getLogsFlowUseCase()
+                .map { lines ->
+                    val last = lastId
 
-                    emptyList()
-                } else {
-                    // A clear + restart resets ids to 0, so "id > last" would never match again
-                    // and a live read would silently return nothing for its whole window
-                    if (lines.isNotEmpty() && lines.last().id < last) lastId = lines.first().id - 1
+                    if (last == null) {
+                        lastId = lines.lastOrNull()?.id
 
-                    val floor = lastId ?: last
-                    val fresh = lines.takeLastWhile { it.id > floor }
+                        emptyList()
+                    } else {
+                        // A clear + restart resets ids to 0, so "id > last" would never match again
+                        // and a live read would silently return nothing for its whole window
+                        if (lines.isNotEmpty() && lines.last().id < last) lastId = lines.first().id - 1
 
-                    if (fresh.isNotEmpty()) lastId = fresh.last().id
+                        val floor = lastId ?: last
+                        val fresh = lines.takeLastWhile { it.id > floor }
 
-                    fresh
+                        if (fresh.isNotEmpty()) lastId = fresh.last().id
+
+                        fresh
+                    }
                 }
-            }
-            .filter { it.isNotEmpty() }
-            .transform { lines ->
-                lines.forEach { line -> if (spec.matches(line)) emit(line) }
-            }
-            .take(count)
-            .toList()
-    } ?: emptyList()
+                .filter { it.isNotEmpty() }
+                .transform { lines ->
+                    lines.forEach { line -> if (spec.matches(line)) emit(line) }
+                }
+                .take(count)
+                .collect { collected.add(it) }
+        }
+
+        return collected
+    }
 
     /** One buffered line plus [contextLines] around it, the target marked with `>`. */
     private suspend fun readById(id: Long, contextLines: Int, compact: Boolean): ToolResult {

@@ -194,7 +194,9 @@ class StoredLogsTool(
         maxChars: Int,
     ) {
         builder.append("\n## ").append(title)
-        builder.append("\npath=").append(dir.absolutePath).append("\n")
+        // Relative path, like every other place that reports a stored file: the absolute one
+        // leaks the app's sandbox layout (/data/user/0/<pkg>/files/...) to any LAN client
+        builder.append("\npath=").append(dir.relativeTo(context.filesDir).path).append("\n")
 
         if (!dir.exists()) {
             builder.append("Directory does not exist.\n")

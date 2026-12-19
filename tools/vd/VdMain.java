@@ -51,7 +51,8 @@ import java.lang.reflect.Method;
 public class VdMain {
     static final String BASE = "/data/local/tmp";
     static final String NAME = "minivd";
-    static volatile int frames = 0;
+    static final java.util.concurrent.atomic.AtomicInteger frames =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     static int W = 720, H = 1280, DPI = 320;
     static boolean sizeForced = false;
@@ -147,6 +148,22 @@ public class VdMain {
     static OutputStream fifoOut = null;
     static volatile boolean fifoOpening = false;
     static volatile OutputStream pendingFifo = null;
+
+    /**
+     * The FIFO write runs on its own thread and the encoder only hands it the newest JPEG.
+     *
+     * Writing a frame straight from the encoder blocked forever when the reader (a frozen app,
+     * or a `cat` whose pipe filled) stopped draining the FIFO: the pipe holds ~64 KB, a JPEG
+     * is tens of KB to a few MB, so `out.write` parked the encoder thread, both StreamJob
+     * slots stayed taken, the scaler stopped acquiring images and the ImageReader's 3 buffers
+     * filled up - the virtual display froze for good. Now a full pipe only wedges the writer
+     * thread; the scaler notices the stall, drops the FIFO and keeps draining frames.
+     */
+    static final Object FIFO_WRITE_LOCK = new Object();
+    static byte[] pendingFifoJpeg = null;
+    static volatile long fifoWriteStartedAt = 0L;
+    static volatile int fifoWriterGen = 0;
+    static final long FIFO_STALL_MS = 2_000L;
     static final ByteArrayOutputStream JPEG_BUFFER = new ByteArrayOutputStream(256 * 1024);
     static final int MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
 
@@ -179,6 +196,17 @@ public class VdMain {
      */
     static final Object FRAME_LOCK = new Object();
     static byte[] cachedPixels = null;
+
+    /**
+     * Encoder-side copies of the cached frame, guarded by FRAME_LOCK.
+     *
+     * Decoding + JPEG compression used to run while holding FRAME_LOCK (the cached buffer is
+     * reused, so it could not be overwritten mid-decode), which parked the ImageReader callback
+     * thread - the other user of that lock - for 100-300 ms on every capture. The frame is now
+     * copied into one of these two reusable buffers under the lock and encoded outside it.
+     */
+    static byte[] cacheCaptureCopy = null;
+    static byte[] cacheEncodeCopy = null;
 
     /** Failed cached-capture attempts before the pending capture is given up. */
     static int cacheCaptureFailures = 0;
@@ -400,6 +428,14 @@ public class VdMain {
      */
     static Bitmap decodeInto(Scratch sc, int width, int height, int rowStride, int pixelStride,
                              ByteBuffer buffer, int maxWidth) {
+        if (width <= 0 || height <= 0 || pixelStride <= 0 || rowStride < pixelStride * width) {
+            // A hostile/broken HAL plane used to throw / by zero here and surface as a generic
+            // CAPTURE_FAIL, which also counts towards marking a healthy host dead
+            System.out.println("CAPTURE_FAIL bad-plane w=" + width + " h=" + height
+                    + " rs=" + rowStride + " ps=" + pixelStride);
+            return null;
+        }
+
         int requestedWidth = maxWidth > 0 ? maxWidth : DEFAULT_PREVIEW_WIDTH;
         int targetWidth = Math.min(requestedWidth, width);
 
@@ -541,6 +577,11 @@ public class VdMain {
     static void closeFifo() {
         OutputStream out = fifoOut;
         fifoOut = null;
+        fifoWriterGen++;
+        synchronized (FIFO_WRITE_LOCK) {
+            pendingFifoJpeg = null;
+            FIFO_WRITE_LOCK.notifyAll();
+        }
         if (out != null) {
             try {
                 out.close();
@@ -549,60 +590,113 @@ public class VdMain {
         }
     }
 
-    /** Encodes the cached raw frame (screen not drawing) to a stream JPEG; null if none. */
-    static byte[] encodeFromCache() {
-        // FRAME_LOCK: the cached pixel buffer is reused, so the frame must be decoded before a
-        // concurrent cacheFrame may overwrite it (lock order is always FRAME_LOCK -> WRITE_LOCK)
-        synchronized (FRAME_LOCK) {
-            Frame frame = lastFrame;
-            if (frame == null) return null;
+    /** Starts the dedicated FIFO writer for the current fifoOut (one per opened FIFO). */
+    static void startFifoWriter() {
+        final int gen = ++fifoWriterGen;
+        Thread w = new Thread(new Runnable() {
+            public void run() {
+                fifoWriterLoop(gen);
+            }
+        }, "fifowrite");
+        w.setDaemon(true);
+        w.start();
+    }
+
+    static void fifoWriterLoop(int gen) {
+        while (gen == fifoWriterGen) {
+            byte[] jpeg;
+            synchronized (FIFO_WRITE_LOCK) {
+                if (pendingFifoJpeg == null) {
+                    try {
+                        FIFO_WRITE_LOCK.wait(100);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    continue;
+                }
+                jpeg = pendingFifoJpeg;
+                pendingFifoJpeg = null;
+            }
+
+            OutputStream out = fifoOut;
+            if (out == null) continue;
 
             try {
-                synchronized (WRITE_LOCK) {
-                    Bitmap out = decodeInto(
-                            CACHE_SCRATCH,
-                            frame.width,
-                            frame.height,
-                            frame.rowStride,
-                            frame.pixelStride,
-                            ByteBuffer.wrap(frame.pixels, 0, frame.length),
-                            streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
-                    );
-
-                    if (out == null) return null;
-
-                    JPEG_BUFFER.reset();
-                    boolean ok = out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, JPEG_BUFFER);
-
-                    return ok ? JPEG_BUFFER.toByteArray() : null;
+                synchronized (out) {
+                    fifoWriteStartedAt = SystemClock.uptimeMillis();
+                    byte[] header = new byte[4];
+                    header[0] = (byte) (jpeg.length >>> 24);
+                    header[1] = (byte) (jpeg.length >>> 16);
+                    header[2] = (byte) (jpeg.length >>> 8);
+                    header[3] = (byte) jpeg.length;
+                    out.write(header);
+                    out.write(jpeg);
+                    out.flush();
+                    fifoWriteStartedAt = 0L;
                 }
             } catch (Throwable t) {
-                return null;
+                // Reader went away: drop the writer; the next stream attaches a fresh one
+                fifoWriteStartedAt = 0L;
+                closeFifo();
             }
         }
     }
 
-    static void writeFifoFrame(byte[] jpeg) {
-        if (jpeg == null || jpeg.length == 0 || jpeg.length > MAX_STREAM_FRAME_BYTES) return;
+    /** Encodes the cached raw frame (screen not drawing) to a stream JPEG; null if none. */
+    static byte[] encodeFromCache() {
+        byte[] pixels;
+        Frame frame;
+        synchronized (FRAME_LOCK) {
+            Frame current = lastFrame;
+            if (current == null) return null;
+
+            if (cacheEncodeCopy == null || cacheEncodeCopy.length < current.length) {
+                cacheEncodeCopy = new byte[current.length];
+            }
+            System.arraycopy(current.pixels, 0, cacheEncodeCopy, 0, current.length);
+            pixels = cacheEncodeCopy;
+            frame = current;
+        }
 
         try {
-            OutputStream out = fifoOut;
-            if (out == null) return;
+            synchronized (WRITE_LOCK) {
+                Bitmap out = decodeInto(
+                        CACHE_SCRATCH,
+                        frame.width,
+                        frame.height,
+                        frame.rowStride,
+                        frame.pixelStride,
+                        ByteBuffer.wrap(pixels, 0, frame.length),
+                        streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
+                );
 
-            synchronized (out) {
-                byte[] header = new byte[4];
-                header[0] = (byte) (jpeg.length >>> 24);
-                header[1] = (byte) (jpeg.length >>> 16);
-                header[2] = (byte) (jpeg.length >>> 8);
-                header[3] = (byte) jpeg.length;
-                out.write(header);
-                out.write(jpeg);
-                out.flush();
+                if (out == null) return null;
+
+                JPEG_BUFFER.reset();
+                boolean ok = out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, JPEG_BUFFER);
+
+                return ok ? JPEG_BUFFER.toByteArray() : null;
             }
         } catch (Throwable t) {
-            // Reader went away: drop the writer; the next stream attaches a fresh one
-            closeFifo();
+            return null;
         }
+    }
+
+    /** Hands the newest frame to the FIFO writer thread; never blocks on a full pipe. */
+    static void writeFifoFrame(byte[] jpeg) {
+        if (jpeg == null || jpeg.length == 0 || jpeg.length > MAX_STREAM_FRAME_BYTES) return;
+        if (fifoOut == null) return;
+
+        synchronized (FIFO_WRITE_LOCK) {
+            pendingFifoJpeg = jpeg;
+            FIFO_WRITE_LOCK.notifyAll();
+        }
+    }
+
+    /** True when the FIFO writer has been parked in a write for longer than FIFO_STALL_MS. */
+    static boolean fifoWriteStalled(long now) {
+        long started = fifoWriteStartedAt;
+        return started != 0L && now - started > FIFO_STALL_MS;
     }
 
     /**
@@ -674,6 +768,7 @@ public class VdMain {
                     pendingFifo = null;
                     if (streamingRequested && fifoOut == null) {
                         fifoOut = ready;
+                        startFifoWriter();
                     } else {
                         try {
                             ready.close();
@@ -690,6 +785,12 @@ public class VdMain {
                 if (fifoOut == null) {
                     ensureFifoOpened();
                     Thread.sleep(5);
+                } else if (fifoWriteStalled(SystemClock.uptimeMillis())) {
+                    // Reader stopped draining: drop the wedged FIFO instead of letting a full
+                    // pipe freeze the frame pipeline (the next iteration re-opens it while a
+                    // preview is still attached)
+                    closeFifo();
+                    System.out.println("STREAM_STALL drop fifo");
                 }
 
                 // A one-shot capture request (preview action / MCP) has priority over the live
@@ -701,9 +802,12 @@ public class VdMain {
 
                 StreamJob job = STREAM_FREE.poll();
                 if (job == null) {
-                    // Both slots are in flight (slow encoder): drop this frame instead of
-                    // queueing it - the next acquireLatestImage already skips stale frames
-                    Thread.sleep(1);
+                    // Both slots are in flight (slow encoder): drop the newest frame so the
+                    // ImageReader's 3 buffers never fill up, then short-wait instead of
+                    // spinning at 1 ms
+                    Image drop = reader.acquireLatestImage();
+                    if (drop != null) drop.close();
+                    Thread.sleep(5);
                     continue;
                 }
 
@@ -712,7 +816,7 @@ public class VdMain {
                 try {
                     img = reader.acquireLatestImage();
                     if (img != null) {
-                        frames++;
+                        frames.incrementAndGet();
 
                         if (fifoOut != null) {
                             Image.Plane plane = img.getPlanes()[0];
@@ -848,20 +952,28 @@ public class VdMain {
 
     /** Writes the cached frame when no new one arrived (the display is not drawing). */
     static boolean writeJpegFromCache() {
+        byte[] pixels;
+        Frame frame;
         synchronized (FRAME_LOCK) {
-            Frame frame = lastFrame;
+            Frame current = lastFrame;
+            if (current == null) return false;
 
-            if (frame == null) return false;
-
-            return writeJpeg(
-                    frame.width,
-                    frame.height,
-                    frame.rowStride,
-                    frame.pixelStride,
-                    ByteBuffer.wrap(frame.pixels, 0, frame.length),
-                    captureWidth
-            );
+            if (cacheCaptureCopy == null || cacheCaptureCopy.length < current.length) {
+                cacheCaptureCopy = new byte[current.length];
+            }
+            System.arraycopy(current.pixels, 0, cacheCaptureCopy, 0, current.length);
+            pixels = cacheCaptureCopy;
+            frame = current;
         }
+
+        return writeJpeg(
+                frame.width,
+                frame.height,
+                frame.rowStride,
+                frame.pixelStride,
+                ByteBuffer.wrap(pixels, 0, frame.length),
+                captureWidth
+        );
     }
 
     /** Reads at most [limit] bytes of a request file (the capture width / launch component). */
@@ -930,14 +1042,14 @@ public class VdMain {
 
                 // The stream thread owns frame acquisition while a live preview is attached
                 if (streamingRequested && !wantCapture) {
-                    frames++;
+                    frames.incrementAndGet();
                     return;
                 }
 
                 try {
                     img = r.acquireLatestImage();
                     if (img != null) {
-                        frames++;
+                        frames.incrementAndGet();
                         if (wantCapture) {
                             saved = saveJpeg(img, captureWidth);
                             cacheFrame(img);
@@ -973,11 +1085,29 @@ public class VdMain {
             streamThread.setDaemon(true);
             streamThread.start();
 
-            FileWriter fw = new FileWriter(BASE + "/vdisplay.state");
-            fw.write("display=" + id + "\n");
-            fw.write("pid=" + android.os.Process.myPid() + "\n");
-            fw.write("size=" + W + "x" + H + "@" + DPI + "\n");
-            fw.close();
+            try {
+                // Written to a temp file and renamed so the app's probe never reads a
+                // half-written state file; a write failure is reported instead of killing the
+                // host with an unattributed FATAL stack trace
+                File stateTmp = new File(BASE + "/vdisplay.state.tmp");
+                File stateDst = new File(BASE + "/vdisplay.state");
+                FileWriter fw = new FileWriter(stateTmp);
+                try {
+                    fw.write("display=" + id + "\n");
+                    fw.write("pid=" + android.os.Process.myPid() + "\n");
+                    fw.write("size=" + W + "x" + H + "@" + DPI + "\n");
+                } finally {
+                    fw.close();
+                }
+                if (!stateTmp.renameTo(stateDst)) {
+                    stateDst.delete();
+                    if (!stateTmp.renameTo(stateDst)) {
+                        System.out.println("STATE_WRITE_FAIL rename");
+                    }
+                }
+            } catch (Throwable t) {
+                System.out.println("STATE_WRITE_FAIL " + t);
+            }
             System.out.println("VD_READY display=" + id + " size=" + W + "x" + H + "@" + DPI);
 
             File stop = new File(BASE + "/vdisplay.stop");
@@ -1061,7 +1191,7 @@ public class VdMain {
 
         for (int s = 0; s < 300; s++) {
             Thread.sleep(1000);
-            if (s % 15 == 0) System.out.println("ALIVE t=" + s + " frames=" + frames);
+            if (s % 15 == 0) System.out.println("ALIVE t=" + s + " frames=" + frames.get());
         }
 
         vd.release();

@@ -67,13 +67,19 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
             viewModel.save(
                 title = binding.titleInput.text?.toString().orEmpty(),
                 body = binding.bodyInput.text?.toString().orEmpty(),
-            ) {
-                findNavController().popBackStack()
-            }
+            )
         }
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // Collected from the live view: the saved event may arrive after a rotation,
+                // when the fragment that started the save is gone
+                launch {
+                    viewModel.saved.collect {
+                        findNavController().popBackStack()
+                    }
+                }
+
                 viewModel.existing.collect { note ->
                     if (note == null || prefilled) return@collect
 

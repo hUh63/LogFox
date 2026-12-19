@@ -26,6 +26,8 @@ internal class SafeRegex private constructor(
     val source: String,
     private val fast: Regex?,
     private val linear: LinearRegex?,
+    /** Rough compiled size (states for the linear engine), used to bound the cache. */
+    val weight: Int,
 ) {
 
     fun containsMatchIn(text: String): Boolean =
@@ -35,12 +37,21 @@ internal class SafeRegex private constructor(
         /**
          * Compilation is cached: the same filter is applied to every line, and the tools are
          * polled in loops, so rebuilding the engine per call would be wasteful.
+         *
+         * The bound is by weight, not only by entry count: a linear NFA can hold thousands of
+         * states, so 64 of them could pin tens of MB in a static map for the server's lifetime.
          */
         private const val CACHE_SIZE = 64
+        private const val CACHE_MAX_WEIGHT = 20_000
 
-        private val cache = object : LinkedHashMap<String, SafeRegex>(CACHE_SIZE, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SafeRegex>?) =
-                size > CACHE_SIZE
+        private val cache = object : LinkedHashMap<String, SafeRegex>(CACHE_SIZE, 0.75f, true) {}
+        private var cacheWeight = 0
+
+        /** Drops every cached engine (called when the server stops). */
+        @Synchronized
+        fun clearCache() {
+            cache.clear()
+            cacheWeight = 0
         }
 
         /**
@@ -63,20 +74,38 @@ internal class SafeRegex private constructor(
                         if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet<RegexOption>(),
                     ),
                     linear = null,
+                    weight = maxOf(1, pattern.length),
                 )
 
-                is RegexSafety.Verdict.NeedsLinearEngine -> SafeRegex(
-                    source = pattern,
-                    fast = null,
-                    linear = LinearRegex(pattern, ignoreCase),
-                )
+                is RegexSafety.Verdict.NeedsLinearEngine -> {
+                    val linear = LinearRegex(pattern, ignoreCase)
+
+                    SafeRegex(
+                        source = pattern,
+                        fast = null,
+                        linear = linear,
+                        weight = linear.stateCount + 1,
+                    )
+                }
 
                 is RegexSafety.Verdict.Unsupported -> throw IllegalArgumentException(verdict.message)
             }
 
             cache[key] = compiled
+            cacheWeight += compiled.weight
+            trimCache()
 
             return compiled
+        }
+
+        private fun trimCache() {
+            val iterator = cache.entries.iterator()
+
+            while (iterator.hasNext() && (cache.size > CACHE_SIZE || cacheWeight > CACHE_MAX_WEIGHT)) {
+                val eldest = iterator.next()
+                cacheWeight -= eldest.value.weight
+                iterator.remove()
+            }
         }
     }
 }
@@ -182,6 +211,16 @@ internal object RegexSafety {
                     if (isQuantifierAt(pattern, index)) {
                         if (hadQuantifier) reason = "a quantified group that contains a quantifier"
                         else if (hadAlternation) reason = "a quantified group that alternates"
+                    }
+
+                    // Propagate the flags to the enclosing group: marking only the innermost
+                    // group let one extra pair of parentheses hide the shape ((a+))+ was
+                    // reported Safe and handed to the backtracking engine
+                    val parent = groupHasQuantifier.size - 1
+
+                    if (parent >= 0 && (hadQuantifier || hadAlternation)) {
+                        if (hadQuantifier) groupHasQuantifier[parent] = true
+                        if (hadAlternation) groupHasAlternation[parent] = true
                     }
 
                     lastWasQuantifier = isQuantifierAt(pattern, index)

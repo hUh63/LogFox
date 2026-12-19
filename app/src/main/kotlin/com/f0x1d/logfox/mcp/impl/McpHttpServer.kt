@@ -322,8 +322,7 @@ internal class McpHttpServer(
     private fun isStreamingPath(request: HttpRequest): Boolean =
         request.path == "/sse" ||
             request.path == "/mcp/sse" ||
-            request.path == "/logs" ||
-            (request.path == "/mcp" && request.method == "GET")
+            request.path == "/logs"
 
     private fun isAuthorized(request: HttpRequest): Boolean {
         if (token.isEmpty()) return true
@@ -377,6 +376,21 @@ internal class McpHttpServer(
                 output,
                 JsonObject().apply { addProperty("error", "Request body too large") },
                 status = "413 Payload Too Large",
+                extraHeaders = mapOf("Connection" to "close"),
+            )
+
+            return
+        }
+
+        if (request.headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) {
+            // The chunked body is never decoded, so the endpoints below saw an empty body and
+            // reported "Parse error" / "Invalid JSON" for a request that was perfectly valid
+            writeJson(
+                output,
+                JsonObject().apply {
+                    addProperty("error", "Chunked request bodies are not supported; send Content-Length")
+                },
+                status = "411 Length Required",
                 extraHeaders = mapOf("Connection" to "close"),
             )
 
@@ -439,7 +453,16 @@ internal class McpHttpServer(
 
             path == "/mcp" && request.method == "POST" -> handleMcpPost(request, output)
 
-            path == "/mcp" && request.method == "GET" -> handleMcpGet(request, output)
+            // Protocol 2025-06-18 dropped the GET-initiated stream; 2025-03-26 allows a server
+            // that has nothing to push to answer 405 instead of holding an SSE stream open. This
+            // server pushes nothing on it, so the old keepalive-only stream permanently occupied
+            // one of the few stream slots (and one client slot) for no benefit.
+            path == "/mcp" && request.method == "GET" -> writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "This server does not offer an SSE stream on GET /mcp") },
+                status = "405 Method Not Allowed",
+                extraHeaders = mapOf("Allow" to "POST, DELETE"),
+            )
 
             path == "/mcp" && request.method == "DELETE" -> handleMcpDelete(request, output)
 
@@ -522,7 +545,12 @@ internal class McpHttpServer(
 
             Timber.d("[MCP] SSE opened, sessionId=${session.id}")
 
-            while (running.get()) {
+            // A socket has a read timeout but no write timeout: a client that stops reading
+            // (frozen app, paused laptop) blocks flush() forever and the stream slot is never
+            // released. The stream is therefore time-bounded - SSE clients reconnect.
+            val deadline = SystemClock.elapsedRealtime() + STREAM_MAX_LIFETIME_MS
+
+            while (running.get() && SystemClock.elapsedRealtime() < deadline) {
                 val response = withTimeoutOrNull(SSE_KEEPALIVE_MS) { session.channel.receive() }
 
                 if (response == null) {
@@ -609,7 +637,11 @@ internal class McpHttpServer(
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     Timber.e(e, "[MCP] Failed to process message for $sessionId")
-                    null
+
+                    // The HTTP layer already answered 202: without a JSON-RPC error the client
+                    // waits on the SSE channel until its own timeout, with nothing to correlate
+                    // (the /mcp endpoint answers -32603 in the same situation)
+                    errorResponse(message.get("id"), -32603, "Internal error (${e::class.java.simpleName})")
                 }
 
                 // Outside the permit: with a bounded (blocking) channel a client that never
@@ -733,35 +765,6 @@ internal class McpHttpServer(
      * stream only keeps the connection alive; that is enough for clients that always open it.
      */
     private val activeStreams = java.util.concurrent.atomic.AtomicInteger()
-
-    private suspend fun handleMcpGet(request: HttpRequest, output: OutputStream) {
-        val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
-
-        if (sessionId == null || !httpSessionIds.containsKey(sessionId)) {
-            writeJson(
-                output,
-                JsonObject().apply { addProperty("error", "Unknown or missing Mcp-Session-Id") },
-                status = "400 Bad Request",
-            )
-            return
-        }
-
-        // The stream budget is taken by handleClient for every streaming path
-        writeSseHeaders(output)
-
-        try {
-            while (running.get()) {
-                output.write(": keepalive\n\n".toByteArray())
-                output.flush()
-
-                delay(SSE_KEEPALIVE_MS)
-            }
-        } catch (throwable: Throwable) {
-            if (throwable is CancellationException) throw throwable
-
-            Timber.d("[MCP] /mcp GET stream closed: ${throwable.message}")
-        }
-    }
 
     private fun handleMcpDelete(request: HttpRequest, output: OutputStream) {
         val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
@@ -1256,9 +1259,11 @@ internal class McpHttpServer(
         val eventBuilder = StringBuilder(512)
 
         var pendingEvents = 0
+        // Bounded lifetime: see handleSse - a non-reading client blocks flush() forever
+        val deadline = SystemClock.elapsedRealtime() + STREAM_MAX_LIFETIME_MS
 
         try {
-            while (running.get()) {
+            while (running.get() && SystemClock.elapsedRealtime() < deadline) {
                 val wait = if (pendingEvents > 0) SSE_FLUSH_INTERVAL_MS else SSE_KEEPALIVE_MS
                 val line = withTimeoutOrNull(wait) { lines.receive() }
 
@@ -1915,6 +1920,9 @@ internal class McpHttpServer(
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
 
         private const val SSE_KEEPALIVE_MS = 15_000L
+
+        /** Upper bound of one SSE stream: a non-reading client cannot hold a stream slot forever. */
+        private const val STREAM_MAX_LIFETIME_MS = 30 * 60 * 1000L
 
         /** Longest a buffered log event may sit before being flushed. */
         private const val SSE_FLUSH_INTERVAL_MS = 100L

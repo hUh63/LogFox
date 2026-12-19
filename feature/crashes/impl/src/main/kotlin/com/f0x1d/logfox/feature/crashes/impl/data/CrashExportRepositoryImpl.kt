@@ -125,10 +125,13 @@ internal class CrashExportRepositoryImpl @Inject constructor(
         if (!file.exists()) return ""
 
         val lines = runCatching { file.readLines() }.getOrElse { return "" }
-        return lines.mapIndexed { index, line ->
-            logLineParser.parse(index.toLong(), line)?.let { logLine ->
-                logLineFormatterRepository.formatForExport(logLine)
-            } ?: line
-        }.joinToString("\n")
+
+        val parsed = lines.mapIndexed { index, line -> line to logLineParser.parse(index.toLong(), line) }
+        // One settings snapshot for the whole log instead of 8 preference reads per line
+        val formatted = logLineFormatterRepository.formatForExport(parsed.mapNotNull { it.second }).iterator()
+
+        return parsed.joinToString("\n") { (raw, logLine) ->
+            if (logLine != null) formatted.next() else raw
+        }
     }
 }

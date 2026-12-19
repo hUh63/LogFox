@@ -21,6 +21,7 @@ import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
+import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogTimelineTool
@@ -256,6 +257,9 @@ class McpServerManagerImpl @Inject constructor(
 
     override fun stopNow() {
         stopRequested.set(true)
+
+        // The compiled-pattern cache is static: a stopped server must not keep large NFAs alive
+        runCatching { SafeRegex.clearCache() }
 
         // Background work owned by tools (repeating virtual display replays) stops with the
         // server; only close tools that were actually built (never build the map here)

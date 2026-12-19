@@ -9,7 +9,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.f0x1d.logfox.core.context.hardRestartApp
 import com.f0x1d.logfox.core.ui.compose.BaseComposeFragment
 import com.f0x1d.logfox.feature.setup.presentation.SetupCommand
@@ -17,6 +19,7 @@ import com.f0x1d.logfox.feature.setup.presentation.SetupSideEffect
 import com.f0x1d.logfox.feature.setup.presentation.SetupViewModel
 import com.f0x1d.logfox.feature.setup.presentation.ui.compose.SetupScreenContent
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @AndroidEntryPoint
@@ -31,18 +34,30 @@ internal class SetupFragment : BaseComposeFragment() {
         val context = LocalContext.current
         val snackbarHostState = remember { SnackbarHostState() }
         val scope = rememberCoroutineScope()
+        val lifecycleOwner = remember { viewLifecycleOwner }
 
-        LaunchedEffect(viewModel) {
-            viewModel.sideEffects.collect { sideEffect ->
-                when (sideEffect) {
-                    is SetupSideEffect.ShowSnackbar -> scope.launch {
-                        snackbarHostState.showSnackbar(context.getString(sideEffect.textResId))
+        // repeatOnLifecycle + try/catch: LaunchedEffect follows the composition, not the
+        // lifecycle, so an effect arriving while the screen was stopped could throw inside the
+        // collector (e.g. navigating after onSaveInstanceState) and kill it for good
+        LaunchedEffect(viewModel, lifecycleOwner) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.sideEffects.collect { sideEffect ->
+                    runCatching {
+                        when (sideEffect) {
+                            is SetupSideEffect.ShowSnackbar -> scope.launch {
+                                snackbarHostState.showSnackbar(context.getString(sideEffect.textResId))
+                            }
+
+                            is SetupSideEffect.RestartApp -> context.hardRestartApp()
+
+                            // Business logic side effects - handled by EffectHandler, ignore here
+                            else -> Unit
+                        }
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+
+                        android.util.Log.w("SetupFragment", "side effect failed", error)
                     }
-
-                    is SetupSideEffect.RestartApp -> context.hardRestartApp()
-
-                    // Business logic side effects - handled by EffectHandler, ignore here
-                    else -> Unit
                 }
             }
         }

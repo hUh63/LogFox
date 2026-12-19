@@ -156,11 +156,10 @@ internal class LogsEffectHandler @Inject constructor(
             }
 
             is LogsSideEffect.FormatAndCopyLogs -> {
-                // Same as export: formatting thousands of lines belongs on the IO thread
+                // Same as export: formatting thousands of lines belongs on the IO thread, and
+                // one settings snapshot beats 8 preference reads per line
                 val formattedText = withContext(ioDispatcher) {
-                    effect.lines.joinToString("\n") { line ->
-                        formatLogLineUseCase(line)
-                    }
+                    formatLogLineUseCase(effect.lines).joinToString("\n")
                 }
                 onCommand(LogsCommand.CopyFormattedText(formattedText))
             }

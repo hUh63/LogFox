@@ -168,21 +168,28 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
     }
 
     override suspend fun pause() = withContext(ioDispatcher) {
-        // Only a running recording can be paused. Without this check a pause tapped while the
-        // session was already SAVING/IDLE moved the state to PAUSED and re-posted a
-        // "paused" notification that nobody cancelled afterwards - a zombie notification
-        // whose buttons acted on a finished session.
-        if (state.value != RecordingState.RECORDING) return@withContext
+        // Under the same lock as record()/end(): the state check used to race a concurrent
+        // STOP (notification button), which left the state at PAUSED and re-posted a zombie
+        // notification after the session had already finished
+        endMutex.withLock {
+            // Only a running recording can be paused. Without this check a pause tapped while the
+            // session was already SAVING/IDLE moved the state to PAUSED and re-posted a
+            // "paused" notification that nobody cancelled afterwards - a zombie notification
+            // whose buttons acted on a finished session.
+            if (state.value != RecordingState.RECORDING) return@withLock
 
-        state.update { RecordingState.PAUSED }
-        notificationsLocalDataSource.sendRecordingPausedNotification()
+            state.update { RecordingState.PAUSED }
+            notificationsLocalDataSource.sendRecordingPausedNotification()
+        }
     }
 
     override suspend fun resume() = withContext(ioDispatcher) {
-        if (state.value != RecordingState.PAUSED) return@withContext
+        endMutex.withLock {
+            if (state.value != RecordingState.PAUSED) return@withLock
 
-        state.update { RecordingState.RECORDING }
-        notificationsLocalDataSource.sendRecordingNotification()
+            state.update { RecordingState.RECORDING }
+            notificationsLocalDataSource.sendRecordingNotification()
+        }
     }
 
     override suspend fun end(): LogRecording? = endMutex.withLock {

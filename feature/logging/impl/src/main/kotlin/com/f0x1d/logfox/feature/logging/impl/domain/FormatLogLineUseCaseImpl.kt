@@ -14,4 +14,7 @@ internal class FormatLogLineUseCaseImpl @Inject constructor(
     ): String = logLineFormatterRepository.formatForExport(
         logLine = logLine,
     )
+
+    override fun invoke(lines: List<LogLine>): List<String> =
+        logLineFormatterRepository.formatForExport(lines)
 }

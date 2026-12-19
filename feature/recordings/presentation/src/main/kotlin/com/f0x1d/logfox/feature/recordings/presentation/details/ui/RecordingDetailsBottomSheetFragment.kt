@@ -101,6 +101,10 @@ internal class RecordingDetailsBottomSheetFragment :
                 requireContext().toast(Strings.error_saving_logs)
             }
 
+            is RecordingDetailsSideEffect.ExportSucceeded -> {
+                requireContext().toast(Strings.file_saved)
+            }
+
             is RecordingDetailsSideEffect.ViewFile -> {
                 requireContext().viewTextFile(sideEffect.file)
             }

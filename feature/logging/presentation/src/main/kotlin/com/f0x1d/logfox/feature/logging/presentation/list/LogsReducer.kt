@@ -450,8 +450,40 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
         if (range == null) return logsByIds(selectedIds)
 
-        // Bounds -> concrete lines, resolved against the same visibility rules the list uses
-        return visibleLogs().filter { it.id in range }
+        // Bounds -> concrete lines, resolved against the same visibility rules the list uses.
+        // Ids ascend with buffer order, so the slice is found by binary search and each line is
+        // tested with a precompiled matcher. Materialising visibleLogs() first ran a full
+        // filterAndSearch (regex per line + list copy) over the whole 60k-line buffer on the
+        // main thread, inside the store lock, for copy/export/to-recording.
+        val start = logs.lowerBoundById(range.first)
+        val end = logs.lowerBoundById(range.last + 1)
+
+        if (start >= end) return emptyList()
+
+        val visible = visibleLineMatcher()
+        val result = ArrayList<LogLine>(end - start)
+
+        for (index in start until end) {
+            val line = logs[index]
+
+            if (line.id in range && visible(line)) result.add(line)
+        }
+
+        return result
+    }
+
+    /** First index whose line id is >= [id] (ids ascend with buffer order). */
+    private fun List<LogLine>.lowerBoundById(id: Long): Int {
+        var low = 0
+        var high = size
+
+        while (low < high) {
+            val mid = (low + high) ushr 1
+
+            if (this[mid].id < id) low = mid + 1 else high = mid
+        }
+
+        return low
     }
 
     /**
@@ -464,10 +496,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         val range = selectAllRange ?: return this
 
         return copy(
-            selectedIds = visibleLogs()
-                .asSequence()
-                .filter { it.id in range }
-                .mapTo(HashSet()) { it.id },
+            selectedIds = selectedLines().mapTo(HashSet()) { it.id },
             selectAllRange = null,
         )
     }

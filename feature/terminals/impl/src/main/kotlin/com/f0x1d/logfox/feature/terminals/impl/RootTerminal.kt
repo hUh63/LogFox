@@ -33,11 +33,9 @@ internal class RootTerminal @Inject constructor(
         when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
             true -> true
             false -> false
-            null -> runCatching {
-                rootProbes.submit(
-                    java.util.concurrent.Callable { runCatching { Shell.getShell().isRoot }.getOrDefault(false) },
-                ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-            }.getOrDefault(false)
+            null -> runWithDeadline(probeGate, probeThread, ROOT_PROBE_TIMEOUT_MS, false) {
+                runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+            }
         }
     }
 
@@ -56,18 +54,65 @@ internal class RootTerminal @Inject constructor(
             else -> Unit
         }
 
-        val granted = runCatching {
-            rootProbes.submit(
-                java.util.concurrent.Callable { runCatching { Shell.getShell().isRoot }.getOrDefault(false) },
-            ).get(ROOT_ACCESS_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-        }.getOrDefault(false)
+        val granted = runWithDeadline(probeGate, probeThread, ROOT_ACCESS_TIMEOUT_MS, false) {
+            runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+        }
 
         granted
     }
 
-    /** A stuck `su` prompt parks its thread; the pool is bounded and the probe gives up. */
-    private val rootProbes = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+    /**
+     * A stuck `su` prompt (or a command that never returns) parks its thread forever, so the
+     * pools are bounded and at most one probe may be in flight at a time.
+     *
+     * `newCachedThreadPool` had no bound at all: a stuck thread never became idle again, so
+     * each probe timeout forked yet another thread - and the logging start-up probes this
+     * repeatedly, so an unanswered root prompt leaked a thread per probe.
+     */
+    private val probeGate = java.util.concurrent.Semaphore(1)
+
+    private val probeThread = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "root-probe").apply { isDaemon = true }
+    }
+
+    private val execGate = java.util.concurrent.Semaphore(ROOT_EXEC_THREADS)
+
+    private val execThreads = java.util.concurrent.Executors.newFixedThreadPool(ROOT_EXEC_THREADS) { runnable ->
+        Thread(runnable, "root-exec").apply { isDaemon = true }
+    }
+
+    /**
+     * Runs [block] on [executor] behind [timeoutMs]. The gate stays held until the task really
+     * finishes: a timed-out task still occupies its thread, so a new one must not pile up
+     * behind it. Returns [fallback] when the deadline passes or the gate is busy.
+     */
+    private fun <T> runWithDeadline(
+        gate: java.util.concurrent.Semaphore,
+        executor: java.util.concurrent.ExecutorService,
+        timeoutMs: Long,
+        fallback: T,
+        block: () -> T,
+    ): T {
+        if (!gate.tryAcquire()) return fallback
+
+        val future = try {
+            executor.submit(
+                java.util.concurrent.Callable {
+                    try {
+                        block()
+                    } finally {
+                        gate.release()
+                    }
+                },
+            )
+        } catch (throwable: Throwable) {
+            gate.release()
+
+            return fallback
+        }
+
+        return runCatching { future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            .getOrDefault(fallback)
     }
 
     override suspend fun executeNow(vararg command: String): TerminalResult = withContext(ioDispatcher) {
@@ -77,11 +122,9 @@ internal class RootTerminal @Inject constructor(
         val granted = when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
             true -> true
             false -> false
-            null -> runCatching {
-                rootProbes.submit(
-                    java.util.concurrent.Callable { runCatching { Shell.getShell().isRoot }.getOrDefault(false) },
-                ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-            }.getOrDefault(false)
+            null -> runWithDeadline(probeGate, probeThread, ROOT_PROBE_TIMEOUT_MS, false) {
+                runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+            }
         }
 
         if (!granted) {
@@ -91,7 +134,23 @@ internal class RootTerminal @Inject constructor(
             )
         }
 
-        Shell.cmd(command.joinToString(" ") { it.shellQuote() }).exec().run {
+        // libsu's exec() blocks until the command ends; behind runWithDeadline a hung shell
+        // command can no longer park the caller's IO thread for good
+        val executed = runWithDeadline<Shell.Result?>(
+            execGate,
+            execThreads,
+            ROOT_EXECUTE_TIMEOUT_MS,
+            null,
+        ) {
+            Shell.cmd(command.joinToString(" ") { it.shellQuote() }).exec()
+        }
+
+        val result = executed ?: return@withContext TerminalResult(
+            exitCode = -1,
+            errorOutput = "root command timed out or too many root commands are in flight",
+        )
+
+        result.run {
             TerminalResult(
                 exitCode = code,
                 output = out.joinToString("\n"),
@@ -137,6 +196,7 @@ internal class RootTerminal @Inject constructor(
             input = outputStream,
             destroy = {
                 runCatching { process.destroy() }
+                if (process.isAlive) runCatching { process.destroyForcibly() }
                 runCatching { process.inputStream.close() }
                 runCatching { process.errorStream.close() }
                 runCatching { process.outputStream.close() }
@@ -156,10 +216,9 @@ internal class RootTerminal @Inject constructor(
         withContext(ioDispatcher) {
             if (runCatching { Shell.isAppGrantedRoot() }.getOrNull() != true) return@withContext
 
-            runCatching {
-                rootProbes.submit(
-                    java.util.concurrent.Callable { runCatching { Shell.getShell().waitAndClose() } },
-                ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            runWithDeadline(probeGate, probeThread, ROOT_PROBE_TIMEOUT_MS, Unit) {
+                runCatching { Shell.getShell().waitAndClose() }
+                Unit
             }
         }
     }
@@ -183,3 +242,9 @@ private const val ROOT_PROBE_TIMEOUT_MS = 5_000L
 
 /** The interactive root prompt waits for the user to answer, so it gets a longer budget. */
 private const val ROOT_ACCESS_TIMEOUT_MS = 25_000L
+
+/** Concurrent root commands allowed; a hung one keeps its slot until the thread returns. */
+private const val ROOT_EXEC_THREADS = 2
+
+/** Deadline of one [RootTerminal.executeNow] command. */
+private const val ROOT_EXECUTE_TIMEOUT_MS = 30_000L

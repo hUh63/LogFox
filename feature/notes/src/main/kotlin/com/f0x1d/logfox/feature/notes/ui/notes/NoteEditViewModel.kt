@@ -7,8 +7,10 @@ import com.f0x1d.logfox.feature.notes.domain.GetNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.notes.model.Note
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -26,11 +28,21 @@ internal class NoteEditViewModel @Inject constructor(
 
     val isNew: Boolean get() = noteId <= 0L
 
-    fun save(title: String, body: String, onSaved: () -> Unit) = viewModelScope.launch {
+    /**
+     * Emitted once the note is written (or when there was nothing to write).
+     *
+     * The fragment used to pass a navigation lambda into [save], which the ViewModel invoked
+     * from viewModelScope: after a rotation that lambda belonged to the destroyed fragment and
+     * findNavController() crashed with "Fragment not attached to a NavController".
+     */
+    private val savedEvents = Channel<Unit>(Channel.BUFFERED)
+    val saved: Flow<Unit> = savedEvents.receiveAsFlow()
+
+    fun save(title: String, body: String) = viewModelScope.launch {
         // Never create completely empty notes: they only clutter the list and there is no
         // way to tell them apart afterwards
         if (title.isBlank() && body.isBlank()) {
-            onSaved()
+            savedEvents.send(Unit)
             return@launch
         }
 
@@ -40,6 +52,6 @@ internal class NoteEditViewModel @Inject constructor(
             body = body,
         )
 
-        onSaved()
+        savedEvents.send(Unit)
     }
 }

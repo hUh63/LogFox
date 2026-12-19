@@ -10,7 +10,9 @@ import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
 import javax.inject.Inject
+import javax.inject.Singleton
 
+@Singleton
 internal class DateTimeFormatterImpl
 @Inject
 constructor(
@@ -47,6 +49,10 @@ constructor(
         .withReplacedBadSymbolsForFileName + "-" +
         formatTime(time)
             .withReplacedBadSymbolsForFileName
+
+    override val formatKey: String
+        get() = dateTimeSettingsRepository.dateFormat().value.orEmpty() + "|" +
+            dateTimeSettingsRepository.timeFormat().value.orEmpty()
 
     private fun dateFormatterFor(pattern: String?): SimpleDateFormat {
         val key = pattern.orEmpty()
@@ -87,5 +93,10 @@ constructor(
 
     private val String.withReplacedBadSymbolsForFileName get() =
         replace(":", "-")
-            .replace("[^a-zA-Z0-9\\-]".toRegex(), "_")
+            .replace(BAD_FILE_NAME_CHARS, "_")
+
+    private companion object {
+        /** Compiled once: an inline `toRegex()` compiled the pattern on every export name. */
+        val BAD_FILE_NAME_CHARS = Regex("[^a-zA-Z0-9\\-]")
+    }
 }

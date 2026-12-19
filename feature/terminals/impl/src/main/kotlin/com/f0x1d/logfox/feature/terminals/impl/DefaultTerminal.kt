@@ -88,6 +88,9 @@ internal open class DefaultTerminal @Inject constructor(
                 runCatching { errorStream.close() }
                 runCatching { outputStream.close() }
                 runCatching { destroy() }
+                // SIGTERM is only a request: a process that ignores or is slow to handle it
+                // kept the pipe open, so the reader thread never saw EOF and leaked. Escalate.
+                if (isAlive) runCatching { destroyForcibly() }
             },
         )
     }

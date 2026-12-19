@@ -20,11 +20,12 @@ internal class SearchDataSourceImpl @Inject constructor(
     override val query: StateFlow<String?> get() = mutableQuery.asStateFlow()
     override val caseSensitive: StateFlow<Boolean> get() = mutableCaseSensitive.asStateFlow()
 
-    override suspend fun updateQuery(query: String?) = withContext(defaultDispatcher) {
+    // StateFlow assignment is thread-safe; the dispatcher hop on every keystroke was pure overhead
+    override suspend fun updateQuery(query: String?) {
         mutableQuery.update { query }
     }
 
-    override suspend fun updateCaseSensitive(caseSensitive: Boolean) = withContext(defaultDispatcher) {
+    override suspend fun updateCaseSensitive(caseSensitive: Boolean) {
         mutableCaseSensitive.update { caseSensitive }
     }
 }

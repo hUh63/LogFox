@@ -60,14 +60,19 @@ class VirtualDisplayTool(
     @Volatile
     private var backgroundPlay: BackgroundPlay? = null
 
+    /** Serialises the check-and-start of a background replay (see recordPlay). */
+    private val backgroundLock = Any()
+
     /**
      * The server is stopping: a background replay must not keep driving the display after the
      * MCP server is gone (it could not even be stopped any more, the next server would only
      * know its own replay).
      */
     override fun close() {
-        backgroundPlay?.job?.cancel()
-        backgroundPlay = null
+        synchronized(backgroundLock) {
+            backgroundPlay?.job?.cancel()
+            backgroundPlay = null
+        }
     }
 
     private class BackgroundPlay(val id: String) {
@@ -951,21 +956,32 @@ class VirtualDisplayTool(
         val id = params.stringOrNull("recording_id")
             ?: return ToolResult.Error("recording_id is required")
 
-        val speed = params.get("speed")?.asFloat ?: 1f
+        val speed = params.get("speed")?.let { element ->
+            runCatching { element.asFloat }.getOrNull()
+                ?: return ToolResult.Error("speed must be a number")
+        } ?: 1f
 
         if (speed <= 0f) return ToolResult.Error("speed must be greater than 0")
 
         val repeat = (params.intOrNull("repeat") ?: 1).coerceIn(1, MAX_REPEAT)
         val intervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
 
-        if (params.get("background")?.asBoolean == true) {
-            val current = backgroundPlay
+        val background = params.get("background")?.let { element ->
+            runCatching { element.asBoolean }.getOrNull()
+        } == true
 
-            if (current != null && current.job?.isActive == true) {
-                return ToolResult.Error("a background replay is already running: ${current.id}")
+        if (background) {
+            // Check + start under one lock: two concurrent background requests both passed the
+            // "is something running" check and the first replay became an unstoppable orphan
+            synchronized(backgroundLock) {
+                val current = backgroundPlay
+
+                if (current != null && current.job?.isActive == true) {
+                    return ToolResult.Error("a background replay is already running: ${current.id}")
+                }
+
+                return startBackgroundPlay(id, speed, repeat, intervalMs)
             }
-
-            return startBackgroundPlay(id, speed, repeat, intervalMs)
         }
 
         val played = playRecordingUseCase(id, speed, repeat, intervalMs)
@@ -1046,11 +1062,15 @@ class VirtualDisplayTool(
     }
 
     private fun recordPlayStop(): ToolResult {
-        val play = backgroundPlay
-        val wasRunning = play?.job?.isActive == true
+        var wasRunning = false
 
-        play?.job?.cancel()
-        backgroundPlay = null
+        synchronized(backgroundLock) {
+            val play = backgroundPlay
+            wasRunning = play?.job?.isActive == true
+
+            play?.job?.cancel()
+            backgroundPlay = null
+        }
 
         return ToolResult.text(
             if (wasRunning) "background replay stopped" else "no background replay is running",

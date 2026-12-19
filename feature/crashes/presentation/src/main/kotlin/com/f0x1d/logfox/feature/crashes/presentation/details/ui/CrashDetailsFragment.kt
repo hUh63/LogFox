@@ -53,9 +53,14 @@ import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.google.android.material.snackbar.Snackbar
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 import dev.chrisbanes.insetter.applyInsetter
+
+/** How long the search box waits after the last keystroke before scanning a multi-MB log. */
+private const val SEARCH_DEBOUNCE_MS = 250L
 
 @AndroidEntryPoint
 internal class CrashDetailsFragment :
@@ -83,6 +88,9 @@ internal class CrashDetailsFragment :
 
     /** Log currently shown in the text views (compared by reference: no multi-MB `toString()`). */
     private var shownLog: String? = null
+
+    /** Pending debounced search keystroke. */
+    private var searchDebounceJob: Job? = null
 
     private val zipCrashLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip"),
@@ -181,7 +189,14 @@ internal class CrashDetailsFragment :
                 override fun onQueryTextSubmit(query: String?): Boolean = true
 
                 override fun onQueryTextChange(newText: String?): Boolean {
-                    send(CrashDetailsCommand.SearchInLog(newText ?: return false))
+                    if (newText == null) return false
+
+                    // Debounced: every keystroke used to start a full scan of a multi-MB log
+                    searchDebounceJob?.cancel()
+                    searchDebounceJob = viewLifecycleOwner.lifecycleScope.launch {
+                        delay(SEARCH_DEBOUNCE_MS)
+                        send(CrashDetailsCommand.SearchInLog(newText))
+                    }
                     return true
                 }
             },
@@ -281,10 +296,18 @@ internal class CrashDetailsFragment :
                     val span = log.toSpannable()
                     val highlightColor = requireContext().getColor(Colors.md_theme_primaryContainer)
                     state.searchMatchRanges.forEach { range ->
+                        // Ranges can belong to an older text (a mapping import reloads the log
+                        // while a scan is in flight): clamp so setSpan cannot throw on the main
+                        // thread with IndexOutOfBoundsException
+                        val start = range.first.coerceIn(0, span.length)
+                        val end = (range.last + 1).coerceIn(start, span.length)
+
+                        if (end <= start) return@forEach
+
                         span.setSpan(
                             BackgroundColorSpan(highlightColor),
-                            range.first,
-                            range.last + 1,
+                            start,
+                            end,
                             Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
                         )
                     }
@@ -426,7 +449,8 @@ internal class CrashDetailsFragment :
         // Compared against the last rendered log instead of logText.text?.toString(): while a
         // highlight is applied the text is a SpannableString, and toString() copied the whole
         // (multi-megabyte) log on the main thread on every render
-        if (shownLog != crashLog) {
+        // Compared by reference: `!=` is equals(), which walks the whole multi-MB string
+        if (shownLog !== crashLog) {
             shownLog = crashLog
             logText.text = crashLog
             logTextScrollable.text = crashLog

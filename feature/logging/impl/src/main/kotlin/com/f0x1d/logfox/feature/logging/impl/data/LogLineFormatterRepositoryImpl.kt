@@ -23,12 +23,56 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
             )
         }
 
+    override fun formatForExport(lines: List<LogLine>): List<String> {
+        if (logsSettingsRepository.exportLogsInOriginalFormat().value) {
+            return lines.map { it.originalContent }
+        }
+
+        val values = getShowLogValues()
+
+        return lines.map { line ->
+            line.formatOriginal(
+                values = values,
+                formatDate = dateTimeFormatter::formatDate,
+                formatTime = dateTimeFormatter::formatTime,
+            )
+        }
+    }
+
+    override fun formatForExportSequence(lines: Sequence<LogLine>): Sequence<String> {
+        if (logsSettingsRepository.exportLogsInOriginalFormat().value) {
+            return lines.map { it.originalContent }
+        }
+
+        val values = getShowLogValues()
+
+        return lines.map { line ->
+            line.formatOriginal(
+                values = values,
+                formatDate = dateTimeFormatter::formatDate,
+                formatTime = dateTimeFormatter::formatTime,
+            )
+        }
+    }
+
     override fun formatOriginal(logLine: LogLine): String =
         logLine.formatOriginal(
             values = getShowLogValues(),
             formatDate = dateTimeFormatter::formatDate,
             formatTime = dateTimeFormatter::formatTime,
         )
+
+    override fun formatOriginal(lines: List<LogLine>): List<String> {
+        val values = getShowLogValues()
+
+        return lines.map { line ->
+            line.formatOriginal(
+                values = values,
+                formatDate = dateTimeFormatter::formatDate,
+                formatTime = dateTimeFormatter::formatTime,
+            )
+        }
+    }
 
     private fun getShowLogValues(): ShowLogValues = ShowLogValues(
         date = logsSettingsRepository.showLogDate().value,

@@ -13,6 +13,7 @@ internal sealed interface RecordingDetailsSideEffect {
     data object PrepareShare : RecordingDetailsSideEffect
     data object PrepareView : RecordingDetailsSideEffect
     data object ExportFailed : RecordingDetailsSideEffect
+    data object ExportSucceeded : RecordingDetailsSideEffect
 
     // UI (handled by Fragment)
     data class LaunchFileExportPicker(val filename: String) : RecordingDetailsSideEffect

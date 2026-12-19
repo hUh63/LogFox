@@ -343,6 +343,7 @@
     <string name="virtual_display_record_start">Record</string>
     <string name="virtual_display_record_stop">Stop recording</string>
     <string name="virtual_display_record_started">Recording: drive the display, then tap Stop</string>
+    <string name="virtual_display_record_busy">A recording is already running</string>
     <string name="virtual_display_record_saved">Saved %1$d step(s)</string>
     <string name="virtual_display_record_empty">Nothing was recorded</string>
     <string name="virtual_display_record_replay">Replay</string>

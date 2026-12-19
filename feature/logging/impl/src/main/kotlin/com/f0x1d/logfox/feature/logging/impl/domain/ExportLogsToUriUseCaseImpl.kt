@@ -23,9 +23,8 @@ internal class ExportLogsToUriUseCaseImpl @Inject constructor(
         // allocates the entire document (and its String copy) before writing anything
         exportRepository.writeLinesToUri(
             uri = uri,
-            lines = lines.asSequence().map { line ->
-                logLineFormatterRepository.formatForExport(logLine = line)
-            },
+            // One settings snapshot for the whole export instead of 8 preference reads per line
+            lines = logLineFormatterRepository.formatForExportSequence(lines.asSequence()),
         )
     }
 }
