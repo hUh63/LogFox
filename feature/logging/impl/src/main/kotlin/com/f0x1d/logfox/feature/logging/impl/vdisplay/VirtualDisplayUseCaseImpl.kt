@@ -753,7 +753,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * [Terminal.execute] exposes its stdout as a pipe, so the image is read as raw bytes with
      * no such limit.
      */
-    private fun requestHostCapture(): ByteArray? {
+    private suspend fun requestHostCapture(): ByteArray? {
         // 50 ms poll (was 100 ms): the request -> frame round trip is what a live preview
         // waits on; the host itself answers within ~30 ms, so a 100 ms granularity used to be
         // the largest single latency in the loop
@@ -766,7 +766,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /** Last resort for the legacy host: `screencap -d` writes a PNG that is streamed too. */
-    private fun captureWithScreencap(displayId: Int): ByteArray? {
+    private suspend fun captureWithScreencap(displayId: Int): ByteArray? {
         val script =
             "rm -f $PREVIEW_PATH; screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; " +
                 "[ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
@@ -795,7 +795,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             var bytes: ByteArray? = null
 
             while (true) {
-                coroutineContext.ensureActive()
+                currentCoroutineContext().ensureActive()
 
                 try {
                     bytes = future.get(POLL_STEP_MS, TimeUnit.MILLISECONDS)
