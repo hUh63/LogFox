@@ -223,8 +223,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        // Keep the reference: startCaptureLoop() joins the previous job so its stream cleanup
+        // (rm vdisplay.stream over Shizuku) finishes before a new stream is opened. Nulling it
+        // here let a quick stop/start race the cleanup and orphan two FIFO readers.
         captureJob?.cancel()
-        captureJob = null
         streamActive = false
 
         super.onStop()
@@ -513,7 +515,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     allowStream = false
                 }
 
-                while (isActive && displayRunning) {
+                // Polling is a fallback, not a life sentence: retry the live stream after a
+                // bounded window, so one missed first frame (busy host, Shizuku blip) does not
+                // keep the page on slow per-frame captures for the whole session
+                val retryStreamAt = SystemClock.elapsedRealtime() + STREAM_RETRY_MS
+
+                while (isActive && displayRunning && SystemClock.elapsedRealtime() < retryStreamAt) {
                     val startedAt = SystemClock.elapsedRealtime()
                     val shown = captureOnce()
                     val elapsed = SystemClock.elapsedRealtime() - startedAt
@@ -524,6 +531,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         delay(CAPTURE_FAIL_RETRY_MS)
                     }
                 }
+
+                allowStream = true
             }
         }
     }
@@ -761,8 +770,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         streamActive = false
 
         if (!fromLoop) {
+            // Cancelled only; the reference stays so a later startCaptureLoop() can join its
+            // stream cleanup before opening the next stream
             captureJob?.cancel()
-            captureJob = null
         }
 
         hasFrame = false
@@ -794,7 +804,6 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         binding.statusText.text = getString(Strings.virtual_display_stopping)
 
         captureJob?.cancel()
-        captureJob = null
         streamActive = false
 
         lifecycleScope.launch {
@@ -809,7 +818,6 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         runCatching { recorder.cancel() }
 
         captureJob?.cancel()
-        captureJob = null
         streamActive = false
 
         lifecycleScope.launch {
@@ -1385,6 +1393,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         const val DISPLAY_STOP_CONFIRM_DELAY_MS = 250L
         const val CAPTURE_FAIL_RETRY_MS = 1_500L
         const val STREAM_RESTART_DELAY_MS = 800L
+
+        /** How long polling runs before the live stream is attempted again. */
+        const val STREAM_RETRY_MS = 15_000L
         const val STREAM_WIDTH = 720
         const val MAX_PREVIEW_WIDTH = 1080
         const val GEOMETRY_REFRESH_MS = 750L

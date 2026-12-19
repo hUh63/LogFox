@@ -269,8 +269,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         size: String?,
         showLogWindow: Boolean,
     ): VirtualDisplayUseCase.Result {
+        // `size` is interpolated into the privileged `sh -c` host script: only `WxH[@DPI]`
+        // may get through, anything else is dropped (the host auto-detects instead)
+        val safeSize = sanitizeSize(size)
+
         lastFilter = filter
-        lastSize = size
+        lastSize = safeSize
         lastShowLogWindow = showLogWindow
 
         return lifecycleMutex.withLock {
@@ -315,7 +319,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 if (!isAdaptiveDisabled()) {
                     // Preferred build: display size/density read from the real main display
-                    val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = size)
+                    val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = safeSize)
 
                     if (adaptiveId != null) {
                         knownDisplayId = adaptiveId
@@ -989,6 +993,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
+    /** Keeps a requested geometry only when it is `WxH` or `WxH@DPI`; null otherwise. */
+    private fun sanitizeSize(size: String?): String? =
+        size?.trim()?.takeIf { SIZE_PATTERN.matches(it) }
+
     private fun sha256Hex(bytes: ByteArray): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
         val hex = CharArray(digest.size * 2)
@@ -1348,6 +1356,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val ADAPTIVE_RETRY_MS = 10 * 60 * 1000L
 
         const val HEX_DIGITS = "0123456789abcdef"
+
+        /** Geometry accepted from callers (`--size=WxH@DPI`), kept shell-safe. */
+        val SIZE_PATTERN = Regex("\\d{2,5}x\\d{2,5}(@\\d{2,4})?")
 
         /**
          * The window that is launched onto the display. Declared in the app module's manifest,

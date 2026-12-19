@@ -65,114 +65,168 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
         anchoredEnd = parser.anchoredEnd
     }
 
-    fun containsMatchIn(text: String): Boolean {
-        val length = text.length
-        val startSeeds = intArrayOf(start)
+    fun containsMatchIn(text: String): Boolean = Run(text).execute()
 
-        var current = closureOf(startSeeds, 1)
-        var position = 0
+    /** One simulation set: consuming states of the current position plus the accept marker. */
+    private class StateSet {
+        var states = IntArray(16)
+        var count = 0
+        var accept = false
 
-        while (true) {
-            val acceptAllowed = if (anchoredEnd) {
-                position == length || (position == length - 1 && text[length - 1] == '\n')
-            } else {
-                true
-            }
+        fun clear() {
+            count = 0
+            accept = false
+        }
 
-            if (acceptAllowed && current.contains(ACCEPT)) return true
+        fun add(state: Int) {
+            if (count == states.size) states = states.copyOf(count * 2)
 
-            if (position == length) return false
-
-            if (!anchoredStart && position > 0) {
-                current = mergeClosure(startSeeds, current)
-            }
-
-            val char = text[position]
-            val next = HashSet<Int>(8)
-
-            for (state in current) {
-                if (state == ACCEPT) continue
-
-                val matcher = nfa.matchers[state] ?: continue
-
-                if (!matcher.matches(char, ignoreCase)) continue
-
-                val out = nfa.out1[state]
-
-                if (out != NO_STATE) next.add(out)
-            }
-
-            if (next.isEmpty()) {
-                // Nothing consumed this character; only a restart at the next position can help
-                if (anchoredStart) return false
-
-                position++
-                current = closureOf(startSeeds, 1)
-                continue
-            }
-
-            current = closureOf(next)
-            position++
+            states[count++] = state
         }
     }
 
     /**
-     * Epsilon closure of [seeds]: consuming states (and [ACCEPT]) end up in the result, splits are
-     * expanded. [into] is extended in place when given, which is how a new start position is
-     * merged into an existing set.
+     * One match run: holds the simulation arrays for a single [containsMatchIn] call.
+     *
+     * This used to build a fresh HashSet<Int> per input character plus two more for every
+     * epsilon closure (boxing every state id): several collections per character on the engine
+     * that scans up to a hundred thousand lines. The sets are plain IntArrays with generation
+     * marks now.
      */
-    private fun closureOf(seeds: IntArray, count: Int, into: HashSet<Int>? = null): HashSet<Int> {
-        val result = into ?: HashSet(count * 4 + 8)
+    private inner class Run(private val text: String) {
 
-        val stack = ArrayList<Int>(count + 8)
-        val seen = HashSet<Int>(count * 4 + 8)
+        private val stateCount = nfa.matchers.size
 
-        for (index in 0 until count) {
-            val seed = seeds[index]
+        /** marks[state] == generation means the state already belongs to the set being built. */
+        private val marks = IntArray(stateCount)
+        private var generation = 0
 
-            if (seen.add(seed)) stack.add(seed)
+        private val stack = IntArray(stateCount + 4)
+        private val outSeeds = IntArray(stateCount + 1)
+        private val startSeeds = intArrayOf(start)
+
+        private var current = StateSet()
+        private var next = StateSet()
+
+        fun execute(): Boolean {
+            val length = text.length
+            var position = 0
+
+            addClosure(current, startSeeds, 1)
+
+            while (true) {
+                val acceptAllowed = if (anchoredEnd) {
+                    position == length || (position == length - 1 && text[length - 1] == '\n')
+                } else {
+                    true
+                }
+
+                if (acceptAllowed && current.accept) return true
+
+                if (position == length) return false
+
+                if (!anchoredStart && position > 0) {
+                    // A new start position begins here: merge its closure into the current set
+                    addClosure(current, startSeeds, 1)
+                }
+
+                val char = text[position]
+
+                var outCount = 0
+
+                for (index in 0 until current.count) {
+                    val state = current.states[index]
+                    val matcher = nfa.matchers[state] ?: continue
+
+                    if (!matcher.matches(char, ignoreCase)) continue
+
+                    val out = nfa.out1[state]
+
+                    if (out != NO_STATE) outSeeds[outCount++] = out
+                }
+
+                if (outCount == 0) {
+                    // Nothing consumed this character; only a restart at the next position can help
+                    if (anchoredStart) return false
+
+                    position++
+                    current.clear()
+                    addClosure(current, startSeeds, 1)
+                    continue
+                }
+
+                next.clear()
+                addClosure(next, outSeeds, outCount)
+
+                val swap = current
+                current = next
+                next = swap
+
+                position++
+            }
         }
 
-        while (stack.isNotEmpty()) {
-            val state = stack.removeAt(stack.size - 1)
+        /**
+         * Adds the epsilon closure of `seeds[0 until count]` to [target]: consuming states and
+         * ACCEPT end up in the set, epsilon splits are expanded. Safe on a non-empty set: states
+         * already there are not added twice.
+         */
+        private fun addClosure(target: StateSet, seeds: IntArray, count: Int) {
+            generation++
 
-            if (state == ACCEPT) {
-                result.add(ACCEPT)
-                continue
+            if (generation == 0) {
+                // Generator overflow (not reached in practice): reset all marks
+                marks.fill(0)
+                generation = 1
             }
 
-            if (nfa.matchers[state] != null) {
-                result.add(state)
-                continue
+            val gen = generation
+
+            for (index in 0 until target.count) marks[target.states[index]] = gen
+
+            var top = 0
+
+            for (index in 0 until count) {
+                val seed = seeds[index]
+
+                if (seed == ACCEPT) {
+                    target.accept = true
+                    continue
+                }
+
+                if (marks[seed] == gen) continue
+
+                marks[seed] = gen
+                stack[top++] = seed
             }
 
-            val first = nfa.out1[state]
+            while (top > 0) {
+                val state = stack[--top]
 
-            if (first != NO_STATE && seen.add(first)) stack.add(first)
+                if (nfa.matchers[state] != null) {
+                    target.add(state)
+                    continue
+                }
 
-            val second = nfa.out2[state]
+                val first = nfa.out1[state]
 
-            if (second != NO_STATE && seen.add(second)) stack.add(second)
+                if (first == ACCEPT) {
+                    target.accept = true
+                } else if (first != NO_STATE && marks[first] != gen) {
+                    marks[first] = gen
+                    stack[top++] = first
+                }
+
+                val second = nfa.out2[state]
+
+                if (second == ACCEPT) {
+                    target.accept = true
+                } else if (second != NO_STATE && marks[second] != gen) {
+                    marks[second] = gen
+                    stack[top++] = second
+                }
+            }
         }
-
-        return result
-    }
-
-    private fun mergeClosure(seeds: IntArray, into: HashSet<Int>): HashSet<Int> {
-        val result = HashSet<Int>(into.size * 2 + 8)
-
-        result.addAll(into)
-
-        return closureOf(seeds, seeds.size, result)
-    }
-
-    private fun closureOf(states: HashSet<Int>): HashSet<Int> {
-        val seeds = IntArray(states.size)
-        var index = 0
-
-        for (state in states) seeds[index++] = state
-
-        return closureOf(seeds, index)
     }
 
     /** A character class: code-unit ranges, optionally negated, or "any character". */

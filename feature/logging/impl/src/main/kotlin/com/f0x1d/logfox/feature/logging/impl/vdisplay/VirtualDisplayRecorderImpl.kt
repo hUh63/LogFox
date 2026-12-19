@@ -50,6 +50,9 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     @Volatile
     private var capturing = true
 
+    /** Depth of active [withoutCapture] scopes (nested/overlapping replays). */
+    private val captureSuppressed = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** Parsed list, read from disk once per process until something is written. */
     @Volatile
     private var cached: List<VirtualDisplayRecording>? = null
@@ -149,13 +152,15 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }
 
     override suspend fun <T> withoutCapture(block: suspend () -> T): T {
-        val previous = capturing
-        capturing = false
+        // Counter instead of a saved boolean: two overlapping replays (a background playback
+        // plus a manual one) restored capturing when the first finished while the other was
+        // still injecting steps into the step recording
+        if (captureSuppressed.incrementAndGet() == 1) capturing = false
 
         return try {
             block()
         } finally {
-            capturing = previous
+            if (captureSuppressed.decrementAndGet() == 0) capturing = true
         }
     }
 

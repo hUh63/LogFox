@@ -32,7 +32,7 @@ import com.f0x1d.logfox.feature.database.impl.entity.UserFilterRoomEntity
         LogNoteRoomEntity::class,
         NoteRoomEntity::class,
     ],
-    version = 21,
+    version = 22,
     autoMigrations = [
         AutoMigration(
             from = 12,
@@ -154,6 +154,14 @@ internal abstract class AppDatabase : RoomDatabase() {
             it.execSQL(
                 "CREATE UNIQUE INDEX IF NOT EXISTS index_DisabledApp_package_name " +
                     "ON DisabledApp(package_name)",
+            )
+        }
+
+        // Index for the per-package crash queries added in AppCrashDao
+        val MIGRATION_21_22 = Migration(21, 22) {
+            it.execSQL(
+                "CREATE INDEX IF NOT EXISTS index_AppCrash_package_name_is_deleted " +
+                    "ON AppCrash(package_name, is_deleted)",
             )
         }
 

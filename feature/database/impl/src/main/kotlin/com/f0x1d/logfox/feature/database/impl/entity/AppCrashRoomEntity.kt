@@ -2,12 +2,18 @@ package com.f0x1d.logfox.feature.database.impl.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.TypeConverter
 import com.f0x1d.logfox.feature.database.api.entity.CrashType
 import java.io.File
 
-@Entity(tableName = "AppCrash")
+// Per-package queries (crash list of an app, delete by package, the home screen grouping) filter
+// and group by package_name; without this index each new crash re-ran them as a full scan
+@Entity(
+    tableName = "AppCrash",
+    indices = [Index(value = ["package_name", "is_deleted"])],
+)
 internal data class AppCrashRoomEntity(
     @ColumnInfo(name = "app_name") val appName: String?,
     @ColumnInfo(name = "package_name") val packageName: String,

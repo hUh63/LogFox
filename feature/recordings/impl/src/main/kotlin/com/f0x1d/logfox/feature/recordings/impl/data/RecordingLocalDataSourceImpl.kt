@@ -123,27 +123,34 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
     }
 
     override suspend fun record() = withContext(ioDispatcher) {
-        // Hold the dump lock while swapping the buffer/file: an in-flight dump used to read
-        // the *new* file after this switch and append the previous recording's lines to it
-        dumpMutex.withLock {
-            linesMutex.withLock {
-                recordedLines.clear()
+        // A session starts only from IDLE and under the same lock as end(): a quick STOP then
+        // START used to run while the previous session was still SAVING, and the end's finally
+        // cleared recordingFile and pushed the state back to IDLE over the new session
+        endMutex.withLock {
+            if (state.value != RecordingState.IDLE) return@withLock
+
+            // Hold the dump lock while swapping the buffer/file: an in-flight dump used to read
+            // the *new* file after this switch and append the previous recording's lines to it
+            dumpMutex.withLock {
+                linesMutex.withLock {
+                    recordedLines.clear()
+                }
+
+                recordingTime = System.currentTimeMillis()
+
+                fileMutex.withLock {
+                    // The formatted timestamp is user-configurable (HH:mm is a valid pattern), so
+                    // two recordings started within the same formatted tick used to share one file
+                    // and the second one appended to the first one's content
+                    recordingFile = uniqueRecordingFile(dateTimeFormatter.formatForExport(recordingTime))
+                }
             }
 
-            recordingTime = System.currentTimeMillis()
+            startFiltersCollection()
 
-            fileMutex.withLock {
-                // The formatted timestamp is user-configurable (HH:mm is a valid pattern), so
-                // two recordings started within the same formatted tick used to share one file
-                // and the second one appended to the first one's content
-                recordingFile = uniqueRecordingFile(dateTimeFormatter.formatForExport(recordingTime))
-            }
+            state.update { RecordingState.RECORDING }
+            notificationsLocalDataSource.sendRecordingNotification()
         }
-
-        startFiltersCollection()
-
-        state.update { RecordingState.RECORDING }
-        notificationsLocalDataSource.sendRecordingNotification()
     }
 
     private fun startFiltersCollection() {

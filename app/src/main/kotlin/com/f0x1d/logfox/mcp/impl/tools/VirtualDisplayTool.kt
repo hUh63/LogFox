@@ -619,6 +619,11 @@ class VirtualDisplayTool(
 
         val ok = runCatching { virtualDisplayUseCase.updateFilter(filter) }.getOrDefault(false)
 
+        // updateFilter() also returns false for a running display whose log window is hidden
+        // (bare display): the filter is stored, only nothing was re-launched
+        val displayRunning = ok ||
+            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull() != null
+
         val structured = JsonObject().apply {
             addProperty("action", "filter")
             addProperty("ok", ok)
@@ -627,10 +632,16 @@ class VirtualDisplayTool(
             addProperty("case_sensitive", caseSensitive)
         }
 
-        return if (ok) {
-            ToolResult.text("filter applied to the virtual display log window", structured)
-        } else {
-            ToolResult.Error("no virtual display is running")
+        return when {
+            ok -> ToolResult.text("filter applied to the virtual display log window", structured)
+
+            displayRunning -> ToolResult.text(
+                "filter stored for the virtual display; its log window is hidden " +
+                    "(use log_window show=true to show it)",
+                structured,
+            )
+
+            else -> ToolResult.Error("no virtual display is running")
         }
     }
 
@@ -944,7 +955,7 @@ class VirtualDisplayTool(
 
         if (speed <= 0f) return ToolResult.Error("speed must be greater than 0")
 
-        val repeat = (params.intOrNull("repeat") ?: 1).coerceAtLeast(1)
+        val repeat = (params.intOrNull("repeat") ?: 1).coerceIn(1, MAX_REPEAT)
         val intervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
 
         if (params.get("background")?.asBoolean == true) {
@@ -1072,6 +1083,9 @@ class VirtualDisplayTool(
     private companion object {
         /** Steps shown per recording in a list answer. */
         const val PREVIEW_STEPS = 5
+
+        /** Upper bound of `record_play` rounds (the schema advertises "max 100"). */
+        const val MAX_REPEAT = 100
 
         /** Width of the attached preview; enough to read a log line, small enough to ship. */
         const val MAX_PREVIEW_WIDTH = 720

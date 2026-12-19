@@ -58,6 +58,7 @@ class LogFileViewerActivity : AppCompatActivity() {
     // Loading a second file (or re-creating the activity) used to start a parallel read: the
     // slower, older one could win and show file A's text under file B's title
     private var loadJob: Job? = null
+    private var titleJob: Job? = null
     private var truncationNotified = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -129,7 +130,7 @@ class LogFileViewerActivity : AppCompatActivity() {
             return
         }
 
-        binding.toolbar.title = displayName(uri)
+        loadTitle(uri)
 
         // A rotation keeps the ViewModel, so skip both the disk read and the text layout
         if (viewModel.loadedUri == uri && viewModel.content != null) {
@@ -138,6 +139,22 @@ class LogFileViewerActivity : AppCompatActivity() {
         }
 
         load(intent)
+    }
+
+    private fun loadTitle(uri: Uri) {
+        // The last path segment is available immediately; ContentResolver.query goes through the
+        // provider's process and a slow/hung provider used to freeze the UI on open, so the
+        // resolved display name is applied asynchronously
+        binding.toolbar.title = uri.lastPathSegment ?: getString(Strings.app_name)
+
+        titleJob?.cancel()
+        titleJob = lifecycleScope.launch {
+            val name = withContext(Dispatchers.IO) { displayName(uri) }
+
+            if (this@LogFileViewerActivity.intent?.data != uri) return@launch
+
+            binding.toolbar.title = name
+        }
     }
 
     private fun applyContent(content: String, notifyTruncation: Boolean) {
@@ -193,15 +210,17 @@ class LogFileViewerActivity : AppCompatActivity() {
             return
         }
 
-        binding.toolbar.title = displayName(uri)
+        loadTitle(uri)
 
         loadJob?.cancel()
 
         loadJob = lifecycleScope.launch {
             val content = withContext(Dispatchers.IO) { readContent(uri) }
 
-            // A newer intent or another activity instance superseded this load
-            if (intent?.data != uri) return@launch
+            // A newer intent or another activity instance superseded this load: read the
+            // activity's current intent, not the `intent` parameter that shadowed it (the
+            // check was comparing the parameter to itself and never returned)
+            if (this@LogFileViewerActivity.intent?.data != uri) return@launch
 
             if (content == null) {
                 toast(Strings.cannot_open_file)

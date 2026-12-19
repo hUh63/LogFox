@@ -187,21 +187,21 @@ internal class CrashDetailsEffectHandler @Inject constructor(
     private fun findMatches(text: String, query: String): List<IntRange> {
         if (query.isEmpty() || text.isEmpty()) return emptyList()
 
-        val lowerText = text.lowercase(Locale.ENGLISH)
-        val lowerQuery = query.lowercase(Locale.ENGLISH)
-
-        if (lowerQuery.isEmpty()) return emptyList()
-
+        // Match on the original text case-insensitively. Indices into a lowercased copy do not
+        // line up with the original when lowercasing changes the length (e.g. 'İ' -> "i̇"):
+        // highlights landed on wrong characters and could run past the end, which made
+        // SpannableString.setSpan throw at the tail of the log. It also copied the whole log
+        // (multi-megabyte ANR traces) on every call.
         val ranges = ArrayList<IntRange>()
         var index = 0
 
         while (ranges.size < MAX_SEARCH_MATCHES) {
-            index = lowerText.indexOf(lowerQuery, index)
+            index = text.indexOf(query, index, ignoreCase = true)
 
             if (index == -1) break
 
-            ranges += index until index + lowerQuery.length
-            index += lowerQuery.length
+            ranges += index until index + query.length
+            index += query.length
         }
 
         return ranges

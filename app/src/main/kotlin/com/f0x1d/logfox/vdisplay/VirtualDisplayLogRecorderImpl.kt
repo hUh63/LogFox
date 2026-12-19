@@ -73,6 +73,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     private companion object {
         const val TAG = "VirtualDisplayLogRec"
         const val FILE_SUFFIX = "-vd"
+        const val MAX_RECORDING_NAME_ATTEMPTS = 200
     }
 
     private val stateValue = MutableStateFlow(VirtualDisplayLogRecordingState.IDLE)
@@ -101,6 +102,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 val baseName = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
                     .format(Date(recordingTime))
                 val file = uniqueRecordingFile("$baseName$FILE_SUFFIX")
+                    ?: error("could not create a virtual display recording file")
                 recordingFile = file
                 // One stream per session instead of open/append/close per log batch; no
                 // user-space buffering, so a failed write cannot leave half a batch behind
@@ -308,10 +310,18 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     private fun formatTimestamp(time: Long): String =
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(time))
 
-    private fun uniqueRecordingFile(baseName: String): File {
+    private fun uniqueRecordingFile(baseName: String): File? {
+        if (!recordingsDir.isDirectory && !recordingsDir.mkdirs()) {
+            Log.w(TAG, "recordings directory is not writable: ${recordingsDir.absolutePath}")
+
+            return null
+        }
+
         var index = 0
 
-        while (true) {
+        // Bounded: an unwritable directory used to spin here forever while holding the
+        // session mutex, hanging every later start()/stop() of the process
+        while (index < MAX_RECORDING_NAME_ATTEMPTS) {
             val candidate = File(
                 recordingsDir,
                 if (index == 0) "$baseName.log" else "$baseName-$index.log",
@@ -322,5 +332,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 
             index++
         }
+
+        return null
     }
 }

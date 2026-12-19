@@ -329,8 +329,21 @@ class ReadLogsTool(
 
                 // A huge backlog is answered immediately instead of scanning it here: the
                 // caller asked for "what happened after #id", and holding the request would only
-                // make the answer older
-                if (lines.size - start > MAX_SCAN_PER_WAIT) return@firstOrNull true
+                // make the answer older. With a filter, only the bounded window is checked: a
+                // backlog without any match must not answer "done" (empty result, timed_out=false
+                // made a polling client retry in a tight loop)
+                if (lines.size - start > MAX_SCAN_PER_WAIT) {
+                    if (spec.isEmpty) return@firstOrNull true
+
+                    val end = minOf(lines.size, start + MAX_SCAN_PER_WAIT)
+
+                    for (position in start until end) {
+                        if (spec.matches(lines[position])) return@firstOrNull true
+                    }
+
+                    return@firstOrNull false
+                }
+
                 if (spec.isEmpty) return@firstOrNull true
 
                 for (position in start until lines.size) {

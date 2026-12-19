@@ -59,7 +59,7 @@ class LoggingService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
 
-        ensureForeground()
+        if (!ensureForeground()) return
 
         store = storeFactory.create(lifecycleScope)
 
@@ -88,7 +88,7 @@ class LoggingService : LifecycleService() {
         // startForegroundService() requires startForeground() within 5 seconds on every
         // start, not only in onCreate (the instance may already exist, or the first
         // notification may have failed to build)
-        ensureForeground()
+        if (!ensureForeground() || !::store.isInitialized) return START_NOT_STICKY
 
         Timber.d("got command ${intent?.action}")
         when (intent?.action) {
@@ -111,17 +111,20 @@ class LoggingService : LifecycleService() {
         return START_STICKY
     }
 
-    private fun ensureForeground() {
+    private fun ensureForeground(): Boolean {
         // A failed notification must not crash the service, but staying alive is not an option
         // either: startForegroundService() gives the service ~5 s to enter the foreground and
         // the system killed the process with ForegroundServiceDidNotStartInTimeException,
-        // which looked like a random crash instead of "the notification could not be shown"
-        runCatching { startForeground(NOTIFICATION_ID, notification()) }
+        // which looked like a random crash instead of "the notification could not be shown".
+        // The result is returned: the caller must not go on to start collection (which would
+        // also spawn the detached survival logcat writer) once the service is stopping.
+        return runCatching { startForeground(NOTIFICATION_ID, notification()) }
             .onFailure { throwable ->
                 Timber.e(throwable, "Failed to enter foreground, stopping the service")
 
                 stopSelf()
             }
+            .isSuccess
     }
 
     private fun clearLogs() {

@@ -71,6 +71,26 @@ internal class RootTerminal @Inject constructor(
     }
 
     override suspend fun executeNow(vararg command: String): TerminalResult = withContext(ioDispatcher) {
+        // Shell.cmd().exec() opens a su prompt through getShell() with no timeout: a plain
+        // command path (dmesg, the survival sink) must never park an IO thread on an unanswered
+        // dialog. Only an already-granted shell may run; asking is ensureAccess()'s job.
+        val granted = when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
+            true -> true
+            false -> false
+            null -> runCatching {
+                rootProbes.submit(
+                    java.util.concurrent.Callable { runCatching { Shell.getShell().isRoot }.getOrDefault(false) },
+                ).get(ROOT_PROBE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.getOrDefault(false)
+        }
+
+        if (!granted) {
+            return@withContext TerminalResult(
+                exitCode = -1,
+                errorOutput = "root access is not granted",
+            )
+        }
+
         Shell.cmd(command.joinToString(" ") { it.shellQuote() }).exec().run {
             TerminalResult(
                 exitCode = code,

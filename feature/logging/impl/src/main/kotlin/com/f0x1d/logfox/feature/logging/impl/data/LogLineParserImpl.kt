@@ -215,7 +215,10 @@ internal class LogLineParserImpl @Inject constructor(
         // Anchored, whitespace-tolerant variant used only when LOG_REGEX does not match
         const val RELAXED_LOG_REGEX =
             "^(\\d{10}(?:\\.\\d{1,9})?) +(\\S{1,32}) +(\\d{1,10}) +(\\d{1,10}) +([VDIWEFAS]) +(.+?): ?(.*)$"
-        const val UID_REGEX = "u(.+?).*a(.+)"
+        // Anchored and digit-only: the old lazy "u(.+?).*a(.+)" split "u10_a5" as user 1 /
+        // app 0_a..5 (greedy ".*a" skipped through "a"), resolving a wrong uid (wrong package or
+        // none) for every secondary user / work profile on the device
+        const val UID_REGEX = "^u(\\d+)_a(\\d+)$"
 
         const val CACHE_SIZE = 200
 

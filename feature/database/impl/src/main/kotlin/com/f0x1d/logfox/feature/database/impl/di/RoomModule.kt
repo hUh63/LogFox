@@ -37,6 +37,7 @@ internal object RoomModule {
             AppDatabase.MIGRATION_11_12,
             AppDatabase.MIGRATION_19_20,
             AppDatabase.MIGRATION_20_21,
+            AppDatabase.MIGRATION_21_22,
         ).build()
 
     @Provides

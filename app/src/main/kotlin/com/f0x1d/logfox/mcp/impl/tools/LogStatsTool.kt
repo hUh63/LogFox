@@ -9,6 +9,7 @@ import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +78,27 @@ class LogStatsTool(
                         addProperty("description", "Only summarise lines with this level letter (V/D/I/W/E/F/S)")
                     },
                 )
+                add(
+                    "tag",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only summarise lines whose tag contains this text (case-insensitive)")
+                    },
+                )
+                add(
+                    "contains",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only summarise lines whose message contains this text (case-insensitive)")
+                    },
+                )
+                add(
+                    "regex",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only summarise lines whose message matches this regular expression")
+                    },
+                )
             },
         )
     }
@@ -89,10 +111,17 @@ class LogStatsTool(
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val levelText = params.stringOrNull("level")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
 
-        val levelFilter = levelText?.let { text ->
-            com.f0x1d.logfox.feature.logging.api.model.LogLevel.entries
-                .firstOrNull { it.letter.equals(text, ignoreCase = true) || it.name == text }
-                ?: return ToolResult.Error("Unknown level: $levelText")
+        val spec = try {
+            params.toLogQuerySpec()
+        } catch (e: IllegalArgumentException) {
+            return ToolResult.Error(e.message ?: "Invalid filter")
+        }
+
+        // An unknown level name used to be rejected with a clear message; keep that while the
+        // spec itself parses every filter field (tag/contains/regex used to be ignored here
+        // even though the docs promise every filtering tool accepts them)
+        if (levelText != null && spec.level == null) {
+            return ToolResult.Error("Unknown level: $levelText")
         }
 
         val stats = withContext(Dispatchers.Default) {
@@ -102,16 +131,16 @@ class LogStatsTool(
 
             // One shared pass over the window; log_timeline reads the same scan instead of
             // walking the buffer again
-            val scan = LogSnapshotScan.of(lines, start, LogQuerySpec(level = levelFilter))
+            val scan = LogSnapshotScan.of(lines, start, spec)
 
             Stats(
-                // With a level filter the totals describe the same (filtered) population as the
-                // level histogram; before, total/newest/oldest counted the whole window while
-                // `levels` counted only the matches, so the numbers contradicted each other
-                total = if (levelFilter == null) lines.size - start else scan.matched,
+                // With a filter the totals describe the same population as the level histogram;
+                // before, total/newest/oldest counted the whole window while `levels` counted
+                // only the matches, so the numbers contradicted each other
+                total = if (spec.isEmpty) lines.size - start else scan.matched,
                 buffered = lines.size,
-                newestId = if (levelFilter == null) lines.lastOrNull()?.id else scan.newestId,
-                oldestId = if (levelFilter == null) {
+                newestId = if (spec.isEmpty) lines.lastOrNull()?.id else scan.newestId,
+                oldestId = if (spec.isEmpty) {
                     if (start < lines.size) lines[start].id else null
                 } else {
                     scan.oldestId

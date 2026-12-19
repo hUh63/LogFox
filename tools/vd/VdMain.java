@@ -107,6 +107,13 @@ public class VdMain {
     static final Paint SCALE_PAINT = new Paint(Paint.FILTER_BITMAP_FLAG);
 
     /**
+     * Scratch for the cached-frame encoder. Its target width (the stream width, 480) differs
+     * from one-shot captures (720), so sharing CAPTURE_SCRATCH made the two paths recycle and
+     * re-create a multi-megabyte bitmap every time they alternated.
+     */
+    static final Scratch CACHE_SCRATCH = new Scratch();
+
+    /**
      * Two-stage stream pipeline: the scaler thread decodes+scales the newest frame into one of
      * two Scratch slots while the encoder thread compresses the previous one to JPEG and writes
      * it to the FIFO, so scale and JPEG encode of consecutive frames overlap. With only two
@@ -160,6 +167,22 @@ public class VdMain {
     static volatile long lastFrameAt = 0L;
     static final long CACHE_INTERVAL_MS = 400L;
     static final long STALE_CAPTURE_MS = 250L;
+
+    /**
+     * Guards the cached frame's pixel buffer.
+     *
+     * The cache used to allocate a fresh array (14 MB for a 1272x2800 display) on every cache
+     * tick, i.e. tens of MB/s of garbage while the screen was drawing. The pixels now live in a
+     * single grow-only buffer: [cacheFrame] copies into it and publishes a new [Frame] under
+     * this lock, and the two readers (encodeFromCache / writeJpegFromCache) decode under the
+     * same lock, so a reader can never see a half-overwritten frame.
+     */
+    static final Object FRAME_LOCK = new Object();
+    static byte[] cachedPixels = null;
+
+    /** Failed cached-capture attempts before the pending capture is given up. */
+    static int cacheCaptureFailures = 0;
+    static final int MAX_CACHE_CAPTURE_FAILURES = 3;
 
     public static void main(final String[] args) {
         boolean probe = contains(args, "--probe");
@@ -528,30 +551,34 @@ public class VdMain {
 
     /** Encodes the cached raw frame (screen not drawing) to a stream JPEG; null if none. */
     static byte[] encodeFromCache() {
-        Frame frame = lastFrame;
-        if (frame == null) return null;
+        // FRAME_LOCK: the cached pixel buffer is reused, so the frame must be decoded before a
+        // concurrent cacheFrame may overwrite it (lock order is always FRAME_LOCK -> WRITE_LOCK)
+        synchronized (FRAME_LOCK) {
+            Frame frame = lastFrame;
+            if (frame == null) return null;
 
-        try {
-            synchronized (WRITE_LOCK) {
-                Bitmap out = decodeInto(
-                        CAPTURE_SCRATCH,
-                        frame.width,
-                        frame.height,
-                        frame.rowStride,
-                        frame.pixelStride,
-                        ByteBuffer.wrap(frame.pixels),
-                        streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
-                );
+            try {
+                synchronized (WRITE_LOCK) {
+                    Bitmap out = decodeInto(
+                            CACHE_SCRATCH,
+                            frame.width,
+                            frame.height,
+                            frame.rowStride,
+                            frame.pixelStride,
+                            ByteBuffer.wrap(frame.pixels, 0, frame.length),
+                            streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
+                    );
 
-                if (out == null) return null;
+                    if (out == null) return null;
 
-                JPEG_BUFFER.reset();
-                boolean ok = out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, JPEG_BUFFER);
+                    JPEG_BUFFER.reset();
+                    boolean ok = out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, JPEG_BUFFER);
 
-                return ok ? JPEG_BUFFER.toByteArray() : null;
+                    return ok ? JPEG_BUFFER.toByteArray() : null;
+                }
+            } catch (Throwable t) {
+                return null;
             }
-        } catch (Throwable t) {
-            return null;
         }
     }
 
@@ -700,6 +727,13 @@ public class VdMain {
                                     streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
                             );
 
+                            // Keep the cached frame fresh while streaming too: the listener
+                            // returns early during streaming, so a one-shot capture on a still
+                            // screen would otherwise encode a frame from before the stream
+                            if (SystemClock.uptimeMillis() - lastFrameAt >= CACHE_INTERVAL_MS) {
+                                cacheFrame(img);
+                            }
+
                             // Replace an older frame the encoder has not taken yet
                             StreamJob older = STREAM_READY.poll();
                             if (older != null) {
@@ -763,13 +797,15 @@ public class VdMain {
         }
     }
 
-    /** One immutable captured frame: replaced as a whole, so a reader never mixes two frames. */
+    /** One captured frame: replaced as a whole, so a reader never mixes two frames. */
     static final class Frame {
         final byte[] pixels;
+        final int length;
         final int width, height, rowStride, pixelStride;
 
-        Frame(byte[] pixels, int width, int height, int rowStride, int pixelStride) {
+        Frame(byte[] pixels, int length, int width, int height, int rowStride, int pixelStride) {
             this.pixels = pixels;
+            this.length = length;
             this.width = width;
             this.height = height;
             this.rowStride = rowStride;
@@ -779,24 +815,32 @@ public class VdMain {
 
     /** Copies the frame so a later capture still has something to encode. Called on the reader
      *  thread at most every [CACHE_INTERVAL_MS] - a full RGBA copy per frame would be tens of
-     *  megabytes per second for a preview nobody is watching. */
+     *  megabytes per second for a preview nobody is watching. The pixel buffer is reused. */
     static void cacheFrame(Image image) {
         try {
             Image.Plane plane = image.getPlanes()[0];
             ByteBuffer buffer = plane.getBuffer();
             buffer.position(0);
 
-            byte[] copy = new byte[buffer.remaining()];
-            buffer.get(copy);
+            int need = buffer.remaining();
 
-            lastFrame = new Frame(
-                    copy,
-                    image.getWidth(),
-                    image.getHeight(),
-                    plane.getRowStride(),
-                    plane.getPixelStride()
-            );
-            lastFrameAt = SystemClock.uptimeMillis();
+            synchronized (FRAME_LOCK) {
+                if (cachedPixels == null || cachedPixels.length < need) {
+                    cachedPixels = new byte[need];
+                }
+
+                buffer.get(cachedPixels, 0, need);
+
+                lastFrame = new Frame(
+                        cachedPixels,
+                        need,
+                        image.getWidth(),
+                        image.getHeight(),
+                        plane.getRowStride(),
+                        plane.getPixelStride()
+                );
+                lastFrameAt = SystemClock.uptimeMillis();
+            }
         } catch (Throwable t) {
             System.out.println("CACHE_FAIL " + t);
         }
@@ -804,18 +848,20 @@ public class VdMain {
 
     /** Writes the cached frame when no new one arrived (the display is not drawing). */
     static boolean writeJpegFromCache() {
-        Frame frame = lastFrame;
+        synchronized (FRAME_LOCK) {
+            Frame frame = lastFrame;
 
-        if (frame == null) return false;
+            if (frame == null) return false;
 
-        return writeJpeg(
-                frame.width,
-                frame.height,
-                frame.rowStride,
-                frame.pixelStride,
-                ByteBuffer.wrap(frame.pixels),
-                captureWidth
-        );
+            return writeJpeg(
+                    frame.width,
+                    frame.height,
+                    frame.rowStride,
+                    frame.pixelStride,
+                    ByteBuffer.wrap(frame.pixels, 0, frame.length),
+                    captureWidth
+            );
+        }
     }
 
     /** Reads at most [limit] bytes of a request file (the capture width / launch component). */
@@ -954,6 +1000,7 @@ public class VdMain {
                     capture.delete();
                     captureWidth = parseWidth(request);
                     captureRequestedAt = SystemClock.uptimeMillis();
+                    cacheCaptureFailures = 0;
                     captureRequested = true;
                 } else if (captureRequested
                         && SystemClock.uptimeMillis() - captureRequestedAt > STALE_CAPTURE_MS) {
@@ -961,6 +1008,11 @@ public class VdMain {
                     // one that will never come
                     if (writeJpegFromCache()) {
                         captureRequested = false;
+                    } else if (++cacheCaptureFailures >= MAX_CACHE_CAPTURE_FAILURES) {
+                        // No cached frame either: release the request, otherwise the live stream
+                        // loop keeps yielding to a request that can never be served
+                        captureRequested = false;
+                        System.out.println("CAPTURE_FAIL cache");
                     }
                 }
 

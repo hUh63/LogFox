@@ -91,6 +91,13 @@ class LogTimelineTool(
                         addProperty("description", "Only count lines whose message contains this text (case-insensitive)")
                     },
                 )
+                add(
+                    "regex",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "Only count lines whose message matches this regular expression")
+                    },
+                )
             },
         )
     }

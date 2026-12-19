@@ -81,6 +81,9 @@ internal class CrashDetailsFragment :
     /** App whose icon was already requested; setupFor runs on every render. */
     private var iconPackageLoaded: String? = null
 
+    /** Log currently shown in the text views (compared by reference: no multi-MB `toString()`). */
+    private var shownLog: String? = null
+
     private val zipCrashLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip"),
     ) {
@@ -419,10 +422,12 @@ internal class CrashDetailsFragment :
         appPackage.text = appCrash.packageName
 
         // Do not re-set the text on every render (search input, preference changes):
-        // it drops the current scroll position and the search highlight spans
-        val currentText = logText.text?.toString()
-
-        if (currentText != crashLog) {
+        // it drops the current scroll position and the search highlight spans.
+        // Compared against the last rendered log instead of logText.text?.toString(): while a
+        // highlight is applied the text is a SpannableString, and toString() copied the whole
+        // (multi-megabyte) log on the main thread on every render
+        if (shownLog != crashLog) {
+            shownLog = crashLog
             logText.text = crashLog
             logTextScrollable.text = crashLog
             highlightsApplied = false

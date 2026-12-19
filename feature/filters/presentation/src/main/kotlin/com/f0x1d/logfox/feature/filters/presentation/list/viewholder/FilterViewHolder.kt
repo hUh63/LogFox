@@ -1,6 +1,9 @@
 package com.f0x1d.logfox.feature.filters.presentation.list.viewholder
 
-import android.text.Html
+import android.graphics.Typeface
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.StyleSpan
 import android.view.View
 import android.widget.TextView
 import com.f0x1d.logfox.core.recycler.viewholder.BaseViewHolder
@@ -61,7 +64,16 @@ class FilterViewHolder(
         visibility = if (content.isNullOrEmpty()) View.GONE else View.VISIBLE
 
         if (content != null) {
-            text = Html.fromHtml("<b>${context.getString(prefix)}:</b> $content")
+            // Not Html.fromHtml: content is user data ("<init>", "<unknown>", "&amp;") and HTML
+            // parsing swallowed or decoded it, so the row did not show what the filter matches
+            text = SpannableStringBuilder()
+                .append(
+                    context.getString(prefix),
+                    StyleSpan(Typeface.BOLD),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+                .append(": ")
+                .append(content)
         }
     }
 }

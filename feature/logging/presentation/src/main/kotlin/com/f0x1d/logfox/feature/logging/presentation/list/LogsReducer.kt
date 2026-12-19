@@ -44,6 +44,30 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             // updating for good - indistinguishable from a broken logging pipeline - and the
             // unread counter could never grow while it was frozen.
 
+            // The buffer was emptied from outside (MCP clear_logs, a service restart): no
+            // selection/expansion may survive into the next session, whose ids restart at 0.
+            // This was handled only for the UI's own ClearLogs command.
+            if (command.logs.isEmpty() && state.logs.isNotEmpty()) {
+                val cleared = state.copy(
+                    logs = command.logs,
+                    query = command.query,
+                    caseSensitive = command.caseSensitive,
+                    filters = command.filters,
+                    showLogValues = command.showLogValues,
+                    selectedIds = emptySet(),
+                    selectAllRange = null,
+                    expandedOverrides = emptyMap(),
+                    logsChanged = true,
+                    listRevision = state.listRevision + 1,
+                )
+
+                return@reduce if (state.selectedIds.isNotEmpty() || state.selectAllRange != null) {
+                    cleared.withSideEffects(LogsSideEffect.SyncSelectedLines(emptyList()))
+                } else {
+                    cleared.noSideEffects()
+                }
+            }
+
             // Drop selection/expand entries of lines that were already evicted from the
             // buffer: the sets were only ever added to, so they grew for the whole session (and
             // ids are reused after a clear, leaking stale expand state into new lines).
@@ -79,18 +103,22 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 null
             }
 
+            // On a full buffer the head moves on every tick, so this runs on every snapshot:
+            // check for a stale entry first (no allocation) and rebuild only when one exists -
+            // filterTo/filterKeys used to build a 10k-entry set plus a LinkedHashMap per tick
+            // just to throw them away again when nothing was out of range
             val selectedIds = if (keptRange == null) {
                 state.selectedIds
             } else {
-                val pruned = state.selectedIds.filterTo(HashSet()) { it in keptRange }
-                if (pruned.size == state.selectedIds.size) state.selectedIds else pruned
+                val stale = state.selectedIds.any { it < keptRange.first || it > keptRange.last }
+                if (!stale) state.selectedIds else state.selectedIds.filterTo(HashSet()) { it in keptRange }
             }
 
             val expandedOverrides = if (keptRange == null) {
                 state.expandedOverrides
             } else {
-                val pruned = state.expandedOverrides.filterKeys { it in keptRange }
-                if (pruned.size == state.expandedOverrides.size) state.expandedOverrides else pruned
+                val stale = state.expandedOverrides.keys.any { it < keptRange.first || it > keptRange.last }
+                if (!stale) state.expandedOverrides else state.expandedOverrides.filterKeys { it in keptRange }
             }
 
             // "Select all" bounds must not leak onto lines of a new session (ids restart at 0

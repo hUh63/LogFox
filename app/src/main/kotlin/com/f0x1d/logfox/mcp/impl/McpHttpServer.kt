@@ -248,8 +248,27 @@ internal class McpHttpServer(
 
                 if (streaming) {
                     // Streams own the socket until the client leaves; they are bounded by
-                    // MAX_CONCURRENT_STREAMS, not by the request budget
-                    route(request, output)
+                    // MAX_CONCURRENT_STREAMS, not by the request budget. Counted here for every
+                    // streaming path (/sse, /logs, /mcp GET): before, only /mcp GET was counted,
+                    // so 32 idle /logs streams could occupy all MAX_CLIENTS slots forever
+                    if (activeStreams.incrementAndGet() > MAX_CONCURRENT_STREAMS) {
+                        activeStreams.decrementAndGet()
+
+                        writeJson(
+                            output,
+                            JsonObject().apply { addProperty("error", "Too many open streams") },
+                            status = "429 Too Many Requests",
+                            extraHeaders = mapOf("Connection" to "close"),
+                        )
+
+                        break
+                    }
+
+                    try {
+                        route(request, output)
+                    } finally {
+                        activeStreams.decrementAndGet()
+                    }
                 } else {
                     val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
                         requestSemaphore.acquire()
@@ -333,7 +352,14 @@ internal class McpHttpServer(
     private fun isAllowedOrigin(request: HttpRequest): Boolean {
         if (request.headers["origin"] != null) return false
 
-        val host = request.headers["host"]?.substringBefore(':') ?: return true
+        // IPv6 literals arrive bracketed (`[::1]:8765`): stripping at the first ':' left "[",
+        // which rejected every local IPv6 client with a 403
+        val hostHeader = request.headers["host"] ?: return true
+        val host = if (hostHeader.startsWith("[")) {
+            hostHeader.substringBefore(']').removePrefix("[")
+        } else {
+            hostHeader.substringBefore(':')
+        }
 
         // DNS rebinding uses an attacker-controlled host name that resolves to the device
         if (host == "localhost" || host == "127.0.0.1" || host == "::1") return true
@@ -557,30 +583,49 @@ internal class McpHttpServer(
         writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, "Accepted".toByteArray())
 
         scope.launch {
-            // The request budget is acquired by handleClient for the HTTP request itself, so
-            // this coroutine must not take it a second time (that halved the real limit)
-            val response = try {
-                // A tool that never returns (a hung terminal, a blocking file read) used to
-                // hold a permit forever. Bound the work itself, not the HTTP hop.
-                withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
-                    ?: errorResponse(message.get("id"), -32603, "Request timed out")
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                Timber.e(e, "[MCP] Failed to process message for $sessionId")
-                null
-            }
+            // The HTTP request's permit is released as soon as 202 is written, so the work done
+            // here must take a permit of its own: otherwise a single SSE connection could run
+            // unlimited concurrent tool calls outside the request budget
+            val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) { requestSemaphore.acquire() } != null
 
-            // Outside the permit: with a bounded (blocking) channel a client that never
-            // reads blocked this coroutine forever, and it kept holding a request permit -
-            // enough stuck sessions exhausted the budget and every tool call hung
-            if (response != null) {
-                // Bounded wait: a client that stops reading would otherwise accumulate
-                // suspended coroutines (and their payloads) without limit
+            if (!admitted) {
                 runCatching {
                     withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
-                        session.channel.send(response)
+                        session.channel.send(
+                            errorResponse(message.get("id"), -32000, "Server busy, retry later"),
+                        )
                     }
-                }.onFailure { Timber.e(it, "[MCP] Failed to send to $sessionId") }
+                }
+
+                return@launch
+            }
+
+            try {
+                val response = try {
+                    // A tool that never returns (a hung terminal, a blocking file read) used to
+                    // hold a permit forever. Bound the work itself, not the HTTP hop.
+                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
+                        ?: errorResponse(message.get("id"), -32603, "Request timed out")
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Timber.e(e, "[MCP] Failed to process message for $sessionId")
+                    null
+                }
+
+                // Outside the permit: with a bounded (blocking) channel a client that never
+                // reads blocked this coroutine forever, and it kept holding a request permit -
+                // enough stuck sessions exhausted the budget and every tool call hung
+                if (response != null) {
+                    // Bounded wait: a client that stops reading would otherwise accumulate
+                    // suspended coroutines (and their payloads) without limit
+                    runCatching {
+                        withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
+                            session.channel.send(response)
+                        }
+                    }.onFailure { Timber.e(it, "[MCP] Failed to send to $sessionId") }
+                }
+            } finally {
+                requestSemaphore.release()
             }
         }
     }
@@ -701,22 +746,10 @@ internal class McpHttpServer(
             return
         }
 
-        // A handful of long-lived streams is plenty; more would eat the client slots that
-        // ordinary tool calls need.
-        if (activeStreams.incrementAndGet() > MAX_CONCURRENT_STREAMS) {
-            activeStreams.decrementAndGet()
-
-            writeJson(
-                output,
-                JsonObject().apply { addProperty("error", "Too many open streams") },
-                status = "429 Too Many Requests",
-            )
-            return
-        }
+        // The stream budget is taken by handleClient for every streaming path
+        writeSseHeaders(output)
 
         try {
-            writeSseHeaders(output)
-
             while (running.get()) {
                 output.write(": keepalive\n\n".toByteArray())
                 output.flush()
@@ -727,8 +760,6 @@ internal class McpHttpServer(
             if (throwable is CancellationException) throw throwable
 
             Timber.d("[MCP] /mcp GET stream closed: ${throwable.message}")
-        } finally {
-            activeStreams.decrementAndGet()
         }
     }
 
@@ -772,7 +803,19 @@ internal class McpHttpServer(
             METHOD_TOOLS_LIST -> successResponse(id, toolsListJson())
             METHOD_TOOLS_CALL -> successResponse(id, callTool(message.objOrNull("params")))
             METHOD_RESOURCES_LIST -> successResponse(id, resourcesListJson())
-            METHOD_RESOURCES_READ -> successResponse(id, readResource(message.objOrNull("params"), id))
+            METHOD_RESOURCES_READ -> {
+                val params = message.objOrNull("params")
+                val uri = params?.stringOrNull("uri")
+
+                // Errors belong to the JSON-RPC envelope: embedding a full errorResponse inside
+                // a success result produced a "success" without contents
+                when {
+                    uri.isNullOrEmpty() -> errorResponse(id, -32602, "Missing resource uri")
+
+                    else -> readResource(uri)?.let { successResponse(id, it) }
+                        ?: errorResponse(id, -32602, "Unknown resource: $uri")
+                }
+            }
             METHOD_RESOURCES_TEMPLATES_LIST ->
                 successResponse(id, JsonObject().apply { add("resourceTemplates", JsonArray()) })
             METHOD_NOTIFICATIONS_INITIALIZED -> null
@@ -861,11 +904,7 @@ internal class McpHttpServer(
      * data and reusing its `structuredContent`, so a resource never drifts from a tool and the
      * server keeps exactly one implementation of "what is the buffer / which filters are on".
      */
-    private suspend fun readResource(params: JsonObject?, id: JsonElement?): JsonObject {
-        val uri = params?.stringOrNull("uri")
-
-        if (uri.isNullOrEmpty()) return errorResponse(id, -32602, "Missing resource uri")
-
+    private suspend fun readResource(uri: String): JsonObject? {
         val data = when (uri) {
             RESOURCE_STATUS -> cachedServerInfoResource()
             RESOURCE_BUFFER -> bufferStateJson()
@@ -874,9 +913,7 @@ internal class McpHttpServer(
             // only when a tool writes, so a short cache costs nothing visible
             RESOURCE_NOTES -> cachedNotesResource()
             else -> null
-        }
-
-        if (data == null) return errorResponse(id, -32602, "Unknown resource: $uri")
+        } ?: return null
 
         return JsonObject().apply {
             add(
@@ -1329,7 +1366,9 @@ internal class McpHttpServer(
                 is ToolResult.Value -> {
                     addProperty("ok", true)
                     add("content", blocksJson(result.content))
-                    result.structured?.let { add("data", it) }
+                    // Same budget as the MCP path: an oversized structured payload used to be
+                    // dropped there but returned in full here
+                    result.structured?.takeIf(::fitsStructuredBudget)?.let { add("data", it) }
                 }
 
                 is ToolResult.Error -> {
@@ -1767,8 +1806,10 @@ internal class McpHttpServer(
         // Bounded, and blocking instead of dropping. Dropping silently lost responses for
         // requests that already received 202 Accepted - the client just waited until its
         // own timeout. Backpressure suspends the producing coroutine (which holds a request
-        // permit), so a slow reader throttles itself instead of losing data or OOMing
-        val channel = Channel<JsonObject>(capacity = 1024)
+        // permit), so a slow reader throttles itself instead of losing data or OOMing.
+        // 16, not 1024: each queued response can be up to MAX_CONTENT_CHARS (~512 KB), so the
+        // old capacity allowed a non-reading client to pin ~500 MB
+        val channel = Channel<JsonObject>(capacity = 16)
     }
 
     private data class HttpRequest(

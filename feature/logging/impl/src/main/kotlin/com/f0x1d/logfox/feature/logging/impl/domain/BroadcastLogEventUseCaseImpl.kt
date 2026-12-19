@@ -17,13 +17,32 @@ internal class BroadcastLogEventUseCaseImpl @Inject constructor(
         // Logcat can produce thousands of lines per second, sending all of them would
         // melt both LogFox and the receiving automation app
         const val MAX_EVENTS_PER_SECOND = 50
+
+        const val ENABLED_CACHE_NANOS = 5_000_000_000L
     }
 
     private var windowStart = 0L
     private var sentInWindow = 0
 
+    // This runs for every parsed log line: calling the repository built a new Preference plus
+    // PreferenceStateFlow and read SharedPreferences per line (thousands of times a second).
+    // Same short TTL as the display-limit cache.
+    @Volatile
+    private var cachedEnabled: Boolean? = null
+
+    @Volatile
+    private var cachedEnabledAt = 0L
+
     override fun invoke(logLine: LogLine) {
-        if (!serviceSettingsRepository.broadcastLogEvents().value) return
+        val nowNanos = System.nanoTime()
+
+        val enabled = cachedEnabled?.takeIf { nowNanos - cachedEnabledAt < ENABLED_CACHE_NANOS }
+            ?: serviceSettingsRepository.broadcastLogEvents().value.also {
+                cachedEnabled = it
+                cachedEnabledAt = nowNanos
+            }
+
+        if (!enabled) return
 
         val now = System.currentTimeMillis()
 
