@@ -4,11 +4,13 @@ import android.content.Context
 import com.f0x1d.logfox.core.di.DefaultDispatcher
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
+import com.f0x1d.logfox.feature.crashes.api.domain.BackfillCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.FlushPendingCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ProcessLogLineCrashesUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.AddLogLineUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.BroadcastLogEventUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.CrashBufferDump
 import com.f0x1d.logfox.feature.logging.api.domain.GetLastLogUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.StartLoggingUseCase
@@ -33,6 +35,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import timber.log.Timber
 import javax.inject.Inject
@@ -47,6 +50,8 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     private val updateLogsUseCase: UpdateLogsUseCase,
     private val processLogLineCrashesUseCase: ProcessLogLineCrashesUseCase,
     private val flushPendingCrashesUseCase: FlushPendingCrashesUseCase,
+    private val backfillCrashesUseCase: BackfillCrashesUseCase,
+    private val crashBufferDump: CrashBufferDump,
     private val processLogLineRecordingUseCase: ProcessLogLineRecordingUseCase,
     private val notifyLoggingStoppedUseCase: NotifyLoggingStoppedUseCase,
     private val getSelectedTerminalUseCase: GetSelectedTerminalUseCase,
@@ -123,12 +128,16 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                     var receivedAny = false
 
                     // One failing step (full disk, broken recording file, dead receiver)
-                    // used to abort the whole collection flow, which stopped logging for good
-                    suspend fun processLine(logLine: LogLine) {
+                    // used to abort the whole collection flow, which stopped logging for good.
+                    //
+                    // [crashes] is false for lines that come from a recovered gap (the survival
+                    // log sink): their crashes are history and go through the backfill entry
+                    // point once the gap has been read, not through live per-line detection
+                    suspend fun processLine(logLine: LogLine, crashes: Boolean) {
                         receivedAny = true
 
                         step("store") { addLogLineUseCase(logLine) }
-                        step("crashes") { processLogLineCrashesUseCase(logLine) }
+                        if (crashes) step("crashes") { processLogLineCrashesUseCase(logLine) }
                         step("recording") { processLogLineRecordingUseCase(logLine) }
                         step("broadcast") { broadcastLogEventUseCase(logLine) }
                     }
@@ -146,6 +155,11 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                     }.getOrDefault(false)
 
                     if (sinkUp) {
+                        // Lines recovered from the sink are a gap, not a live stream: they are
+                        // collected here and their crashes are detected once, as a batch, through
+                        // the backfill entry point (no log dump, no notification)
+                        val recoveredLines = mutableListOf<LogLine>()
+
                         try {
                             survivalLogSink.recentLines(
                                 terminal = effect.terminal,
@@ -158,13 +172,46 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                                 }
 
                                 collectionId = line.id + 1
-                                processLine(line)
+                                processLine(line, crashes = false)
+                                recoveredLines.add(line)
                             }
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (throwable: Throwable) {
                             Timber.w(throwable, "Recovering lines from the survival log sink failed")
                         }
+
+                        if (recoveredLines.isNotEmpty()) {
+                            runCatching { backfillCrashesUseCase(recoveredLines) }
+                                .onFailure {
+                                    if (it is CancellationException) throw it
+
+                                    Timber.w(it, "Backfilling crashes from the survival log sink failed")
+                                }
+                        }
+                    }
+
+                    // History from logcat's dedicated `crash` ring: a crash that happened while
+                    // nothing was collecting (LogFox killed, service stopped, logging off) is
+                    // still there. Read before the live collector starts, so the crash list is
+                    // complete by the time the user looks at it. Nothing here is critical: a
+                    // failing command, an unsupported terminal or an empty buffer must never
+                    // delay logging, so every failure is only logged
+                    val crashBufferLines = runCatching {
+                        crashBufferDump.lines(effect.terminal).toList()
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+
+                        Timber.w(it, "Reading the logcat crash buffer failed")
+                    }.getOrNull()
+
+                    if (crashBufferLines != null && crashBufferLines.isNotEmpty()) {
+                        runCatching { backfillCrashesUseCase(crashBufferLines) }
+                            .onFailure {
+                                if (it is CancellationException) throw it
+
+                                Timber.w(it, "Backfilling crashes from the logcat crash buffer failed")
+                            }
                     }
 
                     try {
@@ -190,7 +237,7 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                             // repository) and every use case below either touches memory, a
                             // file or the database. The old `withContext(defaultDispatcher)`
                             // here moved every single log line across threads for nothing.
-                            processLine(logLine)
+                            processLine(logLine, crashes = true)
                         }
                     } catch (cancellationException: CancellationException) {
                         cancelled = true

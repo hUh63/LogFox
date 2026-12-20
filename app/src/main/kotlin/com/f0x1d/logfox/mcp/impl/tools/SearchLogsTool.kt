@@ -15,6 +15,7 @@ import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.util.Locale
 import java.util.TreeSet
 
 /**
@@ -104,6 +105,18 @@ class SearchLogsTool(
                     },
                 )
                 add(
+                    "count_all",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "Scan the whole buffer so 'matched' is the exact total (slower: " +
+                                "default stops after count+1 matches and reports truncated=true)",
+                        )
+                        addProperty("default", false)
+                    },
+                )
+                add(
                     "since_id",
                     JsonObject().apply {
                         addProperty("type", "integer")
@@ -136,7 +149,7 @@ class SearchLogsTool(
 
     override suspend fun call(params: JsonObject): ToolResult = try {
         val query = params.stringOrNull("query").orEmpty()
-        val levelText = params.stringOrNull("level")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        val levelText = params.stringOrNull("level")?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val tagQuery = params.stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() }
         // regex as a boolean is this tool's original flag; a string is a pattern, like in the
         // other log tools. use_regex spells the flag unambiguously.
@@ -155,6 +168,7 @@ class SearchLogsTool(
         }
         val pattern = regexString ?: query
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
+        val countAll = params.booleanOrNull("count_all", false)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val contextLines = (params.intOrNull("context") ?: 0).coerceIn(0, MAX_CONTEXT)
 
@@ -185,7 +199,7 @@ class SearchLogsTool(
 
             matcher = { content -> compiled.containsMatchIn(content) }
         } else {
-            val needle = pattern.lowercase()
+            val needle = pattern.lowercase(Locale.ROOT)
 
             // contains(ignoreCase = true) does not allocate a lower-cased copy per line,
             // which matters when scanning 60k buffered lines
@@ -200,6 +214,7 @@ class SearchLogsTool(
             val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
 
             var matched = 0
+            var truncated = false
 
             // Grows on demand: pre-sizing to count * 120 allocated ~240 KB for a request that
             // ends up matching three lines, and search_logs is polled in loops
@@ -230,6 +245,12 @@ class SearchLogsTool(
 
                         for (index in from..to) picked.add(index)
                     }
+                } else if (!countAll) {
+                    // Everything the caller asked for is already found: no need to pay O(N) for
+                    // the rest of the buffer (search_logs is the most-polled tool)
+                    truncated = true
+                    matched = count + 1
+                    break
                 }
             }
 
@@ -252,17 +273,19 @@ class SearchLogsTool(
                 matched = matched,
                 returned = picked?.size ?: minOf(matched, count),
                 builder = builder,
+                truncated = truncated,
             )
         }
 
-        val (scanned, matched, returned, builder) = result
+        val (scanned, matched, returned, builder, truncated) = result
 
-        Timber.d("MCP search_logs: scanned=$scanned matched=$matched returned=$returned")
+        Timber.d("MCP search_logs: scanned=$scanned matched=$matched returned=$returned truncated=$truncated")
 
         val structured = JsonObject().apply {
             addProperty("scanned", scanned)
             addProperty("matched", matched)
             addProperty("returned", returned)
+            addProperty("truncated", truncated)
             sinceId?.let { addProperty("since_id", it) }
             if (contextLines > 0) addProperty("context", contextLines)
         }
@@ -276,6 +299,7 @@ class SearchLogsTool(
                 append("scanned=").append(scanned)
                 append(" matched=").append(matched)
                 append(" returned=").append(returned)
+                if (truncated) append(" truncated=true (pass count_all=true for the exact total)")
                 append('\n')
                 append(builder.toString().trimEnd('\n'))
             },
@@ -293,6 +317,7 @@ class SearchLogsTool(
         val matched: Int,
         val returned: Int,
         val builder: StringBuilder,
+        val truncated: Boolean,
     )
 
     private fun appendLine(builder: StringBuilder, line: LogLine) {

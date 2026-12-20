@@ -1,11 +1,14 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
+import java.util.Locale
+
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
@@ -101,6 +104,7 @@ class LogStatsTool(
                 )
             },
         )
+        addTimeRangeSchema()
     }
 
     override val outputSchema: JsonObject = statsOutputSchema
@@ -109,7 +113,7 @@ class LogStatsTool(
         val top = (params.intOrNull("top") ?: DEFAULT_TOP).coerceIn(1, MAX_TOP)
         val errors = (params.intOrNull("errors") ?: DEFAULT_ERRORS).coerceIn(0, MAX_ERRORS)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
-        val levelText = params.stringOrNull("level")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        val levelText = params.stringOrNull("level")?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
 
         val spec = try {
             params.toLogQuerySpec()

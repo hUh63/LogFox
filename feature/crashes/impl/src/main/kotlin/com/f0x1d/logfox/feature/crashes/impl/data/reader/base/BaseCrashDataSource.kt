@@ -23,6 +23,9 @@ internal abstract class BaseCrashDataSource(
     private var firstLine: LogLine? = null
     private val collectedLines = mutableListOf<LogLine>()
 
+    /** Whether the block currently being collected comes from the crash-buffer backfill. */
+    private var pendingBackfill = false
+
     abstract fun isFirstLine(line: LogLine): Boolean
 
     abstract fun extractPackageName(lines: List<LogLine>): String
@@ -39,9 +42,19 @@ internal abstract class BaseCrashDataSource(
         return first.pid == line.pid
     }
 
-    override suspend fun process(line: LogLine) {
+    override suspend fun process(line: LogLine, backfill: Boolean) {
         if (!collecting) {
-            tryStartCollecting(line)
+            tryStartCollecting(line, backfill)
+            return
+        }
+
+        // A crash loop: the same process crashing twice in a row. With `timeBufferMs == 0`
+        // (Java, ANR) the PID fallback above answered "same pid, keep collecting", so the
+        // second `FATAL EXCEPTION` was swallowed into the first crash's block and one of the
+        // two crashes disappeared. A line that starts a crash always closes the open block
+        if (isFirstLine(line)) {
+            emitCrashIfValid()
+            tryStartCollecting(line, backfill)
             return
         }
 
@@ -51,7 +64,7 @@ internal abstract class BaseCrashDataSource(
             if (collectedLines.size < MAX_COLLECTED_LINES) collectedLines.add(line)
         } else {
             emitCrashIfValid()
-            tryStartCollecting(line)
+            tryStartCollecting(line, backfill)
         }
     }
 
@@ -65,11 +78,12 @@ internal abstract class BaseCrashDataSource(
         emitCrashIfValid()
     }
 
-    private fun tryStartCollecting(line: LogLine) {
+    private fun tryStartCollecting(line: LogLine, backfill: Boolean) {
         if (isFirstLine(line)) {
             collecting = true
             collectionStartElapsed = SystemClock.elapsedRealtime()
             firstLine = line
+            pendingBackfill = backfill
             collectedLines.clear()
             collectedLines.add(line)
         }
@@ -84,7 +98,11 @@ internal abstract class BaseCrashDataSource(
                     packageName = extractPackageName(collectedLines),
                     lines = collectedLines,
                 )
-                crashCollectorDataSource.collectCrash(crash, collectedLines.toList())
+                crashCollectorDataSource.collectCrash(
+                    appCrash = crash,
+                    logLines = collectedLines.toList(),
+                    backfill = pendingBackfill,
+                )
             }
         } catch (throwable: Throwable) {
             if (throwable is CancellationException) throw throwable
@@ -98,6 +116,7 @@ internal abstract class BaseCrashDataSource(
             // kept growing without bound.
             collecting = false
             firstLine = null
+            pendingBackfill = false
             collectedLines.clear()
         }
     }

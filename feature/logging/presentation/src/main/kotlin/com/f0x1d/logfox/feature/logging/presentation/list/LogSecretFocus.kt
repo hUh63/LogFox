@@ -31,9 +31,14 @@ internal object LogSecretFocus {
         val content = line.content
         if (content.length < 16) return false
 
-        if (content.contains('.' ) && jwtRegex.containsMatchIn(content)) return true
-        if (labeledSecretRegex.containsMatchIn(content)) return true
-        if (hexDigestRegex.containsMatchIn(content)) return true
+        // Cheap character guards run before each (much more expensive) regex
+        if (content.contains("eyJ") && jwtRegex.containsMatchIn(content)) return true
+        if ((content.indexOf('=') >= 0 || content.indexOf(':') >= 0) &&
+            labeledSecretRegex.containsMatchIn(content)
+        ) {
+            return true
+        }
+        if (content.length >= 32 && hexDigestRegex.containsMatchIn(content)) return true
         if (content.length >= 40 && longBase64Regex.containsMatchIn(content)) return true
 
         return false

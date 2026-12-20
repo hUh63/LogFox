@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.tools.firstIndexAfter
 import com.google.gson.JsonObject
+import java.util.Locale
 
 /**
  * One line predicate shared by every tool that filters logs.
@@ -23,6 +24,10 @@ internal class LogQuerySpec(
     val tag: String? = null,
     val contains: String? = null,
     val regex: SafeRegex? = null,
+    /** Lines older than this epoch-ms are rejected. */
+    val fromTime: Long? = null,
+    /** Lines newer than this epoch-ms are rejected. */
+    val toTime: Long? = null,
 ) {
 
     /** True when [matches] can reject a line for a reason other than its level. */
@@ -30,10 +35,15 @@ internal class LogQuerySpec(
         get() = tag != null || contains != null || regex != null
 
     val isEmpty: Boolean
-        get() = level == null && !hasContentPredicate
+        get() = level == null && !hasContentPredicate && fromTime == null && toTime == null
 
     fun matches(line: LogLine): Boolean {
         if (level != null && line.level != level) return false
+
+        // Time range: lets every filter tool answer "what happened in the last minute" without
+        // the client pulling the whole buffer and filtering it itself
+        if (fromTime != null && line.dateAndTime < fromTime) return false
+        if (toTime != null && line.dateAndTime > toTime) return false
 
         // contains(ignoreCase = true) does not allocate a lower-cased copy per line, unlike
         // lowercasing the content first - which matters when scanning tens of thousands of rows
@@ -48,12 +58,14 @@ internal class LogQuerySpec(
     fun describe(): String {
         if (isEmpty) return "all lines"
 
-        val parts = ArrayList<String>(3)
+        val parts = ArrayList<String>(5)
 
         level?.let { parts.add("level=${it.letter}") }
         tag?.let { parts.add("tag~\"$it\"") }
         contains?.let { parts.add("contains~\"$it\"") }
         regex?.let { parts.add("regex~/${it.source}/") }
+        fromTime?.let { parts.add("from=$it") }
+        toTime?.let { parts.add("to=$it") }
 
         return parts.joinToString(", ")
     }
@@ -62,7 +74,7 @@ internal class LogQuerySpec(
 /** `V`/`VERBOSE`/`verbose` → [LogLevel.VERBOSE]; null for blank input. */
 internal fun parseLogLevel(text: String?): LogLevel? {
     val trimmed = text?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val upper = trimmed.uppercase()
+    val upper = trimmed.uppercase(Locale.ROOT)
 
     return LogLevel.entries.firstOrNull { it.letter == upper }
         ?: LogLevel.entries.firstOrNull { it.name == upper }
@@ -86,11 +98,19 @@ internal fun JsonObject.toLogQuerySpec(): LogQuerySpec {
         SafeRegex.compile(it, ignoreCase = true)
     }
 
+    val fromMs = get("from_ms")?.let { runCatching { it.asLong }.getOrNull() }
+        ?: get("span_ms")?.let { runCatching { it.asLong }.getOrNull() }
+            ?.takeIf { it > 0 }
+            ?.let { System.currentTimeMillis() - it }
+    val toMs = get("to_ms")?.let { runCatching { it.asLong }.getOrNull() }
+
     return LogQuerySpec(
         level = parseLogLevel(stringOrNull("level")),
         tag = stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() },
         contains = stringOrNull("contains")?.takeIf { it.isNotEmpty() },
         regex = regex,
+        fromTime = fromMs,
+        toTime = toMs,
     )
 }
 
@@ -171,3 +191,30 @@ internal fun List<LogLine>.countAfter(sinceId: Long): Int {
 }
 
 private const val MAX_REGEX_LENGTH = 512
+
+/** Adds the shared `from_ms` / `to_ms` / `span_ms` properties to a tool input schema. */
+internal fun JsonObject.addTimeRangeSchema() {
+    val properties = get("properties") as? JsonObject ?: return
+
+    properties.add(
+        "from_ms",
+        JsonObject().apply {
+            addProperty("type", "integer")
+            addProperty("description", "Only lines with timestamp >= this epoch-millisecond value")
+        },
+    )
+    properties.add(
+        "to_ms",
+        JsonObject().apply {
+            addProperty("type", "integer")
+            addProperty("description", "Only lines with timestamp <= this epoch-millisecond value")
+        },
+    )
+    if (!properties.has("span_ms")) properties.add(
+        "span_ms",
+        JsonObject().apply {
+            addProperty("type", "integer")
+            addProperty("description", "Only lines from the last N milliseconds (e.g. 60000 = last minute): from_ms = now - span_ms")
+        },
+    )
+}

@@ -26,6 +26,8 @@ internal class LogsSettingsRepositoryImpl @Inject constructor(
 
     override fun exportLogsInOriginalFormat(): PreferenceStateFlow<Boolean> = localDataSource.exportLogsInOriginalFormat().asPreferenceStateFlow()
 
+    override fun exportLogsGzipped(): PreferenceStateFlow<Boolean> = localDataSource.exportLogsGzipped().asPreferenceStateFlow()
+
     override fun showLogDate(): PreferenceStateFlow<Boolean> = localDataSource.showLogDate().asPreferenceStateFlow()
 
     override fun showLogTime(): PreferenceStateFlow<Boolean> = localDataSource.showLogTime().asPreferenceStateFlow()

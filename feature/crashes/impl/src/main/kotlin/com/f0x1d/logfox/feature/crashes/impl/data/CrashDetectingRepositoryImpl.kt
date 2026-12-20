@@ -17,12 +17,27 @@ internal class CrashDetectingRepositoryImpl @Inject constructor(
     private val mutexes = crashDataSources.map { Mutex() }
 
     override suspend fun processLogLine(line: LogLine) {
+        process(line, backfill = false)
+    }
+
+    override suspend fun backfill(lines: List<LogLine>) {
+        if (lines.isEmpty()) return
+
+        lines.forEach { line ->
+            process(line, backfill = true)
+        }
+
+        // A batch ends without a trailing line, so nothing would ever close the last crash
+        flushPending(force = true)
+    }
+
+    private suspend fun process(line: LogLine, backfill: Boolean) {
         // One coroutine + one lock per data source per log line meant thousands of allocations
         // and scheduling hops per second at logcat throughput, while the sources are
         // independent and their work is cheap: sequential calls are enough
         crashDataSources.forEachIndexed { index, dataSource ->
             mutexes[index].withLock {
-                runCatching { dataSource.process(line) }
+                runCatching { dataSource.process(line, backfill) }
                     .onFailure {
                         if (it is CancellationException) throw it
 

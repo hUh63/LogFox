@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
@@ -13,8 +14,7 @@ import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import timber.log.Timber
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
@@ -100,6 +100,7 @@ class LogTimelineTool(
                 )
             },
         )
+        addTimeRangeSchema()
     }
 
     override val outputSchema: JsonObject = timelineOutputSchema
@@ -236,20 +237,21 @@ class LogTimelineTool(
         val buckets: List<Bucket>,
     ) {
         fun render(describe: String): String {
-            val format = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+            val format = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.US)
+                .withZone(java.time.ZoneId.systemDefault())
             val peak = buckets.maxOfOrNull { it.count } ?: 1
 
             return buildString {
                 append("Timeline: ").append(total).append(" lines in ").append(buckets.size)
                 append(" buckets of ").append(bucketMs).append("ms")
                 append(" (").append(describe).append(")\n")
-                append(format.format(Date(fromMs))).append(" .. ").append(format.format(Date(toMs)))
+                append(format.format(java.time.Instant.ofEpochMilli(fromMs))).append(" .. ").append(format.format(java.time.Instant.ofEpochMilli(toMs)))
                 append('\n')
 
                 for (bucket in buckets) {
                     if (bucket.count == 0) continue
 
-                    append(format.format(Date(bucket.startMs))).append("  ")
+                    append(format.format(java.time.Instant.ofEpochMilli(bucket.startMs))).append("  ")
                     append(bar(bucket.count, peak)).append(' ')
                     append(bucket.count).append("  ")
                     append(levelSummary(bucket.levels))

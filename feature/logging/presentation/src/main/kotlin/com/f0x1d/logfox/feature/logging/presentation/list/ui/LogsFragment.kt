@@ -236,13 +236,13 @@ internal class LogsFragment :
     }
 
     private val exportLogsLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("text/*"),
+        ActivityResultContracts.CreateDocument("*/*"),
     ) {
         it?.let { uri -> send(LogsCommand.ExportSelectedTo(uri)) }
     }
 
     private val saveCurrentLogsLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("text/*"),
+        ActivityResultContracts.CreateDocument("*/*"),
     ) {
         it?.let { uri -> send(LogsCommand.SaveCurrentLogsTo(uri)) }
     }

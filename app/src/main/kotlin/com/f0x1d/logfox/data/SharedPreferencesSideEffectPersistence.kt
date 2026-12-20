@@ -79,8 +79,12 @@ class SharedPreferencesSideEffectPersistence(
 
                 val snapshot = pendingJson
 
-                if (snapshot == lastWritten) return@execute
+                // Only "skip identical" after this process wrote at least once: lastWritten
+                // starts as null, so the first clear after a cold start (snapshot == null) used
+                // to match it and the expired entry stayed in SharedPreferences forever
+                if (writeIssued.get() && snapshot == lastWritten) return@execute
 
+                writeIssued.set(true)
                 lastWritten = snapshot
 
                 if (snapshot == null) {
@@ -93,6 +97,8 @@ class SharedPreferencesSideEffectPersistence(
     }
 
     private val writeScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private val writeIssued = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile
     private var lastWritten: String? = null

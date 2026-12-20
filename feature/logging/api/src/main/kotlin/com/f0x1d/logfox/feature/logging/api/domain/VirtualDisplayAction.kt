@@ -92,7 +92,15 @@ object VirtualDisplayScript {
 
                 "start", "launch" -> VirtualDisplayAction.Start(rest.ifEmpty { return null })
 
-                "wait", "sleep" -> VirtualDisplayAction.Wait(rest.toLong())
+                // A wait that is not a number (or a negative one) is a typo, not a pause:
+                // dropping the step keeps the script going. An *upper* bound is deliberately
+                // not enforced here - a long pause is a legitimate script, and the executor
+                // already clamps it so a corrupted script cannot pin the action lock.
+                "wait", "sleep" -> {
+                    val millis = rest.toLongOrNull()?.takeIf { it >= 0L } ?: return null
+
+                    VirtualDisplayAction.Wait(millis)
+                }
 
                 else -> null
             }

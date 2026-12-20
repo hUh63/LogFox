@@ -92,15 +92,38 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var streamActive = false
 
     /**
-     * The host could not stream (legacy jar or a stream that produced no frame). Remembered for
-     * the rest of this session so that every refreshNow() (each tap/key/script) does not start a
+     * The host could not stream (legacy jar or a stream that produced no frame). Remembered
+     * while polling is running so that every refreshNow() (each tap/key/script) does not start a
      * new 2.5 s first-frame wait before falling back to polling.
+     *
+     * Cleared when the polling window ends, so one missed first frame does not degrade the
+     * preview to per-frame captures for the whole session.
      */
     private var streamUnsupported = false
 
-    /** Whether the display is currently known to be running. */
+    /**
+     * How long the next polling run lasts before the stream is tried again.
+     *
+     * Doubles after every failed stream up to [STREAM_MAX_RETRY_MS]: a host that can never
+     * stream (the bundled legacy jar) otherwise paid its 2.5 s first-frame timeout over and
+     * over. Reset to [STREAM_RETRY_MS] on a streamed frame and on every display (re)start, since
+     * a new host may be a different jar.
+     */
+    private var streamRetryDelayMs = STREAM_RETRY_MS
+
+    /**
+     * Whether the display is known to be running.
+     *
+     * Three states rather than a boolean that started as `true`: before the first probe the
+     * page assumed the display was up, so a tap during the 250 ms confirmation window of a
+     * display that was already stopped took the refresh branch instead of starting it.
+     */
     @Volatile
-    private var displayRunning = true
+    private var displayState = DISPLAY_UNKNOWN
+
+    /** True only while the display is known to be running. */
+    private val displayRunning: Boolean
+        get() = displayState == DISPLAY_RUNNING
 
     private var hasFrame = false
     private var lastStatusSignature = ""
@@ -120,6 +143,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var displayHeight = 0
 
     private var lastTouch: Pair<Float, Float> = -1f to -1f
+
+    /**
+     * When [lastTouch] was captured. The click listener fires for reasons other than a touch
+     * (accessibility performClick, a keyboard/trackball click), and those used the *previous*
+     * touch position: a stray click tapped wherever the user had touched last.
+     */
+    private var lastTouchAt = 0L
 
     /** Set when the last gesture became a drag/fling, so the click that follows is not a tap. */
     private var suppressNextClick = false
@@ -215,9 +245,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
 
             when {
-                displayId == null -> if (displayRunning) onDisplayStopped()
+                // A confirmed "no display" must leave the page on "not running", also from the
+                // UNKNOWN state, so the placeholder button starts a new one
+                displayId == null -> if (displayState != DISPLAY_STOPPED) onDisplayStopped()
 
-                !displayRunning -> onDisplayStarted(displayId)
+                displayState != DISPLAY_RUNNING -> onDisplayStarted(displayId)
 
                 captureJob?.isActive != true -> startCaptureLoop()
             }
@@ -263,6 +295,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     override fun onDestroy() {
         binding.previewImage.setImageDrawable(null)
         decodeBuffers.fill(null)
+
+        // The icon cache holds one Drawable per package for as long as the process lives and
+        // this page is opened/closed repeatedly; pending requests must not outlive the adapter
+        // that asked for them either
+        appIcons.clear()
+        iconRequests.clear()
 
         super.onDestroy()
     }
@@ -363,10 +401,15 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun setupPreview() {
         binding.placeholderButton.setOnClickListener {
-            if (displayRunning) {
-                refreshNow(force = true)
-            } else {
-                startDisplay()
+            when (displayState) {
+                DISPLAY_RUNNING -> refreshNow(force = true)
+
+                // Not probed yet: ask the use case instead of guessing. syncDisplayState()
+                // resumes capture when the display is up and flips the placeholder to "not
+                // running" when it is not, so the next tap starts it
+                DISPLAY_UNKNOWN -> syncDisplayState()
+
+                else -> startDisplay()
             }
         }
 
@@ -405,6 +448,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
+            // A click without a touch right before it (accessibility performClick, key/trackball
+            // click) must not tap: lastTouch would be a position the user touched seconds ago
+            if (SystemClock.uptimeMillis() - lastTouchAt >= MAX_CLICK_AFTER_TOUCH_MS) {
+                return@setOnClickListener
+            }
+
             val x = lastTouch.first
             val y = lastTouch.second
 
@@ -423,6 +472,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     lastTouch = event.x to event.y
+                    lastTouchAt = SystemClock.uptimeMillis()
                     dragStart = event.x to event.y
                     dragStartAt = SystemClock.elapsedRealtime()
                     dragHandledByFling = false
@@ -435,6 +485,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             when (event.actionMasked) {
                 MotionEvent.ACTION_UP -> {
                     lastTouch = event.x to event.y
+                    // performClick() runs right after this event: the click listener checks
+                    // this stamp to tell a real tap from an accessibility/keyboard click
+                    lastTouchAt = SystemClock.uptimeMillis()
 
                     val start = dragStart
                     dragStart = -1f to -1f
@@ -565,6 +618,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                     if (streamedFrames > 0) {
                         streamUnsupported = false
+                        streamRetryDelayMs = STREAM_RETRY_MS
                         delay(STREAM_RESTART_DELAY_MS)
                         continue
                     }
@@ -577,8 +631,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                 // Polling is a fallback, not a life sentence: retry the live stream after a
                 // bounded window, so one missed first frame (busy host, Shizuku blip) does not
-                // keep the page on slow per-frame captures for the whole session
-                val retryStreamAt = SystemClock.elapsedRealtime() + STREAM_RETRY_MS
+                // keep the page on slow per-frame captures for the whole session. The window
+                // backs off, because a host that cannot stream at all (the bundled legacy jar)
+                // pays a 2.5 s first-frame timeout every time it is asked.
+                val retryStreamAt = SystemClock.elapsedRealtime() + streamRetryDelayMs
 
                 while (isActive && displayRunning && SystemClock.elapsedRealtime() < retryStreamAt) {
                     val startedAt = SystemClock.elapsedRealtime()
@@ -592,7 +648,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     }
                 }
 
-                allowStream = !streamUnsupported
+                // The window is over: allow the stream again (the flag used to be permanent, so
+                // one missed first frame degraded the preview to polling for the whole session)
+                // and grow the next window
+                streamUnsupported = false
+                streamRetryDelayMs = (streamRetryDelayMs * 2).coerceAtMost(STREAM_MAX_RETRY_MS)
+                allowStream = true
             }
         }
     }
@@ -817,9 +878,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun onDisplayStarted(displayId: Int) {
-        displayRunning = true
+        displayState = DISPLAY_RUNNING
         cachedDisplayId = displayId
         streamUnsupported = false
+        // A (re)started display is a new host process: it may be the adaptive jar, so do not
+        // keep the backoff a previous, non-streaming host earned
+        streamRetryDelayMs = STREAM_RETRY_MS
         hasFrame = false
         lastGeometryRefreshAt = 0L
         lastStatusSignature = ""
@@ -836,9 +900,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun onDisplayStopped(fromLoop: Boolean = false) {
-        displayRunning = false
+        displayState = DISPLAY_STOPPED
         streamActive = false
         streamUnsupported = false
+        streamRetryDelayMs = STREAM_RETRY_MS
 
         if (!fromLoop) {
             // Cancelled only; the reference stays so a later startCaptureLoop() can join its
@@ -1492,6 +1557,25 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         /** How long polling runs before the live stream is attempted again. */
         const val STREAM_RETRY_MS = 15_000L
+
+        /**
+         * Ceiling of the stream retry backoff: a host that never streams is retried every 5
+         * minutes instead of every 15 s, and without ever costing the session its live preview
+         * for good.
+         */
+        const val STREAM_MAX_RETRY_MS = 300_000L
+
+        // displayState values: "not probed yet" is neither running nor stopped
+        const val DISPLAY_UNKNOWN = 0
+        const val DISPLAY_RUNNING = 1
+        const val DISPLAY_STOPPED = 2
+
+        /**
+         * A click recorded later than this after the last touch did not come from that touch
+         * (accessibility performClick, keyboard/trackball click): lastTouch is stale then.
+         */
+        const val MAX_CLICK_AFTER_TOUCH_MS = 300L
+
         const val STREAM_WIDTH = 720
         const val MAX_PREVIEW_WIDTH = 1080
         const val GEOMETRY_REFRESH_MS = 750L

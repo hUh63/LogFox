@@ -73,6 +73,20 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var hostCaptureBlockedUntil = 0L
 
+    /**
+     * Last `screencap` fallback frame and when/for which display it was taken, so the next poll
+     * within [SCREENCAP_CACHE_MS] does not pay another privileged process + PNG write.
+     *
+     * Written and read under [captureMutex] only; @Volatile because the value is handed to
+     * other threads as a frame buffer.
+     */
+    @Volatile
+    private var lastScreencapAt = 0L
+    @Volatile
+    private var lastScreencapDisplayId = -1
+    @Volatile
+    private var lastScreencapBytes: ByteArray? = null
+
     // Start/stop are user-driven and each spawns/parks a privileged process; a double tap used
     // to run two hosts and leave the first display unknown to the state file
     private val lifecycleMutex = Mutex()
@@ -463,7 +477,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // instead of dropping the mirrored levels/query
             val effective = if (filter == VirtualDisplayFilter.NONE) lastFilter else filter
 
-            showOnDisplay(displayId, effective)
+            // Only remember what actually reached the display: a failed launch used to be
+            // stored as "the filter of this display", so every later restart/launchLogWindow
+            // with an empty filter replayed a filter that was never applied
+            val applied = showOnDisplay(displayId, effective)
+
+            if (applied) lastFilter = effective
+
+            applied
         }
     }
 
@@ -874,11 +895,32 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     /** Last resort for the legacy host: `screencap -d` writes a PNG that is streamed too. */
     private suspend fun captureWithScreencap(displayId: Int): ByteArray? {
+        // One `screencap -d` is a `sh -c` spawn plus a multi-megabyte PNG written to
+        // /data/local/tmp, while the preview asks for frames several times a second: the same
+        // unchanged screen was captured, written and read back over and over. A capture younger
+        // than [SCREENCAP_CACHE_MS] is reused instead.
+        val cached = lastScreencapBytes
+
+        if (cached != null &&
+            lastScreencapDisplayId == displayId &&
+            SystemClock.elapsedRealtime() - lastScreencapAt < SCREENCAP_CACHE_MS
+        ) {
+            return cached
+        }
+
         val script =
             "rm -f $PREVIEW_PATH; screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; " +
                 "[ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
 
-        return streamCommand(script, SCREENCAP_TIMEOUT_MS)
+        val bytes = streamCommand(script, SCREENCAP_TIMEOUT_MS)
+
+        if (bytes != null) {
+            lastScreencapAt = SystemClock.elapsedRealtime()
+            lastScreencapDisplayId = displayId
+            lastScreencapBytes = bytes
+        }
+
+        return bytes
     }
 
     /**
@@ -987,8 +1029,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // recording is full of them - failed as a whole.
         var allOk = true
         var ranAny = false
+        var ranSteps = 0
+        var skippedSteps = 0
         val batch = ArrayList<String>(MAX_BATCH_STEPS)
-        var batchStartedAt = 0L
+
+        // Estimated cost of the steps collected in [batch]: every step is a process of its own
+        // (see BATCH_STEP_COST_MS / BATCH_START_COST_MS), and a batch is cut before its
+        // estimate crosses [MAX_BATCH_MILLIS] - the deadline of one executeNow call
+        var batchCostMs = 0L
 
         suspend fun flushBatch() {
             if (batch.isEmpty()) return
@@ -1013,32 +1061,51 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             if (!ok) allOk = false
             ranAny = true
             batch.clear()
-            batchStartedAt = 0L
+            batchCostMs = 0L
         }
 
         actions.forEach { action ->
             if (action is VirtualDisplayAction.Wait) {
                 flushBatch()
                 ranAny = true
-                delay(action.millis.coerceAtLeast(0L))
+                // Bounded: the wait runs while actionMutex is held, so a script (or a corrupted
+                // recording) asking to sleep for hours pinned every other input call of the app
+                delay(action.millis.coerceIn(0L, MAX_WAIT_MS))
             } else {
-                val line = action.toShellCommand() ?: return@forEach
-                // Every input/am command spawns its own process (~0.3-1 s). A batch with more
-                // than a few of them used to exceed executeNow's 5 s deadline: the call was
-                // reported as failed while the rest of the script kept injecting events.
+                val line = action.toShellCommand()
+
+                if (line == null) {
+                    // Unknown step: reported instead of silently vanishing (the script parser
+                    // drops typos, a programmatic caller gets the count back)
+                    skippedSteps++
+                    return@forEach
+                }
+
+                // Every input/am command spawns its own process (~0.3 s, `am start` waits for
+                // the activity so it is closer to 1.5 s). executeNow gives up after 5 s, so the
+                // batch is cut on the *estimated* cost of its steps. The previous check compared
+                // MAX_BATCH_MILLIS with the wall clock of the batch that was still being
+                // assembled (a few microseconds), so it never fired and a long sequence of
+                // steps in one batch timed out as a whole.
+                val costMs = if (action is VirtualDisplayAction.Start) BATCH_START_COST_MS else BATCH_STEP_COST_MS
+
                 if (batch.isNotEmpty() && (
                         batch.size >= MAX_BATCH_STEPS ||
-                            SystemClock.elapsedRealtime() - batchStartedAt >= MAX_BATCH_MILLIS
+                            batchCostMs + costMs > MAX_BATCH_MILLIS
                         )
                 ) {
                     flushBatch()
                 }
-                if (batch.isEmpty()) batchStartedAt = SystemClock.elapsedRealtime()
+
                 batch.add(line)
+                batchCostMs += costMs
+                ranSteps++
             }
         }
 
         flushBatch()
+
+        Timber.d("Performed %d display action(s), skipped %d", ranSteps, skippedSteps)
 
         ranAny && allOk
         }
@@ -1330,9 +1397,22 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         command.addAll(listOf("--ez", VirtualDisplayFilter.EXTRA_CASE_SENSITIVE, filter.caseSensitive.toString()))
 
-        val started = shizukuTerminal.executeNow(*command.toTypedArray()).isSuccessful
+        val result = shizukuTerminal.executeNow(*command.toTypedArray())
 
-        if (started) logWindowVisible = true
+        // The exit code alone is not an answer: `am start` refuses with "Error: Activity not
+        // started" / "Permission Denial: ..." on stdout while still exiting 0 on several
+        // Android versions, which made a window that never appeared count as shown
+        val output = result.output + "\n" + result.errorOutput
+        val refused = output.contains("Error:") || output.contains("Permission Denial")
+
+        val started = result.isSuccessful && !refused
+
+        if (started) {
+            logWindowVisible = true
+        } else {
+            logWindowVisible = false
+            lastLogWindowProbe = null
+        }
 
         started
     }.getOrElse { throwable ->
@@ -1642,7 +1722,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // 60 x 50 ms = 3 s, the same budget the 30 x 100 ms loop had
         const val CAPTURE_WAIT_CHECKS = 60
         const val CAPTURE_TIMEOUT_MS = 6_000L
-        const val SCREENCAP_TIMEOUT_MS = 8_000L
+
+        /**
+         * Budget of the `screencap -d` fallback. It has to stay below the 5 s deadline of one
+         * Shizuku `executeNow` call: with the old 8 s the client gave up before the stream did,
+         * so every slow frame was also reported as a failed privileged call.
+         */
+        const val SCREENCAP_TIMEOUT_MS = 4_000L
+
+        /**
+         * A `screencap` frame is reused for this long: the legacy fallback costs a shell spawn
+         * plus a multi-megabyte PNG in /data/local/tmp, which is far more than the poll interval.
+         */
+        const val SCREENCAP_CACHE_MS = 1_000L
         const val POLL_STEP_MS = 50L
 
         /** While the host capture just failed (e.g. legacy host) try it again after this. */
@@ -1698,7 +1790,25 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** input/am steps are processes of their own: keep each batch well inside the 5 s call. */
         const val MAX_BATCH_STEPS = 4
-        const val MAX_BATCH_MILLIS = 2_500L
+
+        /**
+         * Estimated cost a batch may reach before it is flushed. A privileged call gives up
+         * after 5 s, so the budget leaves room for the shell itself.
+         */
+        const val MAX_BATCH_MILLIS = 3_500L
+
+        /** Estimated cost of one plain `input` step (process spawn + event injection). */
+        const val BATCH_STEP_COST_MS = 300L
+
+        /** `am start` also waits for the activity to come up. */
+        const val BATCH_START_COST_MS = 1_500L
+
+        /**
+         * Longest pause one `wait` step may insert. The delay runs while [actionMutex] is held,
+         * so an unbounded value (a corrupted recording, a hostile script) froze every other
+         * input call of the process.
+         */
+        const val MAX_WAIT_MS = 30_000L
 
     }
 }

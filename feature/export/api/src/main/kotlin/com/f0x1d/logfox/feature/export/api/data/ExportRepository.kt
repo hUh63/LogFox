@@ -16,6 +16,12 @@ interface ExportRepository {
      * immediately.
      */
     suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>)
+
+    /**
+     * Same as [writeLinesToUri], but the document is a single gzip member: the lines are
+     * compressed while they are written, never buffered in memory.
+     */
+    suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>)
     suspend fun writeContentAndFileToUri(uri: Uri, content: String, file: File)
     suspend fun copyFileToUri(uri: Uri, file: File)
     suspend fun writeZipToUri(uri: Uri, block: ZipOutputStream.() -> Unit)

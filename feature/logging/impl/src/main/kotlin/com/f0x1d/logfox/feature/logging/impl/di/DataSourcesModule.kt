@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.logging.impl.di
 
+import com.f0x1d.logfox.feature.logging.api.domain.CrashBufferDump
+import com.f0x1d.logfox.feature.logging.impl.data.CrashBufferDumpImpl
 import com.f0x1d.logfox.feature.logging.impl.data.LogsBufferDataSource
 import com.f0x1d.logfox.feature.logging.impl.data.LogsBufferDataSourceImpl
 import com.f0x1d.logfox.feature.logging.impl.data.LogsDataSource
@@ -25,6 +27,9 @@ internal interface DataSourcesModule {
 
     @Binds
     fun bindSearchDataSource(searchDataSourceImpl: SearchDataSourceImpl): SearchDataSource
+
+    @Binds
+    fun bindCrashBufferDump(impl: CrashBufferDumpImpl): CrashBufferDump
 
     @Binds
     fun bindSelectedLogLinesDataSource(

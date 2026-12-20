@@ -83,6 +83,8 @@ class MainActivity :
         }
     }
 
+    private var destinationListenerRegistered = false
+
     private val navController by lazy {
         val navHostFragment = supportFragmentManager.findFragmentById(
             R.id.nav_host_fragment_content_main,
@@ -352,6 +354,7 @@ class MainActivity :
         // the bottom bar stayed visible on screens that must hide it and the navbar colors
         // were left at their defaults
         navController.addOnDestinationChangedListener(this@MainActivity)
+        destinationListenerRegistered = true
 
         navController.graph = navController.navInflater.inflate(NavGraphs.nav_graph).apply {
             setStartDestination(
@@ -456,8 +459,15 @@ class MainActivity :
         // The permission dialog is a DialogFragment now: the FragmentManager owns it and
         // dismisses it with the activity, so nothing manual is needed here
 
+        // Touching `navController` lazy for the first time here used to crash (null fragment
+        // cast) when the activity died before setupNavigation ran, masking the real startup
+        // error. Only detach if the listener was actually registered.
+        if (destinationListenerRegistered) {
+            destinationListenerRegistered = false
+            runCatching { navController.removeOnDestinationChangedListener(this) }
+        }
+
         super.onDestroy()
-        navController.removeOnDestinationChangedListener(this)
     }
 
     private val ActivityMainBinding.barView get() = bottomNavigation ?: navigationRail

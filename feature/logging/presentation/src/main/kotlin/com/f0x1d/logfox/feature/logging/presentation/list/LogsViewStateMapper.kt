@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
+import com.f0x1d.logfox.feature.filters.api.model.isExpensiveRegex
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
@@ -67,7 +68,11 @@ internal class LogsViewStateMapper @Inject constructor(
         /** Regex compiled once per visibility change; null when the pattern is invalid. */
         private val queryRegex: Regex? = run {
             val pattern = query
-            if (pattern != null && searchMode == LogSearchMode.REGEX) {
+
+            // A user-typed pattern runs against every buffered line on every tick. Refuse to
+            // compile exponential shapes (they fall back to the literal search below) and cap
+            // the length; an unused regex cannot be interrupted by cancelling the coroutine.
+            if (pattern != null && searchMode == LogSearchMode.REGEX && !isExpensiveRegex(pattern)) {
                 runCatching {
                     Regex(pattern, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
                 }.getOrNull()
@@ -107,7 +112,10 @@ internal class LogsViewStateMapper @Inject constructor(
                         // silently showing nothing
                         ?: return logLine.tag.contains(query, ignoreCase = !caseSensitive) ||
                             logLine.content.contains(query, ignoreCase = !caseSensitive)
-                    regex.containsMatchIn(logLine.tag) || regex.containsMatchIn(logLine.content)
+                    // Bound the text handed to the engine: a single merged dump line can be
+                    // tens of KB and backtracking cost grows with the input length
+                    regex.containsMatchIn(logLine.tag.take(MAX_REGEX_TEXT_CHARS)) ||
+                        regex.containsMatchIn(logLine.content.take(MAX_REGEX_TEXT_CHARS))
                 }
 
                 else -> {
@@ -121,6 +129,9 @@ internal class LogsViewStateMapper @Inject constructor(
         }
 
         companion object {
+            /** Text above this length is only matched on its prefix by user regexes. */
+            private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
+
             fun create(state: LogsState) = Visibility(
                 filters = state.filters,
                 query = state.query,

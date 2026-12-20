@@ -51,6 +51,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.security.MessageDigest
@@ -209,6 +210,13 @@ internal class McpHttpServer(
             // socket is simply closed.
             scope.launch {
                 if (!clientSemaphore.tryAcquire()) {
+                    // Tell the client the server is busy instead of closing with a bare EOF
+                    runCatching {
+                        client.soTimeout = 1_000
+                        val out = client.getOutputStream()
+                        out.write(SERVICE_BUSY_RESPONSE_BYTES)
+                        out.flush()
+                    }
                     runCatching { client.close() }
                     return@launch
                 }
@@ -223,6 +231,12 @@ internal class McpHttpServer(
     }
 
     private suspend fun handleClient(client: Socket) {
+        // accept() may hand over a socket right as stop() closes every active client
+        if (stopped.get() || !running.get()) {
+            runCatching { client.close() }
+            return
+        }
+
         connectionsServed.incrementAndGet()
         activeClients.add(client)
 
@@ -309,7 +323,7 @@ internal class McpHttpServer(
                     }
 
                     try {
-                        route(request, routeOutput)
+                        routeWithWriteDeadline(client, request, routeOutput)
                     } finally {
                         requestSemaphore.release()
                     }
@@ -344,13 +358,36 @@ internal class McpHttpServer(
         }
     }
 
-    /** Requests that switch the socket into a long-lived stream and cannot be reused. */
+    /**
+     * Bounds a non-streaming request: a client that stops reading blocks write()/flush() on the
+     * socket forever, and the request permit it holds was only released when route() returned.
+     * The deadline is above the tool budget ([REQUEST_TIMEOUT_MS]) so legitimate slow calls pass;
+     * on expiry the socket is closed (which unblocks the writer) and the permit is freed.
+     */
+    private suspend fun routeWithWriteDeadline(client: Socket, request: HttpRequest, output: OutputStream) {
+        coroutineScope {
+            val job = launch { route(request, output) }
+
+            if (withTimeoutOrNull(WRITE_DEADLINE_MS) { job.join() } == null) {
+                runCatching { client.close() }
+                job.cancel()
+                throw java.net.SocketTimeoutException("response write deadline exceeded")
+            }
+        }
+    }
+
+    /**
+     * Requests that switch the socket into a long-lived stream and cannot be reused.
+     *
+     * Purely path-based: a HEAD probe on an SSE endpoint is still a streaming path (it used to
+     * be routed into the stream handler, where it held a request permit and a stream slot for
+     * up to 30 minutes while the head-only output silently discarded the body). HEAD is answered
+     * with the headers alone in [route].
+     */
     private fun isStreamingPath(request: HttpRequest): Boolean =
-        request.method != "HEAD" && (
-            request.path == "/sse" ||
-                request.path == "/mcp/sse" ||
-                request.path == "/logs"
-            )
+        request.path == "/sse" ||
+            request.path == "/mcp/sse" ||
+            request.path == "/logs"
 
     /** Encoded once: every request used to allocate it (twice per request). */
     private val expectedTokenBytes: ByteArray by lazy { token.toByteArray() }
@@ -476,7 +513,21 @@ internal class McpHttpServer(
                         "avg_response_ms",
                         if (timed == 0L) 0L else responseNanos.get() / timed / 1_000_000,
                     )
+                    // One look at /health is enough to tell "queued" from "busy scanning"
+                    addProperty("active_streams", activeStreams.get())
+                    addProperty("free_request_slots", requestSemaphore.availablePermits)
+                    addProperty("free_client_slots", clientSemaphore.availablePermits)
+                    addProperty("sessions", sessions.size)
                 },
+            )
+
+            // A HEAD probe on an SSE endpoint must not open a stream: it only wants the headers
+            request.method == "HEAD" && isStreamingPath(request) -> writeHead(
+                output,
+                "200 OK",
+                "text/event-stream",
+                0,
+                mapOf("Cache-Control" to "no-cache", "Connection" to "close"),
             )
 
             path == "/sse" || path == "/mcp/sse" -> handleSse(output)
@@ -512,7 +563,7 @@ internal class McpHttpServer(
             path == "/logs" -> {
                 // Optional server-side filters: a client that only cares about errors stops
                 // receiving (and paying for) every debug line at the source.
-                val levelText = request.query["level"]?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+                val levelText = request.query["level"]?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
                 val level = parseLogLevel(levelText)
 
                 if (levelText != null && level == null) {
@@ -574,15 +625,19 @@ internal class McpHttpServer(
 
         sessions[session.id] = session
 
+        // Buffered: an event is three writes (prefix, payload, terminator), and every response
+        // used to turn into three syscalls on the raw socket
+        val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
+
         try {
             // Both writes are inside try: they used to sit outside, so a client that
             // disconnected immediately left a session in the map forever and every later
             // POST kept pushing responses into a channel nobody reads
-            writeSseHeaders(output)
+            writeSseHeaders(buffered)
             // The client posts to the URL we hand out here, so it must carry the token
             val endpointSuffix = token.takeIf { it.isNotEmpty() }?.let { "&token=$it" }.orEmpty()
 
-            writeEvent(output, EVENT_ENDPOINT, "/messages?sessionId=${session.id}$endpointSuffix")
+            writeEvent(buffered, EVENT_ENDPOINT, "/messages?sessionId=${session.id}$endpointSuffix")
 
             Timber.d("[MCP] SSE opened, sessionId=${session.id}")
 
@@ -601,10 +656,10 @@ internal class McpHttpServer(
                 }
 
                 if (response == null) {
-                    output.write(SSE_KEEPALIVE_BYTES)
-                    output.flush()
+                    buffered.write(SSE_KEEPALIVE_BYTES)
+                    buffered.flush()
                 } else {
-                    writeEvent(output, EVENT_MESSAGE, gson.toJson(response))
+                    writeEvent(buffered, EVENT_MESSAGE, gson.toJson(response))
                 }
             }
         } catch (throwable: Throwable) {
@@ -638,6 +693,16 @@ internal class McpHttpServer(
                 output,
                 JsonObject().apply { addProperty("error", "Unknown sessionId: $sessionId") },
                 status = "404 Not Found",
+            )
+            return
+        }
+
+        // Same answer as /mcp: a batch array is a valid JSON value but not a JSON-RPC request
+        if (request.body.trimStart().startsWith("[")) {
+            writeJson(
+                output,
+                errorResponse(null, -32600, "JSON-RPC batches are not supported by protocol $PROTOCOL_VERSION"),
+                status = "400 Bad Request",
             )
             return
         }
@@ -769,7 +834,7 @@ internal class McpHttpServer(
 
         val method = message.stringOrNull("method")
         val isInitialize = method == METHOD_INITIALIZE
-        val providedSession = request.headers[HEADER_SESSION_ID.lowercase()]
+        val providedSession = request.headers[HEADER_SESSION_ID.lowercase(Locale.ROOT)]
 
         // A client that sends a session id we do not know must be told so, otherwise it keeps
         // retrying against a server that pretends everything is fine
@@ -790,6 +855,9 @@ internal class McpHttpServer(
         }
 
         val newSessionId = if (isInitialize) {
+            // Re-initializing on an existing session must not leave the old id in the map
+            providedSession?.let { httpSessionIds.remove(it) }
+
             // Bounded: a client looping on initialize must not grow this set forever. The cap
             // is far above any real client count; the oldest sessions are simply forgotten
             // and their next request gets the normal "unknown session" 404.
@@ -845,7 +913,7 @@ internal class McpHttpServer(
     private val activeStreams = java.util.concurrent.atomic.AtomicInteger()
 
     private fun handleMcpDelete(request: HttpRequest, output: OutputStream) {
-        val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
+        val sessionId = request.headers[HEADER_SESSION_ID.lowercase(Locale.ROOT)]
 
         // Streamable HTTP: DELETE on an unknown session is 404; a 204 would tell the client the
         // session was terminated normally, so a client with a stale id would never re-initialize
@@ -949,7 +1017,12 @@ internal class McpHttpServer(
             else -> return null
         }
 
-        return scope + "\u0000" + kind + ":" + runCatching { primitive.asString }.getOrNull()
+        val raw = runCatching { primitive.asString }.getOrNull() ?: return null
+
+        // Bounded: a huge id used to build an equally huge map key
+        if (raw.length > MAX_REQUEST_ID_CHARS) return null
+
+        return scope + "\u0000" + kind + ":" + raw
     }
 
     private suspend fun <T> withCancellable(scope: String, id: JsonElement?, block: suspend () -> T): T {
@@ -1318,7 +1391,9 @@ internal class McpHttpServer(
             val remaining = MAX_CONTENT_CHARS - used
 
             if (cost > remaining) {
-                add(textBlockJson(text.take(remaining.coerceAtLeast(0))))
+                // The budget is in escaped characters: taking `remaining` RAW chars could
+                // still be up to 6x over it for control-character-heavy text
+                add(textBlockJson(takeWithinEscapedBudget(text, remaining)))
                 add(
                     textBlockJson(
                         "\n[TRUNCATED: response exceeded $MAX_CONTENT_CHARS characters, " +
@@ -1337,6 +1412,26 @@ internal class McpHttpServer(
     private fun textBlockJson(text: String): JsonObject = JsonObject().apply {
         addProperty("type", ContentBlock.TYPE_TEXT)
         addProperty("text", text)
+    }
+
+    /** Longest prefix of [text] whose JSON-escaped length fits [budget]. */
+    private fun takeWithinEscapedBudget(text: String, budget: Int): String {
+        if (budget <= 0) return ""
+        if (McpLogLine.jsonEscapedLength(text) <= budget) return text
+
+        var low = 0
+        var high = text.length
+
+        while (low < high) {
+            val mid = (low + high + 1) ushr 1
+
+            if (McpLogLine.jsonEscapedLength(text.substring(0, mid)) <= budget) low = mid else high = mid - 1
+        }
+
+        // Never split a surrogate pair
+        if (low in 1 until text.length && text[low - 1].isHighSurrogate() && text[low].isLowSurrogate()) low--
+
+        return text.substring(0, low)
     }
 
     // endregion
@@ -1576,7 +1671,7 @@ internal class McpHttpServer(
         if (result !is ToolResult.Error) return "200 OK"
         if (result.badRequest) return "400 Bad Request"
 
-        val message = result.message.lowercase()
+        val message = result.message.lowercase(Locale.ROOT)
         val clientError = listOf(
             "unknown", "invalid", "missing", "required", "must ", "not found", "unsupported",
             "no such file", "no note with", "limited to", "is required",
@@ -1632,6 +1727,9 @@ internal class McpHttpServer(
                                 JsonObject().apply {
                                     addProperty("readOnlyHint", tool.name in READ_ONLY_TOOLS)
                                     addProperty("destructiveHint", tool.name in DESTRUCTIVE_TOOLS)
+                                    addProperty("idempotentHint", tool.name in READ_ONLY_TOOLS)
+                                    // Everything this server exposes is local device data
+                                    addProperty("openWorldHint", false)
                                 },
                             )
                         },
@@ -1723,12 +1821,13 @@ internal class McpHttpServer(
             return null
         }
 
-        val method = parts[0].uppercase()
+        val method = parts[0].uppercase(Locale.ROOT)
         val target = parts[1]
 
         val headers = LinkedHashMap<String, String>()
 
         var headerCount = 0
+        var headerBytes = requestLine.length + 2
 
         while (true) {
             val line = readLine(input, headerDeadline) ?: break
@@ -1737,14 +1836,25 @@ internal class McpHttpServer(
                 break
             }
 
-            if (++headerCount > MAX_HEADERS) {
+            if (++headerCount > MAX_HEADERS || (headerBytes += line.length + 2) > MAX_HEADER_BYTES) {
                 return null
             }
 
             val index = line.indexOf(':')
 
             if (index > 0) {
-                headers[line.substring(0, index).trim().lowercase()] = line.substring(index + 1).trim()
+                val name = line.substring(0, index).trim().lowercase(Locale.ROOT)
+                val value = line.substring(index + 1).trim()
+
+                // Duplicate Content-Length / Transfer-Encoding is the classic request-smuggling
+                // shape: the later value used to win, shifting the body into the next request
+                if ((name == "content-length" || name == "transfer-encoding") &&
+                    headers[name]?.let { it != value } == true
+                ) {
+                    return null
+                }
+
+                headers[name] = value
             }
         }
 
@@ -1794,7 +1904,7 @@ internal class McpHttpServer(
         }
 
         // HTTP/1.1 defaults to keep-alive; HTTP/1.0 only when it asked for it explicitly
-        val connectionHeader = headers["connection"]?.lowercase().orEmpty()
+        val connectionHeader = headers["connection"]?.lowercase(Locale.ROOT).orEmpty()
         // A chunked body is not parsed (these endpoints only receive Content-Length bodies), so
         // the socket still holds unread bytes and must not be reused for another request
         val chunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
@@ -1884,8 +1994,14 @@ internal class McpHttpServer(
 
     // URLDecoder is form decoding: a '+' in a query value (e.g. tag=foo+bar) used to turn into
     // a space. Protect literal plus signs first.
-    private fun decode(value: String): String =
-        runCatching { URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrDefault(value)
+    private fun decode(value: String): String {
+        // Most query values have nothing to decode: skip the allocation-heavy path
+        if (value.indexOf('%') < 0 && value.indexOf('+') < 0) return value
+
+        // On a malformed escape ("%") fall back to the ORIGINAL value: the old fallback returned
+        // the intermediate string where '+' had already been rewritten to "%2B"
+        return runCatching { URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrDefault(value)
+    }
 
     private fun writeResponse(
         output: OutputStream,
@@ -2300,6 +2416,16 @@ internal class McpHttpServer(
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */
         private const val REQUEST_TIMEOUT_MS = 30_000L
 
+        /** Above the tool budget: a client that stops reading cannot pin a permit forever. */
+        private const val WRITE_DEADLINE_MS = 35_000L
+
+        /** Total bytes of request line + headers; 100 headers of 8 KB would be 800 KB per request. */
+        private const val MAX_HEADER_BYTES = 32 * 1024
+
+        /** Sent instead of a bare EOF when every client slot is busy. */
+        private val SERVICE_BUSY_RESPONSE_BYTES =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()
+
         /** Hard cap on the textual payload of one tool result (~256 KB of UTF-16). */
         private const val MAX_CONTENT_CHARS = 256_000
 
@@ -2315,6 +2441,7 @@ internal class McpHttpServer(
         private const val MAX_BODY_BYTES = 1024 * 1024
         private const val MAX_HEADERS = 100
         private const val MAX_LINE_BYTES = 8 * 1024
+        private const val MAX_REQUEST_ID_CHARS = 64
         private const val SOCKET_TIMEOUT_MS = 15_000
 
         /**

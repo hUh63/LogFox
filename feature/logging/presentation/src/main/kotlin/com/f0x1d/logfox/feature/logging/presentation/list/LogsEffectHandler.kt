@@ -20,6 +20,7 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsLevelFiltersU
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetLogFileExtensionUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.CreateRecordingFromLinesUseCase
 import kotlinx.coroutines.CancellationException
+import timber.log.Timber
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -93,7 +94,7 @@ internal class LogsEffectHandler @Inject constructor(
                         runCatching { onCommand(command) }
                             .onFailure { throwable ->
                                 if (throwable is CancellationException) throw throwable
-                                throwable.printStackTrace()
+                                Timber.w(throwable, "Logs effect failed")
                             }
                     }
             }
@@ -113,7 +114,7 @@ internal class LogsEffectHandler @Inject constructor(
                     runCatching { onCommand(command) }
                         .onFailure { throwable ->
                             if (throwable is CancellationException) throw throwable
-                            throwable.printStackTrace()
+                            Timber.w(throwable, "Logs effect failed")
                         }
                 }
             }
@@ -133,7 +134,7 @@ internal class LogsEffectHandler @Inject constructor(
                 runCatching { exportLogsToUriUseCase(effect.lines, effect.uri) }
                     .onFailure { throwable ->
                         if (throwable is CancellationException) throw throwable
-                        throwable.printStackTrace()
+                        Timber.w(throwable, "Logs effect failed")
                         onCommand(LogsCommand.ExportFailed)
                     }
             }
@@ -202,7 +203,7 @@ private fun <T> Flow<T>.restartable(delayMs: Long): Flow<T> = flow {
         } catch (cancellationException: CancellationException) {
             throw cancellationException
         } catch (throwable: Throwable) {
-            throwable.printStackTrace()
+            Timber.w(throwable, "Logs effect failed")
         }
 
         delay(delayMs)

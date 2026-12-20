@@ -68,14 +68,18 @@ internal class LoggingRepositoryImpl @Inject constructor(
         command: Array<String>,
         startingId: Long,
     ): Flow<LogLine> = flow {
-        emitLines(
+        val parsedLines = emitLines(
             terminal = terminal,
             command = command,
             startingId = startingId,
             readLineTimeout = 1.seconds,
-            // The producer is a finite dump (tail/sh): a silent window means it is done
-            idleRetries = 1,
+            // The producer is a finite dump (tail/sh): a silent window means it is done.
+            // One window was too tight: a big dump (a saved ring file, the crash buffer) can
+            // stay silent for several seconds between chunks and the rest was dropped
+            idleRetries = DUMP_IDLE_RETRIES,
         )
+
+        Timber.d("Dump finished: $parsedLines lines from ${command.joinToString(" ")}")
     }.flowOn(ioDispatcher)
 
     private suspend fun FlowCollector<LogLine>.emitLines(
@@ -84,7 +88,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
         startingId: Long,
         readLineTimeout: Duration,
         idleRetries: Int,
-    ) {
+    ): Int {
         if (terminal.isSupported().not()) {
             Timber.d("Terminal $terminal is not supported")
             throw TerminalNotSupportedException()
@@ -135,6 +139,10 @@ internal class LoggingRepositoryImpl @Inject constructor(
         var idsCounter = startingId
         Timber.d("Starting with id $idsCounter")
 
+        // Only ever used to report how much a *dump* produced: a truncated dump used to be
+        // completely silent, so there was no way to tell a short dump from a broken one
+        var emittedLines = 0
+
         try {
             // A record is held back until the next header line shows up, so continuation
             // lines (stack traces, messages with newlines) can be appended to it instead
@@ -153,8 +161,10 @@ internal class LoggingRepositoryImpl @Inject constructor(
                 pending = null
 
                 if (continuation.isEmpty()) {
+                    emittedLines++
                     emit(current)
                 } else {
+                    emittedLines++
                     emit(
                         current.copy(
                             content = current.content + continuation,
@@ -263,6 +273,8 @@ internal class LoggingRepositoryImpl @Inject constructor(
             runCatching { readerThread.interrupt() }
             runCatching { readerThread.join(READER_JOIN_TIMEOUT_MS) }
         }
+
+        return emittedLines
     }
 
     private fun formatTimestampForLogcat(timeMillis: Long): String {
@@ -314,6 +326,14 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
         /** Idle windows to wait for the very first line before giving up on a dump/stream. */
         const val FIRST_LINE_IDLE_RETRIES = 5
+
+        /**
+         * Idle windows tolerated while reading a finite dump before it is considered finished.
+         *
+         * One window (~1 s of silence) was too eager: a big dump - a rotated ring file, the
+         * `crash` buffer - pauses between chunks, and the rest of the output was silently lost.
+         */
+        const val DUMP_IDLE_RETRIES = 4
 
         /** How often a silent stream is checked for liveness (no polling, just a timeout). */
         val IDLE_POLL_INTERVAL = 30.seconds

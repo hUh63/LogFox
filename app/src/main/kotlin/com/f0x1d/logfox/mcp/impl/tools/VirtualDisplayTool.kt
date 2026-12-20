@@ -26,11 +26,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Locale
 
 /**
  * `virtual_display` tool: runs a hidden display from the MCP side.
@@ -74,6 +76,11 @@ class VirtualDisplayTool(
             backgroundPlay?.job?.cancel()
             backgroundPlay = null
         }
+
+        // The scope itself too: a job that was cancelled before it started, or a replay that
+        // is currently suspended inside a privileged call, would otherwise keep its threads and
+        // its display work alive after the server is gone
+        backgroundScope.cancel()
     }
 
     private class BackgroundPlay(val id: String) {
@@ -282,7 +289,7 @@ class VirtualDisplayTool(
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
-        when (val action = params.stringOrNull("action")?.lowercase()) {
+        when (val action = params.stringOrNull("action")?.lowercase(Locale.ROOT)) {
             null -> ToolResult.Error("action is required")
             "status" -> status()
             "start" -> start(params)
@@ -498,7 +505,7 @@ class VirtualDisplayTool(
     }
 
     private suspend fun apps(params: JsonObject): ToolResult {
-        val query = params.stringOrNull("query")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val query = params.stringOrNull("query")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val all = runCatching { virtualDisplayUseCase.launchableApps() }.getOrDefault(emptyList())
         val apps = if (query == null) {
             all
@@ -549,7 +556,7 @@ class VirtualDisplayTool(
     }
 
     private suspend fun logRecord(params: JsonObject): ToolResult {
-        val command = params.stringOrNull("command")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "status"
+        val command = params.stringOrNull("command")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: "status"
 
         return when (command) {
             "start" -> {
@@ -605,12 +612,12 @@ class VirtualDisplayTool(
                 val state = logRecorder.state.value
 
                 ToolResult.text(
-                    "log recording state: ${state.name.lowercase()}",
+                    "log recording state: ${state.name.lowercase(Locale.ROOT)}",
                     JsonObject().apply {
                         addProperty("action", "log_record")
                         addProperty("ok", true)
                         addProperty("command", "status")
-                        addProperty("state", state.name.lowercase())
+                        addProperty("state", state.name.lowercase(Locale.ROOT))
                         addProperty("independent", true)
                     },
                 )
@@ -1039,12 +1046,11 @@ class VirtualDisplayTool(
             runCatching { element.asBoolean }.getOrNull()
         } == true
 
-        // A background replay outlives the request that started it: cap the total pause budget
-        val intervalMs = if (background) {
-            requestedIntervalMs.coerceAtMost(MAX_BACKGROUND_PLAY_MS / repeat)
-        } else {
-            requestedIntervalMs
-        }
+        // The pause budget is capped on both paths, not only for background replays: a
+        // foreground replay pins the request open for the whole run, so repeat=100 with
+        // interval_ms=600000 kept one MCP call alive for 16 hours
+        val pauseBudgetMs = if (background) MAX_BACKGROUND_PLAY_MS else MAX_FOREGROUND_PLAY_MS
+        val intervalMs = requestedIntervalMs.coerceIn(0L, pauseBudgetMs / repeat)
 
         if (background) {
             if (recorder.get(id) == null) {
@@ -1064,7 +1070,41 @@ class VirtualDisplayTool(
             }
         }
 
-        val played = playRecordingUseCase(id, speed, repeat, intervalMs)
+        // A foreground replay is tracked like a background one and then awaited, so the request
+        // still blocks as before - but its Job is now reachable from record_play_stop. Without
+        // it the only way to end a long repeat/interval replay was to drop the connection.
+        val play = BackgroundPlay("play-" + System.currentTimeMillis())
+
+        synchronized(backgroundLock) {
+            val current = backgroundPlay
+
+            // Starting a second replay would also detach the running one from
+            // record_play_stop, since backgroundPlay is the only handle on it
+            if (current != null && current.job?.isActive == true) {
+                return ToolResult.Error("a replay is already running: ${current.id}")
+            }
+
+            play.job = backgroundScope.launch {
+                val played = runCatching {
+                    playRecordingUseCase(id, speed, repeat, intervalMs)
+                }.getOrDefault(false)
+
+                play.success = played
+                play.finished = true
+            }
+
+            backgroundPlay = play
+        }
+
+        try {
+            play.job?.join()
+        } finally {
+            // Caller gone (request cancelled) while the replay is still running: do not leave
+            // it driving the display with nobody waiting for the answer
+            if (!play.finished) play.job?.cancel()
+        }
+
+        val played = play.success
 
         return ToolResult.text(
             if (played) {
@@ -1189,6 +1229,9 @@ class VirtualDisplayTool(
 
         /** Total pause budget of a background replay (repeat x interval_ms), 10 minutes. */
         const val MAX_BACKGROUND_PLAY_MS = 10 * 60 * 1000L
+
+        /** Total pause budget of a foreground (blocking) replay: 5 minutes. */
+        const val MAX_FOREGROUND_PLAY_MS = 5 * 60 * 1000L
 
         /** Width of the attached preview; enough to read a log line, small enough to ship. */
         const val MAX_PREVIEW_WIDTH = 720

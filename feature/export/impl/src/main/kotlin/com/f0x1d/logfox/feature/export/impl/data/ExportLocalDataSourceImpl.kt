@@ -9,10 +9,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.Writer
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 
@@ -39,26 +42,40 @@ internal class ExportLocalDataSourceImpl @Inject constructor(
 
     override suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>): Unit = withContext(ioDispatcher) {
         openOutputStreamOrThrow(uri).bufferedWriter().use { writer ->
-            var first = true
-            var written = 0
+            writeLines(writer, lines)
+        }
+    }
 
-            lines.forEach { line ->
-                // Sequence.forEach never suspends, so a cancelled export would still write the
-                // whole file. Checking every 4096 lines keeps it cooperative without paying for
-                // a context lookup per line
-                if (++written and CHECK_ACTIVE_MASK == 0) {
-                    currentCoroutineContext().ensureActive()
-                }
+    override suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>): Unit = withContext(ioDispatcher) {
+        // Buffered on both sides: deflating line by line (a log line is ~100 bytes) turned
+        // every line into its own deflate block, and a normal gzip member is written on close
+        val raw = BufferedOutputStream(openOutputStreamOrThrow(uri), GZIP_BUFFER_SIZE)
 
-                if (!first) writer.write('\n'.code)
+        GZIPOutputStream(raw, GZIP_BUFFER_SIZE).bufferedWriter().use { writer ->
+            writeLines(writer, lines)
+        }
+    }
 
-                writer.write(line)
+    private suspend fun writeLines(writer: Writer, lines: Sequence<String>) {
+        var first = true
+        var written = 0
 
-                first = false
+        lines.forEach { line ->
+            // Sequence.forEach never suspends, so a cancelled export would still write the
+            // whole file. Checking every 4096 lines keeps it cooperative without paying for
+            // a context lookup per line
+            if (++written and CHECK_ACTIVE_MASK == 0) {
+                currentCoroutineContext().ensureActive()
             }
 
-            writer.flush()
+            if (!first) writer.write('\n'.code)
+
+            writer.write(line)
+
+            first = false
         }
+
+        writer.flush()
     }
 
     override suspend fun writeContentAndFileToUri(uri: Uri, content: String, file: File): Unit = withContext(ioDispatcher) {
@@ -127,5 +144,8 @@ internal class ExportLocalDataSourceImpl @Inject constructor(
 
         /** Checks for cancellation once every 4096 lines (0xFFF set). */
         const val CHECK_ACTIVE_MASK = 0xFFF
+
+        /** 64 KB buffers around the deflater: log lines are tiny, one block per line is slow. */
+        const val GZIP_BUFFER_SIZE = 64 * 1024
     }
 }

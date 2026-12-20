@@ -41,37 +41,50 @@ internal class LogSnapshotScan private constructor(
 ) {
 
     private class Key(
-        lines: List<LogLine>,
+        val firstId: Long,
+        val lastId: Long,
+        val size: Int,
         val start: Int,
         val level: LogLevel?,
         val tag: String?,
         val contains: String?,
         val regexSource: String?,
         val floorTime: Long?,
+        val fromTime: Long?,
+        val toTime: Long?,
     ) {
-        // Weak: the static cache used to pin the last full buffer snapshot (up to 100k lines)
-        // after the buffer was cleared or shrank
-        private val linesRef = java.lang.ref.WeakReference(lines)
-
+        // Value comparison: an identity check on the snapshot made the key miss on every
+        // single tick while the app was logging (the buffer produces a new list per update),
+        // so stats/timeline rescanned the whole window on each call
         override fun equals(other: Any?): Boolean {
             if (other !is Key) return false
 
-            val lines = linesRef.get() ?: return false
-
-            return lines === other.linesRef.get() &&
+            return firstId == other.firstId &&
+                lastId == other.lastId &&
+                size == other.size &&
                 start == other.start &&
                 floorTime == other.floorTime &&
                 level == other.level &&
                 tag == other.tag &&
                 contains == other.contains &&
-                regexSource == other.regexSource
+                regexSource == other.regexSource &&
+                fromTime == other.fromTime &&
+                toTime == other.toTime
         }
 
-        // Identity on the snapshot: two equal-but-different windows must not share a scan
         override fun hashCode(): Int {
-            val lines = linesRef.get()
-
-            return (if (lines == null) 0 else System.identityHashCode(lines)) * 31 + start
+            var result = firstId.hashCode()
+            result = 31 * result + lastId.hashCode()
+            result = 31 * result + size
+            result = 31 * result + start
+            result = 31 * result + (floorTime?.hashCode() ?: 0)
+            result = 31 * result + (level?.hashCode() ?: 0)
+            result = 31 * result + (tag?.hashCode() ?: 0)
+            result = 31 * result + (contains?.hashCode() ?: 0)
+            result = 31 * result + (regexSource?.hashCode() ?: 0)
+            result = 31 * result + (fromTime?.hashCode() ?: 0)
+            result = 31 * result + (toTime?.hashCode() ?: 0)
+            return result
         }
     }
 
@@ -84,6 +97,10 @@ internal class LogSnapshotScan private constructor(
         private var cachedKey: Key? = null
         private var cachedScan: LogSnapshotScan? = null
 
+        // Same-key requests share one build: the second caller waits on the first instead of
+        // serialising behind the global lock or starting a duplicate scan
+        private val inFlight = HashMap<Key, java.util.concurrent.FutureTask<LogSnapshotScan>>()
+
         /**
          * Drops the cached scan (and the arrays / regex spec it referenced).
          *
@@ -94,6 +111,7 @@ internal class LogSnapshotScan private constructor(
             synchronized(lock) {
                 cachedKey = null
                 cachedScan = null
+                inFlight.clear()
             }
         }
 
@@ -104,20 +122,64 @@ internal class LogSnapshotScan private constructor(
             floorTime: Long? = null,
         ): LogSnapshotScan {
             // Only plain fields in the key: holding LogQuerySpec pinned its SafeRegex/NFA
-            val key = Key(lines, start, spec.level, spec.tag, spec.contains, spec.regex?.source, floorTime)
+            val key = Key(
+                firstId = if (lines.isEmpty()) -1L else lines.first().id,
+                lastId = if (lines.isEmpty()) -1L else lines.last().id,
+                size = lines.size,
+                start = start,
+                level = spec.level,
+                tag = spec.tag,
+                contains = spec.contains,
+                regexSource = spec.regex?.source,
+                floorTime = floorTime,
+                fromTime = spec.fromTime,
+                toTime = spec.toTime,
+            )
 
-            // Build inside the lock: two concurrent requests (stats + timeline) used to both
-            // miss and each run a full buffer scan, overwriting one another's result
+            var task: java.util.concurrent.FutureTask<LogSnapshotScan>? = null
+            var owner = false
+
+            // The lock only guards the cache lookup: the scan itself used to run inside it,
+            // serialising every stats/timeline call behind one global lock
             synchronized(lock) {
                 cachedScan?.let { if (cachedKey == key) return it }
 
-                val scan = build(lines, start, spec, floorTime)
+                val existing = inFlight[key]
 
+                if (existing != null) {
+                    task = existing
+                } else {
+                    val created = java.util.concurrent.FutureTask<LogSnapshotScan>(
+                        java.util.concurrent.Callable { build(lines, start, spec, floorTime) },
+                    )
+                    inFlight[key] = created
+                    task = created
+                    owner = true
+                }
+            }
+
+            val pending = task!!
+
+            if (owner) pending.run()
+
+            val scan = try {
+                pending.get()
+            } catch (e: java.util.concurrent.ExecutionException) {
+                synchronized(lock) { inFlight.remove(key, pending) }
+                throw e.cause ?: e
+            } catch (e: InterruptedException) {
+                synchronized(lock) { inFlight.remove(key, pending) }
+                Thread.currentThread().interrupt()
+                throw IllegalStateException("snapshot scan interrupted", e)
+            }
+
+            synchronized(lock) {
                 cachedKey = key
                 cachedScan = scan
-
-                return scan
+                inFlight.remove(key, pending)
             }
+
+            return scan
         }
 
         private fun build(
@@ -186,9 +248,9 @@ internal class LogSnapshotScan private constructor(
                 tags = tags,
                 packages = packages,
                 errorLines = errors.toList(),
-                times = times.copyOf(matched),
-                levels = levels.copyOf(matched),
-                ids = ids.copyOf(matched),
+                times = if (times.size == matched) times else times.copyOf(matched),
+                levels = if (levels.size == matched) levels else levels.copyOf(matched),
+                ids = if (ids.size == matched) ids else ids.copyOf(matched),
             )
         }
 

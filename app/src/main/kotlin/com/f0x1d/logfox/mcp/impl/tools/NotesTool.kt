@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
+import java.util.Locale
+
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteOnceUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetLogNoteSummariesUseCase
@@ -133,7 +135,7 @@ class NotesTool(
     }
 
     override suspend fun call(params: JsonObject): ToolResult = try {
-        when (val action = params.stringOrNull("action")?.trim()?.lowercase() ?: ACTION_LIST) {
+        when (val action = params.stringOrNull("action")?.trim()?.lowercase(Locale.ROOT) ?: ACTION_LIST) {
             ACTION_LIST -> list(params)
             ACTION_SEARCH -> search(params)
             ACTION_LIST_LINES -> listLogNotes(params)

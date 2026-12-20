@@ -39,6 +39,12 @@ interface LogsSettingsRepository {
     fun resumeLoggingWithBottomTouch(): PreferenceStateFlow<Boolean>
     fun exportLogsInOriginalFormat(): PreferenceStateFlow<Boolean>
 
+    /**
+     * Whether an exported log file is written as a gzip member (`.log.gz`) instead of plain
+     * text. Off by default: the plain export stays the format every other tool expects.
+     */
+    fun exportLogsGzipped(): PreferenceStateFlow<Boolean>
+
     fun showLogDate(): PreferenceStateFlow<Boolean>
     fun showLogTime(): PreferenceStateFlow<Boolean>
     fun showLogUid(): PreferenceStateFlow<Boolean>

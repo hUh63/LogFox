@@ -29,7 +29,24 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : VirtualDisplayRecorder {
 
-    private val lock = Any()
+    /**
+     * Guards the in-memory recording only ([captured], [currentName], [lastStepAt]).
+     *
+     * It used to guard the file as well: [isRecording] is called from the UI thread, and a
+     * write of the whole list (encode + write + rename) held it for milliseconds, so asking
+     * "am I recording?" could wait on a disk write.
+     */
+    private val stateLock = Any()
+
+    /**
+     * Guards the file side: the parsed-list cache and every read-modify-write of
+     * `recordings.json` ([persist], [delete], [list]).
+     *
+     * A full read-modify-write must stay serialised or two saves lose one recording, so the
+     * whole [persist] body runs under this lock - the point of the split is that it is no
+     * longer the lock [isRecording]/[append] need.
+     */
+    private val ioLock = Any()
 
     private var captured: MutableList<VirtualDisplayAction>? = null
     private var currentName: String? = null
@@ -66,11 +83,11 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     private val file: File
         get() = File(context.filesDir, "$DIR_NAME/recordings.json")
 
-    override fun isRecording(): Boolean = synchronized(lock) { captured != null }
+    override fun isRecording(): Boolean = synchronized(stateLock) { captured != null }
 
-    override fun recordingName(): String? = synchronized(lock) { captured?.let { currentName } }
+    override fun recordingName(): String? = synchronized(stateLock) { captured?.let { currentName } }
 
-    override fun start(name: String?): Boolean = synchronized(lock) {
+    override fun start(name: String?): Boolean = synchronized(stateLock) {
         if (captured != null) return false
 
         captured = mutableListOf()
@@ -80,7 +97,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         true
     }
 
-    override fun cancel() = synchronized(lock) {
+    override fun cancel() = synchronized(stateLock) {
         captured = null
         currentName = null
         lastStepAt = 0L
@@ -90,7 +107,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         var buffer: MutableList<VirtualDisplayAction>? = null
         var name = ""
 
-        synchronized(lock) {
+        synchronized(stateLock) {
             buffer = captured ?: return null
             name = currentName ?: defaultName()
 
@@ -114,7 +131,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }
 
     /** Builds the recording, keeps the list ordered and bounded, and writes it once. */
-    private fun persist(name: String, actions: List<VirtualDisplayAction>): VirtualDisplayRecording? = synchronized(lock) {
+    private fun persist(name: String, actions: List<VirtualDisplayAction>): VirtualDisplayRecording? = synchronized(ioLock) {
         val recording = VirtualDisplayRecording(
             // Two saves in the same millisecond used to share an id, which made get() return
             // the wrong one and delete() remove both
@@ -124,8 +141,9 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
             actions = actions,
         )
 
-        // Read-modify-write under the same lock as start/stop/append: two concurrent persist()
-        // calls used to read the same old list and the later write dropped the earlier recording
+        // Read-modify-write serialised by [ioLock] (the lock every write of this file takes):
+        // two concurrent persist() calls used to read the same old list and the later write
+        // dropped the earlier recording
         val existing = listLocked()
 
         val stored = write(
@@ -142,7 +160,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }
 
     override fun append(action: VirtualDisplayAction) {
-        synchronized(lock) {
+        synchronized(stateLock) {
             if (!capturing) return
 
             val buffer = captured ?: return
@@ -153,7 +171,10 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
             if (lastStepAt != 0L) {
                 val gap = now - lastStepAt
 
-                if (gap >= MIN_STEP_GAP_MS) buffer.add(VirtualDisplayAction.Wait(gap))
+                // Clamped to the longest pause the executor will honour: a phone left alone
+                // for ten minutes between two taps used to store a 600 000 ms wait that the
+                // replay silently shortened anyway
+                if (gap >= MIN_STEP_GAP_MS) buffer.add(VirtualDisplayAction.Wait(gap.coerceAtMost(MAX_GAP_MS)))
             }
 
             buffer.add(action)
@@ -174,8 +195,9 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         }
     }
 
-    override fun list(): List<VirtualDisplayRecording> = synchronized(lock) { listLocked() }
+    override fun list(): List<VirtualDisplayRecording> = synchronized(ioLock) { listLocked() }
 
+    /** Caller must hold [ioLock] (it may read `recordings.json`). */
     private fun listLocked(): List<VirtualDisplayRecording> {
         cached?.let { return it }
 
@@ -189,7 +211,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     override fun get(id: String): VirtualDisplayRecording? =
         list().firstOrNull { recording -> recording.id == id }
 
-    override fun delete(id: String): Boolean = synchronized(lock) {
+    override fun delete(id: String): Boolean = synchronized(ioLock) {
         val existing = listLocked()
         val remaining = existing.filterNot { it.id == id }
 
@@ -355,6 +377,13 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
         /** Gaps shorter than this are input jitter, not intent. */
         const val MIN_STEP_GAP_MS = 80L
+
+        /**
+         * Longest pause stored for a gap. Mirrors the executor's wait cap
+         * (`VirtualDisplayUseCaseImpl.MAX_WAIT_MS`): storing more than can be replayed would
+         * only make the recording look longer than its replay.
+         */
+        const val MAX_GAP_MS = 30_000L
 
         const val NAME_FORMAT_PATTERN = "MM-dd HH:mm:ss"
     }

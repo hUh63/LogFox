@@ -79,6 +79,11 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
 
     fun containsMatchIn(text: String): Boolean = runs.get().execute(text)
 
+    /** Releases this thread's scratch buffers (called when the compiled regex is dropped). */
+    fun releaseThreadLocals() {
+        runs.remove()
+    }
+
     /** One simulation set: consuming states of the current position plus the accept marker. */
     private class StateSet {
         var states = IntArray(16)

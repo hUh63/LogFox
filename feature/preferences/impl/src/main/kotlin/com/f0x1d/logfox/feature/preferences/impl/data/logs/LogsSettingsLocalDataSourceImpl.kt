@@ -72,6 +72,11 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
         defaultValue = true,
     )
 
+    override fun exportLogsGzipped(): Preference<Boolean> = booleanPreference(
+        key = KEY_EXPORT_LOGS_GZIPPED,
+        defaultValue = false,
+    )
+
     override fun showLogDate(): Preference<Boolean> = booleanPreference(
         key = KEY_SHOW_LOG_DATE,
         defaultValue = false,
@@ -121,6 +126,7 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
         const val KEY_LOGS_EXPANDED = "pref_logs_expanded"
         const val KEY_RESUME_LOGS_WITH_TOUCH = "pref_resume_logs_with_touch"
         const val KEY_EXPORT_LOGS_IN_ORIGINAL_FORMAT = "pref_export_logs_in_original_format"
+        const val KEY_EXPORT_LOGS_GZIPPED = "pref_export_logs_gzipped"
         const val KEY_SHOW_LOG_DATE = "pref_show_log_date"
         const val KEY_SHOW_LOG_TIME = "pref_show_log_time"
         const val KEY_SHOW_LOG_UID = "pref_show_log_uid"

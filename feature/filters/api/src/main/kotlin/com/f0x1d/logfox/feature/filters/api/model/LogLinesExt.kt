@@ -128,12 +128,32 @@ private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boole
 
     if (!regex) return { other -> other.contains(pattern) }
 
+    // A nested-quantifier pattern (e.g. (a+)+, (x|xx)+) backtracks exponentially in
+    // java.util.regex: one long line (a merged crash dump is tens of KB) can freeze the whole
+    // list pass for minutes. Refuse to run it as an expression and search for it literally.
+    if (isExpensiveRegex(pattern)) return { other -> other.contains(pattern) }
+
     // null means "this filter is unusable": the caller drops the whole filter instead of
     // treating a broken pattern as a match (see filterByExtendedFilters)
     val compiled = cachedRegex(pattern) ?: return null
 
     return { other -> compiled.containsMatchIn(other) }
 }
+
+/** Longest pattern still compiled: anything longer is treated as literal text. */
+private const val MAX_REGEX_LENGTH = 256
+
+/**
+ * A group that contains a quantifier or an alternation and is itself quantified (`(a+)+`,
+ * `(x|xx)+`, `(a*)*`) is the classic exponential backtracking shape of `java.util.regex`.
+ * Checked structurally, before the engine ever sees the pattern.
+ */
+private val EXPENSIVE_GROUP_QUANTIFIER =
+    Regex("""\((?:[^()\\]|\\.)*(?:[+*|])(?:[^()\\]|\\.)*\)\s*[+*{]""")
+
+/** True for patterns that must not reach the backtracking engine ([Regex]) at all. */
+fun isExpensiveRegex(pattern: String): Boolean =
+    pattern.length > MAX_REGEX_LENGTH || EXPENSIVE_GROUP_QUANTIFIER.containsMatchIn(pattern)
 
 /**
  * Compilation is cached by pattern: inside a list pass each pattern was compiled once, but the

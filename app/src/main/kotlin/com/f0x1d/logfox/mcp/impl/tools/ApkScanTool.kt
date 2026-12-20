@@ -15,6 +15,7 @@ import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipFile
+import java.util.Locale
 
 /**
  * `apk_scan` tool: static analysis of an installed APK.
@@ -225,7 +226,7 @@ class ApkScanTool(
                     // matches exactly as it appears in the dex string table (the old per-byte
                     // Latin-1 loop broke on multi-byte UTF-8 and lowered non-ASCII bytes into
                     // unrelated characters)
-                    val text = String(bytes, Charsets.ISO_8859_1).lowercase()
+                    val text = String(bytes, Charsets.ISO_8859_1).lowercase(Locale.ROOT)
 
                     for (category in CATEGORIES) {
                         for (keyword in category.keywords) {

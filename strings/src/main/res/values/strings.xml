@@ -168,6 +168,7 @@
     <string name="time_format">Time format</string>
     <string name="exports">Exports</string>
     <string name="export_logs_as_txt">Export logs as .txt instead of .log</string>
+    <string name="export_logs_gzipped">Export logs gzip-compressed (.log.gz)</string>
     <string name="include_device_information_in_archives">Include device information in exported recordings and crashes</string>
     <string name="include_app_information_in_exports">Include app information in exported crashes</string>
     <string name="to_recording">To recording</string>

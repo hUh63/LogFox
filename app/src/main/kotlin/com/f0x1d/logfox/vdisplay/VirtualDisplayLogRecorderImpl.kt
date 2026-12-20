@@ -84,9 +84,12 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val sessionMutex = Mutex()
 
-    private val recordingsDir = File("${context.filesDir.absolutePath}/recordings").apply {
-        if (!exists()) mkdirs()
-    }
+    /**
+     * Recording directory. Created lazily in [uniqueRecordingFile] instead of here: this is a
+     * singleton built by Hilt, and the constructor used to touch the file system (mkdirs) for
+     * every process that never records anything on the virtual display.
+     */
+    private val recordingsDir = File("${context.filesDir.absolutePath}/recordings")
 
     private var recordingFile: File? = null
     private var writer: OutputStream? = null
@@ -250,6 +253,12 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             recordingTime = 0L
             writtenLines = 0
             writtenBytes = 0L
+            // stop() finalizes the session itself: without this the flag set by a collector
+            // that died earlier stayed true, so the *next* start() thought the previous session
+            // still needed cleanup (finalizeAfterFailureLocked() ran again and inserted a row
+            // for a file this stop() had already handled, or deleted nothing and reported a
+            // second failure)
+            needsFinalize = false
             stateValue.value = VirtualDisplayLogRecordingState.IDLE
         }
         }

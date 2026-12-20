@@ -111,7 +111,7 @@ class CrashesTool(
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
-        when (val action = params.stringOrNull("action")?.trim()?.lowercase() ?: ACTION_LIST) {
+        when (val action = params.stringOrNull("action")?.trim()?.lowercase(Locale.ROOT) ?: ACTION_LIST) {
             ACTION_LIST -> list(params)
             ACTION_GET, ACTION_DIAGNOSE -> get(params, report = params.booleanOrNull("report", false))
             else -> ToolResult.Error("Unknown action '$action'. Use list, get or diagnose.", badRequest = true)

@@ -7,7 +7,14 @@ import kotlinx.coroutines.flow.Flow
 interface LoggingRepository {
 
     companion object {
-        val COMMAND = arrayOf("logcat", "-v", "uid", "-v", "epoch")
+        /**
+         * The three buffers every collector reads, spelled out.
+         *
+         * `events` and `radio` are deliberately left out: their records have a completely
+         * different text format (`event[N]`, `[R]`), so the line parser would drop them or
+         * fold them into the previous record as continuation lines.
+         */
+        val COMMAND = arrayOf("logcat", "-b", "main,system,crash", "-v", "uid", "-v", "epoch")
 
         val DUMP_FLAG = arrayOf("-d")
     }

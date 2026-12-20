@@ -40,7 +40,18 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
         if (!exists()) mkdirs()
     }
 
-    override suspend fun collectCrash(appCrash: AppCrash, logLines: List<LogLine>) {
+    override suspend fun collectCrash(
+        appCrash: AppCrash,
+        logLines: List<LogLine>,
+        backfill: Boolean,
+    ) {
+        // The crash buffer is shared by every process on the device and a backfilled crash
+        // whose header could not be read has no package at all: such rows would only add
+        // noise to the crash list, so they are dropped on the backfill path only
+        if (backfill && (appCrash.packageName.isBlank() || appCrash.packageName == UNKNOWN_PACKAGE)) {
+            return
+        }
+
         // A lookup failure must not make the crash disappear: treat it as "not disabled"
         // and "not a duplicate" and let the insert/notification below decide
         if (runCatching { disabledAppsRepository.isDisabledFor(appCrash.packageName) }
@@ -82,8 +93,10 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
 
         // The crash log above only contains the crash's own lines. The dump keeps the whole
         // buffered logcat context around it (what happened right before the crash), which is
-        // what the details screen and the zip export expose as a separate file.
-        val logDumpFile = if (collecting) writeLogDump(fileKey(appCrash)) else null
+        // what the details screen and the zip export expose as a separate file. A backfilled
+        // crash is history: the buffer around it now is not the buffer it crashed in, so a
+        // dump would be a misleading file (and a disk-heavy one, one per buffered crash)
+        val logDumpFile = if (collecting && !backfill) writeLogDump(fileKey(appCrash)) else null
 
         val crashWithLog = appCrash.copy(
             logFile = logFile,
@@ -115,7 +128,9 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
             crashesSettingsRepository.showingNotificationsFor(finalCrash.crashType.name)
         }.onFailure { Timber.w(it, "Failed to read crash notification setting") }.getOrDefault(true)
 
-        if (showingNotifications) {
+        // A backfilled crash may be days old: notifying about it on every collection start
+        // would be an alarm for something that already happened while nobody was looking
+        if (showingNotifications && !backfill) {
             // Notifications can fail (restricted channel, dead PendingIntent); that must
             // neither propagate into the log pipeline nor stop other pending crashes
             runCatching { notificationsLocalDataSource.sendErrorNotification(finalCrash, crashLog) }
@@ -208,5 +223,8 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
         /** Hard cap for the whole dump directory: ~4 dumps on a small-heap device. */
         const val MAX_DUMP_TOTAL_BYTES = 128L * 1024 * 1024
         const val MAX_DUMP_FILES = 20
+
+        /** Package name every extractor falls back to when the header cannot be read. */
+        const val UNKNOWN_PACKAGE = "unknown"
     }
 }

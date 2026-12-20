@@ -9,6 +9,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.flow.first
 import timber.log.Timber
+import java.util.Locale
 
 /**
  * `query`: the app's log filter query.
@@ -59,7 +60,7 @@ class QueryTool(
     override val outputSchema: JsonObject = queryOutputSchema
 
     override suspend fun call(params: JsonObject): ToolResult = try {
-        when (val action = params.stringOrNull("action")?.trim()?.lowercase() ?: ACTION_GET) {
+        when (val action = params.stringOrNull("action")?.trim()?.lowercase(Locale.ROOT) ?: ACTION_GET) {
             ACTION_GET -> {
                 val query = getQueryFlowUseCase().first().orEmpty()
 

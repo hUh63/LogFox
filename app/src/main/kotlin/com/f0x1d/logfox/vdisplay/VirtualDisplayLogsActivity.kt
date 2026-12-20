@@ -370,10 +370,6 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
 
-        // Restarting the display with a different filter must change the window, not reopen
-        // the old subset (singleTask keeps this instance)
-        setIntent(intent)
-
         // The instance can also be reused after the host died and the system moved the window
         // onto the main screen: re-read the display this window is on now, otherwise the
         // self-destruct checks keep comparing against a stale id
@@ -388,9 +384,19 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         ownDisplayId = currentDisplayId
 
         if (!virtualDisplayUseCase.isLogWindowNonceValid(intent.getStringExtra(VirtualDisplayFilter.EXTRA_NONCE))) {
-            finish()
+            // Ignore this intent instead of finishing: a bad nonce here is a third-party (or a
+            // leftover system) intent aimed at a window that is already up, and finish() let
+            // any app close the user's log window with a single startActivity(). The window
+            // keeps showing what it showed. onCreate() still finishes on a bad nonce - that is
+            // a forged launch, not an extra intent delivered to a live window.
             return
         }
+
+        // Restarting the display with a different filter must change the window, not reopen
+        // the old subset (singleTask keeps this instance). Recorded only for an intent that
+        // passed the checks: `setIntent` also stores it for a later recreation, and a rejected
+        // one used to be replayed into onCreate(), which finishes on a bad nonce
+        setIntent(intent)
 
         readFilter(intent)
         statusView.text = describeFilter(0)

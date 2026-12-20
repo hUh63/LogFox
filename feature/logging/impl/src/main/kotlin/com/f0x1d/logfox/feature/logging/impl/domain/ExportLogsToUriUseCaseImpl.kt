@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.export.api.data.ExportRepository
 import com.f0x1d.logfox.feature.logging.api.data.LogLineFormatterRepository
 import com.f0x1d.logfox.feature.logging.api.domain.ExportLogsToUriUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.preferences.api.data.LogsSettingsRepository
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -16,6 +17,7 @@ import javax.inject.Inject
 internal class ExportLogsToUriUseCaseImpl @Inject constructor(
     private val logLineFormatterRepository: LogLineFormatterRepository,
     private val exportRepository: ExportRepository,
+    private val logsSettingsRepository: LogsSettingsRepository,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ExportLogsToUriUseCase {
 
@@ -34,10 +36,20 @@ internal class ExportLogsToUriUseCaseImpl @Inject constructor(
             "#",
         )
 
-        exportRepository.writeLinesToUri(
-            uri = uri,
-            // One settings snapshot for the whole export instead of 8 preference reads per line
-            lines = header + logLineFormatterRepository.formatForExportSequence(lines.asSequence()),
-        )
+        val payload = header + logLineFormatterRepository.formatForExportSequence(lines.asSequence())
+
+        // The metadata header is part of the exported text, so it is gzipped with it
+        if (logsSettingsRepository.exportLogsGzipped().value) {
+            exportRepository.writeLinesToGzipUri(
+                uri = uri,
+                lines = payload,
+            )
+        } else {
+            exportRepository.writeLinesToUri(
+                uri = uri,
+                // One settings snapshot for the whole export instead of 8 preference reads per line
+                lines = payload,
+            )
+        }
     }
 }

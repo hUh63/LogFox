@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.crashes.impl.di
 
+import com.f0x1d.logfox.feature.crashes.api.domain.BackfillCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ClearAllCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ClearMappingUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ImportMappingUseCase
@@ -17,6 +18,7 @@ import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashesSearchQueryFlowUseC
 import com.f0x1d.logfox.feature.crashes.api.domain.FlushPendingCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ProcessLogLineCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.UpdateCrashesSearchQueryUseCase
+import com.f0x1d.logfox.feature.crashes.impl.domain.BackfillCrashesUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ClearAllCrashesUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ClearMappingUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ImportMappingUseCaseImpl
@@ -87,6 +89,11 @@ internal interface CrashesUseCaseModule {
     fun bindFlushPendingCrashesUseCase(
         impl: FlushPendingCrashesUseCaseImpl,
     ): FlushPendingCrashesUseCase
+
+    @Binds
+    fun bindBackfillCrashesUseCase(
+        impl: BackfillCrashesUseCaseImpl,
+    ): BackfillCrashesUseCase
 
     @Binds
     fun bindExportCrashToFileUseCase(

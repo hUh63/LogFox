@@ -10,6 +10,7 @@ internal interface LogsSettingsLocalDataSource {
     fun logsLevelFilters(): Preference<String>
     fun resumeLoggingWithBottomTouch(): Preference<Boolean>
     fun exportLogsInOriginalFormat(): Preference<Boolean>
+    fun exportLogsGzipped(): Preference<Boolean>
 
     fun showLogDate(): Preference<Boolean>
     fun showLogTime(): Preference<Boolean>

@@ -50,6 +50,8 @@ internal class SafeRegex private constructor(
         /** Drops every cached engine (called when the server stops). */
         @Synchronized
         fun clearCache() {
+            // Drop the per-thread simulation buffers along with the compiled engines
+            cache.values.forEach { it.linear?.releaseThreadLocals() }
             cache.clear()
             cacheWeight = 0
         }
