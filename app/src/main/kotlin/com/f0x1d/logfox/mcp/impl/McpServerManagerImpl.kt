@@ -32,6 +32,7 @@ import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.StoredLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.VirtualDisplayTool
+import com.f0x1d.logfox.mcp.impl.tools.LogSnapshotScan
 import androidx.preference.PreferenceManager
 import com.google.gson.Gson
 import dagger.hilt.android.qualifiers.ApplicationContext
