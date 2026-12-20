@@ -218,7 +218,7 @@ class LogStatsTool(
             }
             if (stats.tags.isNotEmpty()) {
                 append(", top_tags=")
-                append(stats.tags.take(5).joinToString(" ") { "${it.first}:${it.second}" })
+                append(stats.tags.take(5).joinToString(" ") { "${it.key}:${it.value}" })
             }
         }
 
