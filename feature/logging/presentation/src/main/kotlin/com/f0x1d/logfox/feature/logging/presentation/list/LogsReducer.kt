@@ -402,6 +402,18 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
+        is LogsCommand.ToggleCrashOnly -> {
+            state.copy(
+                crashOnly = !state.crashOnly,
+                logsChanged = true,
+                listRevision = state.listRevision + 1,
+            ).noSideEffects()
+        }
+
+        is LogsCommand.ToggleKeepScreenOn -> {
+            state.copy(keepScreenOn = !state.keepScreenOn).noSideEffects()
+        }
+
         is LogsCommand.LogcatSilentFound -> {
             val property = command.property
 
@@ -512,6 +524,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             query = query,
             caseSensitive = caseSensitive,
         ).let { lines -> if (levelFilters.isEmpty()) lines else lines.filter { it.level in levelFilters } }
+            .let { lines -> if (crashOnly) lines.filter(LogCrashFocus::matches) else lines }
 
     private fun LogsState.logsByIds(ids: Set<Long>): List<LogLine> {
         if (ids.isEmpty()) return emptyList()
@@ -546,9 +559,11 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         val query = query
         val caseSensitive = caseSensitive
         val levels = levelFilters
+        val crashOnlyFilter = crashOnly
 
         return { line ->
             matcher.matches(line) &&
+                (!crashOnlyFilter || LogCrashFocus.matches(line)) &&
                 (
                     query == null ||
                         line.tag.contains(query, ignoreCase = !caseSensitive) ||

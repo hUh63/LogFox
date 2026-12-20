@@ -15,25 +15,43 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
         state: CrashDetailsState,
         command: CrashDetailsCommand,
     ): ReduceResult<CrashDetailsState, CrashDetailsSideEffect> = when (command) {
-        is CrashDetailsCommand.CrashLoaded -> state.copy(
-            crash = command.crash,
-            crashLog = command.crashLog,
-            originalCrashLog = command.crashLog,
-            // The old ranges are dropped because the text may have changed (a mapping import
-            // reloads it); keeping the query without its highlights left the search box showing
-            // a term nothing was highlighted for
-            searchQuery = "",
-            searchMatchRanges = emptyList(),
-            loaded = true,
-        ).noSideEffects()
+        is CrashDetailsCommand.CrashLoaded -> {
+            // A reload for the same log text (e.g. the row was updated by another screen) must
+            // not drop the user's search or the replacement they applied
+            val sameLog = state.originalCrashLog === command.crashLog ||
+                (state.originalCrashLog != null && state.originalCrashLog == command.crashLog)
+            state.copy(
+                crash = command.crash,
+                crashLog = command.crashLog,
+                originalCrashLog = command.crashLog,
+                // The old ranges are dropped because the text may have changed (a mapping import
+                // reloads it); keeping the query without its highlights left the search box showing
+                // a term nothing was highlighted for
+                searchQuery = if (sameLog) state.searchQuery else "",
+                searchMatchRanges = if (sameLog) state.searchMatchRanges else emptyList(),
+                diagnosisText = if (sameLog) state.diagnosisText else command.diagnosisText,
+                loaded = true,
+            ).noSideEffects()
+        }
 
         is CrashDetailsCommand.CrashNotFound -> state.copy(
             crash = null,
             crashLog = null,
             originalCrashLog = null,
             searchMatchRanges = emptyList(),
+            diagnosisText = null,
             loaded = true,
         ).noSideEffects()
+
+        is CrashDetailsCommand.CopyDiagnosis -> {
+            val diagnosisText = state.diagnosisText
+
+            if (diagnosisText != null) {
+                state.withSideEffects(CrashDetailsSideEffect.CopyText(diagnosisText))
+            } else {
+                state.noSideEffects()
+            }
+        }
 
         is CrashDetailsCommand.ImportMappingClicked -> state.withSideEffects(
             CrashDetailsSideEffect.LaunchMappingPicker,

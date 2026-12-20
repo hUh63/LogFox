@@ -1,0 +1,371 @@
+package com.f0x1d.logfox.feature.crashes.api.diagnosis
+
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 崩溃日志分析入口：把一段原始日志文本变成一份 [CrashAnalysis]。
+ *
+ * 移植自 CrashLens 1.5.8 的 `CrashParser`（触发词 / 取帧 / headline 规则）+ 串起 [CrashDiagnoser] 与
+ * [CrashTranslator]。纯 Kotlin，无 Android 依赖，可安全地在后台线程调用。
+ *
+ * 行前缀兼容范围：
+ * - LogFox 自己落盘的 `logcat -v uid -v epoch`：`1701850000.123 10234 1234 5678 E AndroidRuntime: msg`
+ * - epoch + threadtime：`1701850000.123  1234  5678 E AndroidRuntime: msg`
+ * - 标准 threadtime：`12-20 02:47:12.123  1234  5678 E AndroidRuntime: msg`
+ * - threadtime + uid：`12-20 02:47:12.123  10123  1234  5678 E AndroidRuntime: msg`
+ * - brief：`E AndroidRuntime: msg` / `E/AndroidRuntime( 1234): msg`
+ * - 其它「多字段前缀 + TAG: 正文」的行（前缀里带数字、≥3 段）
+ * - 完全无前缀的原始堆栈行（多行日志被合并成一行写盘时，续行就是这种）
+ */
+object CrashLogAnalyzer {
+
+    /** Java 堆栈帧上限（原实现 `CrashParser.build` 的 120）。 */
+    const val MAX_JAVA_FRAMES: Int = 120
+
+    /** Native 堆栈帧上限（原实现 `CrashParser.build` 的 160）。 */
+    const val MAX_NATIVE_FRAMES: Int = 160
+
+    /** 参与分析的输入上限：超长日志只截取崩溃起点附近的一段，避免 UI 卡顿。 */
+    private const val MAX_INPUT_CHARS: Int = 1_000_000
+
+    /** 存进 [ParsedCrashEvent.raw] 的原始文本上限（报告里会整段落进去）。 */
+    private const val MAX_RAW_CHARS: Int = 128_000
+
+    /** 截取崩溃段时向前多留的上下文。 */
+    private const val FOCUS_LOOKBACK_CHARS: Int = 4_096
+
+    private val processRegex = Regex("""Process:\s*([\w.:]+)\s*,\s*PID:\s*(\d+)""")
+    private val anrInRegex = Regex("""ANR in\s+([\w.:]+)""")
+    private val pidRegex = Regex("""PID:\s*(\d+)""")
+    private val signalRegex = Regex("""Fatal signal (\d+).*?\(([A-Z0-9_]+)\)""")
+    private val logFoxPackageRegex = Regex(""">>>\s*([\w.:]+)\s*<<<""")
+    private val javaFrameRegex = Regex("""^\s*at\s+.+""")
+    private val nativeFrameRegex = Regex("""^\s*#\d+\s+pc\s+.*""")
+    private val exceptionClassRegex = Regex("""^[a-zA-Z0-9_$.]+$""")
+
+    // ── 行前缀（越具体的排在越前面） ────────────────────────────────────────────
+
+    /** epoch + uid + pid + tid + level + tag: body */
+    private val epochUidPrefix = Regex(
+        """^\d{9,}(?:\.\d{1,9})?\s+\S{1,32}\s+\d{1,10}\s+\d{1,10}\s+[VDIWEFAS]\s+(.*?):\s?([\s\S]*)$""",
+    )
+
+    /** epoch + pid + tid + level + tag: body */
+    private val epochPrefix = Regex(
+        """^\d{9,}(?:\.\d{1,9})?\s+\d{1,10}\s+\d{1,10}\s+[VDIWEFAS]\s+(.*?):\s?([\s\S]*)$""",
+    )
+
+    /** threadtime + uid: `MM-DD HH:MM:SS.mmm UID PID TID L TAG: body` */
+    private val threadTimeUidPrefix = Regex(
+        """^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+\S{1,32}\s+\d{1,10}\s+\d{1,10}\s+[VDIWEFAS]\s+(.*?):\s?([\s\S]*)$""",
+    )
+
+    /** threadtime: `MM-DD HH:MM:SS.mmm PID TID L TAG: body` */
+    private val threadTimePrefix = Regex(
+        """^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+\d{1,10}\s+\d{1,10}\s+[VDIWEFAS]\s+(.*?):\s?([\s\S]*)$""",
+    )
+
+    /** brief: `E AndroidRuntime: body` */
+    private val briefPrefix = Regex("""^\s*[VDIWEFAS]\s+[^\s:]{1,64}:(?:\s([\s\S]*))?$""")
+
+    /** threadtime brief: `E/AndroidRuntime( 1234): body` */
+    private val briefPidPrefix = Regex("""^\s*[VDIWEFAS]/[^(:]{1,64}\(\s*\d+\):(?:\s([\s\S]*))?$""")
+
+    private val threadTimeStampRegex = Regex("""^(\d\d-\d\d)\s+(\d\d:\d\d:\d\d)\.\d+""")
+    private val epochStampRegex = Regex("""^(\d{10})(?:\.(\d{1,9}))?""")
+
+    private val crashMarkers = listOf("FATAL EXCEPTION", "ANR in ", "Fatal signal", "*** *** ***")
+
+    /**
+     * 分析一段崩溃日志。
+     *
+     * 解析不出任何内容（没有异常名、没有堆栈、没有 Caused by、也没有 ANR/Native 标记）时返回
+     * [CrashAnalysis.EMPTY]，其 `hasContent` 为 false。
+     */
+    fun analyze(rawLog: String): CrashAnalysis {
+        if (rawLog.isBlank()) return CrashAnalysis.EMPTY
+
+        val text = focusSegment(rawLog)
+        val event = parseEvent(text)
+        if (!event.hasContent) return CrashAnalysis.EMPTY
+
+        return CrashAnalysis(
+            event = event,
+            diagnosis = CrashDiagnoser.diagnose(event),
+            frames = CrashTranslator.rows(event),
+            headlineText = CrashTranslator.headlineText(event),
+            summary = CrashTranslator.summary(event, detailed = true),
+            translation = CrashTranslator.full(event, detailed = true),
+            causes = CrashTranslator.translateCauses(event),
+        )
+    }
+
+    /**
+     * 只做解析、不做诊断（对应 CrashLens `CrashParser.parseBlock`）。
+     *
+     * 解析结果永远非 null，是否真的有内容看 [ParsedCrashEvent.hasContent]。
+     */
+    fun parseEvent(rawLog: String): ParsedCrashEvent {
+        if (rawLog.isBlank()) return ParsedCrashEvent()
+
+        val text = focusSegment(rawLog)
+        val lines = text.split('\n')
+
+        // ── 1. 崩溃大类：先按 Java 假定，再让 ANR / Native 标记覆盖（与原实现同序） ──
+        var kind = if (text.contains("FATAL EXCEPTION")) CrashKind.JAVA else CrashKind.UNKNOWN
+        if (text.contains("ANR in ")) kind = CrashKind.ANR
+        if (text.contains("Fatal signal") || text.contains("*** *** ***")) kind = CrashKind.NATIVE
+
+        // ── 2. 包名 / PID / 线程 ───────────────────────────────────────────────
+        var packageName = ""
+        var pid = 0
+
+        processRegex.find(text)?.let { match ->
+            packageName = match.groupValues[1]
+            pid = match.groupValues[2].toIntOrNull() ?: 0
+        }
+        if (packageName.isEmpty()) {
+            anrInRegex.find(text)?.let { match -> packageName = match.groupValues[1] }
+        }
+        if (packageName.isEmpty()) {
+            logFoxPackageRegex.find(text)?.let { match ->
+                val candidate = match.groupValues[1]
+                if (candidate.isNotEmpty() && candidate != "unknown") packageName = candidate
+            }
+        }
+        if (pid == 0) {
+            pidRegex.find(text)?.let { match -> pid = match.groupValues[1].toIntOrNull() ?: 0 }
+        }
+
+        var thread = "main"
+        val fatalIndex = text.indexOf("FATAL EXCEPTION")
+        if (fatalIndex >= 0) {
+            val candidate = text
+                .substring(fatalIndex + "FATAL EXCEPTION".length)
+                .take(200)
+                .substringBefore('\n')
+                .trimStart(':', ' ', '\t')
+                .trim()
+            if (candidate.isNotEmpty()) thread = candidate
+        }
+
+        // ── 3. 逐行取帧 / 异常链 / 异常行 ────────────────────────────────────
+        var headline = when (kind) {
+            CrashKind.ANR -> "应用无响应（ANR）"
+            CrashKind.NATIVE -> "Native 崩溃"
+            CrashKind.JAVA -> "Java 未捕获异常"
+            CrashKind.UNKNOWN -> ""
+        }
+        var message = ""
+        var exceptionLine = ""
+        var deepestCause = ""
+
+        val causes = mutableListOf<String>()
+        val frames = mutableListOf<String>()
+
+        for (line in lines) {
+            val body = bodyOf(line).trim()
+            if (body.isEmpty()) continue
+
+            if (body.startsWith("Caused by:")) {
+                deepestCause = body.substring(10).trim()
+                causes += deepestCause
+            }
+
+            if (exceptionLine.isEmpty() && looksLikeExceptionLine(body)) {
+                exceptionLine = body
+            }
+
+            if (javaFrameRegex.containsMatchIn(body) && frames.size < MAX_JAVA_FRAMES) {
+                frames += body
+            }
+            if (nativeFrameRegex.containsMatchIn(body) && frames.size < MAX_NATIVE_FRAMES) {
+                frames += body
+            }
+
+            if (body.startsWith("Reason:") && headline.startsWith("应用无响应")) {
+                headline = "应用无响应（" + body.substring(7).trim() + "）"
+            }
+        }
+
+        // ── 4. 异常名 / 消息 ─────────────────────────────────────────────────
+        if (exceptionLine.isNotEmpty()) {
+            val colon = exceptionLine.indexOf(": ")
+            headline = if (colon > 0) exceptionLine.substring(0, colon).trim() else exceptionLine
+            message = if (colon > 0) exceptionLine.substring(colon + 2).trim() else ""
+        }
+
+        if ((headline.isEmpty() || headline == "Java 未捕获异常") && deepestCause.isNotEmpty()) {
+            val colon = deepestCause.indexOf(": ")
+            headline = if (colon > 0) deepestCause.substring(0, colon) else deepestCause
+            message = if (colon > 0) deepestCause.substring(colon + 2) else ""
+        }
+
+        // ── 5. ANR 的 Reason / Native 的 signal ──────────────────────────────
+        if (kind == CrashKind.ANR) {
+            if (message.isEmpty()) {
+                for (line in lines) {
+                    val body = bodyOf(line).trim()
+                    if (body.startsWith("Reason:")) {
+                        message = body.substring(7).trim()
+                        break
+                    }
+                }
+            }
+            if (headline.startsWith("应用无响应（ANR）") && message.isNotEmpty()) {
+                headline = "应用无响应（$message）"
+            }
+        }
+
+        if (kind == CrashKind.NATIVE) {
+            for (line in lines) {
+                val body = bodyOf(line)
+                if (!body.contains("Fatal signal")) continue
+                val match = signalRegex.find(body) ?: continue
+                message = "signal " + match.groupValues[1] + " / " + match.groupValues[2]
+                headline = "Native 崩溃 " + match.groupValues[2] + "（signal " + match.groupValues[1] + "）"
+            }
+        }
+
+        // ── 6. 兜底分类：有堆栈或异常行就按 Java 崩溃处理（原实现 type 默认 0） ──
+        if (kind == CrashKind.UNKNOWN && (frames.isNotEmpty() || exceptionLine.isNotEmpty() || causes.isNotEmpty())) {
+            kind = CrashKind.JAVA
+        }
+
+        return ParsedCrashEvent(
+            kind = kind,
+            headline = headline,
+            message = message,
+            packageName = packageName,
+            pid = pid,
+            thread = thread,
+            causes = causes.toList(),
+            frames = frames.toList(),
+            raw = truncateRaw(text),
+            contextLog = truncateRaw(text),
+            timeText = extractTimeText(text),
+        )
+    }
+
+    /**
+     * 去掉一行日志的前缀，只留正文（CrashLens `CrashParser.body`，但兼容更多前缀格式）。
+     *
+     * 认不出的行原样返回（例如没有前缀的堆栈续行）。
+     */
+    fun bodyOf(line: String): String {
+        if (line.isEmpty()) return ""
+
+        val cleaned = line.trimEnd('\r')
+        if (cleaned.isEmpty()) return ""
+
+        epochUidPrefix.matchEntire(cleaned)?.let { return it.groupValues[2] }
+        epochPrefix.matchEntire(cleaned)?.let { return it.groupValues[2] }
+        threadTimeUidPrefix.matchEntire(cleaned)?.let { return it.groupValues[2] }
+        threadTimePrefix.matchEntire(cleaned)?.let { return it.groupValues[2] }
+        briefPrefix.matchEntire(cleaned)?.let { return it.groupValues[1] }
+        briefPidPrefix.matchEntire(cleaned)?.let { return it.groupValues[1] }
+
+        return genericPrefixedBody(cleaned) ?: cleaned
+    }
+
+    /**
+     * 通用剥壳：`<多字段前缀> TAG: 正文`。
+     *
+     * 需要同时满足：冒号出现在前 90 个字符内、冒号前至少 3 段、最后一段像 TAG（字母开头的标识符）、
+     * 前缀第一段里带数字（时间戳 / pid / uid）。这样 `at com.foo.Bar.baz(Bar.kt:12)`、
+     * `java.lang.NullPointerException: msg` 这类正文不会被误剥。
+     */
+    private fun genericPrefixedBody(line: String): String? {
+        if (line.length < 16) return null
+
+        val limit = minOf(line.length, 90)
+        var colonIndex = -1
+        var i = 0
+        while (i < limit) {
+            if (line[i] == ':') {
+                colonIndex = i
+                break
+            }
+            i++
+        }
+        if (colonIndex <= 0) return null
+
+        val prefix = line.substring(0, colonIndex)
+        val tokens = prefix.split(' ').filter { it.isNotEmpty() }
+        if (tokens.size < 3) return null
+        if (tokens.first().none { it.isDigit() }) return null
+
+        val lastToken = tokens.last()
+        if (!isTagLike(lastToken)) return null
+
+        return line.substring(colonIndex + 1).trimStart(' ')
+    }
+
+    private fun isTagLike(token: String): Boolean {
+        if (token.isEmpty() || token.length > 64) return false
+        val first = token[0]
+        if (!(first.isLetter() || first == '_')) return false
+        return token.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '$' || it == '@' || it == '-' }
+    }
+
+    /** 这一行是不是异常声明行（`java.lang.NullPointerException: …`）。 */
+    private fun looksLikeExceptionLine(body: String): Boolean {
+        if (!(body.contains("Exception") || body.contains("Error") || body.endsWith("Throwable"))) return false
+        if (body.startsWith("at ") || body.startsWith("#") || body.startsWith("--")) return false
+        if (body.startsWith("Caused by:")) return false
+
+        val colon = body.indexOf(": ")
+        val classToken = if (colon > 0) body.substring(0, colon) else body
+        return exceptionClassRegex.matches(classToken)
+    }
+
+    /** 超长输入只保留崩溃起点附近的一段（找不到起点则取末尾一段）。 */
+    private fun focusSegment(text: String): String {
+        if (text.length <= MAX_INPUT_CHARS) return text
+
+        var markerIndex = -1
+        for (marker in crashMarkers) {
+            val index = text.lastIndexOf(marker)
+            if (index > markerIndex) markerIndex = index
+        }
+
+        val start = if (markerIndex > 0) {
+            maxOf(0, markerIndex - FOCUS_LOOKBACK_CHARS)
+        } else {
+            maxOf(0, text.length - MAX_INPUT_CHARS)
+        }
+        val end = minOf(text.length, start + MAX_INPUT_CHARS)
+        return text.substring(start, end)
+    }
+
+    private fun truncateRaw(text: String): String {
+        if (text.length <= MAX_RAW_CHARS) return text
+        return text.substring(0, MAX_RAW_CHARS) + "\n…（日志过长，已截断）"
+    }
+
+    /** 从开头几行里抠出时间戳，转成 `MM-dd HH:mm:ss`；抠不到返回空串。 */
+    private fun extractTimeText(text: String): String {
+        var checked = 0
+        for (line in text.lineSequence()) {
+            if (checked++ > 64) break
+            val trimmed = line.trimStart()
+            if (trimmed.isEmpty()) continue
+
+            threadTimeStampRegex.find(trimmed)?.let { match ->
+                return match.groupValues[1] + " " + match.groupValues[2]
+            }
+
+            val epochMatch = epochStampRegex.find(trimmed)
+            if (epochMatch != null && epochMatch.range.first == 0) {
+                val seconds = epochMatch.groupValues[1].toLongOrNull() ?: continue
+                val fraction = epochMatch.groupValues[2]
+                val millis = if (fraction.isEmpty()) 0L else fraction.padEnd(3, '0').take(3).toLongOrNull() ?: 0L
+                val format = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA)
+                return format.format(Date(seconds * 1000 + millis))
+            }
+        }
+        return ""
+    }
+}

@@ -71,6 +71,11 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/copy_diagnosis_item"
+        android:title="@string/copy_diagnosis"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/dump_item"
         android:title="@string/view_log_dump"
         app:showAsAction="never" />

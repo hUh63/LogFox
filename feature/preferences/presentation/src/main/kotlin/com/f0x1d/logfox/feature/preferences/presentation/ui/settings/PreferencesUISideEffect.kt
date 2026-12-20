@@ -1,9 +1,12 @@
 package com.f0x1d.logfox.feature.preferences.presentation.ui.settings
 
+import com.f0x1d.logfox.feature.preferences.api.OrientationMode
+
 internal sealed interface PreferencesUISideEffect {
     // Business logic side effects - handled by EffectHandler
     data object LoadPreferences : PreferencesUISideEffect
     data class SaveNightTheme(val themeIndex: Int) : PreferencesUISideEffect
+    data class SaveOrientationMode(val mode: OrientationMode) : PreferencesUISideEffect
     data class SaveDateFormat(val format: String) : PreferencesUISideEffect
     data class SaveTimeFormat(val format: String) : PreferencesUISideEffect
     data class SaveLogsFormat(val which: Int, val checked: Boolean) : PreferencesUISideEffect

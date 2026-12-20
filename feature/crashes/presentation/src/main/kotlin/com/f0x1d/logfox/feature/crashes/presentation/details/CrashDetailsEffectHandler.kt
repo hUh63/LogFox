@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.crashes.presentation.details
 
 import com.f0x1d.logfox.core.di.DefaultDispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
+import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashLogAnalyzer
 import com.f0x1d.logfox.feature.crashes.api.domain.CheckAppDisabledUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ClearMappingUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteCrashUseCase
@@ -58,7 +59,10 @@ internal class CrashDetailsEffectHandler @Inject constructor(
                         onCommand(CrashDetailsCommand.CrashNotFound)
                     } else {
                         val (crash, crashLog) = value
-                        onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog))
+                        val diagnosisText = withContext(defaultDispatcher) {
+                            diagnose(crashLog)
+                        }
+                        onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog, diagnosisText))
                     }
                 }
             }
@@ -70,7 +74,10 @@ internal class CrashDetailsEffectHandler @Inject constructor(
                 val value = getCrashAndLogByIdFlowUseCase(crashId).firstOrNull()
 
                 value?.let { (crash, crashLog) ->
-                    onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog))
+                    val diagnosisText = withContext(defaultDispatcher) {
+                        diagnose(crashLog)
+                    }
+                    onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog, diagnosisText))
                 }
             }
 
@@ -205,6 +212,30 @@ internal class CrashDetailsEffectHandler @Inject constructor(
         }
 
         return ranges
+    }
+
+    /**
+     * Chinese crash diagnosis (ported from CrashLens): exception knowledge base, per-frame
+     * semantics and the structured root cause / confidence / repair steps. Runs off the main
+     * thread because a crash log can be several megabytes.
+     */
+    private fun diagnose(crashLog: String?): String? {
+        if (crashLog.isNullOrBlank()) return null
+
+        return runCatching {
+            val analysis = CrashLogAnalyzer.analyze(crashLog)
+            if (!analysis.hasContent) return@runCatching null
+
+            buildString {
+                append(analysis.diagnosis.toReportText())
+                if (analysis.headlineText.isNotEmpty()) {
+                    append("异常说明：").append(analysis.headlineText).append('\n')
+                }
+                if (analysis.summary.isNotEmpty()) {
+                    append('\n').append(analysis.summary)
+                }
+            }.trim()
+        }.getOrNull()
     }
 
     private companion object {

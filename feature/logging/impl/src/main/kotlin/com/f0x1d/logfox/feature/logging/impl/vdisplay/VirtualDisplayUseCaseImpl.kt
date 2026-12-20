@@ -271,9 +271,18 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // A host that never reports a size (the bundled legacy one) would otherwise be probed
         // on every preview capture - one privileged `cat` per second
         if (sizeProbedFor == id) return@withContext null
-        sizeProbedFor = id
 
-        (probeState() as? StateProbe.Running)?.size?.also { knownSize = it }
+        val probe = probeState()
+        val size = (probe as? StateProbe.Running)?.size
+
+        // Mark as probed only when the host answered: an Unknown (binder blip / host still
+        // starting) used to be remembered forever, leaving the size unknown and every tap offset
+        if (probe is StateProbe.Running) {
+            sizeProbedFor = id
+            if (size != null) knownSize = size
+        }
+
+        size
     }
 
     /** Probes the state once more when the first query failed (a single binder blip). */
@@ -442,13 +451,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             )
         }.isSuccess
 
-        if (sent) logWindowVisible = false
+        if (sent) {
+            logWindowVisible = false
+            lastLogWindowProbe = null
+        }
 
         sent
     }
 
     override fun setLogWindowVisible(visible: Boolean) {
         logWindowVisible = visible
+        lastLogWindowProbe = null
     }
 
     override fun isLogWindowVisible(): Boolean = logWindowVisible
@@ -517,7 +530,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun currentFilter(): VirtualDisplayFilter = lastFilter
 
     override suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
-        lastFilter = filter
         val displayId = activeDisplayId() ?: return@withContext false
 
         // A bare display has no window to update: re-launching the activity here would make the
@@ -527,7 +539,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // giving up - otherwise every filter change after a restart was silently ignored.
         if (!logWindowVisible && !detectLogWindow(displayId)) return@withContext false
 
-        showOnDisplay(displayId, filter)
+        // Only a filter that was actually shown may become the one a restart / log recording
+        // reuses
+        val applied = showOnDisplay(displayId, filter)
+        if (applied) lastFilter = filter
+
+        applied
     }
 
     /** Whether the log window activity is on [displayId]; cached briefly to avoid a shell call per filter. */
@@ -552,7 +569,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         if (visible) logWindowVisible = true
 
-        lastLogWindowProbe = Triple(displayId, now, visible)
+        // Only a negative answer is cached: a cached "true" survived closeLogWindow() and made
+        // the next filter change relaunch a window the user had just hidden
+        lastLogWindowProbe = Triple(displayId, now, visible).takeIf { !visible }
 
         return visible
     }
@@ -847,7 +866,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             runCatching {
                 shizukuTerminal.executeNow("sh", "-c", "input -d $displayId tap $x $y")
-            }.onFailure { Timber.w(it, "Tapping display $displayId failed") }.isSuccess
+            }.onFailure { Timber.w(it, "Tapping display $displayId failed") }
+                .getOrNull()
+                ?.isSuccessful == true
         }
     }
 
@@ -867,7 +888,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     "-c",
                     "input -d $displayId swipe $fromX $fromY $toX $toY $durationMs",
                 )
-            }.onFailure { Timber.w(it, "Swiping display $displayId failed") }.isSuccess
+            }.onFailure { Timber.w(it, "Swiping display $displayId failed") }
+                .getOrNull()
+                ?.isSuccessful == true
         }
     }
 
@@ -884,7 +907,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // recording is full of them - failed as a whole.
         var allOk = true
         var ranAny = false
-        val batch = ArrayList<String>(actions.size)
+        val batch = ArrayList<String>(MAX_BATCH_STEPS)
+        var batchStartedAt = 0L
 
         suspend fun flushBatch() {
             if (batch.isEmpty()) return
@@ -909,6 +933,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             if (!ok) allOk = false
             ranAny = true
             batch.clear()
+            batchStartedAt = 0L
         }
 
         actions.forEach { action ->
@@ -917,7 +942,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 ranAny = true
                 delay(action.millis.coerceIn(0L, 60_000L))
             } else {
-                action.toShellCommand()?.let(batch::add)
+                val line = action.toShellCommand() ?: return@forEach
+                // Every input/am command spawns its own process (~0.3-1 s). A batch with more
+                // than a few of them used to exceed executeNow's 5 s deadline: the call was
+                // reported as failed while the rest of the script kept injecting events.
+                if (batch.isNotEmpty() && (
+                        batch.size >= MAX_BATCH_STEPS ||
+                            SystemClock.elapsedRealtime() - batchStartedAt >= MAX_BATCH_MILLIS
+                        )
+                ) {
+                    flushBatch()
+                }
+                if (batch.isEmpty()) batchStartedAt = SystemClock.elapsedRealtime()
+                batch.add(line)
             }
         }
 
@@ -997,6 +1034,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             knownSize = null
             sizeProbedFor = null
             logWindowVisible = false
+            lastLogWindowProbe = null
             hostCaptureBlockedUntil = 0L
             captureFailures = 0
             hostSuspectDead = false
@@ -1134,16 +1172,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             )
         }.getOrNull()
 
-        val displayId = waited
-            ?.output
-            ?.lineSequence()
-            ?.firstOrNull { it.startsWith("display=") }
-            ?.removePrefix("display=")
-            ?.trim()
-            ?.toIntOrNull()
+        val displayId = parseHostDisplayId(waited?.output) ?: runCatching {
+            // The in-shell wait can still hit the binder deadline on a slow start (jar deploy +
+            // app_process boot): the detached host keeps running and writes its state right
+            // after. Ask once more instead of reporting a failure for a display that is up.
+            parseHostDisplayId(
+                shizukuTerminal.executeNow("sh", "-c", "cat $STATE_PATH 2>/dev/null").output,
+            )
+        }.getOrNull()
 
         return displayId
     }
+
+    private fun parseHostDisplayId(output: String?): Int? = output
+        ?.lineSequence()
+        ?.firstOrNull { it.startsWith("display=") }
+        ?.removePrefix("display=")
+        ?.trim()
+        ?.toIntOrNull()
 
     private suspend fun showOnDisplay(displayId: Int, filter: VirtualDisplayFilter): Boolean = runCatching {
         val command = mutableListOf(
@@ -1518,8 +1564,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
          */
         const val LOGS_ACTIVITY = "com.f0x1d.logfox.vdisplay.VirtualDisplayLogsActivity"
 
-        /** 75 x 200 ms - the same 15 s budget the polling loop had, spent inside the shell. */
-        const val MAX_STATE_CHECKS = 75
+        /**
+         * 18 x 200 ms (~3.6 s): the wait runs inside one executeNow call whose binder deadline is
+         * 5 s. The old 75 checks (15 s) could never finish before the client timed out, so a
+         * slow host start always looked like a failure even though the detached host came up
+         * moments later.
+         */
+        const val MAX_STATE_CHECKS = 18
+
+        /** input/am steps are processes of their own: keep each batch well inside the 5 s call. */
+        const val MAX_BATCH_STEPS = 4
+        const val MAX_BATCH_MILLIS = 2_500L
 
     }
 }

@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.core.app.NotificationManagerCompat
@@ -138,3 +139,11 @@ fun Context.doIfNotificationsAllowed(block: NotificationManagerCompat.() -> Unit
 
 val Context.isHorizontalOrientation get() = resources.configuration.orientation ==
     Configuration.ORIENTATION_LANDSCAPE
+
+/**
+ * Android 16 ignores requested orientations on large screens (smallest width >= 600dp), so the
+ * rotation preference cannot take effect there.
+ */
+val Context.isOrientationManagedBySystem: Boolean
+    get() = Build.VERSION.SDK_INT >= 36 &&
+        resources.configuration.smallestScreenWidthDp >= 600

@@ -6,10 +6,10 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.stringOrNull
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -68,7 +68,20 @@ class SearchLogsTool(
                     "regex",
                     JsonObject().apply {
                         addProperty("type", "boolean")
-                        addProperty("description", "Treat query as a Kotlin/Java regular expression")
+                        addProperty(
+                            "description",
+                            "Treat query as a Kotlin/Java regular expression. A string value is " +
+                                "accepted as a regex pattern (same meaning as in search_logs' " +
+                                "sibling tools read_logs / log_stats / log_timeline).",
+                        )
+                        addProperty("default", false)
+                    },
+                )
+                add(
+                    "use_regex",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty("description", "Same as regex=true: treat query as an expression")
                         addProperty("default", false)
                     },
                 )
@@ -106,7 +119,7 @@ class SearchLogsTool(
             },
         )
 
-        add("required", JsonArray().apply { add("query") })
+        // query is not required: level and/or tag alone are a valid search
     }
 
     override val outputSchema: JsonObject = searchOutputSchema
@@ -115,12 +128,21 @@ class SearchLogsTool(
         val query = params.stringOrNull("query").orEmpty()
         val levelText = params.stringOrNull("level")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
         val tagQuery = params.stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() }
-        val regex = runCatching { params.get("regex")?.asBoolean }.getOrNull() ?: false
+        // regex as a boolean is this tool's original flag; a string is a pattern, like in the
+        // other log tools. use_regex spells the flag unambiguously.
+        val regexElement = params.get("regex")
+        val regexString = regexElement
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.let { runCatching { it.asString }.getOrNull() }
+            ?.takeIf { it.isNotEmpty() }
+        val legacyRegex = runCatching { regexElement?.asBoolean }.getOrNull() ?: false
+        val useRegex = (params.booleanOrNull("use_regex", false) || legacyRegex) || regexString != null
+        val pattern = regexString ?: query
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val contextLines = (params.intOrNull("context") ?: 0).coerceIn(0, MAX_CONTEXT)
 
-        if (query.isBlank() && levelText == null && tagQuery == null) {
+        if (pattern.isBlank() && levelText == null && tagQuery == null) {
             return ToolResult.Error("Provide at least one of query, level or tag")
         }
 
@@ -131,23 +153,23 @@ class SearchLogsTool(
 
         val matcher: (String) -> Boolean
 
-        if (regex) {
+        if (useRegex) {
             // A pathological pattern (nested quantifiers) can take minutes on a 60k-line
             // buffer and pins a request permit the whole time. Cap the pattern length and
             // keep the compile failure readable.
-            if (query.length > MAX_REGEX_LENGTH) {
+            if (pattern.length > MAX_REGEX_LENGTH) {
                 return ToolResult.Error("Regex too long (max $MAX_REGEX_LENGTH characters)")
             }
 
             // compile() throws on a bad pattern: turn a broken request into a readable error
             // instead of a failed tool call
-            val compiled = runCatching { SafeRegex.compile(query, ignoreCase = true) }.getOrElse { error ->
+            val compiled = runCatching { SafeRegex.compile(pattern, ignoreCase = true) }.getOrElse { error ->
                 return ToolResult.Error("Invalid regex: ${error.message}")
             }
 
             matcher = { content -> compiled.containsMatchIn(content) }
         } else {
-            val needle = query.lowercase()
+            val needle = pattern.lowercase()
 
             // contains(ignoreCase = true) does not allocate a lower-cased copy per line,
             // which matters when scanning 60k buffered lines

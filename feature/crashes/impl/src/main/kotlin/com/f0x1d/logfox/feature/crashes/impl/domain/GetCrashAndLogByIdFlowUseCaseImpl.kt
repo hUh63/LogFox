@@ -8,6 +8,7 @@ import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
@@ -19,7 +20,11 @@ internal class GetCrashAndLogByIdFlowUseCaseImpl @Inject constructor(
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : GetCrashAndLogByIdFlowUseCase {
     override suspend fun invoke(id: Long): Flow<Pair<AppCrash, String?>?> =
-        crashesRepository.getByIdAsFlow(id).map { appCrash ->
+        crashesRepository.getByIdAsFlow(id)
+            // Room invalidates the whole AppCrash table: without this any unrelated crash being
+            // saved re-read and re-retraced this crash's (multi-megabyte) log file
+            .distinctUntilChanged()
+            .map { appCrash ->
             appCrash?.let {
                 it to runCatching {
                     val log = crashLogRepository

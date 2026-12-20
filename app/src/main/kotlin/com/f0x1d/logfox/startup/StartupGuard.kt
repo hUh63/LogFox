@@ -102,6 +102,7 @@ object StartupGuard {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull()
         prefs = stored
+        pruneExternalReports()
 
         val consecutive = runCatching {
             stored?.getInt(KEY_CONSECUTIVE_CRASHES, 0) ?: 0
@@ -180,6 +181,25 @@ object StartupGuard {
 
     fun deletePending(file: File) {
         runCatching { file.delete() }
+
+        // The external convenience copy (see recordCrash) is no longer needed once the report
+        // has become a crash row: before this it stayed on disk forever
+        runCatching {
+            val context = applicationContext ?: return@runCatching
+            File(context.getExternalFilesDir("startup") ?: return@runCatching, file.name).delete()
+        }
+    }
+
+    /** Removes external copies whose internal twin is already gone (older versions leaked them). */
+    private fun pruneExternalReports() {
+        runCatching {
+            val context = applicationContext ?: return@runCatching
+            val externalDir = context.getExternalFilesDir("startup") ?: return@runCatching
+            val internalDir = File(context.filesDir, CRASH_DIR)
+            externalDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith(STARTUP_CRASH_PREFIX) }
+                ?.forEach { external -> if (!File(internalDir, external.name).exists()) external.delete() }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -194,7 +214,11 @@ object StartupGuard {
             return
         }
 
-        val stored = prefs
+        // prefs is assigned in install(), which runs after Hilt's field injection: a crash during
+        // injection used to see it null, wrote no counter and safe mode never activated
+        val stored = prefs ?: runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull()?.also { prefs = it }
         val stage = currentStage
         val time = System.currentTimeMillis()
 

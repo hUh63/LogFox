@@ -21,10 +21,16 @@ import com.f0x1d.logfox.feature.notifications.api.RECORDING_STATUS_CHANNEL_ID
 import com.f0x1d.logfox.feature.preferences.api.data.UISettingsRepository
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.mcp.impl.McpServerService
+import com.f0x1d.logfox.orientation.RotationController
 import com.f0x1d.logfox.startup.StartupGuard
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.color.DynamicColorsOptions
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Provider
@@ -39,6 +45,11 @@ class LogFoxApp : Application(), ImageLoaderFactory {
 
     @Inject
     lateinit var timberFileTree: TimberFileTree
+
+    @Inject
+    lateinit var rotationController: RotationController
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun attachBaseContext(base: Context?) {
         super.attachBaseContext(base)
@@ -96,6 +107,15 @@ class LogFoxApp : Application(), ImageLoaderFactory {
         if (!StartupGuard.isSafeMode) {
             StartupGuard.step("nightMode") {
                 AppCompatDelegate.setDefaultNightMode(uiSettingsRepository.nightTheme().value)
+            }
+
+            StartupGuard.step("rotation") {
+                rotationController.bind(this)
+                appScope.launch {
+                    uiSettingsRepository.orientationMode().collect { mode ->
+                        rotationController.onModeChanged(mode)
+                    }
+                }
             }
 
             StartupGuard.step("dynamicColors") {

@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.preferences.impl.data.ui
 
 import android.content.Context
 import androidx.appcompat.app.AppCompatDelegate
+import com.f0x1d.logfox.feature.preferences.api.OrientationMode
 import com.f0x1d.logfox.feature.preferences.impl.base.BasePreferences
 import com.fredporciuncula.flow.preferences.Preference
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -24,8 +25,14 @@ internal class UISettingsLocalDataSourceImpl @Inject constructor(
         defaultValue = true,
     )
 
+    override fun orientationMode(): Preference<OrientationMode> = enumPreference(
+        key = KEY_ORIENTATION_MODE,
+        defaultValue = OrientationMode.SENSOR,
+    )
+
     private companion object {
         const val KEY_NIGHT_THEME = "pref_night_theme"
         const val KEY_MONET_ENABLED = "pref_monet_enabled"
+        const val KEY_ORIENTATION_MODE = "pref_orientation_mode"
     }
 }

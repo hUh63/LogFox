@@ -8,11 +8,13 @@ import androidx.preference.Preference
 import com.f0x1d.logfox.core.compat.monetAvailable
 import com.f0x1d.logfox.core.context.catchingNotNumber
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
+import com.f0x1d.logfox.core.context.isOrientationManagedBySystem
 import com.f0x1d.logfox.core.tea.BaseStorePreferenceFragment
 import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.core.ui.preference.setupAsEditTextPreference
 import com.f0x1d.logfox.core.ui.preference.setupAsListPreference
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
+import com.f0x1d.logfox.feature.preferences.api.OrientationMode
 import com.f0x1d.logfox.feature.preferences.api.data.LogsSettingsRepository
 import com.f0x1d.logfox.feature.preferences.presentation.R
 import com.f0x1d.logfox.feature.preferences.presentation.fillWithStrings
@@ -47,6 +49,13 @@ internal class PreferencesUIFragment :
         ).fillWithStrings(requireContext())
     }
 
+    private val filledOrientationSettings by lazy {
+        OrientationMode.entries
+            .map { it.titleRes }
+            .toIntArray()
+            .fillWithStrings(requireContext())
+    }
+
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         addPreferencesFromResource(R.xml.settings_ui)
 
@@ -60,6 +69,24 @@ internal class PreferencesUIFragment :
                 },
                 onSelected = { context, index ->
                     context.currentFragment<PreferencesUIFragment>()?.submit(PreferencesUICommand.NightThemeChanged(index))
+                },
+            )
+        }
+
+        findPreference<Preference>("pref_orientation_mode")?.apply {
+            setupAsListPreference(
+                setupDialog = { setIcon(Icons.ic_dialog_orientation) },
+                items = filledOrientationSettings,
+                selected = { context ->
+                    context.currentFragment<PreferencesUIFragment>()?.viewModel?.state?.value
+                        ?.orientationMode?.ordinal ?: OrientationMode.SENSOR.ordinal
+                },
+                onSelected = { context, index ->
+                    val mode = OrientationMode.entries.getOrNull(index)
+                    if (mode != null) {
+                        context.currentFragment<PreferencesUIFragment>()
+                            ?.submit(PreferencesUICommand.OrientationModeChanged(mode))
+                    }
                 },
             )
         }
@@ -230,6 +257,16 @@ internal class PreferencesUIFragment :
     override fun render(state: PreferencesUIViewState) {
         findPreference<Preference>("pref_night_theme")?.summary =
             filledThemeSettings.getOrNull(state.nightTheme) ?: getString(Strings.follow_system)
+        findPreference<Preference>("pref_orientation_mode")?.apply {
+            val managedBySystem = context?.isOrientationManagedBySystem == true
+            isEnabled = !managedBySystem
+            summary = if (managedBySystem) {
+                getString(Strings.orientation_system_managed_hint)
+            } else {
+                filledOrientationSettings.getOrNull(state.orientationMode.ordinal)
+                    ?: getString(state.orientationMode.titleRes)
+            }
+        }
         findPreference<Preference>("pref_date_format")?.summary = state.dateFormat
         findPreference<Preference>("pref_time_format")?.summary = state.timeFormat
         findPreference<Preference>("pref_logs_update_interval")?.summary =

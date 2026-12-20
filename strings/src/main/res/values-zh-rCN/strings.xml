@@ -389,4 +389,12 @@
     <string name="virtual_display_restarting">正在重启…</string>
     <string name="virtual_display_not_running">虚拟屏未运行</string>
     <string name="virtual_display_restart">重启虚拟屏</string>
+    <string name="screen_orientation">屏幕方向</string>
+    <string name="orientation_portrait">竖屏</string>
+    <string name="orientation_landscape">横屏</string>
+    <string name="orientation_sensor">跟随传感器（自动旋转）</string>
+    <string name="orientation_system_managed_hint">大屏设备上由系统接管，此设置不生效</string>
+    <string name="copy_diagnosis">复制诊断</string>
+    <string name="logs_crash_only">仅崩溃与错误</string>
+    <string name="logs_keep_screen_on">保持屏幕常亮</string>
 </resources>

@@ -59,12 +59,14 @@ internal class LogsViewStateMapper @Inject constructor(
         val query: String?,
         val caseSensitive: Boolean,
         val levels: Set<LogLevel>,
+        val crashOnly: Boolean,
         private val matcher: LogFilterMatcher,
     ) {
         fun isFor(state: LogsState): Boolean =
             (filters === state.filters || filters == state.filters) &&
                 query == state.query &&
                 caseSensitive == state.caseSensitive &&
+                crashOnly == state.crashOnly &&
                 (levels === state.levelFilters || levels == state.levelFilters)
 
         fun matches(logLine: LogLine): Boolean {
@@ -73,6 +75,8 @@ internal class LogsViewStateMapper @Inject constructor(
             // was active. Letting the incremental pass know about it costs one comparison per
             // appended line and removes that pass entirely.
             if (levels.isNotEmpty() && logLine.level !in levels) return false
+
+            if (crashOnly && !LogCrashFocus.matches(logLine)) return false
 
             if (!matcher.matches(logLine)) return false
 
@@ -90,6 +94,7 @@ internal class LogsViewStateMapper @Inject constructor(
                 query = state.query,
                 caseSensitive = state.caseSensitive,
                 levels = state.levelFilters,
+                crashOnly = state.crashOnly,
                 matcher = state.filters.compileMatcher(),
             )
         }
@@ -338,6 +343,8 @@ internal class LogsViewStateMapper @Inject constructor(
         paused = state.paused,
         query = state.query,
         levelFilters = state.levelFilters,
+        crashOnly = state.crashOnly,
+        keepScreenOn = state.keepScreenOn,
         filters = state.filters,
         // Count only selected lines that survived the current query/filters/levels. The toolbar
         // used to claim "N selected" while far fewer rows were highlighted, and copy/export

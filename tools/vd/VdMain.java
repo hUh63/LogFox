@@ -102,10 +102,21 @@ public class VdMain {
         int croppedW = -1, croppedH = -1;
         Bitmap scaled;
         int scaledW = -1, scaledH = -1;
+        Canvas canvas;
+        final Rect dst = new Rect();
     }
 
     static final Scratch CAPTURE_SCRATCH = new Scratch();
     static final Paint SCALE_PAINT = new Paint(Paint.FILTER_BITMAP_FLAG);
+
+    /** ImageReader.acquireLatestImage is not safe from two threads at once. */
+    static final Object ACQUIRE_LOCK = new Object();
+
+    static Image acquire(ImageReader r) {
+        synchronized (ACQUIRE_LOCK) {
+            return r.acquireLatestImage();
+        }
+    }
 
     /**
      * Scratch for the cached-frame encoder. Its target width (the stream width, 480) differs
@@ -145,7 +156,7 @@ public class VdMain {
 
     static volatile boolean streamingRequested = false;
     static volatile int streamWidth = 0;
-    static OutputStream fifoOut = null;
+    static volatile OutputStream fifoOut = null;
     static volatile boolean fifoOpening = false;
     static volatile OutputStream pendingFifo = null;
 
@@ -162,7 +173,8 @@ public class VdMain {
     static final Object FIFO_WRITE_LOCK = new Object();
     static byte[] pendingFifoJpeg = null;
     static volatile long fifoWriteStartedAt = 0L;
-    static volatile int fifoWriterGen = 0;
+    static final java.util.concurrent.atomic.AtomicInteger fifoWriterGen =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     static final long FIFO_STALL_MS = 2_000L;
     static final ByteArrayOutputStream JPEG_BUFFER = new ByteArrayOutputStream(256 * 1024);
     static final int MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
@@ -464,9 +476,11 @@ public class VdMain {
                 sc.cropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 sc.croppedW = width;
                 sc.croppedH = height;
+                sc.canvas = null;
             }
 
-            new Canvas(sc.cropped).drawBitmap(padded, 0, 0, null);
+            if (sc.canvas == null) sc.canvas = new Canvas(sc.cropped);
+            sc.canvas.drawBitmap(padded, 0, 0, null);
             cropped = sc.cropped;
         }
 
@@ -479,14 +493,12 @@ public class VdMain {
                 sc.scaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
                 sc.scaledW = targetWidth;
                 sc.scaledH = targetHeight;
+                sc.canvas = null;
             }
 
-            new Canvas(sc.scaled).drawBitmap(
-                    cropped,
-                    null,
-                    new Rect(0, 0, targetWidth, targetHeight),
-                    SCALE_PAINT
-            );
+            if (sc.canvas == null) sc.canvas = new Canvas(sc.scaled);
+            sc.dst.set(0, 0, targetWidth, targetHeight);
+            sc.canvas.drawBitmap(cropped, null, sc.dst, SCALE_PAINT);
             out = sc.scaled;
         } else {
             out = cropped;
@@ -577,7 +589,7 @@ public class VdMain {
     static void closeFifo() {
         OutputStream out = fifoOut;
         fifoOut = null;
-        fifoWriterGen++;
+        fifoWriterGen.incrementAndGet();
         synchronized (FIFO_WRITE_LOCK) {
             pendingFifoJpeg = null;
             FIFO_WRITE_LOCK.notifyAll();
@@ -592,7 +604,7 @@ public class VdMain {
 
     /** Starts the dedicated FIFO writer for the current fifoOut (one per opened FIFO). */
     static void startFifoWriter() {
-        final int gen = ++fifoWriterGen;
+        final int gen = fifoWriterGen.incrementAndGet();
         Thread w = new Thread(new Runnable() {
             public void run() {
                 fifoWriterLoop(gen);
@@ -603,7 +615,7 @@ public class VdMain {
     }
 
     static void fifoWriterLoop(int gen) {
-        while (gen == fifoWriterGen) {
+        while (gen == fifoWriterGen.get()) {
             byte[] jpeg;
             synchronized (FIFO_WRITE_LOCK) {
                 if (pendingFifoJpeg == null) {
@@ -805,7 +817,7 @@ public class VdMain {
                     // Both slots are in flight (slow encoder): drop the newest frame so the
                     // ImageReader's 3 buffers never fill up, then short-wait instead of
                     // spinning at 1 ms
-                    Image drop = reader.acquireLatestImage();
+                    Image drop = acquire(reader);
                     if (drop != null) drop.close();
                     Thread.sleep(5);
                     continue;
@@ -814,7 +826,7 @@ public class VdMain {
                 boolean handed = false;
                 Image img = null;
                 try {
-                    img = reader.acquireLatestImage();
+                    img = acquire(reader);
                     if (img != null) {
                         frames.incrementAndGet();
 
@@ -1047,7 +1059,7 @@ public class VdMain {
                 }
 
                 try {
-                    img = r.acquireLatestImage();
+                    img = acquire(r);
                     if (img != null) {
                         frames.incrementAndGet();
                         if (wantCapture) {
@@ -1114,10 +1126,21 @@ public class VdMain {
             File capture = new File(BASE + "/vdisplay.capture");
             File launch = new File(BASE + "/vdisplay.launch");
             File stream = new File(STREAM_FILE);
+            long lastStreamModified = -1;
+            long lastStreamLength = -1;
             while (!stop.exists()) {
                 if (stream.exists()) {
-                    // Live preview attached: remember its width; the stream thread encodes
-                    streamWidth = parseWidth(readRequest(stream, 32));
+                    // Live preview attached: remember its width; the stream thread encodes.
+                    // The request file is written once, so re-read it only when it changed (this
+                    // loop used to open/read/close it 40 times per second)
+                    long modified = stream.lastModified();
+                    long length = stream.length();
+                    if (!streamingRequested || modified != lastStreamModified
+                            || length != lastStreamLength) {
+                        streamWidth = parseWidth(readRequest(stream, 32));
+                        lastStreamModified = modified;
+                        lastStreamLength = length;
+                    }
                     streamingRequested = true;
                 } else if (streamingRequested) {
                     streamingRequested = false;
@@ -1156,9 +1179,10 @@ public class VdMain {
                     if (component.contains("/")) launchComponent(ctx, id, component);
                 }
 
-                // 25 ms (was 80 ms): one loop iteration is the host's share of the
-                // request -> frame round trip a live preview waits for
-                Thread.sleep(25);
+                // 25 ms while a live preview is attached (one loop iteration is the host's
+                // share of the request -> frame round trip); a display nobody is watching
+                // wakes up less often
+                Thread.sleep(streamingRequested ? 25 : 80);
             }
 
             stop.delete();

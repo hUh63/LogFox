@@ -53,6 +53,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -537,7 +538,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     streamActive = false
 
                     runCatching {
-                        virtualDisplayUseCase.previewStream(STREAM_WIDTH).collect { frame ->
+                        // The decoder is slower than the host on a busy screen: keep only the
+                        // newest frame instead of letting a 64-frame backlog build up
+                        virtualDisplayUseCase.previewStream(STREAM_WIDTH).conflate().collect { frame ->
                             streamedFrames++
                             streamActive = true
                             onStreamFrame(frame)
@@ -1358,7 +1361,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             }
 
             MODE_CUSTOM -> {
-                val px = (dp * resources.displayMetrics.density).toInt()
+                // Never taller than what leaves room for the input panel: 4000 dp used to
+                // squeeze the bottom panel (input + app list) to zero height
+                val maxPx = (resources.displayMetrics.heightPixels * MAX_CUSTOM_HEIGHT_FRACTION).toInt()
+                val px = (dp * resources.displayMetrics.density).toInt().coerceAtMost(maxPx)
 
                 if (dp > 0 && px > 0) {
                     previewLp.height = px
@@ -1442,7 +1448,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     savePreviewSize(MODE_ADAPTIVE, 0)
                     toast(getString(Strings.virtual_display_view_auto_message))
                 } else {
-                    val clamped = dp.coerceIn(MIN_VIEW_HEIGHT_DP, MAX_VIEW_HEIGHT_DP)
+                    val maxDp = (
+                        resources.displayMetrics.heightPixels / resources.displayMetrics.density *
+                            MAX_CUSTOM_HEIGHT_FRACTION
+                        ).toInt().coerceAtLeast(MIN_VIEW_HEIGHT_DP)
+                    val clamped = dp.coerceIn(MIN_VIEW_HEIGHT_DP, minOf(MAX_VIEW_HEIGHT_DP, maxDp))
                     applyPreviewSize(MODE_CUSTOM, clamped)
                     savePreviewSize(MODE_CUSTOM, clamped)
                     toast(getString(Strings.virtual_display_view_height, clamped))
@@ -1478,5 +1488,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         const val MODE_CUSTOM = "custom"
         const val MIN_VIEW_HEIGHT_DP = 80
         const val MAX_VIEW_HEIGHT_DP = 4000
+
+        /** Custom preview height may use at most this share of the screen height. */
+        const val MAX_CUSTOM_HEIGHT_FRACTION = 0.8f
     }
 }

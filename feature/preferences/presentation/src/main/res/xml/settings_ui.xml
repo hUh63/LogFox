@@ -8,6 +8,11 @@
             android:key="pref_night_theme"
             app:iconSpaceReserved="false" />
 
+        <Preference
+            android:title="@string/screen_orientation"
+            android:key="pref_orientation_mode"
+            app:iconSpaceReserved="false" />
+
         <SwitchPreferenceCompat
             android:title="@string/monet"
             android:key="pref_monet_enabled"

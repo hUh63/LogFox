@@ -20,6 +20,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -82,7 +83,11 @@ internal class McpHttpServer(
     private val virtualDisplayLogRecorder: VirtualDisplayLogRecorder,
 ) {
 
-    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Timber.e(throwable, "[MCP] Uncaught exception in server scope")
+    }
+
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
     private val running = AtomicBoolean(false)
 
     /** Cheap observability: exposed by /health and the server_info tool. */
@@ -127,7 +132,7 @@ internal class McpHttpServer(
 
         // stop() cancels the scope, so a restarted instance needs a fresh one
         if (scope.coroutineContext[Job]?.isActive != true) {
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
         }
 
         val socket = ServerSocket()
@@ -342,13 +347,16 @@ internal class McpHttpServer(
             request.path == "/mcp/sse" ||
             request.path == "/logs"
 
+    /** Encoded once: every request used to allocate it (twice per request). */
+    private val expectedTokenBytes: ByteArray by lazy { token.toByteArray() }
+
     private fun isAuthorized(request: HttpRequest): Boolean {
         if (token.isEmpty()) return true
 
         // MessageDigest.isEqual does not short-circuit, so the comparison time does not reveal
         // how many leading characters matched. The token itself is matched exactly: folding
         // case (as the old equals(ignoreCase = true) did) would halve the entropy of a hex token.
-        val expected = token.toByteArray()
+        val expected = expectedTokenBytes
 
         val header = request.headers["authorization"]
 
@@ -468,7 +476,18 @@ internal class McpHttpServer(
 
             path == "/sse" || path == "/mcp/sse" -> handleSse(output)
 
-            path == "/messages" || path == "/mcp/messages" -> handleMessagePost(request, output)
+            path == "/messages" || path == "/mcp/messages" -> {
+                if (request.method == "POST") {
+                    handleMessagePost(request, output)
+                } else {
+                    writeJson(
+                        output,
+                        JsonObject().apply { addProperty("error", "Method Not Allowed") },
+                        status = "405 Method Not Allowed",
+                        extraHeaders = mapOf("Allow" to "POST", "Connection" to "close"),
+                    )
+                }
+            }
 
             path == "/mcp" && request.method == "POST" -> handleMcpPost(request, output)
 
@@ -489,9 +508,7 @@ internal class McpHttpServer(
                 // Optional server-side filters: a client that only cares about errors stops
                 // receiving (and paying for) every debug line at the source.
                 val levelText = request.query["level"]?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
-                val level = levelText?.let { text ->
-                    LogLevel.entries.firstOrNull { it.letter == text || it.name == text }
-                }
+                val level = parseLogLevel(levelText)
 
                 if (levelText != null && level == null) {
                     writeJson(
@@ -579,7 +596,7 @@ internal class McpHttpServer(
                 }
 
                 if (response == null) {
-                    output.write(": keepalive  \n\n".toByteArray())
+                    output.write(SSE_KEEPALIVE_BYTES)
                     output.flush()
                 } else {
                     writeEvent(output, EVENT_MESSAGE, gson.toJson(response))
@@ -661,7 +678,7 @@ internal class McpHttpServer(
                     // "timed out": withTimeoutOrNull returns null for both, so every notification
                     // was answered with a -32603 Request timed out error
                     val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                        RpcOutcome(withCancellable(message.get("id")) { handleJsonRpc(message) })
+                        RpcOutcome(withCancellable("sse:$sessionId", message.get("id")) { handleJsonRpc(message, "sse:$sessionId") })
                     }
                     if (outcome == null) {
                         errorResponse(message.get("id"), -32603, "Request timed out")
@@ -671,7 +688,10 @@ internal class McpHttpServer(
                 } catch (cancelled: RequestCancelledException) {
                     // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
                     null
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
+                    // Throwable, not Exception: an Error (OOM while building a big result, ...)
+                    // escaping this detached launch killed the whole process (the scope has a
+                    // handler now, but the client would still get no JSON-RPC error)
                     if (e is CancellationException) throw e
                     Timber.e(e, "[MCP] Failed to process message for $sessionId")
 
@@ -777,9 +797,15 @@ internal class McpHttpServer(
             null
         }
 
+        // In-flight requests are scoped by session: JSON-RPC ids are only unique per session, so
+        // a global id map let another client's notifications/cancelled (or a same-id request)
+        // abort this session's long tool call
+        val sessionScope = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
+            ?.let { "http:$it" } ?: "http-anon"
+
         val response = try {
             val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                RpcOutcome(withCancellable(message.get("id")) { handleJsonRpc(message) })
+                RpcOutcome(withCancellable(sessionScope, message.get("id")) { handleJsonRpc(message, sessionScope) })
             }
             if (outcome == null) {
                 errorResponse(message.get("id"), -32603, "Request timed out")
@@ -828,7 +854,7 @@ internal class McpHttpServer(
             accept.contains("*/*")
     }
 
-    private suspend fun handleJsonRpc(message: JsonObject): JsonObject? {
+    private suspend fun handleJsonRpc(message: JsonObject, scope: String): JsonObject? {
         val method = message.stringOrNull("method")
         val id = message.get("id")
 
@@ -853,7 +879,7 @@ internal class McpHttpServer(
             // in-flight request it names so a long tool call frees its request permit now
             if (method == METHOD_NOTIFICATIONS_CANCELLED) {
                 val requestId = message.objOrNull("params")?.get("requestId")
-                requestKey(requestId)?.let { key -> inFlightRequests.remove(key)?.cancel() }
+                requestKey(scope, requestId)?.let { key -> inFlightRequests.remove(key)?.cancel() }
             }
 
             return null
@@ -883,7 +909,7 @@ internal class McpHttpServer(
             }
             METHOD_RESOURCES_TEMPLATES_LIST ->
                 successResponse(id, JsonObject().apply { add("resourceTemplates", JsonArray()) })
-            METHOD_NOTIFICATIONS_INITIALIZED -> null
+            METHOD_NOTIFICATIONS_INITIALIZED -> successResponse(id, JsonObject())
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
     }
@@ -897,14 +923,22 @@ internal class McpHttpServer(
     /** In-flight JSON-RPC requests by id, so notifications/cancelled can find and cancel one. */
     private val inFlightRequests = ConcurrentHashMap<String, Job>()
 
-    private fun requestKey(id: JsonElement?): String? {
+    private fun requestKey(scope: String, id: JsonElement?): String? {
         if (id == null || id.isJsonNull || !id.isJsonPrimitive) return null
 
-        return runCatching { id.asString }.getOrNull()
+        val primitive = id.asJsonPrimitive
+        // 1 (number) and "1" (string) are different JSON-RPC ids
+        val kind = when {
+            primitive.isNumber -> "n"
+            primitive.isString -> "s"
+            else -> return null
+        }
+
+        return scope + "\u0000" + kind + ":" + runCatching { primitive.asString }.getOrNull()
     }
 
-    private suspend fun <T> withCancellable(id: JsonElement?, block: suspend () -> T): T {
-        val key = requestKey(id) ?: return block()
+    private suspend fun <T> withCancellable(scope: String, id: JsonElement?, block: suspend () -> T): T {
+        val key = requestKey(scope, id) ?: return block()
 
         return coroutineScope {
             val deferred = async { block() }
@@ -982,7 +1016,11 @@ internal class McpHttpServer(
         return toolResultJson(result)
     }
 
-    private fun resourcesListJson(): JsonObject = JsonObject().apply {
+    private val resourcesListCache: JsonObject by lazy { buildResourcesListJson() }
+
+    private fun resourcesListJson(): JsonObject = resourcesListCache
+
+    private fun buildResourcesListJson(): JsonObject = JsonObject().apply {
         add(
             "resources",
             JsonArray().apply {
@@ -1310,7 +1348,12 @@ internal class McpHttpServer(
 
             try {
                 getLogsFlowUseCase().collect { batch ->
-                    if (batch.isEmpty()) return@collect
+                    if (batch.isEmpty()) {
+                        // Buffer cleared / collection restarted from id 0: keeping the old anchor
+                        // made the new ids 0..previous disappear (only the tail above it was sent)
+                        lastSeenId = -1L
+                        return@collect
+                    }
 
                     val newest = batch.last().id
                     val previous = lastSeenId
@@ -2111,7 +2154,8 @@ internal class McpHttpServer(
         private const val EVENT_MESSAGE_PREFIX_TEXT = "event: message\ndata: "
         private const val SSE_END_TEXT = "\n\n"
         private const val SSE_KEEPALIVE_TEXT = ": keepalive  \n\n"
-        private const val MAX_CONCURRENT_STREAMS = 4
+        private val SSE_KEEPALIVE_BYTES = SSE_KEEPALIVE_TEXT.toByteArray(Charsets.UTF_8)
+        private const val MAX_CONCURRENT_STREAMS = 8
 
         /** Longest a request may wait for a free execution slot before it is rejected. */
         private const val QUEUE_TIMEOUT_MS = 15_000L

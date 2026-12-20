@@ -143,6 +143,9 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             Log.w(TAG, "could not start virtual display log recording", throwable)
             runCatching { writer?.close() }
             writer = null
+            // uniqueRecordingFile() created the file before the baseline read: drop it so an
+            // empty .log is not left behind in recordings/
+            runCatching { recordingFile?.delete() }
             recordingFile = null
             stateValue.value = VirtualDisplayLogRecordingState.IDLE
             false

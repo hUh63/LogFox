@@ -88,5 +88,9 @@ internal sealed interface LogsCommand {
      */
     data class ToggleLevelFilter(val level: LogLevel) : LogsCommand
 
+    data object ToggleCrashOnly : LogsCommand
+
+    data object ToggleKeepScreenOn : LogsCommand
+
     data object ExportFailed : LogsCommand
 }

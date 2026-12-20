@@ -64,6 +64,7 @@
              from the Logs menu; not exported. -->
         <activity
             android:name=".vdisplay.VirtualDisplayPreviewActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="false"
             android:label="@string/virtual_display"
             android:launchMode="singleTop"

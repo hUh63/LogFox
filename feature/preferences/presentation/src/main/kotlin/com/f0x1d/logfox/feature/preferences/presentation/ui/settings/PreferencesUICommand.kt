@@ -1,9 +1,13 @@
 package com.f0x1d.logfox.feature.preferences.presentation.ui.settings
 
+import com.f0x1d.logfox.feature.preferences.api.OrientationMode
+
 internal sealed interface PreferencesUICommand {
     data object Load : PreferencesUICommand
 
     data class NightThemeChanged(val themeIndex: Int) : PreferencesUICommand
+
+    data class OrientationModeChanged(val mode: OrientationMode) : PreferencesUICommand
 
     data object MonetEnabledChanged : PreferencesUICommand
 
@@ -22,6 +26,7 @@ internal sealed interface PreferencesUICommand {
     // Commands from effect handler
     data class PreferencesLoaded(
         val nightTheme: Int,
+        val orientationMode: OrientationMode,
         val dateFormat: String,
         val timeFormat: String,
         val showLogDate: Boolean,

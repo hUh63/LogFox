@@ -12,5 +12,6 @@ internal data class CrashDetailsViewState(
     val mappingAvailable: Boolean,
     val searchQuery: String,
     val searchMatchRanges: List<IntRange>,
+    val diagnosisText: String?,
     val loaded: Boolean,
 )

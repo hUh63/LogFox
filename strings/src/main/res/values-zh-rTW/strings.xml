@@ -304,4 +304,12 @@
     <string name="virtual_display_restarting">正在重新啟動…</string>
     <string name="virtual_display_not_running">虛擬螢幕未執行</string>
     <string name="virtual_display_restart">重新啟動虛擬螢幕</string>
+    <string name="screen_orientation">螢幕方向</string>
+    <string name="orientation_portrait">直向</string>
+    <string name="orientation_landscape">橫向</string>
+    <string name="orientation_sensor">跟隨感測器（自動旋轉）</string>
+    <string name="orientation_system_managed_hint">大螢幕裝置由系統接管，此設定不生效</string>
+    <string name="copy_diagnosis">複製診斷</string>
+    <string name="logs_crash_only">僅崩潰與錯誤</string>
+    <string name="logs_keep_screen_on">保持螢幕常亮</string>
 </resources>

@@ -6,7 +6,13 @@ import android.net.Uri
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
 
 internal sealed interface CrashDetailsCommand {
-    data class CrashLoaded(val crash: AppCrash, val crashLog: String?) : CrashDetailsCommand
+    data class CrashLoaded(
+        val crash: AppCrash,
+        val crashLog: String?,
+        val diagnosisText: String? = null,
+    ) : CrashDetailsCommand
+
+    data object CopyDiagnosis : CrashDetailsCommand
 
     /** The crash was deleted while the screen (or a restored navigation) pointed at it. */
     data object CrashNotFound : CrashDetailsCommand

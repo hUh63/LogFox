@@ -70,7 +70,10 @@ internal class CrashExportRepositoryImpl @Inject constructor(
     }
 
     override suspend fun exportToZip(crashId: Long, uri: Uri) = withContext(ioDispatcher) {
-        val appCrash = crashesRepository.getById(crashId) ?: return@withContext
+        // Same as exportToFile: silently returning left an empty zip behind while the UI
+        // reported a successful export
+        val appCrash = crashesRepository.getById(crashId)
+            ?: error("Crash $crashId no longer exists")
 
         val deviceInfo = if (serviceSettingsRepository.includeDeviceInfoInArchives().value) {
             deviceData

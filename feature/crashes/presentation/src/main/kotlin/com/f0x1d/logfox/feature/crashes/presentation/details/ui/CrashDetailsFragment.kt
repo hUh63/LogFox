@@ -89,6 +89,9 @@ internal class CrashDetailsFragment :
     /** Log currently shown in the text views (compared by reference: no multi-MB `toString()`). */
     private var shownLog: String? = null
 
+    /** Chinese diagnosis currently shown in the diagnosis card (null = hidden). */
+    private var shownDiagnosis: String? = null
+
     /** Pending debounced search keystroke. */
     private var searchDebounceJob: Job? = null
 
@@ -167,6 +170,9 @@ internal class CrashDetailsFragment :
             setClickListenerOn(R.id.save_as_note_item) {
                 saveAsNote()
             }
+            setClickListenerOn(R.id.copy_diagnosis_item) {
+                send(CrashDetailsCommand.CopyDiagnosis)
+            }
             setClickListenerOn(R.id.dump_item) {
                 send(CrashDetailsCommand.ViewLogDumpClicked)
             }
@@ -242,6 +248,16 @@ internal class CrashDetailsFragment :
         // Only crashes collected with a dump have one to open
         binding.toolbar.menu.findItem(R.id.dump_item).isVisible = state.crash?.logDumpFile != null
         binding.toolbar.menu.findItem(R.id.clear_mapping_item).isVisible = state.mappingAvailable
+        binding.toolbar.menu.findItem(R.id.copy_diagnosis_item).isVisible =
+            !state.diagnosisText.isNullOrEmpty()
+
+        // Chinese crash diagnosis card (CrashLens engine): only re-set the text when it changed
+        // so that typing in search or toggling wrap does not reset its text selection/scroll
+        if (shownDiagnosis != state.diagnosisText) {
+            shownDiagnosis = state.diagnosisText
+            binding.diagnosisCard.isVisible = !state.diagnosisText.isNullOrEmpty()
+            binding.diagnosisText.text = state.diagnosisText.orEmpty()
+        }
 
         // Switch visibility here and not inside setupFor(): the preference is applied
         // by a separate command, and setupFor() is skipped while the crash is not

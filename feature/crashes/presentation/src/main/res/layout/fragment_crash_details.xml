@@ -81,7 +81,7 @@
                 android:layout_marginStart="10dp"
                 android:layout_marginTop="20dp"
                 android:layout_marginEnd="10dp"
-                app:layout_constraintBottom_toTopOf="@id/log_card"
+                app:layout_constraintBottom_toTopOf="@id/diagnosis_card"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
                 app:layout_constraintTop_toBottomOf="@id/app_package">
@@ -142,6 +142,31 @@
             </com.google.android.material.card.MaterialCardView>
 
             <com.google.android.material.card.MaterialCardView
+                android:id="@+id/diagnosis_card"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginTop="10dp"
+                android:layout_marginEnd="10dp"
+                android:visibility="gone"
+                app:layout_constraintBottom_toTopOf="@id/log_card"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/actions_card"
+                tools:visibility="visible">
+
+                <TextView
+                    android:id="@+id/diagnosis_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:padding="16dp"
+                    android:textColor="?android:textColorPrimary"
+                    android:textIsSelectable="true"
+                    android:textSize="13sp"
+                    tools:text="诊断结论：主线程阻塞导致 ANR" />
+            </com.google.android.material.card.MaterialCardView>
+
+            <com.google.android.material.card.MaterialCardView
                 android:id="@+id/log_card"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -152,7 +177,7 @@
                 app:layout_constraintBottom_toBottomOf="parent"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toBottomOf="@id/actions_card">
+                app:layout_constraintTop_toBottomOf="@id/diagnosis_card">
 
                 <com.f0x1d.logfox.core.ui.view.NoDragTextView
                     android:id="@+id/log_text"

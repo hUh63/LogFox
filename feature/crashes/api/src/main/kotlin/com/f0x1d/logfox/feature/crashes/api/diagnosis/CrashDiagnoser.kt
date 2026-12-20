@@ -1,0 +1,248 @@
+package com.f0x1d.logfox.feature.crashes.api.diagnosis
+
+/**
+ * 结构化诊断器（移植自 CrashLens 1.5.8 的 `Diagnoser`）。
+ *
+ * 输入一个已解析的崩溃事件，输出标题 / 严重级别 / 置信度 / 根因 / 责任模块 / 关键证据 / 修复步骤。
+ * 分类规则、关键词、置信度加减与中文文案全部沿用原实现。
+ */
+object CrashDiagnoser {
+
+    /** native 帧里指向应用自带 so 的模式（原实现 `matches(".*#\\d+\\s+pc\\s+\\S+\\s+/data/(app|data)/.*")`）。 */
+    private val nativeAppSoRegex = Regex(""".*#\d+\s+pc\s+\S+\s+/data/(app|data)/.*""")
+
+    /**
+     * 诊断一个崩溃事件。
+     *
+     * 任何内部异常都会被吞掉并返回原实现的「诊断未完成」结果（title=诊断未完成，confidence=40），
+     * 保证调用方拿到的永远是一份可渲染的诊断。
+     */
+    fun diagnose(event: ParsedCrashEvent): CrashDiagnosis =
+        try {
+            diagnoseInner(event)
+        } catch (throwable: Throwable) {
+            CrashDiagnosis(
+                title = "诊断未完成",
+                severity = 2,
+                confidence = 40,
+                rootCause = "分析过程出现异常：" + throwable.javaClass.simpleName,
+                module = "",
+                evidence = "",
+                steps = listOf("请复制原始堆栈反馈给作者"),
+            )
+        }
+
+    private fun diagnoseInner(event: ParsedCrashEvent): CrashDiagnosis {
+        val headline = event.headline
+        val lowerHeadline = headline.lowercase()
+        val topFrame = CrashTranslator.topUserFrame(event)
+        val packageName = event.packageName
+        val contextLog = event.contextLog
+
+        var severity = 3
+        var confidence = 55
+
+        if (event.frames.isNotEmpty()) confidence += 8
+        if (event.causes.isNotEmpty()) confidence += 10
+        if (topFrame != null) confidence += 12
+
+        var title = ""
+        var root = ""
+        var module = ""
+        var evidence = ""
+        val steps = mutableListOf<String>()
+
+        when (event.kind) {
+            CrashKind.NATIVE -> {
+                title = "Native 层崩溃"
+                severity = 3
+
+                var keyFrame = ""
+                for (frame in event.frames) {
+                    if (frame.contains("/data/app") || frame.contains("lib")) {
+                        keyFrame = frame
+                        break
+                    }
+                }
+
+                val appSo = event.frames.any { nativeAppSoRegex.matches(it) }
+
+                root = buildString {
+                    append("崩溃发生在 C/C++ 层（")
+                    append(CrashKnowledgeBase.signalText(CrashTranslator.parseSignal(event.message)))
+                    append("），")
+                    append(
+                        if (appSo) {
+                            "堆栈中包含应用自带的 so 库，很可能是 so 内部空指针/野指针或与系统 ABI 不匹配。"
+                        } else {
+                            "堆栈主要落在系统库，常见于 GPU/驱动、WebView/Chromium 或第三方 SDK 的 so。"
+                        },
+                    )
+                }
+                module = if (appSo) "应用 native 库（.so）" else "系统库 / 第三方 SDK so"
+                confidence = minOf(92, confidence + 15)
+                evidence = if (keyFrame.isEmpty()) "见原始 tombstone 段" else "关键帧：" + CrashTranslator.shortLib(keyFrame)
+                steps += "确认 APK 是否包含全部 ABI（尤其 arm64-v8a），并核对 so 版本与加载顺序"
+                steps += "用 addr2line 解析崩溃 pc 地址，定位到具体源码行"
+                steps += "若涉及 GPU/WebView，尝试关闭硬件加速或升级 WebView 内核复测"
+                steps += "开启 tombstone 日志（logcat -b crash）保留完整 native backtrace"
+            }
+
+            CrashKind.ANR -> {
+                title = "主线程阻塞导致 ANR"
+                severity = 3
+
+                val reason = event.message
+                root = CrashKnowledgeBase.anrReason(reason) +
+                    "。ANR 的本质是主线程在 5 秒内没有处理完输入事件（或广播/服务超时）。"
+
+                val lockWait = contextLog.contains("held by") || contextLog.contains("waiting to lock")
+                val mainThreadIo = contextLog.contains("FileInputStream") ||
+                    contextLog.contains("SQLite") ||
+                    contextLog.contains("SharedPreferences") ||
+                    contextLog.contains("open(")
+
+                if (lockWait) {
+                    root += " 日志中出现锁等待（held by / waiting to lock），高度怀疑锁竞争或死锁。"
+                    steps += "排查 synchronized / ReentrantLock 的持有时长，避免在主线程等待后台锁"
+                    confidence += 12
+                }
+                if (mainThreadIo) {
+                    root += " 日志中出现主线程 IO 调用，主线程磁盘读写是 ANR 的常见来源。"
+                    steps += "把 SharedPreferences / 数据库 / 文件读写搬到子线程（apply、协程 IO 调度器）"
+                    confidence += 12
+                }
+
+                module = "主线程任务 / 业务逻辑"
+                evidence = if (reason.isEmpty()) "见 ANR reason 段" else "Reason：$reason"
+                steps += "用 StrictMode 检测主线程磁盘与网络调用"
+                steps += "检查 onReceive / onStartCommand / onCreate 中的耗时操作并异步化"
+                steps += "关注耗时曲线：可用 Perfetto / Trace 抓取主线程调用栈"
+                confidence = minOf(94, confidence + 12)
+            }
+
+            else -> {
+                val info = CrashKnowledgeBase.exceptionInfo(headline)
+                title = when {
+                    info != null -> info.cn
+                    headline.isEmpty() -> "未分类崩溃"
+                    else -> headline
+                }
+                root = if (info != null) {
+                    info.meaning
+                } else {
+                    "未在内置知识库中命中该异常，需结合堆栈判断。"
+                }
+                if (info != null) {
+                    steps += info.fixes
+                    confidence += 18
+                }
+
+                module = if (topFrame != null) {
+                    CrashTranslator.toFrame(0, topFrame, packageName).module ?: "未知模块"
+                } else {
+                    "未知模块"
+                }
+                if (topFrame != null) {
+                    evidence = "最顶层应用帧：$topFrame"
+                }
+
+                when {
+                    lowerHeadline.contains("outofmemory") -> {
+                        root = "内存申请失败：堆内存或 native 内存耗尽。多为大图/大集合/泄漏累积导致。"
+                        steps.add(0, "用 Android Studio Memory Profiler / LeakCanary 抓取内存快照")
+                        steps += "图片按目标尺寸采样（inSampleSize / Glide override）并及时释放"
+                        steps += "避免在静态变量中长期持有 Activity / View / Context"
+                        confidence = minOf(95, confidence + 6)
+                    }
+
+                    lowerHeadline.contains("stackoverflow") -> {
+                        root = "调用栈溢出：递归没有终止条件，或布局/依赖无限展开。"
+                        steps.add(0, "为递归补充终止条件，改用迭代实现")
+                        steps += "检查布局层级与 ConstraintLayout 循环引用"
+                        confidence = minOf(95, confidence + 6)
+                    }
+
+                    lowerHeadline.contains("transactiontoolarge") -> {
+                        root = "Binder 事务超过 1MB 上限：Intent/Bundle 携带了过大数据。"
+                        steps.add(0, "把大对象落盘或放数据库，跨页面只传 id / URI")
+                        confidence = minOf(95, confidence + 8)
+                    }
+
+                    lowerHeadline.contains("networkonmainthread") -> {
+                        root = "在 UI 线程执行了网络请求（Android 3.0+ 直接抛异常）。"
+                        steps.add(0, "把请求放进协程 / 线程池 / Retrofit 异步接口")
+                        confidence = minOf(95, confidence + 8)
+                    }
+
+                    lowerHeadline.contains("fragment") ||
+                        (headline.contains("IllegalStateException") && containsAny(event.frames, "Fragment")) -> {
+                        root = "Fragment 状态不一致：事务在状态已保存（onSaveInstanceState 之后）执行。"
+                        steps.add(0, "commit 前判断 isStateSaved / isAdded，或改用 commitAllowingStateLoss 并评估副作用")
+                        confidence = minOf(95, confidence + 6)
+                    }
+
+                    lowerHeadline.contains("badtoken") || lowerHeadline.contains("windowmanager") -> {
+                        root = "窗口令牌失效：Activity 已销毁或使用了非 Activity Context 弹窗。"
+                        steps.add(0, "弹窗前判断 isFinishing || isDestroyed，使用 Activity Context")
+                        steps += "悬浮窗使用 TYPE_APPLICATION_OVERLAY 并动态检查权限"
+                        confidence = minOf(95, confidence + 6)
+                    }
+
+                    lowerHeadline.contains("classnotfound") || lowerHeadline.contains("noclassdeffound") -> {
+                        root = "类加载失败：依赖缺失或被混淆裁剪。"
+                        steps.add(0, "补全 proguard keep 规则，确认依赖已打包")
+                        steps += "检查反射类名与多 dex 配置"
+                        confidence = minOf(92, confidence + 4)
+                    }
+
+                    lowerHeadline.contains("unsatisfiedlink") -> {
+                        root = "本地库加载失败：ABI 不匹配或 so 缺失。"
+                        steps.add(0, "补齐 arm64-v8a 目录，确认 so 依赖链完整")
+                        confidence = minOf(92, confidence + 6)
+                    }
+                }
+
+                if (topFrame != null) {
+                    val owner = CrashTranslator.toFrame(0, topFrame, packageName).module.orEmpty()
+                    if (owner.contains("系统框架") || owner.contains("ROM")) {
+                        root += " 顶层帧位于系统框架，可能是 ROM 兼容问题或应用传入参数非法。"
+                        confidence = maxOf(50, confidence - 8)
+                    }
+                }
+            }
+        }
+
+        if (event.causes.isNotEmpty()) {
+            val deepest = event.causes.last()
+            val info = CrashKnowledgeBase.exceptionInfo(CrashTranslator.classOf(deepest))
+            if (info != null) {
+                root += " 深层真因：" + CrashTranslator.classOf(deepest) + "（" + info.cn + "）"
+                steps.add(
+                    0,
+                    "优先修复深层原因：" + if (info.fixes.isEmpty()) info.cause else info.fixes[0],
+                )
+            }
+        }
+
+        if (steps.isEmpty()) {
+            steps += "复查崩溃前 10 秒的业务操作路径，定位触发入口"
+            steps += "在可疑代码处增加 try/catch 与日志，缩小范围"
+        }
+
+        confidence = maxOf(40, minOf(96, confidence))
+
+        return CrashDiagnosis(
+            title = title,
+            severity = severity,
+            confidence = confidence,
+            rootCause = root,
+            module = module,
+            evidence = evidence,
+            steps = steps.toList(),
+        )
+    }
+
+    private fun containsAny(haystacks: List<String>, needle: String): Boolean =
+        haystacks.any { it.contains(needle) }
+}

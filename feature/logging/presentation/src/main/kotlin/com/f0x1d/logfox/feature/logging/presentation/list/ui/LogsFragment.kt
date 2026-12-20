@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -360,6 +361,12 @@ internal class LogsFragment :
             }
             setClickListenerOn(R.id.filters_item) {
                 send(LogsCommand.OpenFiltersScreen)
+            }
+            setClickListenerOn(R.id.crash_only_item) {
+                send(LogsCommand.ToggleCrashOnly)
+            }
+            setClickListenerOn(R.id.keep_screen_on_item) {
+                send(LogsCommand.ToggleKeepScreenOn)
             }
             setClickListenerOn(R.id.copy_selected_item) {
                 send(LogsCommand.CopySelectedLogs)
@@ -767,6 +774,15 @@ internal class LogsFragment :
     }
 
     override fun render(state: LogsViewState) {
+        binding.toolbar.menu.findItem(R.id.crash_only_item)?.isChecked = state.crashOnly
+        binding.toolbar.menu.findItem(R.id.keep_screen_on_item)?.isChecked = state.keepScreenOn
+
+        if (state.keepScreenOn) {
+            requireActivity().window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            requireActivity().window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
         // Read the store's synchronous state once: it is used by three render steps, and the
         // mapped state lags behind it during a fast drag
         val domain = viewModel.domainState.value

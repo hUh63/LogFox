@@ -29,13 +29,17 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetShowLogTidUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetShowLogTimeUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetShowLogUidUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.ui.GetNightThemeFlowUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.ui.GetOrientationModeFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.ui.SetNightThemeUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.ui.SetOrientationModeUseCase
 import kotlinx.coroutines.flow.combine
 import javax.inject.Inject
 
 internal class PreferencesUIEffectHandler @Inject constructor(
     private val getNightThemeFlowUseCase: GetNightThemeFlowUseCase,
     private val setNightThemeUseCase: SetNightThemeUseCase,
+    private val getOrientationModeFlowUseCase: GetOrientationModeFlowUseCase,
+    private val setOrientationModeUseCase: SetOrientationModeUseCase,
     private val getDateFormatFlowUseCase: GetDateFormatFlowUseCase,
     private val setDateFormatUseCase: SetDateFormatUseCase,
     private val getTimeFormatFlowUseCase: GetTimeFormatFlowUseCase,
@@ -97,14 +101,17 @@ internal class PreferencesUIEffectHandler @Inject constructor(
                         listOf(packageName, tag, content) to (updateInterval to textSize)
                     },
                     getLogsDisplayLimitFlowUseCase(),
+                    getOrientationModeFlowUseCase(),
                 ) {
                         (nightTheme, dateFormat, timeFormat),
                         showFirst,
                         (showSecond, intervals),
                         displayLimit,
+                        orientationMode,
                     ->
                     PreferencesUICommand.PreferencesLoaded(
                         nightTheme = nightTheme,
+                        orientationMode = orientationMode,
                         dateFormat = dateFormat,
                         timeFormat = timeFormat,
                         showLogDate = showFirst[0] as Boolean,
@@ -132,6 +139,10 @@ internal class PreferencesUIEffectHandler @Inject constructor(
                 }
                 setNightThemeUseCase(theme)
                 AppCompatDelegate.setDefaultNightMode(theme)
+            }
+
+            is PreferencesUISideEffect.SaveOrientationMode -> {
+                setOrientationModeUseCase(effect.mode)
             }
 
             is PreferencesUISideEffect.SaveDateFormat -> {

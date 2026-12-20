@@ -96,6 +96,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private var latestLines: List<LogLine> = emptyList()
     private var pendingRenderJob: Job? = null
     private var lastRenderAt = 0L
+    private var lastStatusText: String? = null
 
     // Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter)
     private var levelFilter: Set<LogLevel> = emptySet()
@@ -393,7 +394,12 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         val result = linesAdapter.submit(visible)
 
-        statusView.text = describeFilter(result.count)
+        // render() runs ~5x/s: setting the same text still triggers a measure/layout pass
+        val status = describeFilter(result.count)
+        if (status != lastStatusText) {
+            lastStatusText = status
+            statusView.text = status
+        }
 
         if (result.appended) {
             // Following the tail is the only useful behaviour on a display nobody can scroll

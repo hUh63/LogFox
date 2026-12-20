@@ -11,6 +11,8 @@ internal data class LogsViewState(
     val paused: Boolean,
     val query: String?,
     val levelFilters: Set<LogLevel>,
+    val crashOnly: Boolean,
+    val keepScreenOn: Boolean,
     val filters: List<UserFilter>,
     val selecting: Boolean,
     val selectedCount: Int,

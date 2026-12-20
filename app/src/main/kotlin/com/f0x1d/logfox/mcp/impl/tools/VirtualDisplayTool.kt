@@ -245,6 +245,7 @@ class VirtualDisplayTool(
         "ok" to prop("boolean"),
         "path" to prop("string"),
         "size" to prop("integer"),
+        "geometry" to prop("string"),
         "preview_base64" to prop("string"),
         "width" to prop("integer"),
         "height" to prop("integer"),
@@ -342,7 +343,7 @@ class VirtualDisplayTool(
                 addProperty("action", "status")
                 addProperty("supported", supported)
                 displayId?.let { addProperty("display_id", it) }
-                size?.let { addProperty("size", it) }
+                size?.let { addProperty("geometry", it) }
                 addProperty("log_window", windowVisible)
                 addProperty("log_recording", logRecording)
                 addProperty("step_recording", stepRecording)
@@ -973,11 +974,18 @@ class VirtualDisplayTool(
         if (speed <= 0f) return ToolResult.Error("speed must be greater than 0")
 
         val repeat = (params.intOrNull("repeat") ?: 1).coerceIn(1, MAX_REPEAT)
-        val intervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
+        val requestedIntervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
 
         val background = params.get("background")?.let { element ->
             runCatching { element.asBoolean }.getOrNull()
         } == true
+
+        // A background replay outlives the request that started it: cap the total pause budget
+        val intervalMs = if (background) {
+            requestedIntervalMs.coerceAtMost(MAX_BACKGROUND_PLAY_MS / repeat)
+        } else {
+            requestedIntervalMs
+        }
 
         if (background) {
             if (recorder.get(id) == null) {
@@ -1119,6 +1127,9 @@ class VirtualDisplayTool(
 
         /** Upper bound of `record_play` rounds (the schema advertises "max 100"). */
         const val MAX_REPEAT = 100
+
+        /** Total pause budget of a background replay (repeat x interval_ms), 10 minutes. */
+        const val MAX_BACKGROUND_PLAY_MS = 10 * 60 * 1000L
 
         /** Width of the attached preview; enough to read a log line, small enough to ship. */
         const val MAX_PREVIEW_WIDTH = 720

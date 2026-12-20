@@ -29,6 +29,7 @@ constructor() : Reducer<PreferencesUIState, PreferencesUICommand, PreferencesUIS
             state
                 .copy(
                     nightTheme = command.nightTheme,
+                    orientationMode = command.orientationMode,
                     dateFormat = command.dateFormat,
                     timeFormat = command.timeFormat,
                     showLogDate = command.showLogDate,
@@ -49,6 +50,12 @@ constructor() : Reducer<PreferencesUIState, PreferencesUICommand, PreferencesUIS
             state.copy(nightTheme = command.themeIndex).withSideEffects(
                 PreferencesUISideEffect.SaveNightTheme(command.themeIndex),
                 PreferencesUISideEffect.RecreateActivity,
+            )
+        }
+
+        is PreferencesUICommand.OrientationModeChanged -> {
+            state.copy(orientationMode = command.mode).withSideEffects(
+                PreferencesUISideEffect.SaveOrientationMode(command.mode),
             )
         }
 

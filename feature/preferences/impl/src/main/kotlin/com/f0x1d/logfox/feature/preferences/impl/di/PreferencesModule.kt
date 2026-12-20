@@ -77,7 +77,10 @@ import com.f0x1d.logfox.feature.preferences.api.domain.terminal.SetSelectedTermi
 import com.f0x1d.logfox.feature.preferences.api.domain.terminal.ShouldFallbackToDefaultTerminalUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.ui.GetNightThemeFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.ui.GetNightThemeUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.ui.GetOrientationModeFlowUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.ui.GetOrientationModeUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.ui.SetNightThemeUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.ui.SetOrientationModeUseCase
 import com.f0x1d.logfox.feature.preferences.impl.data.crashes.CrashesSettingsLocalDataSource
 import com.f0x1d.logfox.feature.preferences.impl.data.crashes.CrashesSettingsLocalDataSourceImpl
 import com.f0x1d.logfox.feature.preferences.impl.data.crashes.CrashesSettingsRepositoryImpl
@@ -169,7 +172,10 @@ import com.f0x1d.logfox.feature.preferences.impl.domain.terminal.SetSelectedTerm
 import com.f0x1d.logfox.feature.preferences.impl.domain.terminal.ShouldFallbackToDefaultTerminalUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.ui.GetNightThemeFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.ui.GetNightThemeUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.ui.GetOrientationModeFlowUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.ui.GetOrientationModeUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.ui.SetNightThemeUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.ui.SetOrientationModeUseCaseImpl
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -580,6 +586,21 @@ internal interface PreferencesModule {
     fun bindSetNightThemeUseCase(
         impl: SetNightThemeUseCaseImpl,
     ): SetNightThemeUseCase
+
+    @Binds
+    fun bindGetOrientationModeUseCase(
+        impl: GetOrientationModeUseCaseImpl,
+    ): GetOrientationModeUseCase
+
+    @Binds
+    fun bindGetOrientationModeFlowUseCase(
+        impl: GetOrientationModeFlowUseCaseImpl,
+    ): GetOrientationModeFlowUseCase
+
+    @Binds
+    fun bindSetOrientationModeUseCase(
+        impl: SetOrientationModeUseCaseImpl,
+    ): SetOrientationModeUseCase
 
     // Notifications Use Cases
     @Binds

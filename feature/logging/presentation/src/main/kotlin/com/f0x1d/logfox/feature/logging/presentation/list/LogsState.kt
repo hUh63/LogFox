@@ -18,6 +18,10 @@ internal data class LogsState(
     val paused: Boolean,
     val query: String?,
     val levelFilters: Set<LogLevel>,
+    /** "Only crashes / errors" noise filter (kept in memory only, like the pause state). */
+    val crashOnly: Boolean = false,
+    /** Keep the screen on while reading logs (Logcat Reader Pro behaviour). */
+    val keepScreenOn: Boolean = false,
     val caseSensitive: Boolean,
     val filters: List<UserFilter>,
     val showLogValues: ShowLogValues,
