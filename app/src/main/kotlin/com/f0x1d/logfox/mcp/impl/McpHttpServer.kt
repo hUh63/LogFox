@@ -1836,7 +1836,9 @@ internal class McpHttpServer(
                 break
             }
 
-            if (++headerCount > MAX_HEADERS || (headerBytes += line.length + 2) > MAX_HEADER_BYTES) {
+            headerBytes += line.length + 2
+
+            if (++headerCount > MAX_HEADERS || headerBytes > MAX_HEADER_BYTES) {
                 return null
             }
 
