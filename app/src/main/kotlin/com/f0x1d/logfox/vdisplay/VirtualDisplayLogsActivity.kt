@@ -144,8 +144,14 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         // The display keeps running while the phone is locked: without this the window is
-        // paused by the lock screen and the remote view freezes until the user unlocks
-        setShowWhenLocked(true)
+        // paused by the lock screen and the remote view freezes until the user unlocks.
+        // setShowWhenLocked is API 27; on 24-26 the NoSuchMethodError would kill the process.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        }
 
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
@@ -179,6 +185,14 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         // while some ROMs leave the field null for shell-created displays
         val ownedByShell = owner == null || owner == SHELL_PACKAGE || owner == packageName
         if (display?.name != VIRTUAL_DISPLAY_NAME || !ownedByShell) {
+            finish()
+            return
+        }
+
+        // Works on every API level, including those where the owner check cannot tell a
+        // third-party display apart: only an intent carrying the nonce of our last launch
+        // (known only to this process) is accepted.
+        if (!virtualDisplayUseCase.isLogWindowNonceValid(intent.getStringExtra(VirtualDisplayFilter.EXTRA_NONCE))) {
             finish()
             return
         }
@@ -372,6 +386,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         }
 
         ownDisplayId = currentDisplayId
+
+        if (!virtualDisplayUseCase.isLogWindowNonceValid(intent.getStringExtra(VirtualDisplayFilter.EXTRA_NONCE))) {
+            finish()
+            return
+        }
 
         readFilter(intent)
         statusView.text = describeFilter(0)

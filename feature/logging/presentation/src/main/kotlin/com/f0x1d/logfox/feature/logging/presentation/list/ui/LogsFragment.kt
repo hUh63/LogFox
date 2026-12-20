@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.logging.presentation.list.ui
 
+import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -10,7 +11,10 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
@@ -261,6 +265,10 @@ internal class LogsFragment :
         lastSubtitleQuery = null
         lastSubtitleFiltersSize = -1
         lastPlaceholderText = 0
+        lastRenderedLastId = -1L
+        lastSummaryUpdateAt = 0L
+        summaryRefreshJob?.cancel()
+        summaryRefreshJob = null
 
         // The display survives the view, so its window still shows the last mirrored filter
         mirroredFilter = null
@@ -535,6 +543,26 @@ internal class LogsFragment :
         }.onFailure { Log.w(LOGS_LOG_TAG, "restoring level filters failed", it) }
     }
 
+    override fun onDestroyView() {
+        summaryRefreshJob?.cancel()
+        summaryRefreshJob = null
+        pendingSummaryLevels = null
+        pendingSummaryVisibleCount = -1
+
+        mirrorFilterJob?.cancel()
+        mirrorFilterJob = null
+
+        // The statistics dialog belongs to this view's lifecycle: leaving the screen must not
+        // leave a window (and its background job) behind
+        statsJob?.cancel()
+        statsJob = null
+        runCatching { statsDialog?.dismiss() }
+        statsDialog = null
+        statsTextView = null
+
+        super.onDestroyView()
+    }
+
     override fun onResume() {
         super.onResume()
 
@@ -807,65 +835,140 @@ internal class LogsFragment :
     /** Last mapped rows, used by the statistics dialog (computed off the main thread). */
     private var lastVisibleLogs: List<LogLineItem> = emptyList()
 
+    /** Live statistics dialog: its text follows the visible rows while it is on screen. */
+    private var statsDialog: AlertDialog? = null
+    private var statsTextView: TextView? = null
+    private var statsJob: Job? = null
+
+    /** Pending deferred number-only summary refresh (see processQueryAndFilters). */
+    private var summaryRefreshJob: Job? = null
+    private var pendingSummaryLevels: Set<LogLevel>? = null
+    private var pendingSummaryVisibleCount: Int = -1
+
     private fun showLogsStats() {
-        val logs = lastVisibleLogs.ifEmpty { return }
         val context = context ?: return
-        lifecycleScope.launch {
+
+        if (lastVisibleLogs.isEmpty()) {
+            // Used to return silently, so tapping "Statistics" on an empty/filtered list looked
+            // like a dead menu entry - exactly when the user wants to know why nothing is shown
+            snackbar(Strings.all_logs_were_filtered_out)
+            return
+        }
+
+        if (statsDialog?.isShowing == true) return
+
+        val textView = TextView(context).apply {
+            val padding = (20 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding / 2, padding, padding)
+            setTextIsSelectable(true)
+            textSize = 13f
+            setTypeface(android.graphics.Typeface.MONOSPACE)
+        }
+
+        val scroll = ScrollView(context).apply { addView(textView) }
+
+        statsTextView = textView
+        statsDialog = MaterialAlertDialogBuilder(context)
+            .setTitle(Strings.logs_stats_title)
+            .setView(scroll)
+            .setPositiveButton(android.R.string.ok, null)
+            .setOnDismissListener { _ ->
+                statsJob?.cancel()
+                statsJob = null
+                statsTextView = null
+                statsDialog = null
+            }
+            .show()
+
+        refreshStatsDialog()
+    }
+
+    /**
+     * Recomputes the statistics of the rows currently on screen for the open dialog.
+     *
+     * The dialog used to be a one-shot message built when it was opened, so it kept showing the
+     * counts from that instant while the list kept moving. It now follows [lastVisibleLogs]:
+     * [render] calls this on every tick and the previous computation is cancelled, so the text
+     * never accumulates more than one background pass.
+     */
+    private fun refreshStatsDialog() {
+        val view = statsTextView ?: return
+        val context = context ?: return
+        val logs = lastVisibleLogs
+
+        statsJob?.cancel()
+        statsJob = viewLifecycleOwner.lifecycleScope.launch {
             val text = withContext(Dispatchers.Default) {
-                val total = logs.size
-                val levels = IntArray(LogLevel.entries.size)
-                val tags = HashMap<String, Int>()
-                val packages = HashMap<String, Int>()
-
-                for (item in logs) {
-                    levels[item.level.ordinal]++
-                    tags.merge(item.tag, 1, Int::plus)
-                    item.packageName?.let { packages.merge(it, 1, Int::plus) }
-                }
-
-                buildString {
-                    appendLine(context.getString(Strings.logs_stats_total, total))
-                    appendLine()
-                    appendLine(context.getString(Strings.logs_stats_by_level))
-                    LogLevel.entries.forEachIndexed { index, level ->
-                        val count = levels[index]
-                        if (count > 0) {
-                            appendLine("  ${level.name}: $count (${count * 1000 / total / 10.0}%)")
-                        }
-                    }
-                    appendLine()
-                    appendLine(context.getString(Strings.logs_stats_top_tags))
-                    tags.entries.sortedByDescending { it.value }.take(10).forEach {
-                        appendLine("  ${it.value}  ${it.key}")
-                    }
-                    if (packages.isNotEmpty()) {
-                        appendLine()
-                        appendLine(context.getString(Strings.logs_stats_top_packages))
-                        packages.entries.sortedByDescending { it.value }.take(10).forEach {
-                            appendLine("  ${it.value}  ${it.key}")
-                        }
-                    }
-                }
+                formatLogsStats(context, logs)
             }
             if (!isAdded) return@launch
-            MaterialAlertDialogBuilder(context)
-                .setTitle(Strings.logs_stats_title)
-                .setMessage(text)
-                .setPositiveButton(android.R.string.ok, null)
-                .show()
+            if (statsTextView === view) {
+                view.text = text
+            }
+        }
+    }
+
+    private fun formatLogsStats(context: android.content.Context, logs: List<LogLineItem>): String {
+        val total = logs.size
+        if (total == 0) return context.getString(Strings.all_logs_were_filtered_out)
+
+        val levels = IntArray(LogLevel.entries.size)
+        val tags = HashMap<String, Int>()
+        val packages = HashMap<String, Int>()
+
+        for (item in logs) {
+            levels[item.level.ordinal]++
+            tags.merge(item.tag, 1, Int::plus)
+            item.packageName?.let { packages.merge(it, 1, Int::plus) }
+        }
+
+        return buildString {
+            appendLine(context.getString(Strings.logs_stats_total, total))
+            appendLine()
+            appendLine(context.getString(Strings.logs_stats_by_level))
+            LogLevel.entries.forEachIndexed { index, level ->
+                val count = levels[index]
+                if (count > 0) {
+                    appendLine("  ${level.name}: $count (${count * 1000 / total / 10.0}%)")
+                }
+            }
+            appendLine()
+            appendLine(context.getString(Strings.logs_stats_top_tags))
+            tags.entries.sortedByDescending { it.value }.take(10).forEach {
+                appendLine("  ${it.value}  ${it.key}")
+            }
+            if (packages.isNotEmpty()) {
+                appendLine()
+                appendLine(context.getString(Strings.logs_stats_top_packages))
+                packages.entries.sortedByDescending { it.value }.take(10).forEach {
+                    appendLine("  ${it.value}  ${it.key}")
+                }
+            }
         }
     }
 
     override fun render(state: LogsViewState) {
+        // The store's synchronous state is the source of truth for the menu check marks: the
+        // mapped view state can lag behind (it is produced off the main thread) and a frozen
+        // mapper must never make the check marks lie.
+        val domain = viewModel.domainState.value
+
         // Only write menu items / window flags when the value actually changed: render runs on
-        // every log tick, and each write invalidates the menu or triggers a window relayout
-        if (lastRenderedCrashOnly != state.crashOnly) {
-            lastRenderedCrashOnly = state.crashOnly
-            binding.toolbar.menu.findItem(R.id.crash_only_item)?.isChecked = state.crashOnly
+        // every log tick, and each write invalidates the menu or triggers a window relayout.
+        // The guard is only recorded when the item was actually found: the menu may not be
+        // inflated yet during the very first render, and remembering "rendered" then would
+        // leave the menu unchecked until the state happened to flip again.
+        if (lastRenderedCrashOnly != domain.crashOnly) {
+            binding.toolbar.menu.findItem(R.id.crash_only_item)?.let { item ->
+                if (item.isChecked != domain.crashOnly) item.isChecked = domain.crashOnly
+                lastRenderedCrashOnly = domain.crashOnly
+            }
         }
-        if (lastRenderedSecretsOnly != state.secretsOnly) {
-            lastRenderedSecretsOnly = state.secretsOnly
-            binding.toolbar.menu.findItem(R.id.secrets_only_item)?.isChecked = state.secretsOnly
+        if (lastRenderedSecretsOnly != domain.secretsOnly) {
+            binding.toolbar.menu.findItem(R.id.secrets_only_item)?.let { item ->
+                if (item.isChecked != domain.secretsOnly) item.isChecked = domain.secretsOnly
+                lastRenderedSecretsOnly = domain.secretsOnly
+            }
         }
         if (lastRenderedSearchMode != state.searchMode) {
             lastRenderedSearchMode = state.searchMode
@@ -877,6 +980,8 @@ internal class LogsFragment :
         }
         lastVisibleLogs = state.logs
 
+        if (statsDialog?.isShowing == true) refreshStatsDialog()
+
         if (lastRenderedKeepScreenOn != state.keepScreenOn) {
             lastRenderedKeepScreenOn = state.keepScreenOn
             val window = requireActivity().window
@@ -887,9 +992,8 @@ internal class LogsFragment :
             }
         }
 
-        // Read the store's synchronous state once: it is used by three render steps, and the
-        // mapped state lags behind it during a fast drag
-        val domain = viewModel.domainState.value
+        // `domain` was read once at the top of render: it is used by three render steps and the
+        // mapped state lags behind it during a fast drag.
         // Compute once, use everywhere: the summary, the toast and the adapter must all
         // describe the same rows. Computing them separately is how the summary could say
         // "only ID" while the adapter kept every line.
@@ -1106,21 +1210,34 @@ internal class LogsFragment :
             // are pure churn: a different level set is applied immediately, a count-only change
             // at most every SUMMARY_MIN_INTERVAL_MS
             val now = SystemClock.uptimeMillis()
+            val elapsed = now - lastSummaryUpdateAt
 
-            if (summaryLevelsChanged || now - lastSummaryUpdateAt >= SUMMARY_MIN_INTERVAL_MS) {
-                lastSummaryLevels = levels
-                lastSummaryCount = visibleCount
-                lastSummaryUpdateAt = now
+            if (summaryLevelsChanged || elapsed >= SUMMARY_MIN_INTERVAL_MS) {
+                summaryRefreshJob?.cancel()
+                summaryRefreshJob = null
+                applyLevelSummary(levels, visibleCount, now)
+            } else {
+                // Throttled - but never dropped: if the pipeline goes quiet right after a
+                // throttled tick there may be no next render, and the summary used to stay on
+                // the old count forever. Apply the latest values when the window ends.
+                pendingSummaryLevels = levels
+                pendingSummaryVisibleCount = visibleCount
 
-                val levelSummary = if (levels.isEmpty()) {
-                    null
-                } else {
-                    getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
-                        " · " + formatCount(visibleCount)
+                if (summaryRefreshJob?.isActive != true) {
+                    summaryRefreshJob = viewLifecycleOwner.lifecycleScope.launch {
+                        delay(SUMMARY_MIN_INTERVAL_MS - elapsed)
+
+                        val pendingLevels = pendingSummaryLevels ?: return@launch
+                        val pendingCount = pendingSummaryVisibleCount
+
+                        if (!isAdded || view == null) return@launch
+                        if (pendingLevels == lastSummaryLevels && pendingCount == lastSummaryCount) {
+                            return@launch
+                        }
+
+                        binding.applyLevelSummary(pendingLevels, pendingCount, SystemClock.uptimeMillis())
+                    }
                 }
-
-                levelFilterSummary.text = levelSummary
-                levelFilterSummary.visibility = if (levelSummary == null) View.GONE else View.VISIBLE
             }
         }
 
@@ -1158,6 +1275,33 @@ internal class LogsFragment :
         if (placeholderText != lastPlaceholderText) {
             lastPlaceholderText = placeholderText
             placeholderLayout.placeholderText.setText(placeholderText)
+        }
+    }
+
+    /** Applies the "showing levels: ... · N" summary and records what was applied. */
+    private fun FragmentLogsBinding.applyLevelSummary(
+        levels: Set<LogLevel>,
+        visibleCount: Int,
+        now: Long,
+    ) {
+        lastSummaryLevels = levels
+        lastSummaryCount = visibleCount
+        lastSummaryUpdateAt = now
+
+        val levelSummary = if (levels.isEmpty()) {
+            null
+        } else {
+            getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
+                " · " + formatCount(visibleCount)
+        }
+
+        if (levelFilterSummary.text?.toString() != levelSummary) {
+            levelFilterSummary.text = levelSummary
+        }
+
+        val visibility = if (levelSummary == null) View.GONE else View.VISIBLE
+        if (levelFilterSummary.visibility != visibility) {
+            levelFilterSummary.visibility = visibility
         }
     }
 

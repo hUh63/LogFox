@@ -39,6 +39,12 @@ interface VirtualDisplayUseCase {
     /** Whether the privileged channel needed to create a display exists right now. */
     suspend fun isSupported(): Boolean
 
+    /**
+     * Whether [nonce] is the one attached to the most recent log window launch. The exported
+     * log window activity rejects intents whose nonce does not match.
+     */
+    fun isLogWindowNonceValid(nonce: String?): Boolean = true
+
     /** Display id of a running host, or null when nothing is running. */
     suspend fun runningDisplayId(): Int?
 

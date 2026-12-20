@@ -10,6 +10,7 @@ import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -67,7 +68,16 @@ class SearchLogsTool(
                 add(
                     "regex",
                     JsonObject().apply {
-                        addProperty("type", "boolean")
+                        // Accepted as a boolean flag or as a pattern string (the sibling tools
+                        // take a string); a strict client that only sees "boolean" would drop
+                        // the string form from its generated schema
+                        add(
+                            "oneOf",
+                            JsonArray().apply {
+                                add(JsonObject().apply { addProperty("type", "boolean") })
+                                add(JsonObject().apply { addProperty("type", "string") })
+                            },
+                        )
                         addProperty(
                             "description",
                             "Treat query as a Kotlin/Java regular expression. A string value is " +

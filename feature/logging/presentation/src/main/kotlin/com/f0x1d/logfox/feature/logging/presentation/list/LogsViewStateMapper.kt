@@ -174,6 +174,7 @@ internal class LogsViewStateMapper @Inject constructor(
     @Volatile
     private var last: Snapshot? = null
 
+    @Synchronized
     override fun map(state: LogsState): LogsViewState {
         val input = state.logs
         val prev = last
@@ -226,7 +227,13 @@ internal class LogsViewStateMapper @Inject constructor(
                 val keptFrom = firstIndexAtLeastId(previousInput, input[0].id)
                 val previousTail = if (tailReplaced) previousInput.size - 1 else previousInput.size
                 val overlap = previousTail - keptFrom
-                val retained = endIndex
+                // Number of old lines kept at the head of the new snapshot. When the tail was
+                // replaced, previousLast is gone (previousTail already excludes it) and the
+                // retained prefix ends right before it; otherwise the previous last line is
+                // still there at endIndex, so the prefix covers endIndex + 1 lines. Without
+                // the +1 the prefix length was always one short of `overlap` for plain
+                // appends, so the incremental path never ran outside continuation lines.
+                val retained = if (tailReplaced) endIndex else endIndex + 1
                 val middle = retained ushr 1
 
                 // The retained prefix has the same length and the head and middle lines are the

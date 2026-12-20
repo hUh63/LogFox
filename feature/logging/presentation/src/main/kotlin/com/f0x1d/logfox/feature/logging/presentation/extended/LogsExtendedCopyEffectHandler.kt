@@ -4,7 +4,9 @@ import com.f0x1d.logfox.core.di.DefaultDispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.logging.api.domain.FormatLogLineUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetSelectedLogLinesFlowUseCase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
@@ -23,12 +25,26 @@ internal class LogsExtendedCopyEffectHandler @Inject constructor(
             is LogsExtendedCopySideEffect.LoadSelectedLines -> {
                 getSelectedLogLinesFlowUseCase()
                     .map { lines ->
-                        lines.joinToString("\n") { line ->
-                            formatLogLineUseCase(line)
-                        }
-                    }.flowOn(defaultDispatcher)
+                        // One formatting call for the whole list takes a single snapshot of the
+                        // display settings; the single-line overload read ~8 preferences per
+                        // line, i.e. tens of thousands of reads per update on a large selection,
+                        // and the selection flow emits several times a second while the buffer
+                        // is full.
+                        formatLogLineUseCase(lines).joinToString("\n")
+                    }
+                    // The same selection re-emitted (a tick that evicted an unrelated line)
+                    // must not push a multi-megabyte string through the UI again.
+                    .distinctUntilChanged()
+                    .flowOn(defaultDispatcher)
                     .collect { text ->
-                        onCommand(LogsExtendedCopyCommand.TextLoaded(text))
+                        try {
+                            onCommand(LogsExtendedCopyCommand.TextLoaded(text))
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (throwable: Throwable) {
+                            // One bad emission must not end the only collector of the screen
+                            throwable.printStackTrace()
+                        }
                     }
             }
         }

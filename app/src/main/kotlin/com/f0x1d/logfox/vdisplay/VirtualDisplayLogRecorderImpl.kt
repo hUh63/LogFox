@@ -95,8 +95,25 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     private var writtenBytes = 0L
     private var recordingJob: Job? = null
 
+    /**
+     * Set when the collector died on an unexpected error and the session still has to be
+     * finalized. The cleanup runs under [sessionMutex] (from start(), or from the collector
+     * itself when it was not cancelled) so a concurrent start() can never hand out a session
+     * whose writer has already been closed.
+     */
+    @Volatile
+    private var needsFinalize = false
+
     override suspend fun start(filter: VirtualDisplayFilter): Boolean = sessionMutex.withLock {
-        if (stateValue.value == VirtualDisplayLogRecordingState.RECORDING) return true
+        if (stateValue.value == VirtualDisplayLogRecordingState.RECORDING) {
+            if (!needsFinalize) return true
+
+            // The previous session failed without finishing its cleanup (its coroutine was
+            // cancelled before it could take the lock): finalize it now and start fresh instead
+            // of returning true for a session that no longer exists.
+            needsFinalize = false
+            finalizeAfterFailureLocked()
+        }
 
         try {
             val started = withContext(ioDispatcher) {
@@ -131,7 +148,24 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                         // An uncaught throwable on this supervisor scope would hit the default
                         // uncaught handler and kill the process; keep the session stoppable
                         Log.w(TAG, "virtual display log recording stopped unexpectedly", throwable)
-                        finalizeAfterFailure()
+                        needsFinalize = true
+
+                        // Only finalize here when this coroutine was not cancelled. A cancel
+                        // comes from stop(), which holds sessionMutex while joining this job -
+                        // waiting for that lock here would deadlock; stop() does the cleanup.
+                        if (isActive) {
+                            try {
+                                sessionMutex.withLock {
+                                    if (needsFinalize) {
+                                        needsFinalize = false
+                                        finalizeAfterFailureLocked()
+                                    }
+                                }
+                            } catch (cancellation: CancellationException) {
+                                // stop() took the lock first; it will clean up
+                                throw cancellation
+                            }
+                        }
                     }
                 }
                 true
@@ -225,7 +259,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
      * RECORDING forever: the REC indicator kept lying, the stream leaked and start() refused
      * every new session.
      */
-    private suspend fun finalizeAfterFailure() = withContext(NonCancellable + ioDispatcher) {
+    private suspend fun finalizeAfterFailureLocked() = withContext(ioDispatcher) {
         runCatching { writer?.close() }
         writer = null
 
@@ -254,6 +288,8 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         recordingTime = 0L
         writtenLines = 0
         writtenBytes = 0L
+        recordingJob = null
+        needsFinalize = false
         stateValue.value = VirtualDisplayLogRecordingState.IDLE
     }
 

@@ -20,5 +20,12 @@ data class VirtualDisplayFilter(
         const val EXTRA_LEVELS = "com.f0x1d.logfox.vd.levels"
         const val EXTRA_QUERY = "com.f0x1d.logfox.vd.query"
         const val EXTRA_CASE_SENSITIVE = "com.f0x1d.logfox.vd.case_sensitive"
+
+        /**
+         * Per-launch nonce. The log window activity is exported (the shell has to be able to
+         * start it on the virtual display); this extra proves the intent came from the app's
+         * own process, so no other app can launch it onto a display of its own and read logs.
+         */
+        const val EXTRA_NONCE = "com.f0x1d.logfox.vd.nonce"
     }
 }

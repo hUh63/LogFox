@@ -534,15 +534,16 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
      * Mirrors [LogsViewStateMapper] exactly: the toolbar counts only lines that survived the
      * query and the user filters, so copy/export must use the same set. It previously ignored
      * both, which put invisible lines into the clipboard and into exported files.
+     *
+     * It now goes through [visibleLineMatcher] like the selection paths do. The old
+     * `filterAndSearch` helper only knew the plain (normal) search: in inverted mode it returned
+     * the exact complement of what the screen showed, and in regex mode it did a literal
+     * contains() - so "save current logs" wrote a different file than the list on screen.
      */
-    private fun LogsState.visibleLogs(): List<LogLine> =
-        logs.filterAndSearch(
-            filters = filters,
-            query = query,
-            caseSensitive = caseSensitive,
-        ).let { lines -> if (levelFilters.isEmpty()) lines else lines.filter { it.level in levelFilters } }
-            .let { lines -> if (crashOnly) lines.filter(LogCrashFocus::matches) else lines }
-            .let { lines -> if (secretsOnly) lines.filter(LogSecretFocus::matches) else lines }
+    private fun LogsState.visibleLogs(): List<LogLine> {
+        val visible = visibleLineMatcher()
+        return logs.filter(visible)
+    }
 
     private fun LogsState.logsByIds(ids: Set<Long>): List<LogLine> {
         if (ids.isEmpty()) return emptyList()

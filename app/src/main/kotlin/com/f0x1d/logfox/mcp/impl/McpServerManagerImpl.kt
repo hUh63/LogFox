@@ -1,6 +1,8 @@
 package com.f0x1d.logfox.mcp.impl
 
 import android.content.Context
+import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
+import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
 import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
@@ -22,7 +24,9 @@ import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
+import com.f0x1d.logfox.mcp.impl.tools.ApkScanTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.CrashesTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogTimelineTool
 import com.f0x1d.logfox.mcp.impl.tools.NotesTool
@@ -60,6 +64,8 @@ class McpServerManagerImpl @Inject constructor(
     private val playVirtualDisplayRecordingUseCase: PlayVirtualDisplayRecordingUseCase,
     private val virtualDisplayLogRecorder: VirtualDisplayLogRecorder,
     private val clearLogsUseCase: ClearLogsUseCase,
+    private val getAllCrashesFlowUseCase: GetAllCrashesFlowUseCase,
+    private val getCrashAndLogByIdFlowUseCase: GetCrashAndLogByIdFlowUseCase,
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val updateQueryUseCase: UpdateQueryUseCase,
     private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
@@ -334,6 +340,11 @@ class McpServerManagerImpl @Inject constructor(
                 updateQueryUseCase = updateQueryUseCase,
             ),
             ClearLogsTool(clearLogsUseCase = clearLogsUseCase),
+            CrashesTool(
+                getAllCrashesFlowUseCase = getAllCrashesFlowUseCase,
+                getCrashAndLogByIdFlowUseCase = getCrashAndLogByIdFlowUseCase,
+            ),
+            ApkScanTool(context = context),
             StoredLogsTool(context = context),
             SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),

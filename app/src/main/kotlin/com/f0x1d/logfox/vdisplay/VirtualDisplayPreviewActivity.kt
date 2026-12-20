@@ -91,6 +91,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     @Volatile
     private var streamActive = false
 
+    /**
+     * The host could not stream (legacy jar or a stream that produced no frame). Remembered for
+     * the rest of this session so that every refreshNow() (each tap/key/script) does not start a
+     * new 2.5 s first-frame wait before falling back to polling.
+     */
+    private var streamUnsupported = false
+
     /** Whether the display is currently known to be running. */
     @Volatile
     private var displayRunning = true
@@ -535,7 +542,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             // stop streaming, which permanently degraded live preview to slow per-frame polling.
             if (previous != null) previous.join()
 
-            var allowStream = true
+            var allowStream = !streamUnsupported
 
             while (isActive && displayRunning) {
                 if (allowStream) {
@@ -557,10 +564,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     if (!isActive || !displayRunning) break
 
                     if (streamedFrames > 0) {
+                        streamUnsupported = false
                         delay(STREAM_RESTART_DELAY_MS)
                         continue
                     }
 
+                    // No frame at all: the host does not stream here. Do not pay the first-frame
+                    // timeout again on the next loop restart (every action calls refreshNow).
+                    streamUnsupported = true
                     allowStream = false
                 }
 
@@ -581,7 +592,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     }
                 }
 
-                allowStream = true
+                allowStream = !streamUnsupported
             }
         }
     }
@@ -808,6 +819,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private fun onDisplayStarted(displayId: Int) {
         displayRunning = true
         cachedDisplayId = displayId
+        streamUnsupported = false
         hasFrame = false
         lastGeometryRefreshAt = 0L
         lastStatusSignature = ""
@@ -826,6 +838,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private fun onDisplayStopped(fromLoop: Boolean = false) {
         displayRunning = false
         streamActive = false
+        streamUnsupported = false
 
         if (!fromLoop) {
             // Cancelled only; the reference stays so a later startCaptureLoop() can join its

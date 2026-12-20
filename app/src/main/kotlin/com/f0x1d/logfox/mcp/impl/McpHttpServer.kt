@@ -202,31 +202,21 @@ internal class McpHttpServer(
 
             // Bounded concurrency: every accepted connection used to get its own coroutine on
             // the shared Dispatchers.IO pool, so enough idle clients starved the whole app.
-            // The permit is taken inside the coroutine so a cancellation either never takes it
-            // or runs the finally - otherwise a cancelled accept leaked the socket and the slot.
+            //
+            // A slot is taken with tryAcquire: waiting in acquire() (even bounded to 15 s) kept
+            // accepting sockets while every slot was pinned, so a LAN attacker could pile up
+            // thousands of file descriptors before EMFILE. When all slots are busy the new
+            // socket is simply closed.
             scope.launch {
-                var acquired = false
+                if (!clientSemaphore.tryAcquire()) {
+                    runCatching { client.close() }
+                    return@launch
+                }
 
                 try {
-                    // Waiting for a slot must not be unbounded: an accept loop kept accepting
-                    // sockets while every coroutine sat in acquire() forever once all slots were
-                    // pinned, accumulating sockets until EMFILE
-                    val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
-                        clientSemaphore.acquire()
-                    } != null
-
-                    if (!admitted) return@launch
-
-                    acquired = true
-
                     handleClient(client)
                 } finally {
-                    if (acquired) {
-                        clientSemaphore.release()
-                    } else {
-                        // Cancelled before the slot was taken: the socket is nobody's now
-                        runCatching { client.close() }
-                    }
+                    clientSemaphore.release()
                 }
             }
         }
@@ -245,6 +235,11 @@ internal class McpHttpServer(
             val output = ConnectionOutput(client.getOutputStream())
 
             var served = 0
+            // Anonymous /mcp requests (no Mcp-Session-Id) used to share one "http-anon"
+            // cancellation scope for the whole server, so one client's notifications/cancelled
+            // could cancel another client's request with the same JSON-RPC id. The connection id
+            // gives every socket its own scope.
+            val connectionId = UUID.randomUUID().toString().substring(0, 8)
 
             // HTTP/1.1 keep-alive. Every tool call used to cost a TCP handshake, a fresh
             // coroutine and a fresh set of buffered streams - and an assistant that polls
@@ -254,12 +249,18 @@ internal class McpHttpServer(
             // Only requests whose body was fully consumed may be followed by another one:
             // readRequest closes the connection itself for oversized or unauthorized bodies.
             while (running.get()) {
-                val request = readRequest(input) ?: break
+                val request = readRequest(input)?.copy(connectionId = connectionId) ?: break
 
                 requestsServed.incrementAndGet()
 
                 val streaming = isStreamingPath(request)
                 val startedAt = System.nanoTime()
+
+                // HEAD must get the headers of the GET response but no body (RFC 9110). Writing
+                // the body left those bytes in the keep-alive socket, where the client parsed
+                // them as the status line of its next response.
+                val routeOutput: OutputStream =
+                    if (request.method == "HEAD") HeadOnlyOutputStream(output) else output
 
                 // The last response on this connection says Connection: close instead of
                 // keep-alive: a client that reused a socket the server is about to close hit
@@ -287,7 +288,7 @@ internal class McpHttpServer(
                     }
 
                     try {
-                        route(request, output)
+                        route(request, routeOutput)
                     } finally {
                         activeStreams.decrementAndGet()
                     }
@@ -308,7 +309,7 @@ internal class McpHttpServer(
                     }
 
                     try {
-                        route(request, output)
+                        route(request, routeOutput)
                     } finally {
                         requestSemaphore.release()
                     }
@@ -345,9 +346,11 @@ internal class McpHttpServer(
 
     /** Requests that switch the socket into a long-lived stream and cannot be reused. */
     private fun isStreamingPath(request: HttpRequest): Boolean =
-        request.path == "/sse" ||
-            request.path == "/mcp/sse" ||
-            request.path == "/logs"
+        request.method != "HEAD" && (
+            request.path == "/sse" ||
+                request.path == "/mcp/sse" ||
+                request.path == "/logs"
+            )
 
     /** Encoded once: every request used to allocate it (twice per request). */
     private val expectedTokenBytes: ByteArray by lazy { token.toByteArray() }
@@ -804,7 +807,7 @@ internal class McpHttpServer(
         // a global id map let another client's notifications/cancelled (or a same-id request)
         // abort this session's long tool call
         val sessionScope = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
-            ?.let { "http:$it" } ?: "http-anon"
+            ?.let { "http:$it" } ?: "http-anon:${request.connectionId}"
 
         val response = try {
             val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
@@ -844,7 +847,16 @@ internal class McpHttpServer(
     private fun handleMcpDelete(request: HttpRequest, output: OutputStream) {
         val sessionId = request.headers[HEADER_SESSION_ID.lowercase()]
 
-        if (sessionId != null) httpSessionIds.remove(sessionId)
+        // Streamable HTTP: DELETE on an unknown session is 404; a 204 would tell the client the
+        // session was terminated normally, so a client with a stale id would never re-initialize
+        if (sessionId == null || httpSessionIds.remove(sessionId) == null) {
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Unknown session") },
+                status = "404 Not Found",
+            )
+            return
+        }
 
         writeResponse(output, "204 No Content", CONTENT_TYPE_TEXT, ByteArray(0))
     }
@@ -1270,15 +1282,17 @@ internal class McpHttpServer(
         // the client while it parsed it. Truncation is explicit so a caller knows to narrow
         // the query instead of silently losing lines.
         var used = 0
+        var imageUsed = 0
 
         for (block in blocks) {
             if (block.type == ContentBlock.TYPE_IMAGE) {
                 val data = block.base64.orEmpty()
 
-                // Images count towards the same response budget as text: before they bypassed
-                // MAX_CONTENT_CHARS completely, so one preview could put ~3 MB on the wire
-                val remainingBudget = MAX_CONTENT_CHARS - used
-                val imageCap = minOf(MAX_IMAGE_CHARS, remainingBudget)
+                // Images have their own budget. They used to share the text budget, whose
+                // 256k chars are always smaller than MAX_IMAGE_CHARS: the real cap was ~192 KB
+                // of JPEG, so every normal screen preview (100-250 KB) was silently replaced
+                // by "[image omitted]" while the agent had no way to see the hidden display.
+                val imageCap = MAX_IMAGE_CHARS - imageUsed
 
                 if (data.length <= imageCap) {
                     add(
@@ -1288,9 +1302,9 @@ internal class McpHttpServer(
                             addProperty("mimeType", block.mimeType ?: "image/png")
                         },
                     )
-                    used += data.length
+                    imageUsed += data.length
                 } else {
-                    add(textBlockJson("[image omitted: ${data.length} base64 chars exceeds the remaining response budget $imageCap]"))
+                    add(textBlockJson("[image omitted: ${data.length} base64 chars exceeds the image budget $imageCap]"))
                 }
 
                 continue
@@ -1685,16 +1699,24 @@ internal class McpHttpServer(
 
     private class LineTooLongException : Exception()
 
+    private class HeaderTimeoutException : Exception()
+
     private fun readRequest(input: BufferedInputStream): HttpRequest? = try {
         readRequestInner(input)
     } catch (tooLong: LineTooLongException) {
         // A header line over the limit used to end the header block mid-way: the rest of the
         // headers was read as the body, or as the next request line on a reused socket
         null
+    } catch (timeout: HeaderTimeoutException) {
+        // Slowloris: a socket read timeout only fires between reads, so one byte every 14 s kept
+        // a connection alive forever. The header block now has a hard wall-clock deadline.
+        null
     }
 
     private fun readRequestInner(input: BufferedInputStream): HttpRequest? {
-        val requestLine = readLine(input) ?: return null
+        val headerDeadline = SystemClock.elapsedRealtime() + HEADER_PHASE_TIMEOUT_MS
+
+        val requestLine = readLine(input, headerDeadline) ?: return null
         val parts = requestLine.split(' ')
 
         if (parts.size < 2) {
@@ -1709,7 +1731,7 @@ internal class McpHttpServer(
         var headerCount = 0
 
         while (true) {
-            val line = readLine(input) ?: break
+            val line = readLine(input, headerDeadline) ?: break
 
             if (line.isEmpty()) {
                 break
@@ -1827,11 +1849,18 @@ internal class McpHttpServer(
         return String(buffer, 0, read, Charsets.UTF_8)
     }
 
-    private fun readLine(input: BufferedInputStream): String? {
+    private fun readLine(input: BufferedInputStream, deadlineAt: Long = Long.MAX_VALUE): String? {
         val buffer = ByteArrayOutputStream(128)
+        var checked = 0
 
         while (true) {
             val byte = input.read()
+
+            // Checked every 32 bytes: reading a char is already a syscall, reading the clock
+            // for each of them would double the cost of the header parser
+            if ((++checked and 0x1F) == 0 && SystemClock.elapsedRealtime() > deadlineAt) {
+                throw HeaderTimeoutException()
+            }
 
             if (byte == -1) {
                 return if (buffer.size() == 0) null else buffer.toString("UTF-8")
@@ -1900,7 +1929,13 @@ internal class McpHttpServer(
             // extraHeaders and wins over this default.
             if (extraHeaders.keys.none { it.equals("connection", ignoreCase = true) }) {
                 // The last response of a capped connection announces the close it is about to do
-                if ((output as? ConnectionOutput)?.closing == true) {
+                val closing = when (output) {
+                    is ConnectionOutput -> output.closing
+                    is HeadOnlyOutputStream -> output.closing
+                    else -> false
+                }
+
+                if (closing) {
                     append("Connection: close\r\n")
                 } else {
                     append("Connection: keep-alive\r\n")
@@ -2031,6 +2066,71 @@ internal class McpHttpServer(
         val channel = Channel<JsonObject>(capacity = 16)
     }
 
+    /**
+     * Lets the first write (the response head) through and drops everything after it.
+     *
+     * Used for HEAD: the head is written with the same Content-Length the GET response would
+     * carry, but the body is skipped. The head is buffered until its terminating empty line,
+     * because writeHead and writeJson call write() separately.
+     */
+    private class HeadOnlyOutputStream(private val delegate: ConnectionOutput) : OutputStream() {
+        private val head = ByteArrayOutputStream(256)
+        private var headWritten = false
+        private var headerDone = false
+
+        val closing: Boolean get() = delegate.closing
+
+        override fun write(b: Int) {
+            if (headerDone) return
+
+            head.write(b)
+
+            if (b == '\n'.code && endsWithHeaderBreak()) finishHead()
+        }
+
+        override fun write(b: ByteArray) = write(b, 0, b.size)
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (headerDone) return
+
+            if (head.size() + len > MAX_HEADERS_BYTES_FOR_HEAD) {
+                // Pathological header: give up on the filtering and let it through unchanged
+                finishHead()
+                delegate.write(b, off, len)
+                return
+            }
+
+            head.write(b, off, len)
+
+            if (endsWithHeaderBreak()) finishHead()
+        }
+
+        private fun endsWithHeaderBreak(): Boolean {
+            val size = head.size()
+
+            return size >= 4 &&
+                head.toByteArray()[size - 4] == '\r'.code.toByte() &&
+                head.toByteArray()[size - 3] == '\n'.code.toByte() &&
+                head.toByteArray()[size - 2] == '\r'.code.toByte() &&
+                head.toByteArray()[size - 1] == '\n'.code.toByte()
+        }
+
+        private fun finishHead() {
+            if (headerDone) return
+
+            headerDone = true
+            headWritten = true
+            val bytes = head.toByteArray()
+            delegate.write(bytes)
+        }
+
+        override fun flush() {
+            if (headWritten) delegate.flush()
+        }
+
+        override fun close() = delegate.close()
+    }
+
     /** Delegating output stream that tells writeHead the connection is closing after this response. */
     private class ConnectionOutput(private val delegate: OutputStream) : OutputStream() {
         @Volatile
@@ -2056,6 +2156,8 @@ internal class McpHttpServer(
         val headers: Map<String, String> = emptyMap(),
         /** Whether another request may follow this one on the same socket. */
         val keepAlive: Boolean = true,
+        /** Per-socket id, used to scope anonymous MCP requests away from each other. */
+        val connectionId: String = "",
     )
 
     private data class McpResource(
@@ -2188,6 +2290,12 @@ internal class McpHttpServer(
 
         /** Longest a request may wait for a free execution slot before it is rejected. */
         private const val QUEUE_TIMEOUT_MS = 15_000L
+
+        /** Wall-clock budget for reading a whole request head (slowloris protection). */
+        private const val HEADER_PHASE_TIMEOUT_MS = 8_000L
+
+        /** Beyond this a HEAD response head is considered pathological and is not buffered. */
+        private const val MAX_HEADERS_BYTES_FOR_HEAD = 64 * 1024
 
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */
         private const val REQUEST_TIMEOUT_MS = 30_000L

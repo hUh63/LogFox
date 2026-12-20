@@ -33,6 +33,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -248,20 +249,28 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // Only tear the host down under the lifecycle lock: a concurrent start() may be
                 // launching a new host right now, and the old unlocked pkill/rm killed it and
                 // left start() reporting Ready for a display that no longer existed
-                if (lifecycleMutex.tryLock()) {
+                val tornDown = lifecycleMutex.tryLock()
+
+                if (tornDown) {
                     try {
                         runCatching { stopHost() }
                     } finally {
                         lifecycleMutex.unlock()
                     }
+
+                    knownDisplayId = null
+                    hostSuspectDead = false
+                    lastEmptyStateAt = SystemClock.elapsedRealtime()
+                    finishLogRecordingIfActive()
                 } else {
-                    // Leave the stale state file: the next locked start/stop cleans it up
+                    // Someone (start/stop) holds the lock: leave its display id alone and keep
+                    // the state file for the next locked call to clean up. This branch used to
+                    // clear knownDisplayId and immediately reset hostSuspectDead to false,
+                    // which both defeated the "suspect dead" hand-off and made a concurrent
+                    // start()'s display look gone - stopping the preview stream and closing
+                    // the active log recording for a display that was just coming up.
                     hostSuspectDead = true
                 }
-                knownDisplayId = null
-                hostSuspectDead = false
-                lastEmptyStateAt = SystemClock.elapsedRealtime()
-                finishLogRecordingIfActive()
 
                 null
             }
@@ -355,7 +364,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     knownDisplayId = null
                 }
 
-                if (!isAdaptiveDisabled()) {
+                // The adaptive jar is built with d8 --min-api 26 (dex 038): API 24/25 cannot load
+                // it, so probing it there only costs a deploy + app_process start every time
+                if (!isAdaptiveDisabled() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                     // Preferred build: display size/density read from the real main display
                     val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = safeSize)
 
@@ -818,10 +829,21 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     private fun readFully(input: InputStream, buffer: ByteArray): Boolean {
         var offset = 0
+        var consecutiveZeros = 0
 
         while (offset < buffer.size) {
             val read = runCatching { input.read(buffer, offset, buffer.size - offset) }.getOrDefault(-1)
             if (read < 0) return false
+
+            // Some pipes / a concurrently closed stream return 0 instead of -1: adding it and
+            // looping would spin this IO thread at 100% forever
+            if (read == 0) {
+                if (Thread.currentThread().isInterrupted) return false
+                if (++consecutiveZeros > 64) return false
+                continue
+            }
+
+            consecutiveZeros = 0
             offset += read
         }
 
@@ -1272,7 +1294,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         ?.trim()
         ?.toIntOrNull()
 
+    @Volatile
+    private var logWindowNonce: String = ""
+
+    override fun isLogWindowNonceValid(nonce: String?): Boolean {
+        val current = logWindowNonce
+
+        return nonce != null && current.isNotEmpty() && nonce == current
+    }
+
     private suspend fun showOnDisplay(displayId: Int, filter: VirtualDisplayFilter): Boolean = runCatching {
+        val nonce = UUID.randomUUID().toString()
+        logWindowNonce = nonce
+
         val command = mutableListOf(
             "am",
             "start",
@@ -1280,6 +1314,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             displayId.toString(),
             "-n",
             "${context.packageName}/$LOGS_ACTIVITY",
+            "--es",
+            VirtualDisplayFilter.EXTRA_NONCE,
+            nonce,
         )
 
         if (filter.levels.isNotEmpty()) {

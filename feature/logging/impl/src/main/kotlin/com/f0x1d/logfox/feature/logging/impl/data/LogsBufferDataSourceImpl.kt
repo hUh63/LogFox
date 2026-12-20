@@ -59,7 +59,7 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             if (blocks.isEmpty() || tailFill == BLOCK_SIZE) {
                 blocks.add(arrayOfNulls(BLOCK_SIZE))
                 tailFill = 0
-            } else if (snapshot?.shares(blocks.last()) == true) {
+            } else if (snapshot?.references(blocks.last()) == true) {
                 // The block a live snapshot still reads is about to be written: give the buffer
                 // its own copy and let the snapshot keep the untouched one
                 blocks[blocks.size - 1] = blocks[blocks.size - 1].copyOf()
@@ -73,9 +73,12 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             while (total > effectiveLimit && blocks.isNotEmpty()) {
                 var first = blocks[0]
 
-                // A live snapshot still reads the slots about to be evicted: copy the block
-                // first so nulling them cannot change a snapshot promised to be immutable
-                if (snapshot?.referencesHead(first) == true) {
+                // A live snapshot still reads the slots about to be evicted - not only when
+                // this is its first block: once the head block was dropped from the buffer, the
+                // NEXT block is the snapshot's *second* block and was being nulled in place,
+                // punching holes into every snapshot handed out before. Any block a snapshot
+                // references must be copied before it is mutated.
+                if (snapshot?.references(first) == true) {
                     first = first.copyOf()
                     blocks[0] = first
                 }
@@ -130,16 +133,22 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         val revision: Long,
     ) : AbstractList<LogLine>() {
 
-        fun shares(block: Array<LogLine?>): Boolean =
-            blockRefs.isNotEmpty() && blockRefs[blockRefs.size - 1] === block
-
         /**
-         * Whether this snapshot still reads [block] at the head (used for copy-on-evict).
-         * Only blocks[0] is ever mutated in place, so checking the first referenced block is
-         * enough; scanning every block on each evicted line was wasted work on the hot path.
+         * Whether this snapshot still reads [block] anywhere (used for copy-on-write).
+         *
+         * This used to check only blockRefs[0]: after the head block was evicted from the
+         * buffer, the next block (blockRefs[1] of this snapshot) was mutated in place and the
+         * snapshot's slots were nulled - reading it then threw IllegalStateException("unfilled
+         * slot"), which froze the log list for good. A snapshot spans only a few dozen block
+         * pointers, so an identity scan is cheap next to the mutation it protects.
          */
-        fun referencesHead(block: Array<LogLine?>): Boolean =
-            blockRefs.isNotEmpty() && blockRefs[0] === block
+        fun references(block: Array<LogLine?>): Boolean {
+            for (index in blockRefs.indices) {
+                if (blockRefs[index] === block) return true
+            }
+
+            return false
+        }
 
         /**
          * Walks the blocks instead of indexing through [get]: a full pass over a 10k-line
@@ -183,6 +192,13 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             return blockRefs[blockIndex][position - blockIndex * BLOCK_SIZE]
                 ?: throw IllegalStateException("unfilled slot at $position")
         }
+
+        // Identity equality: every snapshot is immutable and uniquely identified by its
+        // revision. AbstractList.equals compared all 10k lines element by element on every
+        // MutableStateFlow write and every LogsState data-class equality check.
+        override fun equals(other: Any?): Boolean = this === other
+
+        override fun hashCode(): Int = System.identityHashCode(this)
     }
 
     private companion object {

@@ -52,7 +52,8 @@ class QueryTool(
             },
         )
 
-        add("required", JsonArray().apply { add("action") })
+        // 'action' is documented and implemented as optional (default: get); declaring it
+        // required made strict clients reject the get call they wanted to make
     }
 
     override val outputSchema: JsonObject = queryOutputSchema
