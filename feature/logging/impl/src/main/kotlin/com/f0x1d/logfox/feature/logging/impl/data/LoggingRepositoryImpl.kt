@@ -246,9 +246,9 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
             // Closing the pipe read end interrupts a readLine() that is blocked on a pipe
             // still held open by a surviving grandchild: Thread.interrupt() alone cannot wake it
-            runCatching { process.inputStream.close() }
-            runCatching { process.errorStream.close() }
-            runCatching { process.outputStream.close() }
+            runCatching { process.output.close() }
+            runCatching { process.error.close() }
+            runCatching { process.input.close() }
 
             // The reader thread exits on EOF once the process is gone; give it a bounded
             // moment, then interrupt it. A child that survives the kill (a grandchild holding
