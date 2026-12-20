@@ -34,6 +34,12 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/secrets_only_item"
+        android:title="@string/logs_secrets_only"
+        android:checkable="true"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/keep_screen_on_item"
         android:title="@string/logs_keep_screen_on"
         android:checkable="true"

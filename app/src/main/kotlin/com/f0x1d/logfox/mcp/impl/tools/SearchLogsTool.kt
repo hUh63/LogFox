@@ -137,6 +137,12 @@ class SearchLogsTool(
             ?.takeIf { it.isNotEmpty() }
         val legacyRegex = runCatching { regexElement?.asBoolean }.getOrNull() ?: false
         val useRegex = (params.booleanOrNull("use_regex", false) || legacyRegex) || regexString != null
+        if (regexString != null && query.isNotBlank()) {
+            return ToolResult.Error(
+                "Pass either 'query' (text) or 'regex' (pattern), not both",
+                badRequest = true,
+            )
+        }
         val pattern = regexString ?: query
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }

@@ -156,6 +156,7 @@ class StoredLogsTool(
         val file = resolve(path)
             ?: return ToolResult.Error(
                 "No such file: $path. Call with list_only=true to see the available files.",
+                badRequest = true,
             )
 
         val text = readLimited(file, maxChars)

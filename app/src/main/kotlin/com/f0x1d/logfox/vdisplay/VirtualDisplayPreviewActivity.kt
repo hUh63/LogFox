@@ -520,11 +520,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         previous?.cancel()
 
         // A loop started while the activity is STOPPED (e.g. a replay finishing after Home)
-        // kept a Shizuku shell + FIFO reader + decoder running in the background
-        if (!displayRunning || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+        // kept a Shizuku shell + FIFO reader + decoder running in the background. Keep the
+        // reference to the cancelled job: clearing it made the next start skip previous.join()
+        // and race the old stream cleanup (which deleted the new stream request file)
+        if (!displayRunning) {
             captureJob = null
             return
         }
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
 
         captureJob = lifecycleScope.launch {
             // Wait for the old loop's stream cleanup first: its finally block removes the

@@ -399,6 +399,7 @@
     <string name="export_report_json">导出诊断报告（JSON）</string>
     <string name="export_report_txt">导出诊断报告（纯文本）</string>
     <string name="logs_crash_only">仅崩溃与错误</string>
+    <string name="logs_secrets_only">仅凭据与摘要（JWT/密钥/哈希）</string>
     <string name="logs_keep_screen_on">保持屏幕常亮</string>
     <string name="logs_search_mode">搜索模式</string>
     <string name="logs_search_mode_normal">普通</string>

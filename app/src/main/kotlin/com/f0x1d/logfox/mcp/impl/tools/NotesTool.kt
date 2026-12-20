@@ -436,7 +436,7 @@ class NotesTool(
             ?: return ToolResult.Error("'id' is required for action=update.")
 
         val existing = withContext(Dispatchers.IO) { getNoteOnceUseCase(id) }
-            ?: return ToolResult.Error("No note with id=$id")
+            ?: return ToolResult.Error("No note with id=$id", badRequest = true)
 
         // Missing fields keep their current value, so a caller can replace just the body without
         // resending the title

@@ -87,8 +87,8 @@ object CrashLogAnalyzer {
     fun analyze(rawLog: String): CrashAnalysis {
         if (rawLog.isBlank()) return CrashAnalysis.EMPTY
 
-        val text = focusSegment(rawLog)
-        val event = parseEvent(text)
+        // parseEvent focuses the segment itself; focusing here too scanned up to 1 MB twice
+        val event = parseEvent(rawLog)
         if (!event.hasContent) return CrashAnalysis.EMPTY
 
         return CrashAnalysis(

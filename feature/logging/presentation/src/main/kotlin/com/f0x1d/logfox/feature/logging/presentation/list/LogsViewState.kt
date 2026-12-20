@@ -13,6 +13,7 @@ internal data class LogsViewState(
     val searchMode: LogSearchMode,
     val levelFilters: Set<LogLevel>,
     val crashOnly: Boolean,
+    val secretsOnly: Boolean,
     val keepScreenOn: Boolean,
     val filters: List<UserFilter>,
     val selecting: Boolean,

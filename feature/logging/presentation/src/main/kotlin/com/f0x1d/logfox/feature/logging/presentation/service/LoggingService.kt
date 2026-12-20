@@ -193,7 +193,9 @@ class LoggingService : LifecycleService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        store.cancel()
+        // onCreate stops early when startForeground fails; cancelling an uninitialized store
+        // threw UninitializedPropertyAccessException from onDestroy and crashed the process
+        if (::store.isInitialized) store.cancel()
     }
 
     override fun onBind(intent: Intent): IBinder {

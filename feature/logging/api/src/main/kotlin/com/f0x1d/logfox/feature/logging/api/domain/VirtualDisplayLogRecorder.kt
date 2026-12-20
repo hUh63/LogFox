@@ -45,4 +45,7 @@ interface VirtualDisplayLogRecorder {
      * Returns null when no session was running.
      */
     suspend fun stop(): VirtualDisplayLogRecording?
+
+    /** Result of the last [stop] that actually saved a recording (null when nothing was saved). */
+    val lastStoppedRecording: VirtualDisplayLogRecording? get() = null
 }

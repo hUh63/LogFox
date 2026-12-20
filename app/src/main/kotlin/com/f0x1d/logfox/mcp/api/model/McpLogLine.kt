@@ -150,6 +150,9 @@ data class McpLogLine(
                     char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
                         char == '\b' || char == '\u000C' -> extra += 1
 
+                    // Gson is html-safe by default and escapes these five as \uXXXX (6 chars)
+                    char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' -> extra += 5
+
                     char < ' ' -> extra += 5
                 }
             }

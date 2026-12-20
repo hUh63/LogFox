@@ -71,6 +71,9 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     /** Consecutive "backend is not available" retries, used for back-off. */
     private var unsupportedRetries = 0
 
+    /** Guard so a slow crash dump write never overlaps itself across ticks. */
+    private val crashFlushRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
      * Last snapshot handed to the UI. The buffer returns the very same instance while nothing
      * arrived, so an identity check skips the whole update path on an idle tick.
@@ -465,8 +468,20 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 // A crash whose process died and nothing else logged stayed
                 // "collecting" forever: it was neither stored nor notified until some
                 // unrelated line arrived. This tick completes stale collections.
-                step("crash-flush") {
-                    flushPendingCrashesUseCase()
+                // Running it on this loop made a multi-MB dump write pause log pushes for
+                // hundreds of ms; fire it on the effect scope instead (one at a time).
+                if (crashFlushRunning.compareAndSet(false, true)) {
+                    effectScope.launch {
+                        try {
+                            flushPendingCrashesUseCase()
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (throwable: Throwable) {
+                            Timber.w(throwable, "Log pipeline step 'crash-flush' failed")
+                        } finally {
+                            crashFlushRunning.set(false)
+                        }
+                    }
                 }
             }
         }

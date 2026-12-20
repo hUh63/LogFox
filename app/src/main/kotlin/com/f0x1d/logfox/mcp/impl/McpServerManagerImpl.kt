@@ -218,9 +218,15 @@ class McpServerManagerImpl @Inject constructor(
                 ?.also { token ->
                     runCatching {
                         secret.edit().putString(PREF_MCP_SERVER_TOKEN, token).apply()
-                        preferences.edit().remove(PREF_MCP_SERVER_TOKEN).apply()
                     }
                 }
+
+        // Always drop the legacy copy from the default prefs file (the one included in Auto
+        // Backup): previously it was only removed while migrating, so a token already in the
+        // secret file stayed in the backed-up file forever
+        if (preferences.contains(PREF_MCP_SERVER_TOKEN)) {
+            runCatching { preferences.edit().remove(PREF_MCP_SERVER_TOKEN).apply() }
+        }
 
         // The toggle exists so LAN access can be used without a token when the user accepts
         // the risk; an empty token disables the check in McpHttpServer
@@ -244,6 +250,11 @@ class McpServerManagerImpl @Inject constructor(
     }
 
     private suspend fun stopLocked() {
+        // Static caches hold compiled NFAs and scan arrays; clear them even when the server
+        // object was never created in this process
+        runCatching { SafeRegex.clearCache() }
+        runCatching { LogSnapshotScan.clearCache() }
+
         if (server == null) {
             Timber.d("[MCP] Server not running, ignoring")
 

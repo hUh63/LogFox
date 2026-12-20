@@ -162,8 +162,20 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         // This activity is exported so the privileged shell can launch it on the virtual
         // display; without this check any third-party app could start it, put it on a virtual
         // display it owns and screenshot LogFox's buffered logcat (a confused-deputy leak)
-        val displayName = runCatching { displayManager.getDisplay(ownDisplayId)?.name }.getOrNull()
-        if (displayName != VIRTUAL_DISPLAY_NAME) {
+        val display = runCatching { displayManager.getDisplay(ownDisplayId) }.getOrNull()
+        // The name alone is not a secret: any app can create its own VirtualDisplay named
+        // "minivd" and launch this exported activity onto it. The host creates the display
+        // through the shell context, so require the shell as the owner as well (API 29+)
+        val owner = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            display?.ownerPackageName
+        } else {
+            null
+        }
+        // Fail closed only when the system reports an owner that is not the shell (or us):
+        // a third-party app's own VirtualDisplay always carries its own package name here,
+        // while some ROMs leave the field null for shell-created displays
+        val ownedByShell = owner == null || owner == SHELL_PACKAGE || owner == packageName
+        if (display?.name != VIRTUAL_DISPLAY_NAME || !ownedByShell) {
             finish()
             return
         }
@@ -694,6 +706,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         /** Display name assigned by tools/vd/VdMain.java (VirtualDisplay.NAME). */
         const val VIRTUAL_DISPLAY_NAME = "minivd"
+
+        /** Owner of the display created through the shell-hosted host process. */
+        const val SHELL_PACKAGE = "com.android.shell"
 
         const val MIN_TEXT_SIZE_SP = 6f
         const val MAX_TEXT_SIZE_SP = 24f

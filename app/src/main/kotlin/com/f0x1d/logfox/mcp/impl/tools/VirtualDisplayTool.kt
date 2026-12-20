@@ -229,6 +229,29 @@ class VirtualDisplayTool(
                         )
                     },
                 )
+                add(
+                    "background",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "action=record_play: return immediately and replay in the background " +
+                                "(poll record_play_status, stop with record_play_stop)",
+                        )
+                        addProperty("default", false)
+                    },
+                )
+                add(
+                    "case_sensitive",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "action=filter / log_window / start: case-sensitive text filter (default true)",
+                        )
+                        addProperty("default", true)
+                    },
+                )
             },
         )
         add(
@@ -361,6 +384,7 @@ class VirtualDisplayTool(
         val filter = VirtualDisplayFilter(
             levels = levels,
             query = params.stringOrNull("query")?.takeIf { it.isNotBlank() },
+            caseSensitive = caseSensitiveParam(params),
         )
 
         val size = params.stringOrNull("size")?.takeIf { it.isNotBlank() }
@@ -417,6 +441,7 @@ class VirtualDisplayTool(
             val filter = VirtualDisplayFilter(
                 levels = levels,
                 query = params.stringOrNull("query")?.takeIf { it.isNotBlank() },
+                caseSensitive = caseSensitiveParam(params),
             )
             val ok = runCatching { virtualDisplayUseCase.launchLogWindow(filter) }.getOrDefault(false)
 
@@ -608,6 +633,12 @@ class VirtualDisplayTool(
             is VirtualDisplayUseCase.Result.Failed -> ToolResult.Error(result.message)
         }
 
+    /** Shared `case_sensitive` parsing so filter / log_window / start agree. */
+    private fun caseSensitiveParam(params: JsonObject): Boolean = params.get("case_sensitive")
+        ?.takeIf { !it.isJsonNull }
+        ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
+        ?: true
+
     private suspend fun filter(params: JsonObject): ToolResult {
         val levels = params.jsonArrayOrNull("levels")
             ?.mapNotNull { element -> runCatching { element.asString }.getOrNull() }
@@ -616,9 +647,7 @@ class VirtualDisplayTool(
             .orEmpty()
 
         val query = params.stringOrNull("query")?.takeIf { it.isNotBlank() }
-        val caseSensitive = params.get("case_sensitive")
-            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
-            ?: true
+        val caseSensitive = caseSensitiveParam(params)
 
         val filter = VirtualDisplayFilter(
             levels = levels,
@@ -659,12 +688,23 @@ class VirtualDisplayTool(
 
         virtualDisplayUseCase.stop()
 
+        val saved = logRecorder.lastStoppedRecording
+        val suffix = when {
+            saved != null -> ", log recording saved: ${saved.title} (${saved.lines} lines)"
+            wasRecording -> ", log recording had no matching lines (nothing saved)"
+            else -> ""
+        }
+
         return ToolResult.text(
-            "virtual display stopped" + if (wasRecording) ", log recording saved" else "",
+            "virtual display stopped$suffix",
             JsonObject().apply {
                 addProperty("action", "stop")
                 addProperty("ok", true)
-                if (wasRecording) addProperty("log_recording_saved", true)
+                if (saved != null) {
+                    addProperty("log_recording_saved", true)
+                    addProperty("log_recording_title", saved.title)
+                    addProperty("log_recording_lines", saved.lines)
+                }
             },
         )
     }

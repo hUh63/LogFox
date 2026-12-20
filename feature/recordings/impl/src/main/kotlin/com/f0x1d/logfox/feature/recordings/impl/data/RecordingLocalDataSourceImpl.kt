@@ -115,7 +115,7 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
         cachedLimit = limit.coerceAtLeast(MIN_DUMP_BATCH)
         cachedLimitAt = now
 
-        return limit
+        return cachedLimit
     }
 
     private companion object {

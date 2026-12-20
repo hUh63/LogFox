@@ -37,6 +37,10 @@ internal val logWindowOutputSchema: JsonObject = objectSchema(
     "count" to prop("integer"),
     "first_id" to prop("integer"),
     "last_id" to prop("integer"),
+    "filter" to prop("string"),
+    "buffer_size" to prop("integer"),
+    "buffer_first_id" to prop("integer"),
+    "buffer_last_id" to prop("integer"),
     "timed_out" to prop("boolean"),
     "waited_ms" to prop("integer"),
     // read_logs(id=...) returns this shape instead of the window fields above
@@ -64,6 +68,9 @@ internal val clearedOutputSchema: JsonObject = objectSchema(
 
 internal val statsOutputSchema: JsonObject = objectSchema(
     "total" to prop("integer"),
+    "buffered" to prop("integer"),
+    "since_id" to prop("integer"),
+    "level" to prop("string"),
     "newest_id" to prop("integer"),
     "oldest_id" to prop("integer"),
     "levels" to prop("object"),

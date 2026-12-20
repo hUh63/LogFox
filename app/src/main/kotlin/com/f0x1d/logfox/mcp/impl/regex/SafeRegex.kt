@@ -139,10 +139,14 @@ internal object RegexSafety {
 
         var reason: String? = null
         var lastWasQuantifier = false
+        var topLevelQuantifiers = 0
 
         fun markQuantifier() {
             if (groupHasQuantifier.isEmpty()) {
-                // A quantifier at the top level is harmless on its own; nested ones are not
+                // A single top-level quantifier is harmless, but several wide ones (.*a.*a...)
+                // cause polynomial backtracking in the JDK engine and the CPU cannot be
+                // interrupted by a coroutine timeout
+                topLevelQuantifiers++
             } else {
                 groupHasQuantifier[groupHasQuantifier.size - 1] = true
             }
@@ -260,6 +264,7 @@ internal object RegexSafety {
         }
 
         val found = reason
+            ?: if (topLevelQuantifiers >= 2) "several top-level quantifiers (polynomial backtracking)" else null
 
         return if (found != null) Verdict.NeedsLinearEngine(found) else Verdict.Safe
     }

@@ -178,6 +178,12 @@ internal class LogsFragment :
      * level set and the selection, which is everything the result depends on.
      */
     private var lastRenderedPaused: Boolean? = null
+
+    /** Last menu check states / window flag applied; re-applying every tick relaid out the UI. */
+    private var lastRenderedCrashOnly: Boolean? = null
+    private var lastRenderedSecretsOnly: Boolean? = null
+    private var lastRenderedSearchMode: LogSearchMode? = null
+    private var lastRenderedKeepScreenOn: Boolean? = null
     private var lastRenderedSelecting: Boolean? = null
     private var lastRenderedSelectedCount: Int = -1
 
@@ -272,6 +278,10 @@ internal class LogsFragment :
         lastRenderedPaused = null
         lastRenderedSelecting = null
         lastRenderedSelectedCount = -1
+        lastRenderedCrashOnly = null
+        lastRenderedSecretsOnly = null
+        lastRenderedSearchMode = null
+        lastRenderedKeepScreenOn = null
 
         requireContext().isHorizontalOrientation.also { horizontalOrientation ->
             logsRecycler.applyInsetter {
@@ -368,6 +378,9 @@ internal class LogsFragment :
             }
             setClickListenerOn(R.id.crash_only_item) {
                 send(LogsCommand.ToggleCrashOnly)
+            }
+            setClickListenerOn(R.id.secrets_only_item) {
+                send(LogsCommand.ToggleSecretsOnly)
             }
             setClickListenerOn(R.id.keep_screen_on_item) {
                 send(LogsCommand.ToggleKeepScreenOn)
@@ -844,19 +857,34 @@ internal class LogsFragment :
     }
 
     override fun render(state: LogsViewState) {
-        binding.toolbar.menu.findItem(R.id.crash_only_item)?.isChecked = state.crashOnly
-        binding.toolbar.menu.findItem(R.id.keep_screen_on_item)?.isChecked = state.keepScreenOn
-        binding.toolbar.menu.findItem(R.id.search_mode_item)?.subMenu?.apply {
-            findItem(R.id.search_mode_normal_item)?.isChecked = state.searchMode == LogSearchMode.NORMAL
-            findItem(R.id.search_mode_invert_item)?.isChecked = state.searchMode == LogSearchMode.INVERT
-            findItem(R.id.search_mode_regex_item)?.isChecked = state.searchMode == LogSearchMode.REGEX
+        // Only write menu items / window flags when the value actually changed: render runs on
+        // every log tick, and each write invalidates the menu or triggers a window relayout
+        if (lastRenderedCrashOnly != state.crashOnly) {
+            lastRenderedCrashOnly = state.crashOnly
+            binding.toolbar.menu.findItem(R.id.crash_only_item)?.isChecked = state.crashOnly
+        }
+        if (lastRenderedSecretsOnly != state.secretsOnly) {
+            lastRenderedSecretsOnly = state.secretsOnly
+            binding.toolbar.menu.findItem(R.id.secrets_only_item)?.isChecked = state.secretsOnly
+        }
+        if (lastRenderedSearchMode != state.searchMode) {
+            lastRenderedSearchMode = state.searchMode
+            binding.toolbar.menu.findItem(R.id.search_mode_item)?.subMenu?.apply {
+                findItem(R.id.search_mode_normal_item)?.isChecked = state.searchMode == LogSearchMode.NORMAL
+                findItem(R.id.search_mode_invert_item)?.isChecked = state.searchMode == LogSearchMode.INVERT
+                findItem(R.id.search_mode_regex_item)?.isChecked = state.searchMode == LogSearchMode.REGEX
+            }
         }
         lastVisibleLogs = state.logs
 
-        if (state.keepScreenOn) {
-            requireActivity().window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            requireActivity().window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (lastRenderedKeepScreenOn != state.keepScreenOn) {
+            lastRenderedKeepScreenOn = state.keepScreenOn
+            val window = requireActivity().window
+            if (state.keepScreenOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
         }
 
         // Read the store's synchronous state once: it is used by three render steps, and the

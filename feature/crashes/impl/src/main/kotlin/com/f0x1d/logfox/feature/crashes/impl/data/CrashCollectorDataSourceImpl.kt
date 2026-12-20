@@ -170,7 +170,9 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
      */
     private fun pruneDumps(current: File) {
         runCatching {
-            val dumps = logsDir.listFiles { file -> file.name.endsWith("-dump.log") }
+            val dumps = logsDir.listFiles { file ->
+                file.name.endsWith("-dump.log") || file.name.endsWith("-crash.log")
+            }
                 ?.sortedByDescending { it.lastModified() }
                 ?: return
 

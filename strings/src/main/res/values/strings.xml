@@ -409,6 +409,7 @@
     <string name="export_report_json">Export diagnosis report (JSON)</string>
     <string name="export_report_txt">Export diagnosis report (Text)</string>
     <string name="logs_crash_only">Only crashes &amp; errors</string>
+    <string name="logs_secrets_only">Only credentials &amp; hashes</string>
     <string name="logs_keep_screen_on">Keep screen on</string>
     <string name="logs_search_mode">Search mode</string>
     <string name="logs_search_mode_normal">Normal</string>

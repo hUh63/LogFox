@@ -155,7 +155,12 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     // NonCancellable: a caller that is cancelled while stopping (preview page destroyed, MCP
     // request disconnected) used to throw out of cancelAndJoin() before the finally block, which
     // left the state at RECORDING, the stream open and every later start() refused
+    @Volatile
+    override var lastStoppedRecording: VirtualDisplayLogRecording? = null
+        private set
+
     override suspend fun stop(): VirtualDisplayLogRecording? = withContext(NonCancellable) {
+        lastStoppedRecording = null
         sessionMutex.withLock {
             val file = recordingFile
             if (file == null && stateValue.value != VirtualDisplayLogRecordingState.RECORDING) {
@@ -200,7 +205,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     title = title,
                     path = target.absolutePath,
                     lines = lines,
-                )
+                ).also { lastStoppedRecording = it }
             }
         } finally {
             runCatching { withContext(ioDispatcher) { writer?.close() } }
@@ -282,6 +287,11 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         try {
             getLogsFlowUseCase().collect { lines ->
                 val (filters, matcher) = filtersHolder.get()
+
+                // Log ids restart from 0 after "clear logs" + "restart logging". Keeping the
+                // old lastId skipped every new line forever (recording kept saying REC while
+                // the file stopped growing)
+                if (lines.isNotEmpty() && lines.last().id < lastId) lastId = -1L
 
                 val selected = ArrayList<LogLine>()
                 var chunkLastId = lastId

@@ -17,7 +17,11 @@ sealed interface ToolResult {
         val structured: JsonElement? = null,
     ) : ToolResult
 
-    data class Error(val message: String) : ToolResult
+    /**
+     * @param badRequest true when the failure is caused by the arguments / requested resource
+     *   (the REST alias should answer 400 instead of 500)
+     */
+    data class Error(val message: String, val badRequest: Boolean = false) : ToolResult
 
     companion object {
         fun text(value: String): ToolResult = Value(listOf(ContentBlock.text(value)))

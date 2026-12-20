@@ -410,6 +410,14 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             ).noSideEffects()
         }
 
+        is LogsCommand.ToggleSecretsOnly -> {
+            state.copy(
+                secretsOnly = !state.secretsOnly,
+                logsChanged = true,
+                listRevision = state.listRevision + 1,
+            ).noSideEffects()
+        }
+
         is LogsCommand.ToggleKeepScreenOn -> {
             state.copy(keepScreenOn = !state.keepScreenOn).noSideEffects()
         }
@@ -534,6 +542,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             caseSensitive = caseSensitive,
         ).let { lines -> if (levelFilters.isEmpty()) lines else lines.filter { it.level in levelFilters } }
             .let { lines -> if (crashOnly) lines.filter(LogCrashFocus::matches) else lines }
+            .let { lines -> if (secretsOnly) lines.filter(LogSecretFocus::matches) else lines }
 
     private fun LogsState.logsByIds(ids: Set<Long>): List<LogLine> {
         if (ids.isEmpty()) return emptyList()
@@ -577,6 +586,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
         val levels = levelFilters
         val crashOnlyFilter = crashOnly
+        val secretsOnlyFilter = secretsOnly
 
         return { line ->
             val queryMatches = when {
@@ -594,6 +604,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             matcher.matches(line) &&
                 (!crashOnlyFilter || LogCrashFocus.matches(line)) &&
+                (!secretsOnlyFilter || LogSecretFocus.matches(line)) &&
                 queryMatches &&
                 (levels.isEmpty() || line.level in levels)
         }

@@ -166,6 +166,11 @@ internal class LoggingRepositoryImpl @Inject constructor(
                 }
             }
 
+            // A dump (tail/sh) or a survival-sink gap can take a moment before its first line
+            // arrives. The same short idle budget used for a live stream ended the flow after
+            // ~1 s and silently dropped the whole dump
+            var firstLineSeen = false
+
             while (true) {
                 val line: String?
 
@@ -181,11 +186,13 @@ internal class LoggingRepositoryImpl @Inject constructor(
                         // Otherwise the device is just quiet. Ending the flow here made the
                         // service respawn logcat every idle window; only give up after many
                         // consecutive idle windows so a *hung* logcat is still replaced
-                        if (++idleWaits >= idleRetries) break
+                        val budget = if (firstLineSeen) idleRetries else maxOf(idleRetries, FIRST_LINE_IDLE_RETRIES)
+                        if (++idleWaits >= budget) break
 
                         continue
                     }
 
+                    firstLineSeen = true
                     idleWaits = 0
                 } else {
                     // Only hold a record for a moment: waiting a full idle window for a
@@ -304,6 +311,9 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
         /** Bounded wait for the reader thread to see EOF after the process was destroyed. */
         const val READER_JOIN_TIMEOUT_MS = 500L
+
+        /** Idle windows to wait for the very first line before giving up on a dump/stream. */
+        const val FIRST_LINE_IDLE_RETRIES = 5
 
         /** How often a silent stream is checked for liveness (no polling, just a timeout). */
         val IDLE_POLL_INTERVAL = 30.seconds

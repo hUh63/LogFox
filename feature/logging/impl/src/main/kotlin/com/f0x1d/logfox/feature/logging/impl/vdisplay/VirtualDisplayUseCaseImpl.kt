@@ -245,7 +245,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             }
 
             HostProbe.Gone -> {
-                runCatching { stopHost() }
+                // Only tear the host down under the lifecycle lock: a concurrent start() may be
+                // launching a new host right now, and the old unlocked pkill/rm killed it and
+                // left start() reporting Ready for a display that no longer existed
+                if (lifecycleMutex.tryLock()) {
+                    try {
+                        runCatching { stopHost() }
+                    } finally {
+                        lifecycleMutex.unlock()
+                    }
+                } else {
+                    // Leave the stale state file: the next locked start/stop cleans it up
+                    hostSuspectDead = true
+                }
                 knownDisplayId = null
                 hostSuspectDead = false
                 lastEmptyStateAt = SystemClock.elapsedRealtime()
@@ -418,7 +430,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // Bare display mode: the display exists on its own, no log window on top of it.
             // The in-memory flag is false after a process restart even though the window is
             // still on the display, so probe it like updateFilter() does
-            if (logWindowVisible || detectLogWindow(displayId)) closeLogWindow()
+            if (logWindowVisible || detectLogWindow(displayId)) closeLogWindowLocked()
 
             return VirtualDisplayUseCase.Result.Ready(displayId)
         }
@@ -447,22 +459,30 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun closeLogWindow(): Boolean = withContext(ioDispatcher) {
         // Without the lifecycle lock a close racing with stop() could leave the flag set on a
         // display that no longer exists
-        lifecycleMutex.withLock {
-            if (activeDisplayId() == null) return@withLock false
+        lifecycleMutex.withLock { closeLogWindowLocked() }
+    }
 
-            val sent = runCatching {
-                context.sendBroadcast(
-                    Intent(VirtualDisplayUseCase.ACTION_FINISH_LOGS).setPackage(context.packageName),
-                )
-            }.isSuccess
+    /**
+     * Body of [closeLogWindow] for callers that already hold [lifecycleMutex].
+     *
+     * `start()` -> `launchOn(showLogWindow = false)` used to call the public function while
+     * holding the (non-reentrant) lifecycle mutex, deadlocking the whole virtual display module.
+     */
+    private suspend fun closeLogWindowLocked(): Boolean {
+        if (activeDisplayId() == null) return false
 
-            if (sent) {
-                logWindowVisible = false
-                lastLogWindowProbe = null
-            }
+        val sent = runCatching {
+            context.sendBroadcast(
+                Intent(VirtualDisplayUseCase.ACTION_FINISH_LOGS).setPackage(context.packageName),
+            )
+        }.isSuccess
 
-            sent
+        if (sent) {
+            logWindowVisible = false
+            lastLogWindowProbe = null
         }
+
+        return sent
     }
 
     override fun setLogWindowVisible(visible: Boolean) {
@@ -655,7 +675,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 hostCaptureBlockedUntil = 0L
                 bytes
             } else {
-                hostCaptureBlockedUntil = now + HOST_CAPTURE_RETRY_MS
+                // A cancelled capture (preview closed, MCP timeout) says nothing about the host
+                if (currentCoroutineContext().isActive) {
+                    hostCaptureBlockedUntil = now + HOST_CAPTURE_RETRY_MS
+                }
                 null
             }
         } else {
@@ -701,7 +724,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         val process = withContext(ioDispatcher) {
             runCatching { shizukuTerminal.execute("sh", "-c", script) }.getOrNull()
-        } ?: return@channelFlow
+        }
+
+        if (process == null) {
+            // The generation was already bumped, so the previous stream's finally will not
+            // remove the marker. Without this the host keeps encoding into a FIFO nobody reads
+            withContext(NonCancellable + ioDispatcher) {
+                val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
+                if (isLatest) runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+            }
+            return@channelFlow
+        }
 
         val input = process.output
         val frames = Channel<ByteArray>(Channel.CONFLATED)
@@ -965,7 +998,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             if (action is VirtualDisplayAction.Wait) {
                 flushBatch()
                 ranAny = true
-                delay(action.millis.coerceIn(0L, 60_000L))
+                delay(action.millis.coerceAtLeast(0L))
             } else {
                 val line = action.toShellCommand() ?: return@forEach
                 // Every input/am command spawns its own process (~0.3-1 s). A batch with more

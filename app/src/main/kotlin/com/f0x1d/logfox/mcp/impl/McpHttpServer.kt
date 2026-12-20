@@ -672,8 +672,12 @@ internal class McpHttpServer(
                 return@launch
             }
 
-            try {
-                val response = try {
+            // The permit is released as soon as the tool work finishes (see the finally on
+            // this inner try). The old code released it in an outer finally that wrapped the
+            // channel.send as well, so a client that stopped reading held a permit for up to
+            // 10 s per request and 16 such sessions starved the whole server.
+            val response = try {
+                try {
                     // A tool that never returns (a hung terminal, a blocking file read) used to
                     // hold a permit forever. Bound the work itself, not the HTTP hop.
                     // RpcOutcome keeps "completed with no response" (a notification) apart from
@@ -702,21 +706,18 @@ internal class McpHttpServer(
                     // (the /mcp endpoint answers -32603 in the same situation)
                     errorResponse(message.get("id"), -32603, "Internal error (${e::class.java.simpleName})")
                 }
-
-                // Outside the permit: with a bounded (blocking) channel a client that never
-                // reads blocked this coroutine forever, and it kept holding a request permit -
-                // enough stuck sessions exhausted the budget and every tool call hung
-                if (response != null) {
-                    // Bounded wait: a client that stops reading would otherwise accumulate
-                    // suspended coroutines (and their payloads) without limit
-                    runCatching {
-                        withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
-                            session.channel.send(response)
-                        }
-                    }.onFailure { Timber.e(it, "[MCP] Failed to send to $sessionId") }
-                }
             } finally {
                 requestSemaphore.release()
+            }
+
+            if (response != null) {
+                // Bounded wait: a client that stops reading would otherwise accumulate
+                // suspended coroutines (and their payloads) without limit
+                runCatching {
+                    withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
+                        session.channel.send(response)
+                    }
+                }.onFailure { Timber.e(it, "[MCP] Failed to send to $sessionId") }
             }
         }
     }
@@ -1559,10 +1560,13 @@ internal class McpHttpServer(
      */
     private fun restStatus(result: ToolResult): String {
         if (result !is ToolResult.Error) return "200 OK"
+        if (result.badRequest) return "400 Bad Request"
 
         val message = result.message.lowercase()
-        val clientError = listOf("unknown", "invalid", "missing", "required", "must ", "not found", "unsupported")
-            .any { message.contains(it) }
+        val clientError = listOf(
+            "unknown", "invalid", "missing", "required", "must ", "not found", "unsupported",
+            "no such file", "no note with", "limited to", "is required",
+        ).any { message.contains(it) }
 
         return if (clientError) "400 Bad Request" else "500 Internal Server Error"
     }

@@ -61,6 +61,7 @@ internal class LogsViewStateMapper @Inject constructor(
         val searchMode: LogSearchMode,
         val levels: Set<LogLevel>,
         val crashOnly: Boolean,
+        val secretsOnly: Boolean,
         private val matcher: LogFilterMatcher,
     ) {
         /** Regex compiled once per visibility change; null when the pattern is invalid. */
@@ -81,6 +82,7 @@ internal class LogsViewStateMapper @Inject constructor(
                 caseSensitive == state.caseSensitive &&
                 searchMode == state.searchMode &&
                 crashOnly == state.crashOnly &&
+                secretsOnly == state.secretsOnly &&
                 (levels === state.levelFilters || levels == state.levelFilters)
 
         fun matches(logLine: LogLine): Boolean {
@@ -91,6 +93,8 @@ internal class LogsViewStateMapper @Inject constructor(
             if (levels.isNotEmpty() && logLine.level !in levels) return false
 
             if (crashOnly && !LogCrashFocus.matches(logLine)) return false
+
+            if (secretsOnly && !LogSecretFocus.matches(logLine)) return false
 
             if (!matcher.matches(logLine)) return false
 
@@ -124,6 +128,7 @@ internal class LogsViewStateMapper @Inject constructor(
                 searchMode = state.searchMode,
                 levels = state.levelFilters,
                 crashOnly = state.crashOnly,
+                secretsOnly = state.secretsOnly,
                 matcher = state.filters.compileMatcher(),
             )
         }
@@ -374,6 +379,7 @@ internal class LogsViewStateMapper @Inject constructor(
         searchMode = state.searchMode,
         levelFilters = state.levelFilters,
         crashOnly = state.crashOnly,
+        secretsOnly = state.secretsOnly,
         keepScreenOn = state.keepScreenOn,
         filters = state.filters,
         // Count only selected lines that survived the current query/filters/levels. The toolbar

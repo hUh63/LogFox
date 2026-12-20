@@ -90,6 +90,8 @@ internal sealed interface LogsCommand {
 
     data object ToggleCrashOnly : LogsCommand
 
+    data object ToggleSecretsOnly : LogsCommand
+
     data object ToggleKeepScreenOn : LogsCommand
 
     data class SetSearchMode(val mode: LogSearchMode) : LogsCommand

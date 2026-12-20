@@ -314,6 +314,7 @@
     <string name="export_report_json">匯出診斷報告（JSON）</string>
     <string name="export_report_txt">匯出診斷報告（純文字）</string>
     <string name="logs_crash_only">僅崩潰與錯誤</string>
+    <string name="logs_secrets_only">僅憑證與摘要（JWT/金鑰/雜湊）</string>
     <string name="logs_keep_screen_on">保持螢幕常亮</string>
     <string name="logs_search_mode">搜尋模式</string>
     <string name="logs_search_mode_normal">一般</string>
