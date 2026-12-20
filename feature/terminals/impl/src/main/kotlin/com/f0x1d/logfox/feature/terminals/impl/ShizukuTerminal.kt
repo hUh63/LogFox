@@ -4,7 +4,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.os.SystemClock
 import android.os.IBinder
 import android.os.ParcelFileDescriptor.AutoCloseInputStream
 import android.os.ParcelFileDescriptor.AutoCloseOutputStream
@@ -227,9 +226,14 @@ internal class ShizukuTerminal @Inject constructor(
         // start used to block for PERMISSION_TIMEOUT_MS (30 s) and then report Shizuku as
         // unusable - on every single launch, because this path never recorded the attempt.
         else -> {
-            val now = SystemClock.elapsedRealtime()
+            // Wall clock, not elapsedRealtime: the timestamp is persisted, and
+            // elapsedRealtime restarts from 0 on reboot, so the saved value was larger than
+            // "now" and the negative difference kept the cooldown active for hours. A
+            // negative difference (clock moved back) is treated as expired as well.
+            val now = System.currentTimeMillis()
+            val sinceLast = now - lastPermissionRequestAt
 
-            if (!interactive && now - lastPermissionRequestAt < PERMISSION_RETRY_COOLDOWN_MS) {
+            if (!interactive && sinceLast in 0 until PERMISSION_RETRY_COOLDOWN_MS) {
                 false
             } else {
                 lastPermissionRequestAt = now

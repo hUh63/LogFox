@@ -8,12 +8,14 @@ import com.f0x1d.logfox.feature.recordings.api.domain.ExportRecordingZipUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingByIdFlowUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.UpdateRecordingTitleUseCase
 import com.f0x1d.logfox.feature.recordings.presentation.di.RecordingId
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 internal class RecordingDetailsEffectHandler @Inject constructor(
@@ -87,16 +89,20 @@ internal class RecordingDetailsEffectHandler @Inject constructor(
                 pendingTitle = effect.title
                 pendingRecordingId = effect.recordingId
 
-                titleUpdateMutex.withLock {
-                    delay(TITLE_UPDATE_DEBOUNCE_MS)
+                // NonCancellable: closing the screen inside the debounce window cancelled the
+                // store scope and dropped the last title edit without saving it
+                withContext(NonCancellable) {
+                    titleUpdateMutex.withLock {
+                        delay(TITLE_UPDATE_DEBOUNCE_MS)
 
-                    val title = pendingTitle
-                    val id = pendingRecordingId
+                        val title = pendingTitle
+                        val id = pendingRecordingId
 
-                    if (title != null && id != null) {
-                        pendingTitle = null
-                        pendingRecordingId = null
-                        updateRecordingTitleUseCase(id, title)
+                        if (title != null && id != null) {
+                            pendingTitle = null
+                            pendingRecordingId = null
+                            updateRecordingTitleUseCase(id, title)
+                        }
                     }
                 }
             }

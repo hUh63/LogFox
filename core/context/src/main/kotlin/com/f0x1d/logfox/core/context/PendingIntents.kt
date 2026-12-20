@@ -79,3 +79,10 @@ inline fun <reified T : Activity> Context.makeActivityPendingIntent(
     id = id,
     setup = { putExtras(extras) },
 )
+
+/** Opens the app's launcher activity without the caller having to know its class. */
+fun Context.makeLaunchAppPendingIntent(id: Int = OPEN_APP_INTENT_ID): PendingIntent? {
+    val intent = packageManager.getLaunchIntentForPackage(packageName) ?: return null
+
+    return PendingIntent.getActivity(this, id, intent, pendingIntentFlags)
+}

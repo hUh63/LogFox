@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.os.SystemClock
@@ -23,7 +22,10 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
+import androidx.core.view.updatePadding
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -110,6 +112,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var displayHeight = 0
 
     private var lastTouch: Pair<Float, Float> = -1f to -1f
+
+    /** Set when the last gesture became a drag/fling, so the click that follows is not a tap. */
+    private var suppressNextClick = false
     private var dragStart: Pair<Float, Float> = -1f to -1f
     private var dragStartAt = 0L
     private var dragHandledByFling = false
@@ -128,6 +133,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         binding = ActivityVirtualDisplayPreviewBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // targetSdk 36 draws edge-to-edge: without this the app list and input row sit under
+        // the gesture navigation bar
+        ViewCompat.setOnApplyWindowInsetsListener(binding.bottomPanel) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.updatePadding(bottom = bars.bottom)
+            insets
+        }
 
         binding.toolbar.setNavigationOnClickListener { finish() }
         binding.toolbar.setOnMenuItemClickListener { item -> onMenuItem(item.itemId) }
@@ -220,6 +233,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         throw e
     } catch (e: Throwable) {
         Result.failure(e)
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        // The step recorder can be started/stopped from MCP while this page is in the background
+        updateMenuLabels()
     }
 
     override fun onStop() {
@@ -372,6 +392,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         )
 
         binding.previewImage.setOnClickListener {
+            if (suppressNextClick) {
+                suppressNextClick = false
+                return@setOnClickListener
+            }
+
             val x = lastTouch.first
             val y = lastTouch.second
 
@@ -393,6 +418,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     dragStart = event.x to event.y
                     dragStartAt = SystemClock.elapsedRealtime()
                     dragHandledByFling = false
+                    suppressNextClick = false
                 }
             }
 
@@ -407,12 +433,18 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                     // A slow drag used to do nothing (neither a click nor a fling): scrolling
                     // inside an app on the display needs exactly this path
+                    var dragged = dragHandledByFling
+
                     if (!dragHandledByFling && start.first >= 0f) {
                         val dx = event.x - start.first
                         val dy = event.y - start.second
                         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
                         if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                            // The touch listener returns false so View.onTouchEvent still runs
+                            // performClick(): without this a slow drag also tapped the start point
+                            dragged = true
+
                             val from = toDisplayPoint(start.first, start.second)
                             val to = toDisplayPoint(event.x, event.y)
 
@@ -435,10 +467,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                             }
                         }
                     }
+
+                    suppressNextClick = dragged
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
                     dragStart = -1f to -1f
+                    suppressNextClick = false
                 }
             }
 
@@ -452,15 +487,21 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         if (width <= 0 || height <= 0) return intArrayOf(-1, -1)
 
-        val point = floatArrayOf(viewX, viewY)
-        val inverse = Matrix()
+        // previewImage uses scaleType="fitCenter": the frame is scaled by the smaller ratio and
+        // centred. ImageView.imageMatrix is the *user* matrix (identity unless setImageMatrix was
+        // called), not the draw matrix fitCenter applies, so inverting it was a no-op: taps landed
+        // on the wrong point and the right/bottom band beyond the frame width was dropped.
+        val viewWidth = binding.previewImage.width.toFloat()
+        val viewHeight = binding.previewImage.height.toFloat()
 
-        if (!binding.previewImage.imageMatrix.invert(inverse)) return intArrayOf(-1, -1)
+        if (viewWidth <= 0f || viewHeight <= 0f) return intArrayOf(-1, -1)
 
-        inverse.mapPoints(point)
+        val scale = minOf(viewWidth / width, viewHeight / height)
+        val offsetX = (viewWidth - width * scale) / 2f
+        val offsetY = (viewHeight - height * scale) / 2f
 
-        val frameX = point[0]
-        val frameY = point[1]
+        val frameX = (viewX - offsetX) / scale
+        val frameY = (viewY - offsetY) / scale
 
         if (frameX < 0f || frameY < 0f || frameX > width || frameY > height) return intArrayOf(-1, -1)
 
@@ -904,7 +945,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Key(key)))
             }.getOrDefault(false)
 
-            if (ok) refreshNow(force = false)
+            if (ok) {
+                refreshNow(force = false)
+            } else {
+                toast(getString(Strings.virtual_display_actions_failed, 1))
+            }
         }
     }
 
@@ -1106,6 +1151,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                     if (recording != null) {
                         getString(Strings.virtual_display_record_saved, recording.actions.size)
+                    } else if (recorder.lastWriteFailed) {
+                        getString(Strings.virtual_display_record_write_failed)
                     } else {
                         getString(Strings.virtual_display_record_empty)
                     }

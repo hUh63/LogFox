@@ -204,7 +204,7 @@ internal class CrashesFragment :
 
                 CrashesSort.entries.map { type ->
                     ItemSortBinding.inflate(inflater).root.apply {
-                        id = View.generateViewId()
+                        id = SORT_BUTTON_IDS.getValue(type)
                         text = context.getString(type.titleRes)
                         tag = type
                     }
@@ -239,5 +239,12 @@ internal class CrashesFragment :
                     }
             },
         )
+    }
+
+    private companion object {
+        // Stable ids: View.generateViewId() on every configure gave new ids after a rotation, so
+        // the dialog's saved instance state (keyed by id) never matched and the unconfirmed
+        // radio choice was lost despite the restore path
+        val SORT_BUTTON_IDS = CrashesSort.entries.associateWith { View.generateViewId() }
     }
 }

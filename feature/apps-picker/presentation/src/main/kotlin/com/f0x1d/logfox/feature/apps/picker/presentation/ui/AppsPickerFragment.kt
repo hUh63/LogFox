@@ -10,11 +10,14 @@ import android.view.ViewGroup
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import com.f0x1d.logfox.compose.designsystem.theme.LogFoxTheme
 import com.f0x1d.logfox.feature.apps.picker.api.AppsPickerResultHandler
@@ -86,15 +89,22 @@ class AppsPickerFragment : Fragment() {
             ),
         )
 
-        LaunchedEffect(viewModel) {
-            viewModel.sideEffects.collect { sideEffect ->
-                // A navigation failure while stopped must not cancel the only collector
-                try {
-                    handleSideEffect(sideEffect)
-                } catch (throwable: Throwable) {
-                    if (throwable is CancellationException) throw throwable
+        val lifecycleOwner = remember { viewLifecycleOwner }
 
-                    throwable.printStackTrace()
+        // repeatOnLifecycle: a LaunchedEffect follows the composition, not the lifecycle, so a
+        // pop-back / selection effect arriving while stopped threw and the selector stayed on
+        // screen doing nothing (same fix as RecordingsFragment / SetupFragment)
+        LaunchedEffect(viewModel, lifecycleOwner) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.sideEffects.collect { sideEffect ->
+                    // A navigation failure while stopped must not cancel the only collector
+                    try {
+                        handleSideEffect(sideEffect)
+                    } catch (throwable: Throwable) {
+                        if (throwable is CancellationException) throw throwable
+
+                        android.util.Log.w("AppsPickerFragment", "side effect failed", throwable)
+                    }
                 }
             }
         }

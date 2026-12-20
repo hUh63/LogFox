@@ -57,6 +57,12 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     @Volatile
     private var cached: List<VirtualDisplayRecording>? = null
 
+    /** Set when the last persist() had something to store but the write failed. */
+    @Volatile
+    private var writeFailed = false
+
+    override val lastWriteFailed: Boolean get() = writeFailed
+
     private val file: File
         get() = File(context.filesDir, "$DIR_NAME/recordings.json")
 
@@ -108,7 +114,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }
 
     /** Builds the recording, keeps the list ordered and bounded, and writes it once. */
-    private fun persist(name: String, actions: List<VirtualDisplayAction>): VirtualDisplayRecording? {
+    private fun persist(name: String, actions: List<VirtualDisplayAction>): VirtualDisplayRecording? = synchronized(lock) {
         val recording = VirtualDisplayRecording(
             // Two saves in the same millisecond used to share an id, which made get() return
             // the wrong one and delete() remove both
@@ -118,13 +124,17 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
             actions = actions,
         )
 
-        val existing = list()
+        // Read-modify-write under the same lock as start/stop/append: two concurrent persist()
+        // calls used to read the same old list and the later write dropped the earlier recording
+        val existing = listLocked()
 
         val stored = write(
             (existing + recording)
                 .sortedByDescending { it.createdAt }
                 .take(MAX_RECORDINGS),
         )
+
+        writeFailed = !stored
 
         // A failed write must not report a recording that is not on disk (it would vanish on
         // the next process start)
@@ -164,7 +174,9 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         }
     }
 
-    override fun list(): List<VirtualDisplayRecording> {
+    override fun list(): List<VirtualDisplayRecording> = synchronized(lock) { listLocked() }
+
+    private fun listLocked(): List<VirtualDisplayRecording> {
         cached?.let { return it }
 
         val parsed = read()
@@ -177,13 +189,13 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     override fun get(id: String): VirtualDisplayRecording? =
         list().firstOrNull { recording -> recording.id == id }
 
-    override fun delete(id: String): Boolean {
-        val existing = list()
+    override fun delete(id: String): Boolean = synchronized(lock) {
+        val existing = listLocked()
         val remaining = existing.filterNot { it.id == id }
 
         if (remaining.size == existing.size) return false
 
-        return write(remaining)
+        write(remaining)
     }
 
     // A fresh formatter per call: SimpleDateFormat is not thread-safe and this is called from

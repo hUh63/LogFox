@@ -23,6 +23,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
@@ -83,6 +89,10 @@ internal class McpHttpServer(
     private val requestsServed = java.util.concurrent.atomic.AtomicLong()
     private val connectionsServed = java.util.concurrent.atomic.AtomicLong()
     private val responseNanos = java.util.concurrent.atomic.AtomicLong()
+
+    // Denominator of avg_response_ms: only non-streaming requests are timed, so a 15-minute SSE
+    // stream must not be counted as one slow request here
+    private val timedResponses = java.util.concurrent.atomic.AtomicLong()
 
     // start() switches to an IO thread to bind. If the service is destroyed inside that
     // window, stop() sees serverSocket == null, so the freshly bound socket used to stay
@@ -227,7 +237,7 @@ internal class McpHttpServer(
             client.soTimeout = SOCKET_TIMEOUT_MS
 
             val input = BufferedInputStream(client.getInputStream())
-            val output = client.getOutputStream()
+            val output = ConnectionOutput(client.getOutputStream())
 
             var served = 0
 
@@ -245,6 +255,11 @@ internal class McpHttpServer(
 
                 val streaming = isStreamingPath(request)
                 val startedAt = System.nanoTime()
+
+                // The last response on this connection says Connection: close instead of
+                // keep-alive: a client that reused a socket the server is about to close hit
+                // an EOF/ECONNRESET right after sending a non-idempotent request
+                if (!streaming) output.closing = served + 1 >= MAX_REQUESTS_PER_CONNECTION
 
                 if (streaming) {
                     // Streams own the socket until the client leaves; they are bounded by
@@ -294,7 +309,10 @@ internal class McpHttpServer(
 
                 output.flush()
 
-                responseNanos.addAndGet(System.nanoTime() - startedAt)
+                if (!streaming) {
+                    timedResponses.incrementAndGet()
+                    responseNanos.addAndGet(System.nanoTime() - startedAt)
+                }
 
                 // A stream lives until the client goes away, so nothing follows it on this
                 // socket; a client that asked to close does not expect a second request either
@@ -440,9 +458,10 @@ internal class McpHttpServer(
                     val served = requestsServed.get()
                     addProperty("requests", served)
                     addProperty("connections", connectionsServed.get())
+                    val timed = timedResponses.get()
                     addProperty(
                         "avg_response_ms",
-                        if (served == 0L) 0L else responseNanos.get() / served / 1_000_000,
+                        if (timed == 0L) 0L else responseNanos.get() / timed / 1_000_000,
                     )
                 },
             )
@@ -551,7 +570,13 @@ internal class McpHttpServer(
             val deadline = SystemClock.elapsedRealtime() + STREAM_MAX_LIFETIME_MS
 
             while (running.get() && SystemClock.elapsedRealtime() < deadline) {
-                val response = withTimeoutOrNull(SSE_KEEPALIVE_MS) { session.channel.receive() }
+                // select: withTimeoutOrNull { channel.receive() } can drop an element that was
+                // resumed in the same instant the timeout cancelled the coroutine - that lost a
+                // JSON-RPC response the client was waiting for
+                val response = select<JsonObject?> {
+                    session.channel.onReceive { it }
+                    onTimeout(SSE_KEEPALIVE_MS) { null }
+                }
 
                 if (response == null) {
                     output.write(": keepalive  \n\n".toByteArray())
@@ -632,8 +657,20 @@ internal class McpHttpServer(
                 val response = try {
                     // A tool that never returns (a hung terminal, a blocking file read) used to
                     // hold a permit forever. Bound the work itself, not the HTTP hop.
-                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
-                        ?: errorResponse(message.get("id"), -32603, "Request timed out")
+                    // RpcOutcome keeps "completed with no response" (a notification) apart from
+                    // "timed out": withTimeoutOrNull returns null for both, so every notification
+                    // was answered with a -32603 Request timed out error
+                    val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                        RpcOutcome(withCancellable(message.get("id")) { handleJsonRpc(message) })
+                    }
+                    if (outcome == null) {
+                        errorResponse(message.get("id"), -32603, "Request timed out")
+                    } else {
+                        outcome.value
+                    }
+                } catch (cancelled: RequestCancelledException) {
+                    // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
+                    null
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     Timber.e(e, "[MCP] Failed to process message for $sessionId")
@@ -741,8 +778,17 @@ internal class McpHttpServer(
         }
 
         val response = try {
-            withTimeoutOrNull(REQUEST_TIMEOUT_MS) { handleJsonRpc(message) }
-                ?: errorResponse(message.get("id"), -32603, "Request timed out")
+            val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                RpcOutcome(withCancellable(message.get("id")) { handleJsonRpc(message) })
+            }
+            if (outcome == null) {
+                errorResponse(message.get("id"), -32603, "Request timed out")
+            } else {
+                outcome.value
+            }
+        } catch (cancelled: RequestCancelledException) {
+            // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
+            null
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Timber.e(e, "[MCP] /mcp error")
@@ -788,12 +834,28 @@ internal class McpHttpServer(
 
         Timber.d("[MCP] JSON-RPC: method=$method")
 
+        // JSON-RPC 2.0 allows a string, a number or null as id. An arbitrary JSON tree was
+        // echoed back as-is, and Gson writes nested arrays recursively: one 1 MB deeply nested
+        // id blew the stack with a StackOverflowError (an Error, not caught by Exception).
+        if (id != null && !id.isJsonNull &&
+            !(id.isJsonPrimitive && (id.asJsonPrimitive.isNumber || id.asJsonPrimitive.isString))
+        ) {
+            return errorResponse(null, -32600, "Invalid Request: id must be a string, number or null")
+        }
+
         if (method == null) {
             return errorResponse(id, -32600, "Invalid Request")
         }
 
         // Notifications never receive a response
         if (id == null || id.isJsonNull) {
+            // notifications/cancelled is the one notification with a side effect: abort the
+            // in-flight request it names so a long tool call frees its request permit now
+            if (method == METHOD_NOTIFICATIONS_CANCELLED) {
+                val requestId = message.objOrNull("params")?.get("requestId")
+                requestKey(requestId)?.let { key -> inFlightRequests.remove(key)?.cancel() }
+            }
+
             return null
         }
 
@@ -823,6 +885,42 @@ internal class McpHttpServer(
                 successResponse(id, JsonObject().apply { add("resourceTemplates", JsonArray()) })
             METHOD_NOTIFICATIONS_INITIALIZED -> null
             else -> errorResponse(id, -32601, "Method not found: $method")
+        }
+    }
+
+    /** Distinguishes "finished with no response" (a notification) from "timed out". */
+    private class RpcOutcome(val value: JsonObject?)
+
+    /** Raised when notifications/cancelled aborted the request that is running now. */
+    private class RequestCancelledException : Exception()
+
+    /** In-flight JSON-RPC requests by id, so notifications/cancelled can find and cancel one. */
+    private val inFlightRequests = ConcurrentHashMap<String, Job>()
+
+    private fun requestKey(id: JsonElement?): String? {
+        if (id == null || id.isJsonNull || !id.isJsonPrimitive) return null
+
+        return runCatching { id.asString }.getOrNull()
+    }
+
+    private suspend fun <T> withCancellable(id: JsonElement?, block: suspend () -> T): T {
+        val key = requestKey(id) ?: return block()
+
+        return coroutineScope {
+            val deferred = async { block() }
+
+            inFlightRequests[key] = deferred
+            deferred.invokeOnCompletion { inFlightRequests.remove(key, deferred) }
+
+            try {
+                deferred.await()
+            } catch (cancellation: CancellationException) {
+                // Parent cancelled (timeout / server stop) -> propagate as-is. The caller is
+                // still alive, so the deferred was cancelled by notifications/cancelled.
+                currentCoroutineContext().ensureActive()
+
+                throw RequestCancelledException()
+            }
         }
     }
 
@@ -1152,9 +1250,13 @@ internal class McpHttpServer(
             }
 
             val text = block.text ?: block.data?.toString().orEmpty()
+            // Count what actually goes on the wire: a control character becomes a 6-char
+            // escape (logcat stacks/binary dumps are full of them), so a budget on raw chars
+            // let a 256k-char text grow to ~1.5 MB of JSON
+            val cost = McpLogLine.jsonEscapedLength(text)
             val remaining = MAX_CONTENT_CHARS - used
 
-            if (text.length > remaining) {
+            if (cost > remaining) {
                 add(textBlockJson(text.take(remaining.coerceAtLeast(0))))
                 add(
                     textBlockJson(
@@ -1167,7 +1269,7 @@ internal class McpHttpServer(
             }
 
             add(textBlockJson(text))
-            used += text.length
+            used += cost
         }
     }
 
@@ -1265,7 +1367,12 @@ internal class McpHttpServer(
         try {
             while (running.get() && SystemClock.elapsedRealtime() < deadline) {
                 val wait = if (pendingEvents > 0) SSE_FLUSH_INTERVAL_MS else SSE_KEEPALIVE_MS
-                val line = withTimeoutOrNull(wait) { lines.receive() }
+                // select, not withTimeoutOrNull { receive() }: a line resumed at the same instant
+                // as the timeout was dropped by the cancelled continuation
+                val line = select<LogLine?> {
+                    lines.onReceive { it }
+                    onTimeout(wait) { null }
+                }
 
                 if (line == null) {
                     if (pendingEvents > 0) {
@@ -1362,6 +1469,10 @@ internal class McpHttpServer(
             ToolResult.Error(e.message ?: "Tool failed")
         }
 
+        // Same invalidation as the JSON-RPC path: a write through /tools/notes/call must not
+        // be hidden by the 2 s notes resource cache
+        if (name == TOOL_NOTES) notesResourceCache = null
+
         writeRestResult(output, result)
     }
 
@@ -1430,6 +1541,16 @@ internal class McpHttpServer(
 
                             // Protocol 2025-06-18: describe the machine-readable result too
                             tool.outputSchema?.let { add("outputSchema", it) }
+
+                            // Protocol 2025-06-18 tool annotations: a client can auto-approve
+                            // read-only tools and keep destructive ones behind a confirmation
+                            add(
+                                "annotations",
+                                JsonObject().apply {
+                                    addProperty("readOnlyHint", tool.name in READ_ONLY_TOOLS)
+                                    addProperty("destructiveHint", tool.name in DESTRUCTIVE_TOOLS)
+                                },
+                            )
                         },
                     )
                 }
@@ -1493,7 +1614,17 @@ internal class McpHttpServer(
 
     // region HTTP plumbing
 
-    private fun readRequest(input: BufferedInputStream): HttpRequest? {
+    private class LineTooLongException : Exception()
+
+    private fun readRequest(input: BufferedInputStream): HttpRequest? = try {
+        readRequestInner(input)
+    } catch (tooLong: LineTooLongException) {
+        // A header line over the limit used to end the header block mid-way: the rest of the
+        // headers was read as the body, or as the next request line on a reused socket
+        null
+    }
+
+    private fun readRequestInner(input: BufferedInputStream): HttpRequest? {
         val requestLine = readLine(input) ?: return null
         val parts = requestLine.split(' ')
 
@@ -1644,7 +1775,7 @@ internal class McpHttpServer(
             if (byte != '\r'.code) {
                 // A request line / header without a newline used to grow this buffer until
                 // the process ran out of memory. Refuse the connection instead.
-                if (buffer.size() >= MAX_LINE_BYTES) return null
+                if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
 
                 buffer.write(byte)
             }
@@ -1662,9 +1793,13 @@ internal class McpHttpServer(
         body: ByteArray,
         extraHeaders: Map<String, String> = emptyMap(),
     ) {
-        writeHead(output, status, contentType, body.size, extraHeaders)
+        val noBody = status.startsWith("204") || status.startsWith("304")
 
-        output.write(body)
+        writeHead(output, status, contentType, if (noBody) 0 else body.size, extraHeaders)
+
+        // RFC 9110: 1xx/204/304 responses have no body (and a 204 must not carry Content-Length)
+        if (!noBody) output.write(body)
+
         output.flush()
     }
 
@@ -1675,10 +1810,12 @@ internal class McpHttpServer(
         contentLength: Int,
         extraHeaders: Map<String, String>,
     ) {
+        val noBody = status.startsWith("204") || status.startsWith("304")
+
         val header = buildString {
             append("HTTP/1.1 ").append(status).append("\r\n")
             append("Content-Type: ").append(contentType).append("\r\n")
-            append("Content-Length: ").append(contentLength).append("\r\n")
+            if (!noBody) append("Content-Length: ").append(contentLength).append("\r\n")
 
             // e.g. Mcp-Session-Id on initialize
             extraHeaders.forEach { (name, value) ->
@@ -1690,7 +1827,12 @@ internal class McpHttpServer(
             // to close it right away (rejected body, bad request) passes Connection: close in
             // extraHeaders and wins over this default.
             if (extraHeaders.keys.none { it.equals("connection", ignoreCase = true) }) {
-                append("Connection: keep-alive\r\n")
+                // The last response of a capped connection announces the close it is about to do
+                if ((output as? ConnectionOutput)?.closing == true) {
+                    append("Connection: close\r\n")
+                } else {
+                    append("Connection: keep-alive\r\n")
+                }
             }
             // No Access-Control-Allow-Origin: a wildcard let any web page opened on the
             // device read the whole logcat stream (and clear it) via fetch(). Native MCP
@@ -1817,6 +1959,22 @@ internal class McpHttpServer(
         val channel = Channel<JsonObject>(capacity = 16)
     }
 
+    /** Delegating output stream that tells writeHead the connection is closing after this response. */
+    private class ConnectionOutput(private val delegate: OutputStream) : OutputStream() {
+        @Volatile
+        var closing = false
+
+        override fun write(b: Int) = delegate.write(b)
+
+        override fun write(b: ByteArray) = delegate.write(b)
+
+        override fun write(b: ByteArray, off: Int, len: Int) = delegate.write(b, off, len)
+
+        override fun flush() = delegate.flush()
+
+        override fun close() = delegate.close()
+    }
+
     private data class HttpRequest(
         val method: String,
         val path: String,
@@ -1912,6 +2070,20 @@ internal class McpHttpServer(
         private const val METHOD_RESOURCES_READ = "resources/read"
         private const val METHOD_RESOURCES_TEMPLATES_LIST = "resources/templates/list"
         private const val METHOD_NOTIFICATIONS_INITIALIZED = "notifications/initialized"
+        private const val METHOD_NOTIFICATIONS_CANCELLED = "notifications/cancelled"
+
+        /** Tools with no side effects: clients may auto-approve them (annotations.readOnlyHint). */
+        private val READ_ONLY_TOOLS = setOf(
+            "read_logs",
+            "search_logs",
+            "log_stats",
+            "log_timeline",
+            "server_info",
+            "get_stored_logs",
+        )
+
+        /** Tools that can drop data: clients should ask the user first (destructiveHint). */
+        private val DESTRUCTIVE_TOOLS = setOf("clear_logs")
 
         private const val EVENT_ENDPOINT = "endpoint"
         private const val EVENT_MESSAGE = "message"

@@ -180,6 +180,46 @@ internal class LogRows private constructor(
         )
     }
 
+    /** Drops [count] rows from the tail (a replaced multi-line entry, see the mapper). */
+    fun removeTail(count: Int): LogRows {
+        if (count <= 0) return this
+
+        if (count >= size) {
+            return next(
+                blocks = emptyList(),
+                headSkip = 0,
+                size = 0,
+                change = RowsChange(removedHead = 0, removedTail = size, insertedTail = 0),
+            )
+        }
+
+        val newSize = size - count
+        val total = headSkip + newSize
+        val keepBlocks = (total + BLOCK - 1) / BLOCK
+        val lastBlockSize = total - (keepBlocks - 1) * BLOCK
+
+        val newBlocks = ArrayList<List<LogLineItem>>(keepBlocks)
+
+        for (index in 0 until keepBlocks) {
+            val block = blocks[index]
+
+            newBlocks.add(
+                if (index == keepBlocks - 1 && block.size != lastBlockSize) {
+                    block.subList(0, lastBlockSize).toList()
+                } else {
+                    block
+                },
+            )
+        }
+
+        return next(
+            blocks = newBlocks,
+            headSkip = headSkip,
+            size = newSize,
+            change = RowsChange(removedHead = 0, removedTail = count, insertedTail = 0),
+        )
+    }
+
     fun replace(rows: List<LogLineItem>): LogRows = next(
         blocks = buildBlocks(rows),
         headSkip = 0,

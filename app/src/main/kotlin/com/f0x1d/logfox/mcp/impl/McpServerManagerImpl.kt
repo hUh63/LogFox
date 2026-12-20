@@ -45,6 +45,7 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 import timber.log.Timber
 import java.net.BindException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -261,6 +262,9 @@ class McpServerManagerImpl @Inject constructor(
         // The compiled-pattern cache is static: a stopped server must not keep large NFAs alive
         runCatching { SafeRegex.clearCache() }
 
+        // Same for the static scan cache (it held the spec's regex and MBs of scan arrays)
+        runCatching { LogSnapshotScan.clearCache() }
+
         // Background work owned by tools (repeating virtual display replays) stops with the
         // server; only close tools that were actually built (never build the map here)
         if (toolsLazy.isInitialized()) {
@@ -366,7 +370,12 @@ class McpServerManagerImpl @Inject constructor(
 
     private suspend fun isPortAvailable(port: Int): Boolean = withContext(Dispatchers.IO) {
         try {
-            ServerSocket(port).close()
+            // Same options as McpHttpServer's bind: a probe without reuseAddress reported the
+            // port as taken on TIME_WAIT right after a restart, though bind would have succeeded
+            ServerSocket().use { socket ->
+                socket.reuseAddress = true
+                socket.bind(InetSocketAddress(McpHttpServer.HOST, port))
+            }
 
             true
         } catch (e: BindException) {

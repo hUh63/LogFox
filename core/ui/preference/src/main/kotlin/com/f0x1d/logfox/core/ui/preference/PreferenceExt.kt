@@ -32,12 +32,15 @@ fun Preference.setupAsListPreference(
 ) = setOnPreferenceClickListener {
     context.showCallbackDialog(
         tag = "list_preference_$title",
-        configure = { _, _, builder ->
+        // The dialog's own context, not the one captured when the preference was clicked: after
+        // a rotation the captured context belongs to the destroyed activity, currentFragment()
+        // on it returned null (wrong radio item highlighted, click did nothing).
+        configure = { dialogContext, _, builder ->
             builder
                 .setTitle(title)
-                .setSingleChoiceItems(items, selected(context)) { dialog, which ->
+                .setSingleChoiceItems(items, selected(dialogContext)) { dialog, which ->
                     dialog.cancel()
-                    onSelected(context, which)
+                    onSelected(dialogContext, which)
                 }
                 .setPositiveButton(Strings.close, null)
                 .apply(setupDialog)

@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.crashes.presentation.list
 
 import com.f0x1d.logfox.core.tea.ViewStateMapper
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesCount
+import com.f0x1d.logfox.feature.crashes.presentation.common.model.AppCrashesCountItem
 import com.f0x1d.logfox.feature.crashes.presentation.common.model.toPresentationModel
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import javax.inject.Inject
@@ -20,17 +21,35 @@ internal class CrashesViewStateMapper @Inject constructor(
     private val dateCache = HashMap<Long, String>()
     private var cachedFormatKey: String? = null
 
+    // Presentation lists are rebuilt only when their source list instance or the format changes:
+    // every search keystroke used to create 2N objects and submit both lists again
+    private var cachedCrashesSource: List<AppCrashesCount>? = null
+    private var cachedCrashes: List<AppCrashesCountItem>? = null
+    private var cachedSearchedSource: List<AppCrashesCount>? = null
+    private var cachedSearched: List<AppCrashesCountItem>? = null
+
     override fun map(state: CrashesState): CrashesViewState {
         val formatKey = dateTimeFormatter.formatKey
+        val formatChanged = formatKey != cachedFormatKey
 
-        if (formatKey != cachedFormatKey || dateCache.size > MAX_CACHED_DATES) {
+        if (formatChanged || dateCache.size > MAX_CACHED_DATES) {
             cachedFormatKey = formatKey
             dateCache.clear()
         }
 
+        if (formatChanged || cachedCrashesSource !== state.crashes) {
+            cachedCrashesSource = state.crashes
+            cachedCrashes = state.crashes.map { it.toPresentationModel(it.formattedDate()) }
+        }
+
+        if (formatChanged || cachedSearchedSource !== state.searchedCrashes) {
+            cachedSearchedSource = state.searchedCrashes
+            cachedSearched = state.searchedCrashes.map { it.toPresentationModel(it.formattedDate()) }
+        }
+
         return CrashesViewState(
-            crashes = state.crashes.map { it.toPresentationModel(it.formattedDate()) },
-            searchedCrashes = state.searchedCrashes.map { it.toPresentationModel(it.formattedDate()) },
+            crashes = cachedCrashes.orEmpty(),
+            searchedCrashes = cachedSearched.orEmpty(),
             currentSort = state.currentSort,
             sortInReversedOrder = state.sortInReversedOrder,
             query = state.query,

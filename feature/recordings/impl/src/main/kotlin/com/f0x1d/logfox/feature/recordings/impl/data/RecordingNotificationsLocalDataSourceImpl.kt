@@ -3,11 +3,13 @@ package com.f0x1d.logfox.feature.recordings.impl.data
 import android.annotation.SuppressLint
 import android.content.Context
 import androidx.core.app.NotificationCompat
+import com.f0x1d.logfox.core.context.OPEN_APP_INTENT_ID
 import com.f0x1d.logfox.core.context.PAUSE_RECORDING_INTENT_ID
 import com.f0x1d.logfox.core.context.RESUME_RECORDING_INTENT_ID
 import com.f0x1d.logfox.core.context.STOP_RECORDING_INTENT_ID
 import com.f0x1d.logfox.core.context.doIfNotificationsAllowed
 import com.f0x1d.logfox.core.context.makeBroadcastPendingIntent
+import com.f0x1d.logfox.core.context.makeLaunchAppPendingIntent
 import com.f0x1d.logfox.core.context.notificationManagerCompat
 import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.feature.notifications.api.RECORDING_STATUS_CHANNEL_ID
@@ -22,12 +24,16 @@ internal class RecordingNotificationsLocalDataSourceImpl @Inject constructor(
 ) : RecordingNotificationsLocalDataSource {
 
     override fun sendRecordingNotification() = context.doIfNotificationsAllowed {
+        val contentIntent = context.makeLaunchAppPendingIntent(OPEN_APP_INTENT_ID)
+
         notify(
             RecordingNotificationsLocalDataSource.RECORDING_NOTIFICATIONS_TAG,
             RecordingNotificationsLocalDataSource.RECORDING_NOTIFICATIONS_ID,
             NotificationCompat.Builder(context, RECORDING_STATUS_CHANNEL_ID)
                 .setContentTitle(context.getString(Strings.recording))
                 .setSmallIcon(Icons.ic_recording_notification)
+                // Tapping the notification had no effect at all before
+                .apply { contentIntent?.let { setContentIntent(it) } }
                 .addAction(
                     Icons.ic_pause,
                     context.getString(Strings.pause),
@@ -53,12 +59,15 @@ internal class RecordingNotificationsLocalDataSourceImpl @Inject constructor(
     }
 
     override fun sendRecordingPausedNotification() = context.doIfNotificationsAllowed {
+        val contentIntent = context.makeLaunchAppPendingIntent(OPEN_APP_INTENT_ID)
+
         notify(
             RecordingNotificationsLocalDataSource.RECORDING_NOTIFICATIONS_TAG,
             RecordingNotificationsLocalDataSource.RECORDING_NOTIFICATIONS_ID,
             NotificationCompat.Builder(context, RECORDING_STATUS_CHANNEL_ID)
                 .setContentTitle(context.getString(Strings.recording_paused))
                 .setSmallIcon(Icons.ic_recording_play_notification)
+                .apply { contentIntent?.let { setContentIntent(it) } }
                 .addAction(
                     Icons.ic_play,
                     context.getString(Strings.resume),

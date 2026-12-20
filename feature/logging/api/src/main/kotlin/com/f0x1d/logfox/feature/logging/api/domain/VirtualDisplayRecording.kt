@@ -74,6 +74,14 @@ interface VirtualDisplayRecorder {
     /** Throws the in-progress recording away. */
     fun cancel()
 
+    /**
+     * True when the last [stop]/[save] had steps to store but writing the file failed.
+     *
+     * [stop] returns null both for "nothing was captured" and for "the write failed"; without
+     * this flag the UI reported a full recording as "nothing was recorded".
+     */
+    val lastWriteFailed: Boolean get() = false
+
     /** Stops capturing and stores the recording; null when nothing (or nothing usable) was captured. */
     fun stop(): VirtualDisplayRecording?
 

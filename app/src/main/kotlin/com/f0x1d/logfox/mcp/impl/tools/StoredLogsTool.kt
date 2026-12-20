@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
+import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import android.content.Context
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
@@ -80,7 +81,7 @@ class StoredLogsTool(
 
         when {
             requestedPath != null -> readOne(requestedPath, maxChars)
-            params.get("list_only")?.asBoolean == true -> listFiles()
+            params.booleanOrNull("list_only") -> listFiles()
             else -> readAll(maxChars)
         }
     } catch (e: kotlinx.coroutines.CancellationException) {

@@ -27,7 +27,7 @@ constructor(
     // Pattern and formatter are kept in one immutable holder, written with a single volatile
     // write: as two separate fields a reader could see the new pattern with the old formatter
     // and render part of a screen (or an export) with the previous format
-    private data class CachedFormatter(val pattern: String, val formatter: SimpleDateFormat)
+    private data class CachedFormatter(val key: String, val formatter: SimpleDateFormat)
 
     @Volatile
     private var cachedDate: CachedFormatter? = null
@@ -52,27 +52,33 @@ constructor(
 
     override val formatKey: String
         get() = dateTimeSettingsRepository.dateFormat().value.orEmpty() + "|" +
-            dateTimeSettingsRepository.timeFormat().value.orEmpty()
+            dateTimeSettingsRepository.timeFormat().value.orEmpty() + "|" + environmentKey()
+
+    // A SimpleDateFormat snapshots the default time zone and locale when the Calendar is built.
+    // The cache key used to be the pattern alone, so a time zone or locale change while the app
+    // was running kept rendering every timestamp with the old offset for the rest of the process.
+    private fun environmentKey(): String =
+        TimeZone.getDefault().id + "|" + Locale.getDefault().toLanguageTag()
 
     private fun dateFormatterFor(pattern: String?): SimpleDateFormat {
-        val key = pattern.orEmpty()
+        val key = pattern.orEmpty() + "|" + environmentKey()
 
-        cachedDate?.let { if (it.pattern == key) return it.formatter }
+        cachedDate?.let { if (it.key == key) return it.formatter }
 
         return CachedFormatter(
             key,
-            createFormatter(key, DateTimeSettingsRepository.DATE_FORMAT_DEFAULT),
+            createFormatter(pattern.orEmpty(), DateTimeSettingsRepository.DATE_FORMAT_DEFAULT),
         ).also { cachedDate = it }.formatter
     }
 
     private fun timeFormatterFor(pattern: String?): SimpleDateFormat {
-        val key = pattern.orEmpty()
+        val key = pattern.orEmpty() + "|" + environmentKey()
 
-        cachedTime?.let { if (it.pattern == key) return it.formatter }
+        cachedTime?.let { if (it.key == key) return it.formatter }
 
         return CachedFormatter(
             key,
-            createFormatter(key, DateTimeSettingsRepository.TIME_FORMAT_DEFAULT),
+            createFormatter(pattern.orEmpty(), DateTimeSettingsRepository.TIME_FORMAT_DEFAULT),
         ).also { cachedTime = it }.formatter
     }
 

@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
+import com.f0x1d.logfox.mcp.impl.jsonArrayOrNull
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -148,10 +149,6 @@ class VirtualDisplayTool(
                     "package",
                     stringProp("action=launch: launch this app's launcher activity instead of an explicit component"),
                 )
-                add(
-                    "query",
-                    stringProp("action=apps: only list apps whose label or package contains this text"),
-                )
                 add("script", stringProp("one step per line, see the tool description"))
                 add(
                     "levels",
@@ -164,7 +161,13 @@ class VirtualDisplayTool(
                         addProperty("description", "action=start: log levels shown on the display")
                     },
                 )
-                add("query", stringProp("action=start: text filter shown on the display"))
+                add(
+                    "query",
+                    stringProp(
+                        "action=apps: only list apps whose label or package contains this text; " +
+                            "action=start / filter: text filter shown on the display",
+                    ),
+                )
                 add(
                     "size",
                     stringProp("action=start: display geometry WxH@DPI (default: match the main display)"),
@@ -348,7 +351,7 @@ class VirtualDisplayTool(
     }
 
     private suspend fun start(params: JsonObject): ToolResult {
-        val levels = params.getAsJsonArray("levels")
+        val levels = params.jsonArrayOrNull("levels")
             ?.mapNotNull { element -> runCatching { element.asString }.getOrNull() }
             ?.filter { it.isNotBlank() }
             ?.toSet()
@@ -405,7 +408,7 @@ class VirtualDisplayTool(
             ?: true
 
         if (show) {
-            val levels = params.getAsJsonArray("levels")
+            val levels = params.jsonArrayOrNull("levels")
                 ?.mapNotNull { element -> runCatching { element.asString }.getOrNull() }
                 ?.filter { it.isNotBlank() }
                 ?.toSet()
@@ -605,7 +608,7 @@ class VirtualDisplayTool(
         }
 
     private suspend fun filter(params: JsonObject): ToolResult {
-        val levels = params.getAsJsonArray("levels")
+        val levels = params.jsonArrayOrNull("levels")
             ?.mapNotNull { element -> runCatching { element.asString }.getOrNull() }
             ?.filter { it.isNotBlank() }
             ?.toSet()
@@ -687,12 +690,16 @@ class VirtualDisplayTool(
             file.writeBytes(imageBytes)
         }.onFailure { Timber.w(it, "Saving the virtual display frame failed") }
 
-        val inline = params.get("inline")?.asBoolean != false
+        val inline = params.get("inline")
+            ?.takeIf { !it.isJsonNull }
+            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
+            ?: true
 
         val structured = JsonObject().apply {
             addProperty("action", "preview")
             addProperty("ok", true)
-            addProperty("path", if (file.isFile) file.absolutePath else "")
+            // Relative, like StoredLogsTool: an absolute path leaks the sandbox layout to clients
+            addProperty("path", if (file.isFile) file.relativeTo(context.filesDir).path else "")
             addProperty("size", frame.size)
 
             // Taps are in display pixels while the attached frame is downscaled (720 px):
@@ -711,7 +718,7 @@ class VirtualDisplayTool(
 
         val text = buildString {
             append("captured ").append(frame.size).append(" bytes")
-            if (file.isFile) append(" into ").append(file.absolutePath)
+            if (file.isFile) append(" into ").append(file.relativeTo(context.filesDir).path)
             if (inline) append(" (image attached)")
         }
 
@@ -734,8 +741,8 @@ class VirtualDisplayTool(
      * Returns the bytes + mime type to hand to a client.
      *
      * A frame that is already a JPEG no wider than [maxWidth] is passed through untouched
-     * (zero decode, zero re-encode). Anything else is downscaled and re-encoded, as JPEG when
-     * the source is already smaller than the limit but PNG (lossless) when we had to scale.
+     * (zero decode, zero re-encode). Anything wider is downscaled (with a power-of-two
+     * inSampleSize) and re-encoded as JPEG.
      */
     private data class PreparedImage(
         val bytes: ByteArray,
@@ -756,7 +763,9 @@ class VirtualDisplayTool(
             return PreparedImage(frame, "image/jpeg", bounds.outWidth, bounds.outHeight)
         }
 
-        val sample = (bounds.outWidth / maxWidth).coerceAtLeast(1)
+        // Round up: floor division gave sample=1 for a 1272 px frame at maxWidth=720, decoding
+        // the full frame (~14 MB) only to scale it afterwards
+        val sample = ((bounds.outWidth + maxWidth - 1) / maxWidth).coerceAtLeast(1)
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
         val decoded = BitmapFactory.decodeByteArray(frame, 0, frame.size, options) ?: return null
         val scaled = if (decoded.width > maxWidth) {
@@ -971,6 +980,10 @@ class VirtualDisplayTool(
         } == true
 
         if (background) {
+            if (recorder.get(id) == null) {
+                return ToolResult.Error("unknown recording id: $id")
+            }
+
             // Check + start under one lock: two concurrent background requests both passed the
             // "is something running" check and the first replay became an unstoppable orphan
             synchronized(backgroundLock) {

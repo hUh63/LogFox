@@ -292,12 +292,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // may get through, anything else is dropped (the host auto-detects instead)
         val safeSize = sanitizeSize(size)
 
-        lastFilter = filter
-        lastSize = safeSize
-        lastShowLogWindow = showLogWindow
-
         return lifecycleMutex.withLock {
-            withContext(ioDispatcher) {
+            val result = withContext(ioDispatcher) {
                 if (!isSupported()) {
                     // Starting a display is an explicit action (menu, preview dialog, MCP):
                     // ask for the Shizuku grant interactively once instead of failing
@@ -383,6 +379,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 launchOn(legacyId, filter, showLogWindow)
             }
+
+            // Only a start that really produced a display replaces the remembered parameters:
+            // a failed start used to poison restart() with a filter/size that never took effect
+            if (result is VirtualDisplayUseCase.Result.Ready) {
+                lastFilter = filter
+                lastSize = safeSize
+                lastShowLogWindow = showLogWindow
+            }
+
+            result
         }
     }
 
@@ -398,8 +404,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         showLogWindow: Boolean = true,
     ): VirtualDisplayUseCase.Result {
         if (!showLogWindow) {
-            // Bare display mode: the display exists on its own, no log window on top of it
-            if (logWindowVisible) closeLogWindow()
+            // Bare display mode: the display exists on its own, no log window on top of it.
+            // The in-memory flag is false after a process restart even though the window is
+            // still on the display, so probe it like updateFilter() does
+            if (logWindowVisible || detectLogWindow(displayId)) closeLogWindow()
 
             return VirtualDisplayUseCase.Result.Ready(displayId)
         }

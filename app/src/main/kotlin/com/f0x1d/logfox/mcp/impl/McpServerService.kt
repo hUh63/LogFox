@@ -167,10 +167,20 @@ class McpServerService : LifecycleService() {
 
     private fun preferences(): SharedPreferences = PreferenceManager.getDefaultSharedPreferences(this)
 
-    private fun configuredPort(): Int {
-        val port = preferences().getInt(PREF_MCP_SERVER_PORT, DEFAULT_PORT)
+    // notification() runs on the main thread on every start, and the first SharedPreferences
+    // read may hit disk (StrictMode diskRead). Cached instead of re-read per notification.
+    @Volatile
+    private var cachedPort: Int? = null
 
-        return if (port < 1024 || port > 65535) DEFAULT_PORT else port
+    private fun configuredPort(): Int {
+        cachedPort?.let { return it }
+
+        val port = preferences().getInt(PREF_MCP_SERVER_PORT, DEFAULT_PORT)
+        val value = if (port < 1024 || port > 65535) DEFAULT_PORT else port
+
+        cachedPort = value
+
+        return value
     }
 
     private fun notification(): Notification =

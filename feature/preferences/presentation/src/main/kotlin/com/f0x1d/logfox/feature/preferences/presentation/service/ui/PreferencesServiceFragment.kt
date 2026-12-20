@@ -254,8 +254,10 @@ internal class PreferencesServiceFragment :
     // Backup, and the token is the only thing guarding a server that listens on the LAN.
     // Constants are kept in sync with McpServerManagerImpl (same file name and key).
 
-    private fun secretPreferences() =
-        requireContext().getSharedPreferences(MCP_SECRET_PREFS_NAME, Context.MODE_PRIVATE)
+    private fun secretPreferences(context: Context) =
+        context.getSharedPreferences(MCP_SECRET_PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun secretPreferences() = secretPreferences(requireContext())
 
     private fun isMcpAuthEnabled() = PreferenceManager.getDefaultSharedPreferences(requireContext())
         .getBoolean(PREF_MCP_SERVER_AUTH, true)
@@ -265,12 +267,19 @@ internal class PreferencesServiceFragment :
      * a client has to send. Mirrors the migration the server does (older builds stored it in
      * the default file).
      */
-    private fun mcpToken(): String {
-        val secret = secretPreferences()
+    private fun mcpToken(): String = mcpToken(requireContext())
+
+    /**
+     * Context-based variant: a retained dialog spec re-runs its configure block after a rotation,
+     * when the fragment that opened it is no longer attached (requireContext() threw
+     * IllegalStateException and crashed the app).
+     */
+    private fun mcpToken(context: Context): String {
+        val secret = secretPreferences(context)
 
         secret.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }?.let { return it }
 
-        val legacy = PreferenceManager.getDefaultSharedPreferences(requireContext())
+        val legacy = PreferenceManager.getDefaultSharedPreferences(context)
             .getString(PREF_MCP_SERVER_TOKEN, null)
             ?.takeIf { it.isNotBlank() }
 
@@ -279,7 +288,7 @@ internal class PreferencesServiceFragment :
         secret.edit().putString(PREF_MCP_SERVER_TOKEN, token).apply()
 
         if (legacy != null) {
-            PreferenceManager.getDefaultSharedPreferences(requireContext())
+            PreferenceManager.getDefaultSharedPreferences(context)
                 .edit().remove(PREF_MCP_SERVER_TOKEN).apply()
         }
 
@@ -334,9 +343,12 @@ internal class PreferencesServiceFragment :
         tag = "mcp_token_custom_dialog",
         configure = { context, _, builder ->
             val editText = EditText(context).apply {
+                // Stable id: CallbackDialogFragment restores widget state by id, and a view
+                // without one was skipped, so a typed token was lost on rotation
+                id = TOKEN_EDIT_ID
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 isSingleLine = true
-                setText(mcpToken())
+                setText(mcpToken(context))
                 setSelection(text.length)
             }
 
@@ -471,6 +483,7 @@ internal class PreferencesServiceFragment :
             val preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
             val editText = EditText(context).apply {
+                id = PORT_EDIT_ID
                 inputType = InputType.TYPE_CLASS_NUMBER
                 setText(preferences.getInt(PREF_MCP_SERVER_PORT, MCP_DEFAULT_PORT).toString())
             }
@@ -624,6 +637,10 @@ internal class PreferencesServiceFragment :
     }
 
     companion object {
+        // Stable dialog widget ids (per process), so the saved widget state matches on rotation
+        private val TOKEN_EDIT_ID = View.generateViewId()
+        private val PORT_EDIT_ID = View.generateViewId()
+
         private const val TERMINAL_LOG_TAG = "LogFoxTerminal"
         private const val MCP_SERVICE_CLASS = "com.f0x1d.logfox.mcp.impl.McpServerService"
         private const val MCP_SERVICE_ACTION_STOP = "mcp.STOP_SERVER"

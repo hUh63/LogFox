@@ -346,6 +346,7 @@
     <string name="virtual_display_record_busy">A recording is already running</string>
     <string name="virtual_display_record_saved">Saved %1$d step(s)</string>
     <string name="virtual_display_record_empty">Nothing was recorded</string>
+    <string name="virtual_display_record_write_failed">Could not save the recording to storage</string>
     <string name="virtual_display_record_replay">Replay</string>
     <string name="virtual_display_record_save">Save as recording</string>
     <string name="virtual_display_record_played">Replayed %1$d step(s)</string>

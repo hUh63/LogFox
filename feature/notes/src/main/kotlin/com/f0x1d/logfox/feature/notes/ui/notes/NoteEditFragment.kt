@@ -34,6 +34,10 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
 
         _binding = FragmentNoteEditBinding.bind(view)
 
+        // After a rotation (or process death) the EditTexts restore what the user typed; loading
+        // the database copy over it threw the unsaved edits away. Prefill only on a fresh view.
+        if (savedInstanceState != null) prefilled = true
+
         binding.toolbar.setupBackButtonForNavController()
         binding.toolbar.setTitle(if (viewModel.isNew) Strings.note_new else Strings.note_edit)
 

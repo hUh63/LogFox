@@ -81,7 +81,7 @@ internal class CrashDetailsFragment :
     private var highlightsApplied = false
 
     /** Log + match ranges the current highlight spans were built for (see render). */
-    private var lastHighlightKey: Pair<String, List<IntRange>>? = null
+    private var lastHighlightKey: Triple<String, List<IntRange>, Boolean>? = null
 
     /** App whose icon was already requested; setupFor runs on every render. */
     private var iconPackageLoaded: String? = null
@@ -288,7 +288,9 @@ internal class CrashDetailsFragment :
                 // Building the spans copies the whole log (multi-megabyte ANR traces) and creates
                 // up to 1000 span objects. Do it only when the log or the matches changed: every
                 // other state change (text size, wrap, blacklist, mapping) re-rendered too.
-                val key = log to state.searchMatchRanges
+                // wrapCrashLogLines is part of the key: only the visible TextView is updated, so
+                // toggling wrap has to re-apply the highlighted text to the other one
+                val key = Triple(log, state.searchMatchRanges, state.wrapCrashLogLines)
 
                 if (key != lastHighlightKey) {
                     lastHighlightKey = key
@@ -311,15 +313,22 @@ internal class CrashDetailsFragment :
                             Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
                         )
                     }
-                    binding.logText.setText(span, TextView.BufferType.SPANNABLE)
-                    binding.logTextScrollable.setText(span, TextView.BufferType.SPANNABLE)
+                    // Only the visible one: the other used to lay out the whole multi-MB span too
+                    if (state.wrapCrashLogLines) {
+                        binding.logText.setText(span, TextView.BufferType.SPANNABLE)
+                    } else {
+                        binding.logTextScrollable.setText(span, TextView.BufferType.SPANNABLE)
+                    }
                 }
                 highlightsApplied = true
             } else if (highlightsApplied) {
                 // Search was closed/cleared - drop the highlight spans once, otherwise
                 // they stay on the already rendered text forever
-                binding.logText.setText(log, TextView.BufferType.SPANNABLE)
-                binding.logTextScrollable.setText(log, TextView.BufferType.SPANNABLE)
+                if (state.wrapCrashLogLines) {
+                    binding.logText.setText(log, TextView.BufferType.SPANNABLE)
+                } else {
+                    binding.logTextScrollable.setText(log, TextView.BufferType.SPANNABLE)
+                }
                 highlightsApplied = false
                 lastHighlightKey = null
             }
@@ -532,19 +541,24 @@ internal class CrashDetailsFragment :
         context.showEditTextDialog(
             title = context.getString(Strings.save_as_note),
             initialText = defaultTitle,
-            onSave = { _, title ->
+            onSave = { dialogContext, title ->
                 val finalTitle = title?.trim().orEmpty().ifBlank { defaultTitle }
 
-                viewLifecycleOwner.lifecycleScope.launch {
+                // Resolve the current fragment: after a rotation the retained dialog spec runs
+                // with the old fragment instance, whose view is gone (viewLifecycleOwner threw
+                // IllegalStateException "Can't access the Fragment View's LifecycleOwner")
+                val host = dialogContext.currentFragment<CrashDetailsFragment>()
+
+                host?.viewLifecycleOwner?.lifecycleScope?.launch {
                     saveNoteUseCase(id = null, title = finalTitle, body = log)
 
-                    if (isAdded) {
+                    if (host.isAdded && host.view != null) {
                         // Jumping straight to the new note saves a trip through the menu:
                         // the whole point of the action is keeping the crash somewhere
-                        Snackbar.make(binding.root, Strings.note_added, Snackbar.LENGTH_LONG)
+                        Snackbar.make(host.binding.root, Strings.note_added, Snackbar.LENGTH_LONG)
                             .setAction(Strings.view) {
                                 runCatching {
-                                    findNavController().navigate(Directions.action_global_notesFragment)
+                                    host.findNavController().navigate(Directions.action_global_notesFragment)
                                 }
                             }
                             .show()

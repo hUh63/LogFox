@@ -13,7 +13,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.f0x1d.logfox.core.copy.copyText
+import com.f0x1d.logfox.core.ui.dialog.currentFragment
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
+import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.navigation.api.Directions
 import com.f0x1d.logfox.feature.notes.R
@@ -132,21 +134,28 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
     private fun showActions(note: NoteSummary) {
         val context = context ?: return
 
-        MaterialAlertDialogBuilder(context)
-            .setItems(
-                arrayOf(
-                    getString(Strings.edit),
-                    getString(Strings.copy_note),
-                    getString(Strings.delete),
-                ),
-            ) { _, which ->
-                when (which) {
-                    0 -> openEditor(note.id)
-                    1 -> copyNote(note.id)
-                    else -> showAreYouSureDeleteDialog { viewModel.delete(note.id) }
+        // Host-owned callback dialog: a plain AlertDialog vanished on rotation, and its captured
+        // fragment instance no longer owned a view
+        context.showCallbackDialog(
+            tag = "note_actions_${note.id}",
+            configure = { dialogContext, _, builder ->
+                builder.setItems(
+                    arrayOf(
+                        dialogContext.getString(Strings.edit),
+                        dialogContext.getString(Strings.copy_note),
+                        dialogContext.getString(Strings.delete),
+                    ),
+                ) { _, which ->
+                    val fragment = dialogContext.currentFragment<NotesFragment>() ?: return@setItems
+
+                    when (which) {
+                        0 -> fragment.openEditor(note.id)
+                        1 -> fragment.copyNote(note.id)
+                        else -> fragment.showAreYouSureDeleteDialog { fragment.viewModel.delete(note.id) }
+                    }
                 }
-            }
-            .show()
+            },
+        )
     }
 
     private fun copyNote(noteId: Long) {

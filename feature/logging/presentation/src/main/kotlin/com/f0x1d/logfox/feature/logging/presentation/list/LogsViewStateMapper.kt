@@ -164,30 +164,55 @@ internal class LogsViewStateMapper @Inject constructor(
         var incremental = false
         var appendedFrom = 0
         var evictedRows = 0
+        var replacedTailRow = false
         var selectedCount = 0
 
         if (reusable != null && reusable.input.isNotEmpty() && input.isNotEmpty() && rows.size > 0) {
             val previousInput = reusable.input
+            val previousLast = previousInput.last()
 
             // Ids increase with time, so the previous tail can be located by binary search.
-            val endIndex = indexOfId(input, previousInput.last().id)
+            val endIndex = indexOfId(input, previousLast.id)
 
-            if (endIndex >= 0 && input[endIndex] === previousInput.last()) {
+            // A multi-line entry (a stack trace continuation) is appended by replacing the LAST
+            // line with a new LogLine of the same id. The identity check below failed for that,
+            // so every continuation line re-filtered and re-mapped the whole window - exactly
+            // when the buffer is busiest (a crash trace).
+            val tailReplaced = endIndex >= 0 &&
+                endIndex == input.size - 1 &&
+                input[endIndex] !== previousLast
+
+            if (endIndex >= 0 && (input[endIndex] === previousLast || tailReplaced)) {
                 // Lines evicted from the buffer's head are the ones before the new head's id.
                 val keptFrom = firstIndexAtLeastId(previousInput, input[0].id)
-                val overlap = previousInput.size - keptFrom
-                val middle = endIndex ushr 1
+                val previousTail = if (tailReplaced) previousInput.size - 1 else previousInput.size
+                val overlap = previousTail - keptFrom
+                val retained = endIndex
+                val middle = retained ushr 1
 
-                // Same length, and the head and middle lines are the same objects as before:
-                // the slice cannot have been rebuilt, so the lines in between are the same too.
-                if (endIndex + 1 == overlap &&
-                    input[0] === previousInput[keptFrom] &&
-                    input[middle] === previousInput[keptFrom + middle]
-                ) {
+                // The retained prefix has the same length and the head and middle lines are the
+                // same objects as before: the slice cannot have been rebuilt, so the lines in
+                // between are the same too.
+                val samePrefix = if (retained <= 0) {
+                    overlap == 0
+                } else {
+                    retained == overlap &&
+                        input[0] === previousInput[keptFrom] &&
+                        input[middle] === previousInput[keptFrom + middle]
+                }
+
+                if (samePrefix) {
                     // Rows whose line was evicted from the buffer leave the window as well
                     evictedRows = rows.firstIndexAtLeastId(input[0].id)
-                    selectedCount = reusable.selectedCount - rows.selectedCountBefore(evictedRows)
-                    appendedFrom = endIndex + 1
+                    var removedSelected = rows.selectedCountBefore(evictedRows)
+
+                    if (tailReplaced && rows.lastLineId() == previousLast.id) {
+                        replacedTailRow = true
+                        if (rows[rows.size - 1].selected) removedSelected++
+                    }
+
+                    selectedCount = reusable.selectedCount - removedSelected
+                    appendedFrom = if (tailReplaced) endIndex else endIndex + 1
                     incremental = true
                 }
             }
@@ -214,7 +239,9 @@ internal class LogsViewStateMapper @Inject constructor(
         }
 
         rows = if (incremental) {
-            val trimmed = if (evictedRows > 0) rows.removeHead(evictedRows) else rows
+            var trimmed = if (evictedRows > 0) rows.removeHead(evictedRows) else rows
+
+            if (replacedTailRow) trimmed = trimmed.removeTail(1)
 
             if (mapped.isEmpty()) trimmed else trimmed.append(mapped)
         } else {

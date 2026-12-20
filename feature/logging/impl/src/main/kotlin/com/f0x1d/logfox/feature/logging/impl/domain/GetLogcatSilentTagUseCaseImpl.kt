@@ -29,13 +29,33 @@ internal class GetLogcatSilentTagUseCaseImpl @Inject constructor(
         null
     }
 
-    private fun systemProperty(key: String): String? = runCatching {
-        val clazz = Class.forName("android.os.SystemProperties")
-        val get = clazz.getMethod("get", String::class.java)
+    // Resolved once: this runs when the logs screen opens, and every call used to repeat
+    // Class.forName + getMethod (and the getprop fallback forked a process per call)
+    private val systemPropertiesGet by lazy {
+        runCatching {
+            val clazz = Class.forName("android.os.SystemProperties")
 
-        get.invoke(null, key) as? String
-    }.getOrNull()?.takeIf { it.isNotBlank() }
-        ?: runCatching {
+            clazz.getMethod("get", String::class.java)
+        }.getOrNull()
+    }
+
+    /** "" = absent. Property values do not change for the life of the process. */
+    private val propertyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun systemProperty(key: String): String? {
+        propertyCache[key]?.let { cached -> return cached.takeIf { it.isNotEmpty() } }
+
+        val value = systemPropertiesGet?.let { get ->
+            runCatching { get.invoke(null, key) as? String }.getOrNull()
+        }?.takeIf { it.isNotBlank() } ?: propertyWithGetprop(key)
+
+        propertyCache[key] = value.orEmpty()
+
+        return value
+    }
+
+    private fun propertyWithGetprop(key: String): String? =
+        runCatching {
             val process = Runtime.getRuntime().exec(arrayOf("getprop", key))
 
             try {

@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -130,6 +131,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                         // An uncaught throwable on this supervisor scope would hit the default
                         // uncaught handler and kill the process; keep the session stoppable
                         Log.w(TAG, "virtual display log recording stopped unexpectedly", throwable)
+                        finalizeAfterFailure()
                     }
                 }
                 true
@@ -147,20 +149,24 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         }
     }
 
-    override suspend fun stop(): VirtualDisplayLogRecording? = sessionMutex.withLock {
-        val file = recordingFile
-        if (file == null && stateValue.value != VirtualDisplayLogRecordingState.RECORDING) {
-            return null
-        }
+    // NonCancellable: a caller that is cancelled while stopping (preview page destroyed, MCP
+    // request disconnected) used to throw out of cancelAndJoin() before the finally block, which
+    // left the state at RECORDING, the stream open and every later start() refused
+    override suspend fun stop(): VirtualDisplayLogRecording? = withContext(NonCancellable) {
+        sessionMutex.withLock {
+            val file = recordingFile
+            if (file == null && stateValue.value != VirtualDisplayLogRecordingState.RECORDING) {
+                return@withLock null
+            }
 
-        val job = recordingJob
-        recordingJob = null
-        // Wait for the collector (and any in-flight append) to actually finish before the row is
-        // inserted: the row must not point at a file that is still being written
-        job?.cancelAndJoin()
+            val job = recordingJob
+            recordingJob = null
+            // Wait for the collector (and any in-flight append) to actually finish before the row is
+            // inserted: the row must not point at a file that is still being written
+            runCatching { job?.cancelAndJoin() }
 
-        runCatching { withContext(ioDispatcher) { writer?.close() } }
-        writer = null
+            runCatching { withContext(ioDispatcher) { writer?.close() } }
+            writer = null
 
         try {
             withContext(ioDispatcher) {
@@ -203,6 +209,44 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             writtenBytes = 0L
             stateValue.value = VirtualDisplayLogRecordingState.IDLE
         }
+        }
+    }
+
+    /**
+     * Closes the session after the collector died unexpectedly. Without this the state stayed
+     * RECORDING forever: the REC indicator kept lying, the stream leaked and start() refused
+     * every new session.
+     */
+    private suspend fun finalizeAfterFailure() = withContext(NonCancellable + ioDispatcher) {
+        runCatching { writer?.close() }
+        writer = null
+
+        val target = recordingFile
+        val lines = writtenLines
+        val title = recordingTitle
+        val time = recordingTime
+
+        if (target != null) {
+            if (lines > 0) {
+                val entity = LogRecordingEntity(
+                    title = title,
+                    dateAndTime = time,
+                    file = target,
+                    isCacheRecording = false,
+                )
+                runCatching { logRecordingDataSource.insert(entity) }
+                    .onFailure { Log.w(TAG, "could not save virtual display log recording row", it) }
+            } else {
+                runCatching { target.delete() }
+            }
+        }
+
+        recordingFile = null
+        recordingTitle = ""
+        recordingTime = 0L
+        writtenLines = 0
+        writtenBytes = 0L
+        stateValue.value = VirtualDisplayLogRecordingState.IDLE
     }
 
     private suspend fun runRecording(filter: VirtualDisplayFilter, baselineId: Long) = coroutineScope {

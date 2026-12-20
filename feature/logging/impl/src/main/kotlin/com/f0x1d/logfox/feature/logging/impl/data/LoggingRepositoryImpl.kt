@@ -109,7 +109,13 @@ internal class LoggingRepositoryImpl @Inject constructor(
 
                         // Backpressure, not loss: when the consumer is behind, block here until
                         // it catches up (which also stalls logcat through the pipe buffer)
-                        if (lines.trySend(line).isFailure) {
+                        val sent = lines.trySend(line)
+
+                        if (sent.isFailure) {
+                            // A closed channel (collection stopped) is not backpressure: calling
+                            // runBlocking { send() } on it just built an event loop and threw
+                            if (sent.isClosed) break
+
                             runBlocking { lines.send(line) }
                         }
                     }

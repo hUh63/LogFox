@@ -43,7 +43,10 @@ internal class LogSnapshotScan private constructor(
     private class Key(
         lines: List<LogLine>,
         val start: Int,
-        val spec: LogQuerySpec,
+        val level: LogLevel?,
+        val tag: String?,
+        val contains: String?,
+        val regexSource: String?,
         val floorTime: Long?,
     ) {
         // Weak: the static cache used to pin the last full buffer snapshot (up to 100k lines)
@@ -58,10 +61,10 @@ internal class LogSnapshotScan private constructor(
             return lines === other.linesRef.get() &&
                 start == other.start &&
                 floorTime == other.floorTime &&
-                spec.level == other.spec.level &&
-                spec.tag == other.spec.tag &&
-                spec.contains == other.spec.contains &&
-                spec.regex?.source == other.spec.regex?.source
+                level == other.level &&
+                tag == other.tag &&
+                contains == other.contains &&
+                regexSource == other.regexSource
         }
 
         // Identity on the snapshot: two equal-but-different windows must not share a scan
@@ -81,13 +84,27 @@ internal class LogSnapshotScan private constructor(
         private var cachedKey: Key? = null
         private var cachedScan: LogSnapshotScan? = null
 
+        /**
+         * Drops the cached scan (and the arrays / regex spec it referenced).
+         *
+         * Called when the MCP server stops: the cache used to be process-static and kept the
+         * last SafeRegex, its LinearRegex ThreadLocal arrays and up to MBs of scan arrays alive.
+         */
+        fun clearCache() {
+            synchronized(lock) {
+                cachedKey = null
+                cachedScan = null
+            }
+        }
+
         fun of(
             lines: List<LogLine>,
             start: Int,
             spec: LogQuerySpec,
             floorTime: Long? = null,
         ): LogSnapshotScan {
-            val key = Key(lines, start, spec, floorTime)
+            // Only plain fields in the key: holding LogQuerySpec pinned its SafeRegex/NFA
+            val key = Key(lines, start, spec.level, spec.tag, spec.contains, spec.regex?.source, floorTime)
 
             synchronized(lock) {
                 cachedScan?.let { if (cachedKey == key) return it }

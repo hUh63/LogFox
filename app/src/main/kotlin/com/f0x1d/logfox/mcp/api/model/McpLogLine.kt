@@ -134,6 +134,29 @@ data class McpLogLine(
          * backslash, and control characters. Everything else, including non-ASCII, is
          * copied as-is.
          */
+        /**
+         * Length of [value] once escaped the way [appendJsonString] writes it (quotes excluded).
+         *
+         * The response budget used raw `String.length`; control characters become 6-char
+         * \u00XX escapes, so a payload of control characters was 6x larger on the wire.
+         */
+        fun jsonEscapedLength(value: String): Int {
+            var extra = 0
+
+            for (index in value.indices) {
+                val char = value[index]
+
+                when {
+                    char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
+                        char == '\b' || char == '\u000C' -> extra += 1
+
+                    char < ' ' -> extra += 5
+                }
+            }
+
+            return value.length + extra
+        }
+
         fun appendJsonString(builder: StringBuilder, value: String) {
             builder.append('"')
 

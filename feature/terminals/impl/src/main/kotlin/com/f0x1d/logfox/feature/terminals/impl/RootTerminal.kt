@@ -82,9 +82,11 @@ internal class RootTerminal @Inject constructor(
     }
 
     /**
-     * Runs [block] on [executor] behind [timeoutMs]. The gate stays held until the task really
-     * finishes: a timed-out task still occupies its thread, so a new one must not pile up
-     * behind it. Returns [fallback] when the deadline passes or the gate is busy.
+     * Runs [block] on [executor] behind [timeoutMs]. The task still occupies its thread after a
+     * timeout (su/libsu cannot be interrupted), but it must not keep the gate permit forever:
+     * leaking one permit per stuck command permanently disabled the root backend for the rest of
+     * the process after ROOT_EXEC_THREADS stalls. The permit is therefore returned at the
+     * deadline; the lambda body and the timeout path release it at most once (CAS below).
      */
     private fun <T> runWithDeadline(
         gate: java.util.concurrent.Semaphore,
@@ -95,24 +97,37 @@ internal class RootTerminal @Inject constructor(
     ): T {
         if (!gate.tryAcquire()) return fallback
 
+        val active = java.util.concurrent.atomic.AtomicBoolean(true)
+        val releaseOnce = {
+            if (active.compareAndSet(true, false)) gate.release()
+        }
+
         val future = try {
             executor.submit(
                 java.util.concurrent.Callable {
                     try {
                         block()
                     } finally {
-                        gate.release()
+                        releaseOnce()
                     }
                 },
             )
         } catch (throwable: Throwable) {
-            gate.release()
+            releaseOnce()
 
             return fallback
         }
 
-        return runCatching { future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
-            .getOrDefault(fallback)
+        return try {
+            future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (timeout: java.util.concurrent.TimeoutException) {
+            future.cancel(true)
+            releaseOnce()
+
+            fallback
+        } catch (throwable: Throwable) {
+            fallback
+        }
     }
 
     override suspend fun executeNow(vararg command: String): TerminalResult = withContext(ioDispatcher) {

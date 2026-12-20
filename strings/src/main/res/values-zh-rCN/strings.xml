@@ -336,6 +336,7 @@
     <string name="virtual_display_record_busy">已有录制正在进行</string>
     <string name="virtual_display_record_saved">已保存 %1$d 个动作</string>
     <string name="virtual_display_record_empty">没有录到动作</string>
+    <string name="virtual_display_record_write_failed">保存录制到存储失败</string>
     <string name="virtual_display_record_replay">回放</string>
     <string name="virtual_display_record_save">保存为录制</string>
     <string name="virtual_display_record_played">已回放 %1$d 个动作</string>

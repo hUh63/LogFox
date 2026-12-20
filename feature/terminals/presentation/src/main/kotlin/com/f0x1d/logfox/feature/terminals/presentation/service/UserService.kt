@@ -112,6 +112,8 @@ class UserService() : IUserService.Stub() {
                 process.tryDestroyForcibly()
                 outputJob.cancel()
                 errorJob.cancel()
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
 
                 return@runBlocking TerminalResult(
                     exitCode = -1,
@@ -120,10 +122,18 @@ class UserService() : IUserService.Stub() {
             }
 
             val exitCode = process.exitValue()
-            val output = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { outputJob.await() } ?: ""
-            val error = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { errorJob.await() } ?: ""
+            val output = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { outputJob.await() }
+            val error = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { errorJob.await() }
 
-            TerminalResult(exitCode, output, error)
+            if (output == null || error == null) {
+                // A grandchild that inherited the pipe keeps readBytes() blocked forever, so
+                // the drain coroutine stays parked on a Dispatchers.IO thread for the life of
+                // the process. Closing the streams makes read() throw and frees the thread.
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+            }
+
+            TerminalResult(exitCode, output.orEmpty(), error.orEmpty())
         } finally {
             process.tryDestroy()
         }

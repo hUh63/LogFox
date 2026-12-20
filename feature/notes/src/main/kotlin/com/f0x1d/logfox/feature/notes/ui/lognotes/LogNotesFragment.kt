@@ -11,6 +11,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.f0x1d.logfox.core.copy.copyText
+import com.f0x1d.logfox.core.ui.dialog.currentFragment
+import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureClearDialog
 import com.f0x1d.logfox.core.ui.dialog.showEditTextDialog
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
@@ -104,21 +106,27 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
     private fun showActions(note: LogNote) {
         val context = context ?: return
 
-        MaterialAlertDialogBuilder(context)
-            .setItems(
-                arrayOf(
-                    getString(Strings.copy_log_line),
-                    getString(Strings.note_edit),
-                    getString(Strings.delete),
-                ),
-            ) { _, which ->
-                when (which) {
-                    0 -> copyToClipboard(note)
-                    1 -> editNote(note)
-                    else -> viewModel.delete(note)
+        // Host-owned callback dialog: survives a rotation and resolves the current fragment
+        context.showCallbackDialog(
+            tag = "log_note_actions_${note.id}",
+            configure = { dialogContext, _, builder ->
+                builder.setItems(
+                    arrayOf(
+                        dialogContext.getString(Strings.copy_log_line),
+                        dialogContext.getString(Strings.note_edit),
+                        dialogContext.getString(Strings.delete),
+                    ),
+                ) { _, which ->
+                    val fragment = dialogContext.currentFragment<LogNotesFragment>() ?: return@setItems
+
+                    when (which) {
+                        0 -> fragment.copyToClipboard(note)
+                        1 -> fragment.editNote(note)
+                        else -> fragment.viewModel.delete(note)
+                    }
                 }
-            }
-            .show()
+            },
+        )
     }
 
     private fun editNote(note: LogNote) {
