@@ -405,6 +405,6 @@
     <string name="orientation_sensor">Follow sensor (auto-rotate)</string>
     <string name="orientation_system_managed_hint">Managed by the system on large screens</string>
     <string name="copy_diagnosis">Copy diagnosis</string>
-    <string name="logs_crash_only">Only crashes & errors</string>
+    <string name="logs_crash_only">Only crashes &amp; errors</string>
     <string name="logs_keep_screen_on">Keep screen on</string>
 </resources>
