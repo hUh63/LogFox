@@ -64,12 +64,15 @@ internal class LogsViewStateMapper @Inject constructor(
         private val matcher: LogFilterMatcher,
     ) {
         /** Regex compiled once per visibility change; null when the pattern is invalid. */
-        private val queryRegex: Regex? = if (query != null && searchMode == LogSearchMode.REGEX) {
-            runCatching {
-                Regex(query, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
-            }.getOrNull()
-        } else {
-            null
+        private val queryRegex: Regex? = run {
+            val pattern = query
+            if (pattern != null && searchMode == LogSearchMode.REGEX) {
+                runCatching {
+                    Regex(pattern, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
+                }.getOrNull()
+            } else {
+                null
+            }
         }
 
         fun isFor(state: LogsState): Boolean =

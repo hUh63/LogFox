@@ -51,7 +51,7 @@ internal class CrashDetailsEffectHandler @Inject constructor(
     private var lastDiagnosedLog: String? = null
     private var lastDiagnosis: String? = null
 
-    private suspend fun diagnoseCached(crashLog: String): String {
+    private suspend fun diagnoseCached(crashLog: String): String? {
         if (crashLog === lastDiagnosedLog) lastDiagnosis?.let { return it }
         val result = withContext(defaultDispatcher) { diagnose(crashLog) }
         lastDiagnosedLog = crashLog
