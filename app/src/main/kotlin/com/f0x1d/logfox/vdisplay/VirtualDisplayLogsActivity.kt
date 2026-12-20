@@ -166,8 +166,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         // The name alone is not a secret: any app can create its own VirtualDisplay named
         // "minivd" and launch this exported activity onto it. The host creates the display
         // through the shell context, so require the shell as the owner as well (API 29+)
+        // Display.getOwnerPackageName() is not in the public compile SDK: reflect safely
         val owner = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            display?.ownerPackageName
+            runCatching {
+                display?.javaClass?.getMethod("getOwnerPackageName")?.invoke(display) as? String
+            }.getOrNull()
         } else {
             null
         }
