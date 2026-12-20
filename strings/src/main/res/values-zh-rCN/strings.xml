@@ -395,6 +395,18 @@
     <string name="orientation_sensor">跟随传感器（自动旋转）</string>
     <string name="orientation_system_managed_hint">大屏设备上由系统接管，此设置不生效</string>
     <string name="copy_diagnosis">复制诊断</string>
+    <string name="export_report_md">导出诊断报告（Markdown）</string>
+    <string name="export_report_json">导出诊断报告（JSON）</string>
+    <string name="export_report_txt">导出诊断报告（纯文本）</string>
     <string name="logs_crash_only">仅崩溃与错误</string>
     <string name="logs_keep_screen_on">保持屏幕常亮</string>
+    <string name="logs_search_mode">搜索模式</string>
+    <string name="logs_search_mode_normal">普通</string>
+    <string name="logs_search_mode_invert">反选（显示不匹配的行）</string>
+    <string name="logs_search_mode_regex">正则表达式</string>
+    <string name="logs_stats_title">日志统计</string>
+    <string name="logs_stats_total">当前可见：%1$d 行</string>
+    <string name="logs_stats_by_level">按级别</string>
+    <string name="logs_stats_top_tags">热门标签</string>
+    <string name="logs_stats_top_packages">热门应用</string>
 </resources>

@@ -1,22 +1,29 @@
 package com.f0x1d.logfox.feature.crashes.impl.data
 
+import android.content.Context
 import android.net.Uri
 import com.f0x1d.logfox.core.context.deviceData
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.io.putZipEntry
 import com.f0x1d.logfox.feature.crashes.api.data.CrashExportRepository
+import com.f0x1d.logfox.feature.crashes.api.data.CrashReportFormat
 import com.f0x1d.logfox.feature.crashes.api.data.CrashesRepository
+import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashLogAnalyzer
+import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashReportFormatter
+import com.f0x1d.logfox.feature.crashes.api.diagnosis.DeviceSnapshot
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.export.api.data.ExportRepository
 import com.f0x1d.logfox.feature.logging.api.data.LogLineFormatterRepository
 import com.f0x1d.logfox.feature.logging.api.data.LogLineParser
 import com.f0x1d.logfox.feature.preferences.api.data.ServiceSettingsRepository
 import kotlinx.coroutines.CoroutineDispatcher
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
 internal class CrashExportRepositoryImpl @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val crashesRepository: CrashesRepository,
     private val exportRepository: ExportRepository,
     private val serviceSettingsRepository: ServiceSettingsRepository,
@@ -121,6 +128,36 @@ internal class CrashExportRepositoryImpl @Inject constructor(
                 )
             }
         }
+    }
+
+    override suspend fun exportReport(
+        crashId: Long,
+        uri: Uri,
+        format: CrashReportFormat,
+    ) = withContext(ioDispatcher) {
+        val appCrash = crashesRepository.getById(crashId)
+            ?: error("Crash $crashId no longer exists")
+
+        val rawLog = appCrash.logFile?.takeIf { it.exists() }
+            ?.let { file -> runCatching { file.readText() }.getOrNull() }
+            ?: error("Crash $crashId has no log to report")
+
+        val appInfo = runCatching { appInfoDataSource.getAppInfo(appCrash.packageName).format() }
+            .getOrNull()
+
+        // Analysis, formatting and the device snapshot are CPU/IO work: all already on the
+        // IO dispatcher, and the snapshot collects only permission-free values
+        val analysis = CrashLogAnalyzer.analyze(rawLog)
+        val snapshot = DeviceSnapshot.collect(context, appVersion = appInfo)
+
+        val report = when (format) {
+            CrashReportFormat.MARKDOWN -> CrashReportFormatter.markdown(analysis, snapshot, appInfo)
+            CrashReportFormat.JSON -> CrashReportFormatter.json(analysis, snapshot)
+            CrashReportFormat.PLAIN -> CrashReportFormatter.plain(analysis, snapshot, appInfo)
+        }
+
+        // Personal data (phone, email, id card, tokens, user paths) is always masked
+        exportRepository.writeContentToUri(uri, CrashReportFormatter.mask(report))
     }
 
     private fun formatLogFileContent(file: File): String {

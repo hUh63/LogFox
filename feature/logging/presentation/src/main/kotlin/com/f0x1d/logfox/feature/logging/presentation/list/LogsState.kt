@@ -17,6 +17,8 @@ internal data class LogsState(
      */
     val paused: Boolean,
     val query: String?,
+    /** Normal / inverted / regex search mode (see [LogSearchMode]). */
+    val searchMode: LogSearchMode = LogSearchMode.NORMAL,
     val levelFilters: Set<LogLevel>,
     /** "Only crashes / errors" noise filter (kept in memory only, like the pause state). */
     val crashOnly: Boolean = false,

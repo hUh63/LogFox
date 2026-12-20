@@ -36,6 +36,14 @@ internal sealed interface CrashDetailsSideEffect {
 
     data class ExportCrashToFile(val uri: Uri) : CrashDetailsSideEffect
 
+    data class PrepareReportExport(
+        val packageName: String,
+        val dateAndTime: Long,
+        val format: String,
+    ) : CrashDetailsSideEffect
+
+    data class ExportCrashReport(val uri: Uri, val format: String) : CrashDetailsSideEffect
+
     data class PrepareFileExport(val packageName: String, val dateAndTime: Long) : CrashDetailsSideEffect
 
     data class PrepareZipExport(val packageName: String, val dateAndTime: Long) : CrashDetailsSideEffect
@@ -68,6 +76,7 @@ internal sealed interface CrashDetailsSideEffect {
         // export they started before leaving failed
         override val persistedArgs get() = buildMap { message?.let { put("message", it) } }
     }
+    data class LaunchReportExportPicker(val filename: String) : CrashDetailsSideEffect
     data class ViewLogDump(val file: File) : CrashDetailsSideEffect, ReliableSideEffect
     data object LogDumpUnavailable : CrashDetailsSideEffect, PersistableSideEffect {
         override val persistedKey get() = "log_dump_unavailable"

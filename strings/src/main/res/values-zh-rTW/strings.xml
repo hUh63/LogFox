@@ -310,6 +310,18 @@
     <string name="orientation_sensor">跟隨感測器（自動旋轉）</string>
     <string name="orientation_system_managed_hint">大螢幕裝置由系統接管，此設定不生效</string>
     <string name="copy_diagnosis">複製診斷</string>
+    <string name="export_report_md">匯出診斷報告（Markdown）</string>
+    <string name="export_report_json">匯出診斷報告（JSON）</string>
+    <string name="export_report_txt">匯出診斷報告（純文字）</string>
     <string name="logs_crash_only">僅崩潰與錯誤</string>
     <string name="logs_keep_screen_on">保持螢幕常亮</string>
+    <string name="logs_search_mode">搜尋模式</string>
+    <string name="logs_search_mode_normal">一般</string>
+    <string name="logs_search_mode_invert">反選（顯示不相符的行）</string>
+    <string name="logs_search_mode_regex">正規表示式</string>
+    <string name="logs_stats_title">日誌統計</string>
+    <string name="logs_stats_total">目前可見：%1$d 行</string>
+    <string name="logs_stats_by_level">依等級</string>
+    <string name="logs_stats_top_tags">熱門標籤</string>
+    <string name="logs_stats_top_packages">熱門應用</string>
 </resources>

@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.crashes.impl.data.reader.base
 
+import android.os.SystemClock
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
 import com.f0x1d.logfox.feature.crashes.api.model.CrashType
 import com.f0x1d.logfox.feature.crashes.impl.data.AppInfoDataSource
@@ -18,7 +19,7 @@ internal abstract class BaseCrashDataSource(
     protected open val timeBufferMs: Long = TIME_BUFFER_MS
 
     private var collecting = false
-    private var collectionStartTime = 0L
+    private var collectionStartElapsed = 0L
     private var firstLine: LogLine? = null
     private val collectedLines = mutableListOf<LogLine>()
 
@@ -29,8 +30,9 @@ internal abstract class BaseCrashDataSource(
     open fun filterLines(lines: MutableList<LogLine>) = Unit
 
     open fun shouldContinueCollecting(line: LogLine): Boolean {
-        // Continue if within time window (crashes can have interleaved output)
-        if (collectionStartTime + timeBufferMs > System.currentTimeMillis()) return true
+        // Continue if within time window (crashes can have interleaved output). Monotonic
+        // clock: a wall-clock jump used to extend or cut the window at random
+        if (collectionStartElapsed + timeBufferMs > SystemClock.elapsedRealtime()) return true
 
         // Fall back to PID checking
         val first = firstLine ?: return false
@@ -44,7 +46,9 @@ internal abstract class BaseCrashDataSource(
         }
 
         if (shouldContinueCollecting(line)) {
-            collectedLines.add(line)
+            // A mis-detected first line (or a very chatty window) used to let the block grow
+            // without bound. Keep a generous ceiling instead of an arbitrary small limit
+            if (collectedLines.size < MAX_COLLECTED_LINES) collectedLines.add(line)
         } else {
             emitCrashIfValid()
             tryStartCollecting(line)
@@ -56,7 +60,7 @@ internal abstract class BaseCrashDataSource(
 
         // Still inside the collection window: more lines may belong to this crash. The
         // final flush (logging stopped) opts out so a pending crash is not lost.
-        if (!force && collectionStartTime + timeBufferMs > System.currentTimeMillis()) return
+        if (!force && collectionStartElapsed + timeBufferMs > SystemClock.elapsedRealtime()) return
 
         emitCrashIfValid()
     }
@@ -64,7 +68,7 @@ internal abstract class BaseCrashDataSource(
     private fun tryStartCollecting(line: LogLine) {
         if (isFirstLine(line)) {
             collecting = true
-            collectionStartTime = System.currentTimeMillis()
+            collectionStartElapsed = SystemClock.elapsedRealtime()
             firstLine = line
             collectedLines.clear()
             collectedLines.add(line)
@@ -110,5 +114,6 @@ internal abstract class BaseCrashDataSource(
 
     private companion object {
         const val TIME_BUFFER_MS = 1000L
+        const val MAX_COLLECTED_LINES = 5000
     }
 }

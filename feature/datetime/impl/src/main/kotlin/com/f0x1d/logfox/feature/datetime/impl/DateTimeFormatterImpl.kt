@@ -57,8 +57,23 @@ constructor(
     // A SimpleDateFormat snapshots the default time zone and locale when the Calendar is built.
     // The cache key used to be the pattern alone, so a time zone or locale change while the app
     // was running kept rendering every timestamp with the old offset for the rest of the process.
-    private fun environmentKey(): String =
-        TimeZone.getDefault().id + "|" + Locale.getDefault().toLanguageTag()
+    @Volatile
+    private var envKeyCached: String? = null
+
+    @Volatile
+    private var envKeyAt = 0L
+
+    // Called once per formatted date and time (twice per log line when mapping a list).
+    // The default TimeZone/Locale are cheap to read but the string building was not, so cache
+    // the key briefly; a real time zone/locale change is picked up within a second.
+    private fun environmentKey(): String {
+        val now = android.os.SystemClock.elapsedRealtime()
+        envKeyCached?.let { cached -> if (now - envKeyAt < ENV_KEY_TTL_MS) return cached }
+        return (TimeZone.getDefault().id + "|" + Locale.getDefault().toLanguageTag()).also {
+            envKeyCached = it
+            envKeyAt = now
+        }
+    }
 
     private fun dateFormatterFor(pattern: String?): SimpleDateFormat {
         val key = pattern.orEmpty() + "|" + environmentKey()
@@ -102,6 +117,7 @@ constructor(
             .replace(BAD_FILE_NAME_CHARS, "_")
 
     private companion object {
+        const val ENV_KEY_TTL_MS = 1_000L
         /** Compiled once: an inline `toRegex()` compiled the pattern on every export name. */
         val BAD_FILE_NAME_CHARS = Regex("[^a-zA-Z0-9\\-]")
     }

@@ -95,6 +95,12 @@ internal class CrashDetailsFragment :
     /** Pending debounced search keystroke. */
     private var searchDebounceJob: Job? = null
 
+    /** Text size already applied to the log views (setTextSize re-lays out multi-MB text). */
+    private var appliedTextSize = -1f
+
+    /** Last blacklist flag whose menu icon/title was applied. */
+    private var appliedBlacklisted: Boolean? = null
+
     private val zipCrashLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip"),
     ) {
@@ -112,6 +118,14 @@ internal class CrashDetailsFragment :
         ActivityResultContracts.CreateDocument("text/*"),
     ) {
         it?.let { uri -> send(CrashDetailsCommand.ExportCrashToFile(uri)) }
+    }
+
+    private var pendingReportFormat = "md"
+
+    private val reportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/*"),
+    ) {
+        it?.let { uri -> send(CrashDetailsCommand.ExportCrashReport(uri, pendingReportFormat)) }
     }
 
     private val closeSearchOnBackPressedCallback = object : OnBackPressedCallback(false) {
@@ -172,6 +186,18 @@ internal class CrashDetailsFragment :
             }
             setClickListenerOn(R.id.copy_diagnosis_item) {
                 send(CrashDetailsCommand.CopyDiagnosis)
+            }
+            setClickListenerOn(R.id.export_report_md_item) {
+                pendingReportFormat = "md"
+                send(CrashDetailsCommand.ExportCrashReportClicked("md"))
+            }
+            setClickListenerOn(R.id.export_report_json_item) {
+                pendingReportFormat = "json"
+                send(CrashDetailsCommand.ExportCrashReportClicked("json"))
+            }
+            setClickListenerOn(R.id.export_report_txt_item) {
+                pendingReportFormat = "txt"
+                send(CrashDetailsCommand.ExportCrashReportClicked("txt"))
             }
             setClickListenerOn(R.id.dump_item) {
                 send(CrashDetailsCommand.ViewLogDumpClicked)
@@ -250,6 +276,12 @@ internal class CrashDetailsFragment :
         binding.toolbar.menu.findItem(R.id.clear_mapping_item).isVisible = state.mappingAvailable
         binding.toolbar.menu.findItem(R.id.copy_diagnosis_item).isVisible =
             !state.diagnosisText.isNullOrEmpty()
+        binding.toolbar.menu.findItem(R.id.export_report_md_item).isVisible =
+            !state.diagnosisText.isNullOrEmpty()
+        binding.toolbar.menu.findItem(R.id.export_report_json_item).isVisible =
+            !state.diagnosisText.isNullOrEmpty()
+        binding.toolbar.menu.findItem(R.id.export_report_txt_item).isVisible =
+            !state.diagnosisText.isNullOrEmpty()
 
         // Chinese crash diagnosis card (CrashLens engine): only re-set the text when it changed
         // so that typing in search or toggling wrap does not reset its text selection/scroll
@@ -268,8 +300,11 @@ internal class CrashDetailsFragment :
 
         val textSize = state.textSize.toFloat()
 
-        binding.logText.textSize = textSize
-        binding.logTextScrollable.textSize = textSize
+        if (appliedTextSize != textSize) {
+            appliedTextSize = textSize
+            binding.logText.textSize = textSize
+            binding.logTextScrollable.textSize = textSize
+        }
 
         state.crash?.let { binding.setupFor(it, state.crashLog) }
 
@@ -283,12 +318,17 @@ internal class CrashDetailsFragment :
         binding.toolbar.menu.findItem(R.id.blacklist_item).apply {
             if (state.blacklisted == null) {
                 isVisible = false
+                appliedBlacklisted = null
             } else {
                 isVisible = true
-                setIcon(if (state.blacklisted) Icons.ic_check_circle else Icons.ic_block)
-                setTitle(
-                    if (state.blacklisted) Strings.remove_from_blacklist else Strings.add_to_blacklist,
-                )
+                // setIcon/setTitle invalidate the menu item; render runs on every keystroke
+                if (appliedBlacklisted != state.blacklisted) {
+                    appliedBlacklisted = state.blacklisted
+                    setIcon(if (state.blacklisted) Icons.ic_check_circle else Icons.ic_block)
+                    setTitle(
+                        if (state.blacklisted) Strings.remove_from_blacklist else Strings.add_to_blacklist,
+                    )
+                }
             }
         }
 
@@ -421,6 +461,10 @@ internal class CrashDetailsFragment :
 
             is CrashDetailsSideEffect.LaunchZipExportPicker -> {
                 zipCrashLauncher.launch(sideEffect.filename)
+            }
+
+            is CrashDetailsSideEffect.LaunchReportExportPicker -> {
+                reportLauncher.launch(sideEffect.filename)
             }
 
             is CrashDetailsSideEffect.ExportFailed -> {

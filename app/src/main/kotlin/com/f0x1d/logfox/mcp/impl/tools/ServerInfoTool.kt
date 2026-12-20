@@ -83,7 +83,13 @@ class ServerInfoTool(
             addProperty("filtersEnabled", filters.size)
         }
 
-        ToolResult.text(json.toString(), json)
+        // Short human summary; the full machine-readable payload comes once in structuredContent
+        ToolResult.text(
+            "LogFox MCP server info: " + json.entrySet().joinToString(", ") { entry ->
+                if (entry.value.isJsonPrimitive) "${entry.key}=${entry.value.asString}" else entry.key
+            },
+            json,
+        )
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {

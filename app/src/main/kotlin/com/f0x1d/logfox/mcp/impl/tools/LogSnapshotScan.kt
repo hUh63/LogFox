@@ -106,18 +106,18 @@ internal class LogSnapshotScan private constructor(
             // Only plain fields in the key: holding LogQuerySpec pinned its SafeRegex/NFA
             val key = Key(lines, start, spec.level, spec.tag, spec.contains, spec.regex?.source, floorTime)
 
+            // Build inside the lock: two concurrent requests (stats + timeline) used to both
+            // miss and each run a full buffer scan, overwriting one another's result
             synchronized(lock) {
                 cachedScan?.let { if (cachedKey == key) return it }
-            }
 
-            val scan = build(lines, start, spec, floorTime)
+                val scan = build(lines, start, spec, floorTime)
 
-            synchronized(lock) {
                 cachedKey = key
                 cachedScan = scan
-            }
 
-            return scan
+                return scan
+            }
         }
 
         private fun build(

@@ -414,6 +414,15 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             state.copy(keepScreenOn = !state.keepScreenOn).noSideEffects()
         }
 
+        is LogsCommand.SetSearchMode -> {
+            if (state.searchMode == command.mode) {
+                state.noSideEffects()
+            } else {
+                state.copy(searchMode = command.mode, listRevision = state.listRevision + 1)
+                    .noSideEffects()
+            }
+        }
+
         is LogsCommand.LogcatSilentFound -> {
             val property = command.property
 
@@ -558,17 +567,34 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         val matcher = filters.compileMatcher()
         val query = query
         val caseSensitive = caseSensitive
+        val searchMode = searchMode
+        val queryRegex = if (query != null && searchMode == LogSearchMode.REGEX) {
+            runCatching {
+                Regex(query, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
+            }.getOrNull()
+        } else {
+            null
+        }
         val levels = levelFilters
         val crashOnlyFilter = crashOnly
 
         return { line ->
+            val queryMatches = when {
+                query == null -> true
+
+                searchMode == LogSearchMode.REGEX && queryRegex != null ->
+                    queryRegex.containsMatchIn(line.tag) || queryRegex.containsMatchIn(line.content)
+
+                else -> {
+                    val matched = line.tag.contains(query, ignoreCase = !caseSensitive) ||
+                        line.content.contains(query, ignoreCase = !caseSensitive)
+                    if (searchMode == LogSearchMode.INVERT) !matched else matched
+                }
+            }
+
             matcher.matches(line) &&
                 (!crashOnlyFilter || LogCrashFocus.matches(line)) &&
-                (
-                    query == null ||
-                        line.tag.contains(query, ignoreCase = !caseSensitive) ||
-                        line.content.contains(query, ignoreCase = !caseSensitive)
-                    ) &&
+                queryMatches &&
                 (levels.isEmpty() || line.level in levels)
         }
     }

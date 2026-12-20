@@ -685,10 +685,20 @@ class VirtualDisplayTool(
         val mimeType = prepared?.mimeType ?: sniffImageMime(frame)
 
         val extension = if (mimeType == "image/png") "png" else "jpg"
-        val file = File(context.filesDir, "virtual_display/preview.$extension")
+        // Unique name per capture: concurrent clients used to overwrite each other's file
+        // while the structured result still pointed at the shared path
+        val previewDir = File(context.filesDir, "virtual_display")
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
+            .format(java.util.Date())
+        val file = File(previewDir, "preview-$stamp.$extension")
         runCatching {
-            file.parentFile?.mkdirs()
+            previewDir.mkdirs()
             file.writeBytes(imageBytes)
+            // Keep only the ten newest preview frames
+            previewDir.listFiles { f -> f.isFile && f.name.startsWith("preview-") }
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(10)
+                ?.forEach { old -> old.delete() }
         }.onFailure { Timber.w(it, "Saving the virtual display frame failed") }
 
         val inline = params.get("inline")
@@ -849,7 +859,12 @@ class VirtualDisplayTool(
 
     private fun recordStop(): ToolResult {
         val recording = recorder.stop()
-            ?: return ToolResult.text(
+        if (recording == null && recorder.lastWriteFailed) {
+            // "nothing was recorded" used to hide a failed save and lose the user's steps
+            return ToolResult.Error("the recording had steps but could not be saved (storage error)")
+        }
+        if (recording == null) {
+            return ToolResult.text(
                 "nothing was recorded",
                 JsonObject().apply {
                     addProperty("action", "record_stop")
@@ -857,6 +872,7 @@ class VirtualDisplayTool(
                     addProperty("steps", 0)
                 },
             )
+        }
 
         return ToolResult.text(
             "recorded ${recording.actions.size} step(s) as '${recording.name}' (id ${recording.id})",

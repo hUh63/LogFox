@@ -91,6 +91,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
         }
 
         val process = terminal.execute(*command) ?: throw TerminalNotSupportedException()
+        val ownPid = android.os.Process.myPid().toString()
         Timber.d("Started process")
 
         // A dedicated reader thread blocks inside readLine(), i.e. the kernel wakes it up the
@@ -221,7 +222,9 @@ internal class LoggingRepositoryImpl @Inject constructor(
                 // everything LogFox writes to logcat comes right back through this
                 // stream: a log call in render() produced a new line, which produced a
                 // new render, and so on - a self-feeding loop that flooded the list.
-                if (logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
+                // Filter by our own pid as well: Timber and printStackTrace lines use tags
+                // that keep changing with the call site, so a tag list alone let them through
+                if (logLine.pid == ownPid || logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
                     flushPending()
 
                     continue
@@ -240,6 +243,12 @@ internal class LoggingRepositoryImpl @Inject constructor(
                 process.destroy()
             }
             lines.close()
+
+            // Closing the pipe read end interrupts a readLine() that is blocked on a pipe
+            // still held open by a surviving grandchild: Thread.interrupt() alone cannot wake it
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
+            runCatching { process.outputStream.close() }
 
             // The reader thread exits on EOF once the process is gone; give it a bounded
             // moment, then interrupt it. A child that survives the kill (a grandchild holding

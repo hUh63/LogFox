@@ -10,6 +10,7 @@ internal data class LogsViewState(
     val logsChanged: Boolean,
     val paused: Boolean,
     val query: String?,
+    val searchMode: LogSearchMode,
     val levelFilters: Set<LogLevel>,
     val crashOnly: Boolean,
     val keepScreenOn: Boolean,

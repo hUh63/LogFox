@@ -405,6 +405,18 @@
     <string name="orientation_sensor">Follow sensor (auto-rotate)</string>
     <string name="orientation_system_managed_hint">Managed by the system on large screens</string>
     <string name="copy_diagnosis">Copy diagnosis</string>
+    <string name="export_report_md">Export diagnosis report (Markdown)</string>
+    <string name="export_report_json">Export diagnosis report (JSON)</string>
+    <string name="export_report_txt">Export diagnosis report (Text)</string>
     <string name="logs_crash_only">Only crashes &amp; errors</string>
     <string name="logs_keep_screen_on">Keep screen on</string>
+    <string name="logs_search_mode">Search mode</string>
+    <string name="logs_search_mode_normal">Normal</string>
+    <string name="logs_search_mode_invert">Invert (show lines that do not match)</string>
+    <string name="logs_search_mode_regex">Regular expression</string>
+    <string name="logs_stats_title">Statistics</string>
+    <string name="logs_stats_total">Visible lines: %1$d</string>
+    <string name="logs_stats_by_level">By level</string>
+    <string name="logs_stats_top_tags">Top tags</string>
+    <string name="logs_stats_top_packages">Top packages</string>
 </resources>

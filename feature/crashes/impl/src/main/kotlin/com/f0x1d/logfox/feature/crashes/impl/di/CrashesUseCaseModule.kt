@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.crashes.api.domain.ImportMappingUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.IsMappingAvailableUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteAllCrashesByPackageNameUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteCrashUseCase
+import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashReportUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashToFileUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashToZipUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
@@ -22,6 +23,7 @@ import com.f0x1d.logfox.feature.crashes.impl.domain.ImportMappingUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.IsMappingAvailableUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.DeleteAllCrashesByPackageNameUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.DeleteCrashUseCaseImpl
+import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashReportUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashToFileUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashToZipUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetAllCrashesFlowUseCaseImpl
@@ -90,6 +92,11 @@ internal interface CrashesUseCaseModule {
     fun bindExportCrashToFileUseCase(
         impl: ExportCrashToFileUseCaseImpl,
     ): ExportCrashToFileUseCase
+
+    @Binds
+    fun bindExportCrashReportUseCase(
+        impl: ExportCrashReportUseCaseImpl,
+    ): ExportCrashReportUseCase
 
     @Binds
     fun bindIsMappingAvailableUseCase(impl: IsMappingAvailableUseCaseImpl): IsMappingAvailableUseCase

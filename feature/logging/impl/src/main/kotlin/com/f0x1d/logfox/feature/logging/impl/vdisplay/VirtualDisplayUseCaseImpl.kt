@@ -10,6 +10,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayApp
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
@@ -55,6 +56,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @ShizukuTerminal private val shizukuTerminal: Terminal,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
     private val virtualDisplayLogRecorder: VirtualDisplayLogRecorder,
+    private val virtualDisplayRecorder: VirtualDisplayRecorder,
 ) : VirtualDisplayUseCase {
 
     /** Why the last host start failed, so [start] can say it instead of "it did not start". */
@@ -443,20 +445,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun closeLogWindow(): Boolean = withContext(ioDispatcher) {
-        if (activeDisplayId() == null) return@withContext false
+        // Without the lifecycle lock a close racing with stop() could leave the flag set on a
+        // display that no longer exists
+        lifecycleMutex.withLock {
+            if (activeDisplayId() == null) return@withLock false
 
-        val sent = runCatching {
-            context.sendBroadcast(
-                Intent(VirtualDisplayUseCase.ACTION_FINISH_LOGS).setPackage(context.packageName),
-            )
-        }.isSuccess
+            val sent = runCatching {
+                context.sendBroadcast(
+                    Intent(VirtualDisplayUseCase.ACTION_FINISH_LOGS).setPackage(context.packageName),
+                )
+            }.isSuccess
 
-        if (sent) {
-            logWindowVisible = false
-            lastLogWindowProbe = null
+            if (sent) {
+                logWindowVisible = false
+                lastLogWindowProbe = null
+            }
+
+            sent
         }
-
-        sent
     }
 
     override fun setLogWindowVisible(visible: Boolean) {
@@ -490,6 +496,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // means the same jar + same runtime still passes, so a restart skips it
         if (probe && !adaptiveProbeOk) {
             if (!probeHost(jarPath)) {
+                currentCoroutineContext().ensureActive()
+
                 lastHostFailure = "probe failed: ${hostLogTail() ?: "no host log"}"
 
                 return null
@@ -500,6 +508,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         val displayId = startHost(jarPath, size)
 
+        // A cancelled start must not fall through to disableAdaptive() / stopHost()
+        currentCoroutineContext().ensureActive()
+
         if (displayId == null) {
             lastHostFailure = "the host did not report a display id: ${hostLogTail() ?: "no host log"}"
         }
@@ -508,43 +519,55 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /** Runs the host with `--probe`: validates context + hidden-API access, creates nothing. */
-    private suspend fun probeHost(jarPath: String): Boolean = runCatching {
-        val result = shizukuTerminal.executeNow(
-            "sh",
-            "-c",
-            "CLASSPATH=$jarPath app_process -Djava.class.path=$jarPath /system/bin vd.VdMain --probe " +
-                "2>&1 | tail -n 20",
-        )
+    private suspend fun probeHost(jarPath: String): Boolean {
+        return try {
+            val result = shizukuTerminal.executeNow(
+                "sh",
+                "-c",
+                "CLASSPATH=$jarPath app_process -Djava.class.path=$jarPath /system/bin vd.VdMain --probe " +
+                    "2>&1 | tail -n 20",
+            )
 
-        val output = result.output
+            val output = result.output
 
-        Timber.d("Host probe for $jarPath: $output")
+            Timber.d("Host probe for $jarPath: $output")
 
-        output.contains("PROBE_OK")
-    }.getOrElse { throwable ->
-        Timber.w(throwable, "Probing $jarPath failed")
+            output.contains("PROBE_OK")
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            // A cancelled start (preview page closed, MCP request aborted) used to be cached
+            // as a failed probe, which disabled the adaptive host for 10 minutes
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Probing $jarPath failed")
 
-        false
+            false
+        }
     }
 
     override suspend fun currentFilter(): VirtualDisplayFilter = lastFilter
 
     override suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
-        val displayId = activeDisplayId() ?: return@withContext false
+        // Serialized with start/stop: a filter update racing a stop could relaunch the window
+        // on a display that was just released (or touch a stale display id)
+        lifecycleMutex.withLock {
+            val displayId = activeDisplayId() ?: return@withLock false
 
-        // A bare display has no window to update: re-launching the activity here would make the
-        // hidden window pop back up just because the main list's filter changed. After an app
-        // process restart the in-memory flag is false even though the window is still on the
-        // display (the activity that sets it never ran in this process), so probe once before
-        // giving up - otherwise every filter change after a restart was silently ignored.
-        if (!logWindowVisible && !detectLogWindow(displayId)) return@withContext false
+            // A bare display has no window to update: re-launching the activity here would make
+            // the hidden window pop back up just because the main list's filter changed. After an
+            // app process restart the in-memory flag is false even though the window is still on
+            // the display (the activity that sets it never ran in this process), so probe once
+            // before giving up - otherwise every filter change after a restart was ignored.
+            if (!logWindowVisible && !detectLogWindow(displayId)) {
+                // Remember it anyway: MCP reports it as stored for the next log_window show=true
+                lastFilter = filter
+                return@withLock false
+            }
 
-        // Only a filter that was actually shown may become the one a restart / log recording
-        // reuses
-        val applied = showOnDisplay(displayId, filter)
-        if (applied) lastFilter = filter
+            val applied = showOnDisplay(displayId, filter)
+            if (applied) lastFilter = filter
 
-        applied
+            applied
+        }
     }
 
     /** Whether the log window activity is on [displayId]; cached briefly to avoid a shell call per filter. */
@@ -663,7 +686,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override fun previewStream(width: Int): Flow<ByteArray> = channelFlow {
         if (runningDisplayId() == null) return@channelFlow
 
-        val streamWidth = width.coerceIn(120, CAPTURE_WIDTH)
+        // 0 (the API default) means "host default": it used to be coerced to the 120 px
+        // minimum and every default call got a blurry stream
+        val streamWidth = if (width <= 0) CAPTURE_WIDTH else width.coerceIn(120, MAX_PREVIEW_STREAM_WIDTH)
 
         val generation = synchronized(streamGenerationLock) { ++streamGeneration }
 
@@ -1025,6 +1050,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             runCatching { virtualDisplayLogRecorder.stop() }
                 .onFailure { Timber.w(it, "Failed to finish virtual display log recording on stop") }
 
+            // A step recording belongs to the display session too (UI stop already did this,
+            // MCP stop/restart did not, so clicks of the next session were appended to a
+            // recording bound to a dead display)
+            runCatching { if (virtualDisplayRecorder.isRecording()) virtualDisplayRecorder.cancel() }
+                .onFailure { Timber.w(it, "Failed to cancel virtual display step recording on stop") }
+
             // After a process restart the display id is only in the state file: probe it so the
             // task cleanup below still finds the display's tasks
             val stoppedDisplayId = knownDisplayId
@@ -1113,9 +1144,26 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
-    /** Keeps a requested geometry only when it is `WxH` or `WxH@DPI`; null otherwise. */
-    private fun sanitizeSize(size: String?): String? =
-        size?.trim()?.takeIf { SIZE_PATTERN.matches(it) }
+    /**
+     * Keeps a requested geometry only when it is `WxH` or `WxH@DPI` within sane bounds; null
+     * otherwise. The format regex alone accepted 99999x99999, which made the host OOM in
+     * ImageReader.newInstance and die before reporting a display id.
+     */
+    private fun sanitizeSize(size: String?): String? {
+        val trimmed = size?.trim() ?: return null
+        if (!SIZE_PATTERN.matches(trimmed)) return null
+
+        val parts = trimmed.split('x', '@')
+        val width = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        val height = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        val dpi = parts.getOrNull(2)?.toIntOrNull()
+
+        if (width !in MIN_SIZE..MAX_SIZE || height !in MIN_SIZE..MAX_SIZE) return null
+        if (width.toLong() * height > MAX_PIXELS) return null
+        if (dpi != null && dpi !in MIN_DPI..MAX_DPI) return null
+
+        return trimmed
+    }
 
     private fun sha256Hex(bytes: ByteArray): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -1520,6 +1568,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */
         const val CAPTURE_WIDTH = 720
+        const val MAX_PREVIEW_STREAM_WIDTH = 1080
         // 60 x 50 ms = 3 s, the same budget the 30 x 100 ms loop had
         const val CAPTURE_WAIT_CHECKS = 60
         const val CAPTURE_TIMEOUT_MS = 6_000L
@@ -1556,6 +1605,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** Geometry accepted from callers (`--size=WxH@DPI`), kept shell-safe. */
         val SIZE_PATTERN = Regex("\\d{2,5}x\\d{2,5}(@\\d{2,4})?")
+        const val MIN_SIZE = 240
+        const val MAX_SIZE = 4096
+        const val MAX_PIXELS = 4096L * 2160L
+        const val MIN_DPI = 120
+        const val MAX_DPI = 640
 
         /**
          * The window that is launched onto the display. Declared in the app module's manifest,

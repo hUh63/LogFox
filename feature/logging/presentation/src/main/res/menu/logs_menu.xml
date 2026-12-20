@@ -40,6 +40,34 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/search_mode_item"
+        android:title="@string/logs_search_mode"
+        app:showAsAction="never">
+        <menu>
+            <item
+                android:id="@+id/search_mode_normal_item"
+                android:title="@string/logs_search_mode_normal"
+                android:checkable="true"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/search_mode_invert_item"
+                android:title="@string/logs_search_mode_invert"
+                android:checkable="true"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/search_mode_regex_item"
+                android:title="@string/logs_search_mode_regex"
+                android:checkable="true"
+                app:showAsAction="never" />
+        </menu>
+    </item>
+
+    <item
+        android:id="@+id/logs_stats_item"
+        android:title="@string/logs_stats_title"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/selected_item"
         android:icon="@drawable/ic_checklist"
         android:title="@string/selected"

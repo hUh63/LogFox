@@ -519,7 +519,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         val previous = captureJob
         previous?.cancel()
 
-        if (!displayRunning) {
+        // A loop started while the activity is STOPPED (e.g. a replay finishing after Home)
+        // kept a Shizuku shell + FIFO reader + decoder running in the background
+        if (!displayRunning || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             captureJob = null
             return
         }
@@ -582,6 +584,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun refreshNow(force: Boolean) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+
         // While the live stream delivers frames an action's effect arrives on its own; the
         // polling fallback restarts the loop.
         if (!streamActive) {
@@ -606,7 +610,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private suspend fun captureOnce(): Boolean {
         if (!displayRunning || isFinishing || isDestroyed) return false
 
-        val frame = runCatching { virtualDisplayUseCase.capturePreview() }.getOrNull()
+        val frame = safely { virtualDisplayUseCase.capturePreview() }.getOrNull()
 
         val bitmap = frame?.let { bytes ->
             withContext(Dispatchers.Default) { decodePreview(bytes) }

@@ -55,6 +55,12 @@ internal sealed interface CrashDetailsCommand {
 
     data class ExportCrashToZip(val uri: Uri) : CrashDetailsCommand
 
+    data class ExportCrashReportClicked(val format: String) : CrashDetailsCommand
+
+    data class ReportExportPickerReady(val filename: String, val format: String) : CrashDetailsCommand
+
+    data class ExportCrashReport(val uri: Uri, val format: String) : CrashDetailsCommand
+
     data object CopyCrashLog : CrashDetailsCommand
 
     data object ViewLogDumpClicked : CrashDetailsCommand

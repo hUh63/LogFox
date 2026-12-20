@@ -25,9 +25,15 @@ class CrashViewHolder(
         }
     }
 
+    private var loadedPackage: String? = null
+
     @SuppressLint("SetTextI18n")
     override fun ItemCrashBinding.bindTo(data: AppCrashesCountItem) {
-        icon.loadIcon(data.packageName)
+        // Glide request per bind made every scroll/partial refresh restart the icon load
+        if (loadedPackage != data.packageName) {
+            loadedPackage = data.packageName
+            icon.loadIcon(data.packageName)
+        }
 
         title.text = data.appName ?: data.packageName
 
@@ -40,5 +46,8 @@ class CrashViewHolder(
         }
     }
 
-    override fun ItemCrashBinding.recycle() = Glide.with(icon).clear(icon)
+    override fun ItemCrashBinding.recycle() {
+        loadedPackage = null
+        Glide.with(icon).clear(icon)
+    }
 }

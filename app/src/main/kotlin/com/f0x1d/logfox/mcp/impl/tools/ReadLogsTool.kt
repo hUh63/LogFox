@@ -332,17 +332,11 @@ class ReadLogsTool(
                 // make the answer older. With a filter, only the bounded window is checked: a
                 // backlog without any match must not answer "done" (empty result, timed_out=false
                 // made a polling client retry in a tight loop)
-                if (lines.size - start > MAX_SCAN_PER_WAIT) {
-                    if (spec.isEmpty) return@firstOrNull true
-
-                    val end = minOf(lines.size, start + MAX_SCAN_PER_WAIT)
-
-                    for (position in start until end) {
-                        if (spec.matches(lines[position])) return@firstOrNull true
-                    }
-
-                    return@firstOrNull false
-                }
+                // A huge backlog is answered immediately for filtered requests too. The old
+                // filtered branch returned false when nothing matched inside the first 20k
+                // lines, so with a match only beyond that window every poll timed out and the
+                // caller re-sent the same since_id forever
+                if (lines.size - start > MAX_SCAN_PER_WAIT) return@firstOrNull true
 
                 if (spec.isEmpty) return@firstOrNull true
 

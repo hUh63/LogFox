@@ -201,6 +201,36 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
             }
         }
 
+        is CrashDetailsCommand.ExportCrashReportClicked -> {
+            val appCrash = state.crash
+            if (appCrash != null && state.crashLog != null) {
+                state.withSideEffects(
+                    CrashDetailsSideEffect.PrepareReportExport(
+                        packageName = appCrash.packageName,
+                        dateAndTime = appCrash.dateAndTime,
+                        format = command.format,
+                    ),
+                )
+            } else {
+                state.noSideEffects()
+            }
+        }
+
+        is CrashDetailsCommand.ReportExportPickerReady -> {
+            state.withSideEffects(
+                CrashDetailsSideEffect.LaunchReportExportPicker(filename = command.filename),
+            )
+        }
+
+        is CrashDetailsCommand.ExportCrashReport -> {
+            state.withSideEffects(
+                CrashDetailsSideEffect.ExportCrashReport(
+                    uri = command.uri,
+                    format = command.format,
+                ),
+            )
+        }
+
         is CrashDetailsCommand.ExportCrashToFileClicked -> {
             val appCrash = state.crash
             if (appCrash != null && state.crashLog != null) {

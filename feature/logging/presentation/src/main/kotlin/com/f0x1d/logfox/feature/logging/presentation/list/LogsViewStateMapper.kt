@@ -58,14 +58,25 @@ internal class LogsViewStateMapper @Inject constructor(
         val filters: List<UserFilter>,
         val query: String?,
         val caseSensitive: Boolean,
+        val searchMode: LogSearchMode,
         val levels: Set<LogLevel>,
         val crashOnly: Boolean,
         private val matcher: LogFilterMatcher,
     ) {
+        /** Regex compiled once per visibility change; null when the pattern is invalid. */
+        private val queryRegex: Regex? = if (query != null && searchMode == LogSearchMode.REGEX) {
+            runCatching {
+                Regex(query, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
+            }.getOrNull()
+        } else {
+            null
+        }
+
         fun isFor(state: LogsState): Boolean =
             (filters === state.filters || filters == state.filters) &&
                 query == state.query &&
                 caseSensitive == state.caseSensitive &&
+                searchMode == state.searchMode &&
                 crashOnly == state.crashOnly &&
                 (levels === state.levelFilters || levels == state.levelFilters)
 
@@ -82,10 +93,24 @@ internal class LogsViewStateMapper @Inject constructor(
 
             if (query == null) return true
 
-            val ignoreCase = !caseSensitive
+            val matched = when (searchMode) {
+                LogSearchMode.REGEX -> {
+                    val regex = queryRegex
+                        // An invalid pattern falls back to a literal search instead of
+                        // silently showing nothing
+                        ?: return logLine.tag.contains(query, ignoreCase = !caseSensitive) ||
+                            logLine.content.contains(query, ignoreCase = !caseSensitive)
+                    regex.containsMatchIn(logLine.tag) || regex.containsMatchIn(logLine.content)
+                }
 
-            return logLine.tag.contains(query, ignoreCase = ignoreCase) ||
-                logLine.content.contains(query, ignoreCase = ignoreCase)
+                else -> {
+                    val ignoreCase = !caseSensitive
+                    logLine.tag.contains(query, ignoreCase = ignoreCase) ||
+                        logLine.content.contains(query, ignoreCase = ignoreCase)
+                }
+            }
+
+            return if (searchMode == LogSearchMode.INVERT) !matched else matched
         }
 
         companion object {
@@ -93,6 +118,7 @@ internal class LogsViewStateMapper @Inject constructor(
                 filters = state.filters,
                 query = state.query,
                 caseSensitive = state.caseSensitive,
+                searchMode = state.searchMode,
                 levels = state.levelFilters,
                 crashOnly = state.crashOnly,
                 matcher = state.filters.compileMatcher(),
@@ -342,6 +368,7 @@ internal class LogsViewStateMapper @Inject constructor(
         logsChanged = state.logsChanged,
         paused = state.paused,
         query = state.query,
+        searchMode = state.searchMode,
         levelFilters = state.levelFilters,
         crashOnly = state.crashOnly,
         keepScreenOn = state.keepScreenOn,

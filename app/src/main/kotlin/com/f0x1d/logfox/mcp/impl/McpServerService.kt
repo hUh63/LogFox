@@ -121,6 +121,9 @@ class McpServerService : LifecycleService() {
             ACTION_RESTART_SERVER -> {
                 Timber.i("[MCP] Received restart server action")
 
+                // A port changed in settings must be picked up by the restart
+                cachedPort = null
+
                 lifecycleScope.launch {
                     stopServer()
 

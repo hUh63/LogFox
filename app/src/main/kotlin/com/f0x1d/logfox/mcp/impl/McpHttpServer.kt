@@ -264,7 +264,9 @@ internal class McpHttpServer(
                 // The last response on this connection says Connection: close instead of
                 // keep-alive: a client that reused a socket the server is about to close hit
                 // an EOF/ECONNRESET right after sending a non-idempotent request
-                if (!streaming) output.closing = served + 1 >= MAX_REQUESTS_PER_CONNECTION
+                // Also honour the client's Connection: close / HTTP/1.0: the header used to
+                // say keep-alive while the server closed the socket right after the response
+                if (!streaming) output.closing = !request.keepAlive || served + 1 >= MAX_REQUESTS_PER_CONNECTION
 
                 if (streaming) {
                     // Streams own the socket until the client leaves; they are bounded by
@@ -1272,7 +1274,12 @@ internal class McpHttpServer(
             if (block.type == ContentBlock.TYPE_IMAGE) {
                 val data = block.base64.orEmpty()
 
-                if (data.length <= MAX_IMAGE_CHARS) {
+                // Images count towards the same response budget as text: before they bypassed
+                // MAX_CONTENT_CHARS completely, so one preview could put ~3 MB on the wire
+                val remainingBudget = MAX_CONTENT_CHARS - used
+                val imageCap = minOf(MAX_IMAGE_CHARS, remainingBudget)
+
+                if (data.length <= imageCap) {
                     add(
                         JsonObject().apply {
                             addProperty("type", ContentBlock.TYPE_IMAGE)
@@ -1280,8 +1287,9 @@ internal class McpHttpServer(
                             addProperty("mimeType", block.mimeType ?: "image/png")
                         },
                     )
+                    used += data.length
                 } else {
-                    add(textBlockJson("[image omitted: ${data.length} base64 chars exceeds $MAX_IMAGE_CHARS]"))
+                    add(textBlockJson("[image omitted: ${data.length} base64 chars exceeds the remaining response budget $imageCap]"))
                 }
 
                 continue
@@ -1541,8 +1549,22 @@ internal class McpHttpServer(
         writeJson(
             output,
             json,
-            status = if (result is ToolResult.Error) "500 Internal Server Error" else "200 OK",
+            status = restStatus(result),
         )
+    }
+
+    /**
+     * REST alias status: argument/semantic errors are 400 (not 500) so clients and gateways
+     * do not treat them as server failures and retry them.
+     */
+    private fun restStatus(result: ToolResult): String {
+        if (result !is ToolResult.Error) return "200 OK"
+
+        val message = result.message.lowercase()
+        val clientError = listOf("unknown", "invalid", "missing", "required", "must ", "not found", "unsupported")
+            .any { message.contains(it) }
+
+        return if (clientError) "400 Bad Request" else "500 Internal Server Error"
     }
 
     // Tool definitions never change for the lifetime of a server instance: rebuilding the
@@ -1802,13 +1824,13 @@ internal class McpHttpServer(
     }
 
     private fun readLine(input: BufferedInputStream): String? {
-        val buffer = ByteArrayOutputStream()
+        val buffer = ByteArrayOutputStream(128)
 
         while (true) {
             val byte = input.read()
 
             if (byte == -1) {
-                return if (buffer.size() == 0) null else buffer.toString(Charsets.UTF_8.name())
+                return if (buffer.size() == 0) null else buffer.toString("UTF-8")
             }
 
             if (byte == '\n'.code) {
@@ -1824,10 +1846,13 @@ internal class McpHttpServer(
             }
         }
 
-        return buffer.toString(Charsets.UTF_8.name())
+        return buffer.toString("UTF-8")
     }
 
-    private fun decode(value: String): String = runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+    // URLDecoder is form decoding: a '+' in a query value (e.g. tag=foo+bar) used to turn into
+    // a space. Protect literal plus signs first.
+    private fun decode(value: String): String =
+        runCatching { URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrDefault(value)
 
     private fun writeResponse(
         output: OutputStream,

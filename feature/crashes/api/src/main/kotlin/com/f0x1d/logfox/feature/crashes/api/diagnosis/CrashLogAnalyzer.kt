@@ -234,6 +234,8 @@ object CrashLogAnalyzer {
             kind = CrashKind.JAVA
         }
 
+        val truncatedText = truncateRaw(text)
+
         return ParsedCrashEvent(
             kind = kind,
             headline = headline,
@@ -243,8 +245,9 @@ object CrashLogAnalyzer {
             thread = thread,
             causes = causes.toList(),
             frames = frames.toList(),
-            raw = truncateRaw(text),
-            contextLog = truncateRaw(text),
+            // Truncate once: the two calls allocated two ~256 KB copies of the same text
+            raw = truncatedText,
+            contextLog = truncatedText,
             timeText = extractTimeText(text),
         )
     }

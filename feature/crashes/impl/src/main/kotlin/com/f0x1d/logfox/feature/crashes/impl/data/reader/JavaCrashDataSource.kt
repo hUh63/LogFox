@@ -28,9 +28,13 @@ internal class JavaCrashDataSource @Inject constructor(
     override fun extractPackageName(lines: List<LogLine>): String = runCatching {
         // Second line format: "Process: com.example.app, PID: 12345"
         val processLine = lines.getOrNull(1)?.content ?: return@runCatching UNKNOWN_PACKAGE
+        // Only trust a real "Process: pkg, PID: n" header; a crash whose second line is
+        // something else used to have an arbitrary substring taken as the package name,
+        // which polluted the crash list and the disabled/blacklist package checks
+        if (!processLine.startsWith(PROCESS_PREFIX)) return@runCatching UNKNOWN_PACKAGE
         val commaIndex = processLine.indexOf(',')
 
-        if (commaIndex == -1) return@runCatching UNKNOWN_PACKAGE
+        if (commaIndex == -1 || commaIndex <= PROCESS_PREFIX_LENGTH) return@runCatching UNKNOWN_PACKAGE
 
         processLine.substring(
             startIndex = PROCESS_PREFIX_LENGTH,
@@ -41,6 +45,7 @@ internal class JavaCrashDataSource @Inject constructor(
     private companion object {
         const val TAG = "AndroidRuntime"
         const val FATAL_EXCEPTION_PREFIX = "FATAL EXCEPTION: "
+        const val PROCESS_PREFIX = "Process: "
         const val PROCESS_PREFIX_LENGTH = 9 // "Process: ".length
         const val UNKNOWN_PACKAGE = "unknown"
     }

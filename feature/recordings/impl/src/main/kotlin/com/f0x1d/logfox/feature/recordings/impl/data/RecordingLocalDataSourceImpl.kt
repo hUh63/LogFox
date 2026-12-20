@@ -110,7 +110,9 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
         if (now - cachedLimitAt < LIMIT_CACHE_MS) return cachedLimit
 
         val limit = logsSettingsRepository.logsDisplayLimit().value
-        cachedLimit = limit
+        // The display limit is a UI setting and may be 0: using it directly as write threshold
+        // made every single recorded line open/write/close the file (size >= 0 is always true)
+        cachedLimit = limit.coerceAtLeast(MIN_DUMP_BATCH)
         cachedLimitAt = now
 
         return limit
@@ -120,6 +122,8 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
         const val TAG = "RecordingLocalDataSource"
         const val MAX_WRITE_RETRIES = 3
         const val LIMIT_CACHE_MS = 5_000L
+        const val MIN_DUMP_BATCH = 200
+        const val MAX_NAME_ATTEMPTS = 1000
     }
 
     override suspend fun record() = withContext(ioDispatcher) {
@@ -334,16 +338,23 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
     private fun uniqueRecordingFile(baseName: String): File {
         var index = 0
 
-        while (true) {
+        while (index < MAX_NAME_ATTEMPTS) {
             val candidate = File(
                 recordingsDir,
                 if (index == 0) "$baseName.log" else "$baseName-$index.log",
             )
 
-            // createNewFile is the atomic claim: it returns false when the name is taken
-            if (runCatching { candidate.createNewFile() }.getOrDefault(false)) return candidate
+            // createNewFile is the atomic claim: it returns false when the name is taken.
+            // A thrown IOException means the directory itself is unusable: retrying forever
+            // used to spin here while holding endMutex/dumpMutex, freezing the whole recorder
+            val claimed = runCatching { candidate.createNewFile() }.getOrElse { error ->
+                throw java.io.IOException("cannot claim recording file in $recordingsDir", error)
+            }
+            if (claimed) return candidate
 
             index++
         }
+
+        throw java.io.IOException("cannot claim recording file for $baseName after $MAX_NAME_ATTEMPTS attempts")
     }
 }

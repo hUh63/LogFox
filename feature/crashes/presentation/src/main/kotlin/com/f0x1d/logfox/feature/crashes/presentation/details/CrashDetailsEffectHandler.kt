@@ -7,6 +7,8 @@ import com.f0x1d.logfox.feature.crashes.api.domain.CheckAppDisabledUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ClearMappingUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteCrashUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ImportMappingUseCase
+import com.f0x1d.logfox.feature.crashes.api.data.CrashReportFormat
+import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashReportUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashToFileUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashToZipUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
@@ -32,6 +34,7 @@ internal class CrashDetailsEffectHandler @Inject constructor(
     private val deleteCrashUseCase: DeleteCrashUseCase,
     private val checkAppDisabledUseCase: CheckAppDisabledUseCase,
     private val exportCrashToFileUseCase: ExportCrashToFileUseCase,
+    private val exportCrashReportUseCase: ExportCrashReportUseCase,
     private val exportCrashToZipUseCase: ExportCrashToZipUseCase,
     private val getWrapCrashLogLinesFlowUseCase: GetWrapCrashLogLinesFlowUseCase,
     private val setWrapCrashLogLinesUseCase: SetWrapCrashLogLinesUseCase,
@@ -44,6 +47,18 @@ internal class CrashDetailsEffectHandler @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
 ) : EffectHandler<CrashDetailsSideEffect, CrashDetailsCommand> {
+    /** Last diagnosed log text and its result: DB writes unrelated to the log reuse it. */
+    private var lastDiagnosedLog: String? = null
+    private var lastDiagnosis: String? = null
+
+    private suspend fun diagnoseCached(crashLog: String): String {
+        if (crashLog === lastDiagnosedLog) lastDiagnosis?.let { return it }
+        val result = withContext(defaultDispatcher) { diagnose(crashLog) }
+        lastDiagnosedLog = crashLog
+        lastDiagnosis = result
+        return result
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     override suspend fun handle(
         effect: CrashDetailsSideEffect,
@@ -59,9 +74,7 @@ internal class CrashDetailsEffectHandler @Inject constructor(
                         onCommand(CrashDetailsCommand.CrashNotFound)
                     } else {
                         val (crash, crashLog) = value
-                        val diagnosisText = withContext(defaultDispatcher) {
-                            diagnose(crashLog)
-                        }
+                        val diagnosisText = diagnoseCached(crashLog)
                         onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog, diagnosisText))
                     }
                 }
@@ -74,9 +87,7 @@ internal class CrashDetailsEffectHandler @Inject constructor(
                 val value = getCrashAndLogByIdFlowUseCase(crashId).firstOrNull()
 
                 value?.let { (crash, crashLog) ->
-                    val diagnosisText = withContext(defaultDispatcher) {
-                        diagnose(crashLog)
-                    }
+                    val diagnosisText = diagnoseCached(crashLog)
                     onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog, diagnosisText))
                 }
             }
@@ -121,6 +132,28 @@ internal class CrashDetailsEffectHandler @Inject constructor(
             is CrashDetailsSideEffect.PrepareZipExport -> {
                 val filename = exportFilename(effect.packageName, effect.dateAndTime, "zip")
                 onCommand(CrashDetailsCommand.ZipExportPickerReady(filename))
+            }
+
+            is CrashDetailsSideEffect.PrepareReportExport -> {
+                val extension = CrashReportFormat.fromKey(effect.format).extension
+                val filename = exportFilename(effect.packageName, effect.dateAndTime, extension)
+                onCommand(CrashDetailsCommand.ReportExportPickerReady(filename, effect.format))
+            }
+
+            is CrashDetailsSideEffect.ExportCrashReport -> {
+                val result = exportCrashReportUseCase(
+                    crashId = crashId,
+                    uri = effect.uri,
+                    format = CrashReportFormat.fromKey(effect.format),
+                )
+
+                if (result.isFailure) {
+                    onCommand(
+                        CrashDetailsCommand.ExportFailed(result.exceptionOrNull()?.localizedMessage)
+                    )
+                } else {
+                    onCommand(CrashDetailsCommand.ExportSucceeded)
+                }
             }
 
             is CrashDetailsSideEffect.ImportMapping -> {
@@ -183,6 +216,7 @@ internal class CrashDetailsEffectHandler @Inject constructor(
             is CrashDetailsSideEffect.MappingImported -> Unit
             is CrashDetailsSideEffect.LaunchMappingPicker -> Unit
             is CrashDetailsSideEffect.LaunchFileExportPicker -> Unit
+            is CrashDetailsSideEffect.LaunchReportExportPicker -> Unit
             is CrashDetailsSideEffect.LaunchZipExportPicker -> Unit
             is CrashDetailsSideEffect.ExportFailed -> Unit
             is CrashDetailsSideEffect.ExportSucceeded -> Unit

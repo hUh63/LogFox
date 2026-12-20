@@ -92,5 +92,7 @@ internal sealed interface LogsCommand {
 
     data object ToggleKeepScreenOn : LogsCommand
 
+    data class SetSearchMode(val mode: LogSearchMode) : LogsCommand
+
     data object ExportFailed : LogsCommand
 }

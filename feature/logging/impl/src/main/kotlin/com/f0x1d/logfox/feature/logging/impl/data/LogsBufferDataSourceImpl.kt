@@ -75,7 +75,7 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
 
                 // A live snapshot still reads the slots about to be evicted: copy the block
                 // first so nulling them cannot change a snapshot promised to be immutable
-                if (snapshot?.references(first) == true) {
+                if (snapshot?.referencesHead(first) == true) {
                     first = first.copyOf()
                     blocks[0] = first
                 }
@@ -133,8 +133,13 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         fun shares(block: Array<LogLine?>): Boolean =
             blockRefs.isNotEmpty() && blockRefs[blockRefs.size - 1] === block
 
-        /** Whether this snapshot still reads [block] (used for copy-on-evict at the head). */
-        fun references(block: Array<LogLine?>): Boolean = blockRefs.any { it === block }
+        /**
+         * Whether this snapshot still reads [block] at the head (used for copy-on-evict).
+         * Only blocks[0] is ever mutated in place, so checking the first referenced block is
+         * enough; scanning every block on each evicted line was wasted work on the hot path.
+         */
+        fun referencesHead(block: Array<LogLine?>): Boolean =
+            blockRefs.isNotEmpty() && blockRefs[0] === block
 
         /**
          * Walks the blocks instead of indexing through [get]: a full pass over a 10k-line

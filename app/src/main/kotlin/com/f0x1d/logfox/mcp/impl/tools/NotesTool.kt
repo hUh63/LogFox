@@ -80,6 +80,13 @@ class NotesTool(
                     },
                 )
                 add(
+                    "preview_length",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "Body preview chars per note (default $PREVIEW_LENGTH, 40..2000)")
+                    },
+                )
+                add(
                     "offset",
                     JsonObject().apply {
                         addProperty("type", "integer")
@@ -149,9 +156,10 @@ class NotesTool(
     private suspend fun list(params: JsonObject): ToolResult {
         val count = count(params)
         val offset = offset(params)
+        val preview = previewLength(params)
 
         val notes = withContext(Dispatchers.IO) {
-            getNoteSummariesUseCase(count, offset, PREVIEW_LENGTH)
+            getNoteSummariesUseCase(count, offset, preview)
         }
 
         Timber.d("MCP notes/list: ${notes.size} (offset=$offset)")
@@ -180,7 +188,7 @@ class NotesTool(
         val offset = offset(params)
 
         val notes = withContext(Dispatchers.IO) {
-            searchNoteSummariesUseCase(query, count, offset, PREVIEW_LENGTH)
+            searchNoteSummariesUseCase(query, count, offset, previewLength(params))
         }
 
         Timber.d("MCP notes/search: ${notes.size} (offset=$offset)")
@@ -261,7 +269,7 @@ class NotesTool(
         val offset = offset(params)
 
         val notes = withContext(Dispatchers.IO) {
-            getLogNoteSummariesUseCase(count, offset, PREVIEW_LENGTH)
+            getLogNoteSummariesUseCase(count, offset, previewLength(params))
         }
 
         Timber.d("MCP notes/list_lines: ${notes.size} (offset=$offset)")
@@ -467,6 +475,10 @@ class NotesTool(
 
     private fun count(params: JsonObject): Int =
         (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
+
+    /** Per-request preview length (the resource advertised `preview_length` but it was ignored). */
+    private fun previewLength(params: JsonObject): Int =
+        (params.intOrNull("preview_length") ?: PREVIEW_LENGTH).coerceIn(40, 2_000)
 
     private fun offset(params: JsonObject): Int =
         (params.intOrNull("offset") ?: 0).coerceAtLeast(0)

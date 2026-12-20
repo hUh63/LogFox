@@ -98,6 +98,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private var lastRenderAt = 0L
     private var lastStatusText: String? = null
 
+    /** True only after this instance reported the log window as visible to the use case. */
+    private var reportedVisible = false
+
     // Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter)
     private var levelFilter: Set<LogLevel> = emptySet()
     private var query: String? = null
@@ -156,6 +159,15 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             return
         }
 
+        // This activity is exported so the privileged shell can launch it on the virtual
+        // display; without this check any third-party app could start it, put it on a virtual
+        // display it owns and screenshot LogFox's buffered logcat (a confused-deputy leak)
+        val displayName = runCatching { displayManager.getDisplay(ownDisplayId)?.name }.getOrNull()
+        if (displayName != VIRTUAL_DISPLAY_NAME) {
+            finish()
+            return
+        }
+
         readFilter(intent)
 
         val root = LinearLayout(this).apply {
@@ -202,6 +214,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         // The display can run without this window; whoever asks (preview dialog, MCP) learns
         // from here whether the window is on it right now
+        reportedVisible = true
         virtualDisplayUseCase.setLogWindowVisible(true)
 
         displayManager.registerDisplayListener(displayListener, displayHandler)
@@ -312,7 +325,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        runCatching { virtualDisplayUseCase.setLogWindowVisible(false) }
+        // Only clear the flag this instance set: an instance that finished during onCreate
+        // (window landed on the main screen) must not clear another display's live window
+        if (reportedVisible) runCatching { virtualDisplayUseCase.setLogWindowVisible(false) }
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
 
         if (stopReceiverRegistered) {
@@ -676,6 +691,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         const val RESUBSCRIBE_DELAY_MS = 1_000L
 
         const val LOGS_TAG = "VirtualDisplayLogs"
+
+        /** Display name assigned by tools/vd/VdMain.java (VirtualDisplay.NAME). */
+        const val VIRTUAL_DISPLAY_NAME = "minivd"
 
         const val MIN_TEXT_SIZE_SP = 6f
         const val MAX_TEXT_SIZE_SP = 24f

@@ -139,15 +139,20 @@ class LogStatsTool(
                 // only the matches, so the numbers contradicted each other
                 total = if (spec.isEmpty) lines.size - start else scan.matched,
                 buffered = lines.size,
-                newestId = if (spec.isEmpty) lines.lastOrNull()?.id else scan.newestId,
+                // With no lines after since_id the "newest" line must not be older than it
+                newestId = if (spec.isEmpty) {
+                    if (start < lines.size) lines.last().id else null
+                } else {
+                    scan.newestId
+                },
                 oldestId = if (spec.isEmpty) {
                     if (start < lines.size) lines[start].id else null
                 } else {
                     scan.oldestId
                 },
                 levels = buildLevelCounts(scan.levelCounts),
-                tags = scan.tags.entries.sortedByDescending { it.value }.take(top),
-                packages = scan.packages.entries.sortedByDescending { it.value }.take(top),
+                tags = topEntries(scan.tags, top),
+                packages = topEntries(scan.packages, top),
                 errors = if (errors == 0) emptyList() else scan.errorLines.takeLast(errors),
             )
         }
@@ -202,12 +207,46 @@ class LogStatsTool(
             }
         }
 
-        ToolResult.text(json.toString(), json)
+        // The text block used to be the very same JSON as structuredContent: every stats
+        // response was serialized and shipped twice (token cost doubled)
+        val summary = buildString {
+            append("total=").append(stats.total).append(", buffered=").append(stats.buffered)
+            val nonZeroLevels = stats.levels.filterValues { it > 0 }
+            if (nonZeroLevels.isNotEmpty()) {
+                append(", levels=")
+                append(nonZeroLevels.entries.joinToString(" ") { "${it.key}:${it.value}" })
+            }
+            if (stats.tags.isNotEmpty()) {
+                append(", top_tags=")
+                append(stats.tags.take(5).joinToString(" ") { "${it.first}:${it.second}" })
+            }
+        }
+
+        ToolResult.text(summary, json)
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {
         Timber.e(e, "MCP log_stats failed")
         ToolResult.Error("Failed to build log stats: ${e.message}")
+    }
+
+    /** O(K log N) top-N selection: a full sort over tens of thousands of tags was wasteful. */
+    private fun topEntries(map: Map<String, Int>, n: Int): List<Map.Entry<String, Int>> {
+        if (n <= 0 || map.isEmpty()) return emptyList()
+        if (map.size <= n) return map.entries.sortedByDescending { it.value }
+
+        val heap = java.util.PriorityQueue<Map.Entry<String, Int>>(n + 1, compareBy { it.value })
+
+        for (entry in map.entries) {
+            if (heap.size < n) {
+                heap.add(entry)
+            } else if (entry.value > heap.peek().value) {
+                heap.poll()
+                heap.add(entry)
+            }
+        }
+
+        return heap.toList().sortedByDescending { it.value }
     }
 
     private fun buildLevelCounts(counts: IntArray): Map<String, Int> {

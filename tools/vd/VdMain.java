@@ -102,12 +102,16 @@ public class VdMain {
         int croppedW = -1, croppedH = -1;
         Bitmap scaled;
         int scaledW = -1, scaledH = -1;
-        Canvas canvas;
+        // Separate canvases per destination bitmap: one shared canvas was bound to whichever
+        // bitmap was created last, so a steady-state call drew the crop into the scaled bitmap
+        Canvas croppedCanvas;
+        Canvas scaledCanvas;
         final Rect dst = new Rect();
+        // Per-scratch Paint: the stream thread and the capture callback both draw concurrently
+        final Paint scalePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     }
 
     static final Scratch CAPTURE_SCRATCH = new Scratch();
-    static final Paint SCALE_PAINT = new Paint(Paint.FILTER_BITMAP_FLAG);
 
     /** ImageReader.acquireLatestImage is not safe from two threads at once. */
     static final Object ACQUIRE_LOCK = new Object();
@@ -289,7 +293,12 @@ public class VdMain {
                 int height = Integer.parseInt(geometry[1].trim());
                 int dpi = parts.length > 1 ? Integer.parseInt(parts[1].trim()) : DPI;
 
-                if (width > 0 && height > 0 && dpi > 0) {
+                // Same bounds as the app-side sanitizeSize: a huge geometry used to make
+                // ImageReader.newInstance fail and kill the host before it reported a display
+                boolean sane = width >= 240 && height >= 240 && width <= 4096 && height <= 4096
+                        && (long) width * height <= 4096L * 2160L && dpi >= 120 && dpi <= 640;
+
+                if (sane) {
                     W = width;
                     H = height;
                     DPI = dpi;
@@ -476,11 +485,11 @@ public class VdMain {
                 sc.cropped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 sc.croppedW = width;
                 sc.croppedH = height;
-                sc.canvas = null;
+                sc.croppedCanvas = null;
             }
 
-            if (sc.canvas == null) sc.canvas = new Canvas(sc.cropped);
-            sc.canvas.drawBitmap(padded, 0, 0, null);
+            if (sc.croppedCanvas == null) sc.croppedCanvas = new Canvas(sc.cropped);
+            sc.croppedCanvas.drawBitmap(padded, 0, 0, null);
             cropped = sc.cropped;
         }
 
@@ -493,12 +502,12 @@ public class VdMain {
                 sc.scaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
                 sc.scaledW = targetWidth;
                 sc.scaledH = targetHeight;
-                sc.canvas = null;
+                sc.scaledCanvas = null;
             }
 
-            if (sc.canvas == null) sc.canvas = new Canvas(sc.scaled);
+            if (sc.scaledCanvas == null) sc.scaledCanvas = new Canvas(sc.scaled);
             sc.dst.set(0, 0, targetWidth, targetHeight);
-            sc.canvas.drawBitmap(cropped, null, sc.dst, SCALE_PAINT);
+            sc.scaledCanvas.drawBitmap(cropped, null, sc.dst, sc.scalePaint);
             out = sc.scaled;
         } else {
             out = cropped;
@@ -1186,7 +1195,11 @@ public class VdMain {
             }
 
             stop.delete();
+            streamingRequested = false;
+            try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+            try { reader.close(); } catch (Throwable ignored) {}
             vd.release();
+            ht.quitSafely();
 
             File st = new File(BASE + "/vdisplay.state");
             st.delete();

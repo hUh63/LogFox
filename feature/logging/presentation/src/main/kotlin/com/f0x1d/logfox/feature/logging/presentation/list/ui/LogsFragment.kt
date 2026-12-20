@@ -56,9 +56,13 @@ import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.f0x1d.logfox.feature.logging.presentation.list.LogSearchMode
 import java.util.Locale
 import javax.inject.Inject
 
@@ -367,6 +371,20 @@ internal class LogsFragment :
             }
             setClickListenerOn(R.id.keep_screen_on_item) {
                 send(LogsCommand.ToggleKeepScreenOn)
+            }
+            findItem(R.id.search_mode_item)?.subMenu?.apply {
+                setClickListenerOn(R.id.search_mode_normal_item) {
+                    send(LogsCommand.SetSearchMode(LogSearchMode.NORMAL))
+                }
+                setClickListenerOn(R.id.search_mode_invert_item) {
+                    send(LogsCommand.SetSearchMode(LogSearchMode.INVERT))
+                }
+                setClickListenerOn(R.id.search_mode_regex_item) {
+                    send(LogsCommand.SetSearchMode(LogSearchMode.REGEX))
+                }
+            }
+            setClickListenerOn(R.id.logs_stats_item) {
+                showLogsStats()
             }
             setClickListenerOn(R.id.copy_selected_item) {
                 send(LogsCommand.CopySelectedLogs)
@@ -773,9 +791,67 @@ internal class LogsFragment :
         }
     }
 
+    /** Last mapped rows, used by the statistics dialog (computed off the main thread). */
+    private var lastVisibleLogs: List<LogLineItem> = emptyList()
+
+    private fun showLogsStats() {
+        val logs = lastVisibleLogs.ifEmpty { return }
+        val context = context ?: return
+        lifecycleScope.launch {
+            val text = withContext(Dispatchers.Default) {
+                val total = logs.size
+                val levels = IntArray(LogLevel.entries.size)
+                val tags = HashMap<String, Int>()
+                val packages = HashMap<String, Int>()
+
+                for (item in logs) {
+                    levels[item.level.ordinal]++
+                    tags.merge(item.tag, 1, Int::plus)
+                    item.packageName?.let { packages.merge(it, 1, Int::plus) }
+                }
+
+                buildString {
+                    appendLine(context.getString(Strings.logs_stats_total, total))
+                    appendLine()
+                    appendLine(context.getString(Strings.logs_stats_by_level))
+                    LogLevel.entries.forEachIndexed { index, level ->
+                        val count = levels[index]
+                        if (count > 0) {
+                            appendLine("  ${level.name}: $count (${count * 1000 / total / 10.0}%)")
+                        }
+                    }
+                    appendLine()
+                    appendLine(context.getString(Strings.logs_stats_top_tags))
+                    tags.entries.sortedByDescending { it.value }.take(10).forEach {
+                        appendLine("  ${it.value}  ${it.key}")
+                    }
+                    if (packages.isNotEmpty()) {
+                        appendLine()
+                        appendLine(context.getString(Strings.logs_stats_top_packages))
+                        packages.entries.sortedByDescending { it.value }.take(10).forEach {
+                            appendLine("  ${it.value}  ${it.key}")
+                        }
+                    }
+                }
+            }
+            if (!isAdded) return@launch
+            MaterialAlertDialogBuilder(context)
+                .setTitle(Strings.logs_stats_title)
+                .setMessage(text)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        }
+    }
+
     override fun render(state: LogsViewState) {
         binding.toolbar.menu.findItem(R.id.crash_only_item)?.isChecked = state.crashOnly
         binding.toolbar.menu.findItem(R.id.keep_screen_on_item)?.isChecked = state.keepScreenOn
+        binding.toolbar.menu.findItem(R.id.search_mode_item)?.subMenu?.apply {
+            findItem(R.id.search_mode_normal_item)?.isChecked = state.searchMode == LogSearchMode.NORMAL
+            findItem(R.id.search_mode_invert_item)?.isChecked = state.searchMode == LogSearchMode.INVERT
+            findItem(R.id.search_mode_regex_item)?.isChecked = state.searchMode == LogSearchMode.REGEX
+        }
+        lastVisibleLogs = state.logs
 
         if (state.keepScreenOn) {
             requireActivity().window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

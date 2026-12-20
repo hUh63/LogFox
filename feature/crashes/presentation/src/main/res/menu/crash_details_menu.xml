@@ -76,6 +76,21 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/export_report_md_item"
+        android:title="@string/export_report_md"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/export_report_json_item"
+        android:title="@string/export_report_json"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/export_report_txt_item"
+        android:title="@string/export_report_txt"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/dump_item"
         android:title="@string/view_log_dump"
         app:showAsAction="never" />
