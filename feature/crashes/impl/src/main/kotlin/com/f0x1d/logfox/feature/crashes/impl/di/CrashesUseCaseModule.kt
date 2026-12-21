@@ -30,6 +30,7 @@ import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashReportUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashToFileUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashToZipUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetAllCrashesFlowUseCaseImpl
+import com.f0x1d.logfox.feature.crashes.impl.domain.GetAllCrashesGroupsFlowUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetCrashAndLogByIdFlowUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetCrashByIdFlowUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetCrashesSearchQueryFlowUseCaseImpl
