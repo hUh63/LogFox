@@ -365,7 +365,7 @@ class DnsEventsTool(
             add("domains", domains)
         }
 
-        ToolResult.text(describeSummary(matched.size, counts.size, shown), json)
+        return ToolResult.text(describeSummary(matched.size, counts.size, shown), json)
     }
 
     private fun describe(matched: Int, buffered: Int, selected: List<DnsEvent>): String {

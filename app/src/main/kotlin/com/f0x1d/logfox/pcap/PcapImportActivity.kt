@@ -96,8 +96,9 @@ class PcapImportActivity : AppCompatActivity() {
     }
 
     /**
-     * `*/*` on purpose: a capture has no registered MIME type on most devices, and a picker
-     * filtered to `application/octet-stream` hides every `.pcap` a PCAPdroid export produced.
+     * A wildcard MIME filter on purpose: a capture has no registered MIME type on most devices,
+     * and a picker filtered to `application/octet-stream` hides every `.pcap` a PCAPdroid
+     * export produced.
      */
     private fun chooseFile() {
         try {

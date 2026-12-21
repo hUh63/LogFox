@@ -149,8 +149,8 @@ internal class PcapTcpTracker(
             val fromB = PcapHttpParser.parse(stream.bToA.preview.toByteArray())
 
             val clientIsA = when {
-                fromA?.isRequest == true -> true
-                fromB?.isRequest == true -> false
+                fromA?.method != null -> true
+                fromB?.method != null -> false
                 stream.synSender != null -> stream.synSender == key.a
                 // Mid-stream capture: the ephemeral port is the client's
                 else -> key.a.port > key.b.port
@@ -162,7 +162,7 @@ internal class PcapTcpTracker(
             val clientToServer = if (clientIsA) stream.aToB else stream.bToA
             val serverToClient = if (clientIsA) stream.bToA else stream.aToB
 
-            val request = (if (clientIsA) fromA else fromB)?.takeIf { message -> message.isRequest }
+            val request = (if (clientIsA) fromA else fromB)?.takeIf { message -> message.method != null }
             val response = (if (clientIsA) fromB else fromA)?.takeIf { message -> message.statusCode != null }
 
             val isHttp = request != null || response != null

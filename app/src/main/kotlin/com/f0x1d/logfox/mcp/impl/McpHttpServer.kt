@@ -46,7 +46,7 @@ import timber.log.Timber
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.GZIPOutputStream
+import java.util.zip.GZIPOutputStream
 import java.io.OutputStreamWriter
 import java.io.OutputStream
 import java.net.InetAddress
@@ -2433,8 +2433,6 @@ internal class McpHttpServer(
     private fun toolsListBytes(): ByteArray = cachedToolsListBytes
 
     private val cachedHelpDoc: JsonObject by lazy { buildHelpDoc() }
-
-    private fun toolsListBytes(): ByteArray = cachedToolsListBytes
 
     /**
      * Answers with the client's revision when we speak it, otherwise with our newest one -
