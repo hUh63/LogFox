@@ -40,7 +40,7 @@ class FastScrollBar @JvmOverloads constructor(
 
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = resolveThemeColor(
-            attributeRes = com.google.android.material.R.attr.colorPrimary,
+            attributeRes = android.R.attr.colorPrimary,
             fallback = Color.GRAY,
         )
     }

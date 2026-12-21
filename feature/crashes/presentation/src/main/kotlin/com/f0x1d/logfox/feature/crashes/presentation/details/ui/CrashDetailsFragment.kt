@@ -52,6 +52,7 @@ import com.f0x1d.logfox.feature.crashes.presentation.details.CrashDetailsViewSta
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.navigation.api.Directions
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
+import android.util.Log
 import com.google.android.material.snackbar.Snackbar
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
@@ -59,7 +60,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import timber.log.Timber
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -667,7 +667,7 @@ internal class CrashDetailsFragment :
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (throwable: Throwable) {
-                        Timber.w(throwable, "failed to save the crash as a note")
+                        Log.w("CrashDetails", "failed to save the crash as a note", throwable)
 
                         false
                     }
