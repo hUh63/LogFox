@@ -126,7 +126,7 @@ class DnsVpnService : VpnService() {
             return
         }
 
-        val builder = VpnService.Builder()
+        val builder = Builder()
             .setSession(SESSION_NAME)
             .addAddress(VIRTUAL_ADDRESS, ADDRESS_PREFIX)
             .addDnsServer(VIRTUAL_DNS)
