@@ -16,10 +16,10 @@ object UiSelector {
     /**
      * A uiautomator XPath for [node], most specific first:
      *
-     * 1. `//*[@resource-id='pkg:id/x']` - an id is unique on a well built screen
-     * 2. `//*[@class='...' and @text='...']` (or `@content-desc`) - no id, but a visible text
-     * 3. `(//*[@class='...'])[n]` - neither, so the class plus its ordinal among that class
-     * 4. `//*[@bounds='[l,t][r,b]']` - an empty container: bounds are the only handle
+     * 1. `// *[@resource-id='pkg:id/x']` - an id is unique on a well built screen
+     * 2. `// *[@class='...' and @text='...']` (or `@content-desc`) - no id, but a visible text
+     * 3. `(// *[@class='...'])[n]` - neither, so the class plus its ordinal among that class
+     * 4. `// *[@bounds='[l,t][r,b]']` - an empty container: bounds are the only handle
      *
      * @param nodes the whole snapshot: needed to compute `n` in case 3. Without it `n` is 1.
      */

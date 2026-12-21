@@ -8,7 +8,7 @@ import android.graphics.Rect
  * The dump is a plain XML tree (`<hierarchy><node .../></hierarchy>`), so every field here is
  * one of its attributes. [id] is the index of the node in the flattened list and [parentId] the
  * index of its parent (-1 for the root) - the tree is only ever needed for indentation and for
- * the "(//*[@class='...'])[n]" XPath, so a flat list with indexes keeps the model simple while
+ * the "(// *[@class='...'])[n]" XPath, so a flat list with indexes keeps the model simple while
  * still allowing a parent lookup.
  */
 data class UiNode(
