@@ -1096,7 +1096,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     append("( ").append(line).append(" ) || { VD_FAIL=1; echo VD_STEP_FAIL; }\n")
                 }
 
-                append("echo VD_ACTIONS_DONE fail=\\$VD_FAIL")
+                append("echo VD_ACTIONS_DONE fail=\$VD_FAIL")
             }
 
             val hasStart = batchHasStart
