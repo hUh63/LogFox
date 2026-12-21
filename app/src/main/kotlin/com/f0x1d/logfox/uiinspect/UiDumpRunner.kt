@@ -76,6 +76,11 @@ class UiDumpRunner(
 
         const val MAX_MESSAGE_CHARS: Int = 400
 
+        /** Roughly the biggest hierarchy that still fits one binder transaction as UTF-16. */
+        const val MAX_XML_BYTES: Int = 200_000
+
+        const val TOO_LARGE_MARK: String = "logfox_ui_too_large"
+
         /**
          * One `sh -c`, so both backends are happy:
          * - `Runtime.exec(argv)` (Default + Shizuku) and libsu (Root) take the args as an array,
@@ -94,11 +99,6 @@ class UiDumpRunner(
                 "cat \$L 2>/dev/null; echo; S=\$(cat \$F 2>/dev/null | wc -c); " +
                 "if [ \"\${S:-0}\" -gt $MAX_XML_BYTES ]; then echo \"$TOO_LARGE_MARK \$S\"; " +
                 "else cat \$F 2>/dev/null; fi; rm -f \$F \$L"
-
-        /** Roughly the biggest hierarchy that still fits one binder transaction as UTF-16. */
-        const val MAX_XML_BYTES: Int = 200_000
-
-        const val TOO_LARGE_MARK: String = "logfox_ui_too_large"
     }
 
     private val lock = Mutex()

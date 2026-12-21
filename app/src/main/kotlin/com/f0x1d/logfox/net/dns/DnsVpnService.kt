@@ -1,7 +1,7 @@
 package com.f0x1d.logfox.net.dns
 
 import android.app.Notification
-import android.app.VpnService
+import android.net.VpnService
 import android.content.Context
 import android.content.Intent
 import android.os.Build
