@@ -3,7 +3,7 @@ package com.f0x1d.logfox.mcp.impl
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
-import com.f0x1d.logfox.mcp.impl.tools.firstIndexAfter
+import com.f0x1d.logfox.mcp.impl.tools.resolveSince
 import com.google.gson.JsonObject
 import java.util.Locale
 
@@ -41,7 +41,7 @@ internal class LogQuerySpec(
 
     fun matches(line: LogLine): Boolean {
         if (level != null && line.level != level) return false
-        if (minLevel != null && line.level.ordinal < minLevel.ordinal) return false
+        if (minLevel != null && line.level.severity() < minLevel.severity()) return false
 
         // Time range: lets every filter tool answer "what happened in the last minute" without
         // the client pulling the whole buffer and filtering it itself
@@ -85,6 +85,24 @@ internal fun parseLogLevel(text: String?): LogLevel? {
 }
 
 /**
+ * Explicit severity rank used by `min_level`.
+ *
+ * `LogLevel.ordinal` looks like the same thing but is an implementation detail: reordering the
+ * enum (e.g. moving SILENT next to VERBOSE) would silently invert every `min_level=W` filter and
+ * return the opposite rows. The ranks are spelled out so a change to the enum cannot break a
+ * filter.
+ */
+internal fun LogLevel.severity(): Int = when (this) {
+    LogLevel.VERBOSE -> 0
+    LogLevel.DEBUG -> 1
+    LogLevel.INFO -> 2
+    LogLevel.WARNING -> 3
+    LogLevel.ERROR -> 4
+    LogLevel.FATAL -> 5
+    LogLevel.SILENT -> 6
+}
+
+/**
  * Reads the shared filter arguments from a tool call.
  *
  * [regex] is compiled here on purpose: an invalid pattern must fail the call with a clear message
@@ -108,15 +126,33 @@ internal fun JsonObject.toLogQuerySpec(): LogQuerySpec {
             ?.let { System.currentTimeMillis() - it }
     val toMs = get("to_ms")?.let { runCatching { it.asLong }.getOrNull() }
 
+    // An unparsable level used to be dropped silently, so `level=nonsense` returned every line
+    // (the caller reads that as "there are no errors"). Validating here means every tool that
+    // builds a spec rejects it the same way - the check used to exist in some tools only.
+    val level = parseLogLevel(stringOrNull("level")).also { parsed ->
+        if (parsed == null) requireKnownLevel("level", stringOrNull("level"))
+    }
+
+    val minLevel = parseLogLevel(stringOrNull("min_level")).also { parsed ->
+        if (parsed == null) requireKnownLevel("min_level", stringOrNull("min_level"))
+    }
+
     return LogQuerySpec(
-        level = parseLogLevel(stringOrNull("level")),
+        level = level,
         tag = stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() },
         contains = stringOrNull("contains")?.takeIf { it.isNotEmpty() },
         regex = regex,
-        minLevel = parseLogLevel(stringOrNull("min_level")),
+        minLevel = minLevel,
         fromTime = fromMs,
         toTime = toMs,
     )
+}
+
+/** Throws when [text] names a level we do not know; a blank value means "not set". */
+private fun requireKnownLevel(field: String, text: String?) {
+    val trimmed = text?.trim()?.takeIf { it.isNotEmpty() } ?: return
+
+    throw IllegalArgumentException("Unknown $field: $trimmed (use V/D/I/W/E/F/S or the level name)")
 }
 
 /**
@@ -160,9 +196,19 @@ internal fun List<LogLine>.takeMatchingAfter(
     sinceId: Long,
     count: Int,
     spec: LogQuerySpec,
-): List<LogLine> {
-    val start = firstIndexAfter(sinceId)
+): List<LogLine> = takeMatchingFrom(resolveSince(sinceId).first, count, spec)
 
+/**
+ * The first [count] lines from [start] that match [spec], in buffer order.
+ *
+ * Split out of [takeMatchingAfter] so a caller that already resolved its `since_id` cursor (and
+ * knows whether it was stale) does not have to look it up twice.
+ */
+internal fun List<LogLine>.takeMatchingFrom(
+    start: Int,
+    count: Int,
+    spec: LogQuerySpec,
+): List<LogLine> {
     if (start >= size || count <= 0) return emptyList()
 
     if (spec.isEmpty) {
@@ -190,7 +236,7 @@ internal fun List<LogLine>.takeMatchingAfter(
 
 /** How many lines are newer than [sinceId]. */
 internal fun List<LogLine>.countAfter(sinceId: Long): Int {
-    val start = firstIndexAfter(sinceId)
+    val start = resolveSince(sinceId).first
 
     return (size - start).coerceAtLeast(0)
 }

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_inspect_title">界面布局检查器</string>
+    <string name="ui_inspect_dump">抓取当前界面</string>
+    <string name="ui_inspect_search_hint">筛选文本 / id / 类名</string>
+    <string name="ui_inspect_status_idle">点击「抓取当前界面」读取当前控件树</string>
+    <string name="ui_inspect_status_dumping">正在抓取当前界面…</string>
+    <string name="ui_inspect_status_count">%1$d 个节点，旋转 %2$d</string>
+    <string name="ui_inspect_status_filtered">匹配 %1$d / %2$d 个节点</string>
+    <string name="ui_inspect_hint">通过所选终端（Root / Shizuku / ADB）调用 uiautomator 读取界面。抓取时目标界面会短暂停顿。</string>
+    <string name="ui_inspect_error_default_terminal">当前终端为「默认」，它只是普通应用进程：请先在设置里选择 Root / Shizuku / ADB 终端。</string>
+    <string name="ui_inspect_error_unavailable">所选终端无法调用 uiautomator：请选择 Root / Shizuku / ADB 终端，或先授予访问权限。</string>
+    <string name="ui_inspect_error_idle">uiautomator 无法等到界面空闲：请停留在要检查的页面，暂停动画或视频后重试。FLAG_SECURE 受保护页面无法抓取。</string>
+    <string name="ui_inspect_error_no_root">uiautomator 找不到可抓取的窗口：屏幕可能已锁定、熄灭，或应用尚未加载完成。</string>
+    <string name="ui_inspect_error_timeout">抓取超时，请重试。</string>
+    <string name="ui_inspect_error_failed">抓取失败。</string>
+    <string name="ui_inspect_copy_xpath">复制 XPath</string>
+    <string name="ui_inspect_copy_tap">复制 tap 命令</string>
+    <string name="ui_inspect_copy_details">复制详情</string>
+</resources>

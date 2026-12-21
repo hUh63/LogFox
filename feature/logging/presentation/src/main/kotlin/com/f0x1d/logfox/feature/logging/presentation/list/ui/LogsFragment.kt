@@ -106,12 +106,15 @@ internal class LogsFragment :
     private var followTail: Boolean = true
 
     /**
-     * Newest log id that was on screen while the list was following the tail.
+     * Buffer session counter (`LogsState.appendedTotal`) as sampled while the list was following
+     * the tail.
      *
-     * Used to count the lines that arrived since the user scrolled up, so the "N new lines"
-     * chip can tell them how much they are missing instead of silently holding it back.
+     * The "N new lines" chip is the difference between the current counter and this sample, so it
+     * tells the user how much they are missing instead of silently holding it back - and it stays
+     * exact while the buffer is at its limit and drops old lines (counting the rendered rows
+     * capped the chip at the buffer size: a full 40k buffer showed "40000 new lines" forever).
      */
-    private var followedLogId: Long = -1L
+    private var followedAppendedTotal: Long = 0L
 
     /**
      * Newest rendered line id of the previous frame.
@@ -125,7 +128,7 @@ internal class LogsFragment :
     private var lastRenderedLastId: Long = -1L
 
     /** Last count rendered into the "N new lines" chip (-1 = nothing rendered yet). */
-    private var lastNewLogsCount: Int = -1
+    private var lastNewLogsCount: Long = -1L
 
     /** Inputs of the last rendered level-filter summary; see processQueryAndFilters. */
     private var lastSummaryLevels: Set<LogLevel>? = null
@@ -194,10 +197,7 @@ internal class LogsFragment :
      */
     private var lastRenderedPaused: Boolean? = null
 
-    /** Last menu check states / window flag applied; re-applying every tick relaid out the UI. */
-    private var lastRenderedCrashOnly: Boolean? = null
-    private var lastRenderedSecretsOnly: Boolean? = null
-    private var lastRenderedSearchMode: LogSearchMode? = null
+    /** Last menu state / window flag applied; re-applying every tick relaid out the UI. */
     private var lastRenderedQuickFilters: Boolean? = null
     private var lastRenderedKeepScreenOn: Boolean? = null
     private var lastRenderedSelecting: Boolean? = null
@@ -284,8 +284,8 @@ internal class LogsFragment :
         // level summary / unread chip would stay blank
         lastSummaryLevels = null
         lastSummaryCount = -1
-        lastNewLogsCount = -1
-        followedLogId = -1L
+        lastNewLogsCount = -1L
+        followedAppendedTotal = 0L
         lastSubtitleQuery = null
         lastSubtitleFilters = null
         lastSubtitleSearchMode = null
@@ -312,9 +312,6 @@ internal class LogsFragment :
         lastRenderedPaused = null
         lastRenderedSelecting = null
         lastRenderedSelectedCount = -1
-        lastRenderedCrashOnly = null
-        lastRenderedSecretsOnly = null
-        lastRenderedSearchMode = null
         lastRenderedQuickFilters = null
         lastRenderedKeepScreenOn = null
 
@@ -364,10 +361,21 @@ internal class LogsFragment :
         // chips can never disagree with the rows that are actually shown
         levelPresetAll.setOnClickListener {
             send(LogsCommand.SetLevelFilter(emptySet()))
+            // "Show all levels" means "show me everything": leaving the crash-only chip on
+            // kept the list empty-looking with every level chip selected
+            send(LogsCommand.SetCrashOnly(false))
             resumeIfPaused()
         }
         levelPresetErrors.setOnClickListener {
             send(LogsCommand.SetLevelFilter(errorLevels))
+            resumeIfPaused()
+        }
+
+        // "Only crashes & errors" used to be an overflow menu check mark. It is an independent
+        // switch that stacks with the level chips (same state, same filtering), so it lives in
+        // the level-filter row where the rest of the level filtering is
+        levelPresetCrashOnly.setOnClickListener {
+            send(LogsCommand.ToggleCrashOnly)
             resumeIfPaused()
         }
 
@@ -411,28 +419,8 @@ internal class LogsFragment :
             setClickListenerOn(R.id.filters_item) {
                 send(LogsCommand.OpenFiltersScreen)
             }
-            setClickListenerOn(R.id.crash_only_item) {
-                send(LogsCommand.ToggleCrashOnly)
-            }
-            setClickListenerOn(R.id.secrets_only_item) {
-                send(LogsCommand.ToggleSecretsOnly)
-            }
-            setClickListenerOn(R.id.keep_screen_on_item) {
-                send(LogsCommand.ToggleKeepScreenOn)
-            }
             setClickListenerOn(R.id.clear_quick_filters_item) {
                 send(LogsCommand.ClearQuickFilters)
-            }
-            findItem(R.id.search_mode_item)?.subMenu?.apply {
-                setClickListenerOn(R.id.search_mode_normal_item) {
-                    send(LogsCommand.SetSearchMode(LogSearchMode.NORMAL))
-                }
-                setClickListenerOn(R.id.search_mode_invert_item) {
-                    send(LogsCommand.SetSearchMode(LogSearchMode.INVERT))
-                }
-                setClickListenerOn(R.id.search_mode_regex_item) {
-                    send(LogsCommand.SetSearchMode(LogSearchMode.REGEX))
-                }
             }
             setClickListenerOn(R.id.logs_stats_item) {
                 showLogsStats()
@@ -470,6 +458,15 @@ internal class LogsFragment :
                 setClickListenerOn(R.id.virtual_display_item) {
                     toggleVirtualDisplay()
                 }
+                setClickListenerOn(R.id.dns_capture_item) {
+                    openToolScreen("com.f0x1d.logfox.net.dns.DnsCaptureActivity")
+                }
+                setClickListenerOn(R.id.http_capture_item) {
+                    openToolScreen("com.f0x1d.logfox.net.proxy.HttpCaptureActivity")
+                }
+                setClickListenerOn(R.id.ui_inspect_item) {
+                    openToolScreen("com.f0x1d.logfox.uiinspect.UiInspectActivity")
+                }
                 setClickListenerOn(R.id.save_current_log_item) {
                     send(LogsCommand.SaveCurrentLogsClicked)
                 }
@@ -498,7 +495,7 @@ internal class LogsFragment :
         // view: a rotation must not pull a user who was reading history back to the newest
         // line (and must not drop a user who was following it into the middle of the list).
         followTail = savedInstanceState?.getBoolean(KEY_FOLLOW_TAIL, true) ?: true
-        followedLogId = savedInstanceState?.getLong(KEY_FOLLOWED_LOG_ID, -1L) ?: -1L
+        followedAppendedTotal = savedInstanceState?.getLong(KEY_FOLLOWED_APPENDED_TOTAL, 0L) ?: 0L
 
         // The adapter survives a view recreation (it is a field of the fragment), so a
         // recreated RecyclerView starts at position 0 of a list that may hold thousands of
@@ -508,7 +505,9 @@ internal class LogsFragment :
         // was not following keeps the RecyclerView's own restored scroll position.
         if (adapter.itemCount > 0 && followTail) {
             logsRecycler.scrollToPosition(adapter.itemCount - 1)
-            followedLogId = adapter.currentList.lastOrNull()?.logLineId ?: followedLogId
+            // Anchored at the tail means "everything rendered is read": the counter sample
+            // belongs to this moment, not to the one before the view was re-created
+            followedAppendedTotal = viewModel.domainState.value.appendedTotal
         }
         logsRecycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
@@ -542,8 +541,10 @@ internal class LogsFragment :
                     if (followTail) {
                         if (binding.newLogsChip.isVisible) binding.newLogsChip.isVisible = false
 
-                        lastNewLogsCount = 0
-                        adapter.currentList.lastOrNull()?.let { followedLogId = it.logLineId }
+                        lastNewLogsCount = 0L
+                        // Read from the store: the mapped state lags behind and the anchor must
+                        // not be a stale counter
+                        followedAppendedTotal = viewModel.domainState.value.appendedTotal
                     }
                 }
             },
@@ -551,7 +552,7 @@ internal class LogsFragment :
 
         binding.newLogsChip.setOnClickListener {
             binding.newLogsChip.isVisible = false
-            lastNewLogsCount = 0
+            lastNewLogsCount = 0L
 
             jumpToTail()
         }
@@ -640,6 +641,14 @@ internal class LogsFragment :
             .onFailure { Log.w(LOGS_LOG_TAG, "opening the virtual display preview failed", it) }
     }
 
+    /** Opens one of the tool screens that live in the app module (by class name). */
+    private fun openToolScreen(className: String) {
+        val context = context ?: return
+        val intent = Intent().setClassName(context.packageName, className)
+        runCatching { startActivity(intent) }
+            .onFailure { Log.w(LOGS_LOG_TAG, "opening $className failed", it) }
+    }
+
     /**
      * Keeps the menu entry honest: while a display is running it reads "stop", with the id, so
      * the user does not have to remember whether they turned it on - and back to the plain label
@@ -689,8 +698,8 @@ internal class LogsFragment :
         outState.putBoolean(KEY_FOLLOW_TAIL, followTail)
 
         // Without the anchor a recreated view reported "0 new lines" forever after the user had
-        // scrolled up: countNewerThanFollowed bails out on a negative id
-        outState.putLong(KEY_FOLLOWED_LOG_ID, followedLogId)
+        // scrolled up: the difference to a counter sample of 0 would look like a new session
+        outState.putLong(KEY_FOLLOWED_APPENDED_TOTAL, followedAppendedTotal)
 
         runCatching {
             val levels = viewModel.domainState.value.levelFilters
@@ -720,6 +729,9 @@ internal class LogsFragment :
         resumeIfPaused()
 
         followTail = true
+        // The scroll button is the same "take me to the newest lines" gesture as the chip, so
+        // it must re-anchor the counter too instead of leaving a stale "N new lines" behind
+        followedAppendedTotal = viewModel.domainState.value.appendedTotal
         binding.scrollLogToBottom()
     }
 
@@ -978,41 +990,22 @@ internal class LogsFragment :
     }
 
     override fun render(state: LogsViewState) {
-        // The store's synchronous state is the source of truth for the menu check marks: the
-        // mapped view state can lag behind (it is produced off the main thread) and a frozen
-        // mapper must never make the check marks lie.
+        // The store's synchronous state is the source of truth for everything that is derived
+        // from it here: the mapped view state can lag behind (it is produced off the main thread)
+        // and a frozen mapper must never make the UI disagree with the state the list is
+        // actually filtered with.
         val domain = viewModel.domainState.value
 
         // Only write menu items / window flags when the value actually changed: render runs on
         // every log tick, and each write invalidates the menu or triggers a window relayout.
         // The guard is only recorded when the item was actually found: the menu may not be
         // inflated yet during the very first render, and remembering "rendered" then would
-        // leave the menu unchecked until the state happened to flip again.
-        if (lastRenderedCrashOnly != domain.crashOnly) {
-            binding.toolbar.menu.findItem(R.id.crash_only_item)?.let { item ->
-                if (item.isChecked != domain.crashOnly) item.isChecked = domain.crashOnly
-                lastRenderedCrashOnly = domain.crashOnly
-            }
-        }
-        if (lastRenderedSecretsOnly != domain.secretsOnly) {
-            binding.toolbar.menu.findItem(R.id.secrets_only_item)?.let { item ->
-                if (item.isChecked != domain.secretsOnly) item.isChecked = domain.secretsOnly
-                lastRenderedSecretsOnly = domain.secretsOnly
-            }
-        }
-        // Read from the store, like crashOnly/secretsOnly: the mapped state lags behind, and the
-        // check marks must never disagree with the mode the list is filtering with. The guard is
-        // only recorded once the sub menu was actually found (it does not exist before the menu
-        // is inflated), otherwise the check marks would stay on the wrong entry.
-        if (lastRenderedSearchMode != domain.searchMode) {
-            binding.toolbar.menu.findItem(R.id.search_mode_item)?.subMenu?.apply {
-                findItem(R.id.search_mode_normal_item)?.isChecked = domain.searchMode == LogSearchMode.NORMAL
-                findItem(R.id.search_mode_invert_item)?.isChecked = domain.searchMode == LogSearchMode.INVERT
-                findItem(R.id.search_mode_regex_item)?.isChecked = domain.searchMode == LogSearchMode.REGEX
-                lastRenderedSearchMode = domain.searchMode
-            }
-        }
-
+        // leave the entry visible/unchecked until the state happened to flip again.
+        //
+        // "Only crashes & errors" is the chip in the level-filter row now, "only credentials &
+        // hashes" and "keep screen on" are settings switches (Settings -> UI): the overflow
+        // menu has no checkable entries anymore, so there are no check marks to keep honest.
+        //
         // "Clear quick filters" only exists while one of them is active
         val hasQuickFilters = domain.quickTag != null ||
             domain.quickPid != null ||
@@ -1102,6 +1095,7 @@ internal class LogsFragment :
                 items = items,
                 paused = domain.paused,
                 levelsChanged = levelsChanged,
+                appendedTotal = domain.appendedTotal,
             )
         }
         step("query_and_filters") {
@@ -1162,6 +1156,14 @@ internal class LogsFragment :
 
             if (binding.levelPresetErrors.isChecked != errorsChecked) {
                 binding.levelPresetErrors.isChecked = errorsChecked
+            }
+
+            // Read from the store: the mapped state lags behind and the chip must never disagree
+            // with the filter the rows were actually built with
+            val crashOnlyChecked = domain.crashOnly
+
+            if (binding.levelPresetCrashOnly.isChecked != crashOnlyChecked) {
+                binding.levelPresetCrashOnly.isChecked = crashOnlyChecked
             }
         }
         step("level_buttons") {
@@ -1512,6 +1514,7 @@ internal class LogsFragment :
         items: List<LogLineItem>,
         paused: Boolean,
         levelsChanged: Boolean,
+        appendedTotal: Long,
     ) {
         try {
             placeholderLayout.root.apply {
@@ -1577,10 +1580,11 @@ internal class LogsFragment :
                 // The chip is how the user learns about lines while reading history; while
                 // the tail is visible there is nothing to miss
                 if (wasAtBottom) {
-                    items.lastOrNull()?.let { followedLogId = it.logLineId }
-                    updateNewLogsChip(0)
+                    // Followed sample: everything appended so far has been seen
+                    followedAppendedTotal = appendedTotal
+                    updateNewLogsChip(0L)
                 } else {
-                    updateNewLogsChip(countNewerThanFollowed(items))
+                    updateNewLogsChip(newLinesSinceFollowed(appendedTotal))
                 }
             } catch (throwable: Throwable) {
                 Log.w(LOGS_LOG_TAG, "unread counter update failed", throwable)
@@ -1591,29 +1595,24 @@ internal class LogsFragment :
     }
 
     /**
-     * How many rendered lines arrived after [followedLogId].
+     * How many lines arrived since the list stopped following the tail.
      *
-     * Ids increase monotonically with the buffer order, so this is a binary search instead of
-     * a scan over every visible row on every refresh.
+     * The buffer counts every line it appended in this session and never counts an eviction, so
+     * the difference to the sample taken while following is exact - and O(1). Counting the
+     * rendered rows instead (a binary search by the followed id) capped the answer at the buffer
+     * size, which is why a full buffer showed "40000 new lines" forever.
      */
-    private fun countNewerThanFollowed(items: List<LogLineItem>): Int {
-        val anchor = followedLogId
-
-        if (anchor < 0 || items.isEmpty()) return 0
-
-        var low = 0
-        var high = items.size
-
-        while (low < high) {
-            val middle = (low + high) ushr 1
-
-            if (items[middle].logLineId <= anchor) low = middle + 1 else high = middle
+    private fun newLinesSinceFollowed(appendedTotal: Long): Long {
+        // A cleared buffer restarts its counter: the anchor belongs to the previous session
+        if (appendedTotal < followedAppendedTotal) {
+            followedAppendedTotal = appendedTotal
+            return 0L
         }
 
-        return items.size - low
+        return appendedTotal - followedAppendedTotal
     }
 
-    private fun FragmentLogsBinding.updateNewLogsChip(count: Int) {
+    private fun FragmentLogsBinding.updateNewLogsChip(count: Long) {
         // Called on every refresh tick: touching a view with the same value costs a layout
         // pass and an invalidation for nothing
         if (count == lastNewLogsCount) return
@@ -1664,7 +1663,7 @@ private const val LOGS_LOG_TAG = "LogFoxLogs"
 /** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"
 private const val KEY_FOLLOW_TAIL = "logfox_follow_tail"
-private const val KEY_FOLLOWED_LOG_ID = "logfox_followed_log_id"
+private const val KEY_FOLLOWED_APPENDED_TOTAL = "logfox_followed_appended_total"
 
 /**
  * How long the buffer may stay silent before returning to the screen restarts collection.

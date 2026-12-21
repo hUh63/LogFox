@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -75,11 +76,76 @@
              has to be exported. It only renders the buffered log lines and takes no input. -->
         <activity
             android:name=".vdisplay.VirtualDisplayLogsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale|locale"
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="@string/virtual_display"
             android:launchMode="singleTask"
             android:theme="@style/Theme.LogFox" />
+
+        <!-- DNS capture page and its DNS-only VpnService (only the virtual DNS /32 is routed, so
+             regular traffic never enters the tunnel). -->
+        <activity
+            android:name=".net.dns.DnsCaptureActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/dns_capture"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox" />
+
+        <service
+            android:name=".net.dns.DnsVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="DNS-only tunnel that records the DNS queries of the device" />
+        </service>
+
+        <!-- Local HTTP proxy capture page and its foreground service (sets and restores the
+             system http_proxy through the selected terminal). -->
+        <activity
+            android:name=".net.proxy.HttpCaptureActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/http_proxy_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox"
+            android:windowSoftInputMode="adjustResize" />
+
+        <service
+            android:name=".net.proxy.ProxyCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="local HTTP proxy capture for inspecting app traffic" />
+        </service>
+
+        <!-- Layout inspector: reads the current screen with `uiautomator dump` through the
+             selected terminal (Root / Shizuku / ADB). No accessibility service. -->
+        <activity
+            android:name=".uiinspect.UiInspectActivity"
+            android:exported="false"
+            android:label="@string/ui_inspect_title"
+            android:theme="@style/Theme.LogFox" />
+
+        <!-- Wireless ADB pairing / connection screen (ADB terminal backend). -->
+        <activity
+            android:name=".adb.AdbSetupActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/adb_setup_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox"
+            android:windowSoftInputMode="adjustResize" />
 
         <receiver android:name=".receiver.BootReceiver" android:exported="true">
             <intent-filter>

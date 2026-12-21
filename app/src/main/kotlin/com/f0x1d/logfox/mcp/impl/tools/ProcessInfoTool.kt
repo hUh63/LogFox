@@ -90,7 +90,7 @@ class ProcessInfoTool(
 
         val result = withContext(Dispatchers.IO) {
             when {
-                pid != null -> Resolved(listOf(describePid(pid)), "pid")
+                pid != null -> Resolved(listOf(describePid(pid, runningProcesses().firstOrNull { it.pid == pid })), "pid")
                 packageName != null -> resolvePackage(packageName, max)
                 else -> Resolved(visibleProcesses(max), "running")
             }
@@ -144,9 +144,8 @@ class ProcessInfoTool(
         ToolResult.Error("Failed to resolve process info: ${e.message}")
     }
 
-    private suspend fun describePid(pid: Int): ProcessInfo {
+    private suspend fun describePid(pid: Int, running: RunningProcess?): ProcessInfo {
         val status = readProcStatus(pid)
-        val running = runningProcess(pid)
 
         var uid = status?.uid ?: running?.uid
 
@@ -182,7 +181,12 @@ class ProcessInfoTool(
 
         val pids = LinkedHashSet<Int>()
 
-        runningProcesses().filter { it.uid == uid }.forEach { pids.add(it.pid) }
+        // One binder round-trip for the whole call: `runningProcess(pid)` used to ask the
+        // ActivityManager again for every pid, i.e. N binder calls for an N-process package
+        val running = runningProcesses()
+        val runningByPid = running.associateBy { it.pid }
+
+        running.filter { it.uid == uid }.forEach { pids.add(it.pid) }
 
         if (pids.size < max) {
             procPidsForUid(uid).forEach { pids.add(it) }
@@ -203,18 +207,18 @@ class ProcessInfoTool(
         val label = labelFor(packageName)
 
         val processes = pids.take(max).map { pid ->
-            val running = runningProcess(pid)
+            val info = runningByPid[pid]
             val status = readProcStatus(pid)
 
             ProcessInfo(
                 pid = pid,
                 uid = uid,
-                processName = running?.processName ?: status?.name ?: packageName,
+                processName = info?.processName ?: status?.name ?: packageName,
                 packages = listOf(packageName),
                 appLabel = label,
                 isSelf = pid == Process.myPid(),
-                importance = running?.importance,
-                foreground = running?.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
+                importance = info?.importance,
+                foreground = info?.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
             )
         }
 
@@ -242,9 +246,13 @@ class ProcessInfoTool(
     private suspend fun visibleProcesses(max: Int): List<ProcessInfo> {
         val list = ArrayList<ProcessInfo>()
 
-        list.add(describePid(Process.myPid()))
+        // One ActivityManager round-trip, reused for the self entry as well
+        val running = runningProcesses()
+        val runningByPid = running.associateBy { it.pid }
 
-        runningProcesses()
+        list.add(describePid(Process.myPid(), runningByPid[Process.myPid()]))
+
+        running
             .filter { it.pid != Process.myPid() }
             .take(max - 1)
             .forEach { info ->
@@ -280,9 +288,6 @@ class ProcessInfoTool(
         emptyList()
     }
 
-    private fun runningProcess(pid: Int): RunningProcess? =
-        runningProcesses().firstOrNull { it.pid == pid }
-
     private fun readProcStatus(pid: Int): ProcStatus? = try {
         val file = File("/proc/$pid/status")
 
@@ -292,11 +297,19 @@ class ProcessInfoTool(
             var name: String? = null
             var uid: Int? = null
 
-            file.forEachLine { line ->
-                if (name == null && line.startsWith("Name:")) {
-                    name = line.substringAfter("Name:").trim()
-                } else if (uid == null && line.startsWith("Uid:")) {
-                    uid = line.substringAfter("Uid:").trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
+            // Read line by line and stop as soon as both fields are known: `forEachLine` walked
+            // the whole file (40+ lines, with a regex split for Uid) for every pid of every scan
+            file.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+
+                    if (name == null && line.startsWith("Name:")) {
+                        name = line.substringAfter("Name:").trim()
+                    } else if (uid == null && line.startsWith("Uid:")) {
+                        uid = line.substringAfter("Uid:").trim().split(WHITESPACE).firstOrNull()?.toIntOrNull()
+                    }
+
+                    if (name != null && uid != null) break
                 }
             }
 
@@ -391,5 +404,8 @@ class ProcessInfoTool(
         const val DEFAULT_MAX = 20
         const val MAX_MAX = 100
         const val MAX_PROC_SCAN = 512
+
+        /** Shared: a new Regex per /proc line was a needless allocation in the hot scan. */
+        val WHITESPACE = Regex("\\s+")
     }
 }

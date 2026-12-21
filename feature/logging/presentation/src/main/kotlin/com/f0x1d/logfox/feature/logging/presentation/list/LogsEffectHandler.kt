@@ -8,18 +8,20 @@ import com.f0x1d.logfox.feature.logging.api.domain.ExportLogsToUriUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.FormatLogLineUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatSilentTagUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogsAppendedTotalUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetSearchModeFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetShowLogValuesFlowUseCase
-import com.f0x1d.logfox.feature.logging.api.domain.UpdateSearchModeUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateSelectedLogLinesUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
 import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetKeepScreenOnFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetResumeLoggingWithBottomTouchFlowUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetSecretsOnlyFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsLevelFiltersUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetLogFileExtensionUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.CreateRecordingFromLinesUseCase
@@ -39,7 +41,6 @@ internal class LogsEffectHandler @Inject constructor(
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val getCaseSensitiveFlowUseCase: GetCaseSensitiveFlowUseCase,
     private val getSearchModeFlowUseCase: GetSearchModeFlowUseCase,
-    private val updateSearchModeUseCase: UpdateSearchModeUseCase,
     private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
     private val updateSelectedLogLinesUseCase: UpdateSelectedLogLinesUseCase,
     private val createRecordingFromLinesUseCase: CreateRecordingFromLinesUseCase,
@@ -47,6 +48,9 @@ internal class LogsEffectHandler @Inject constructor(
     private val getResumeLoggingWithBottomTouchFlowUseCase: GetResumeLoggingWithBottomTouchFlowUseCase,
     private val getLogsTextSizeFlowUseCase: GetLogsTextSizeFlowUseCase,
     private val getLogsExpandedFlowUseCase: GetLogsExpandedFlowUseCase,
+    private val getKeepScreenOnFlowUseCase: GetKeepScreenOnFlowUseCase,
+    private val getSecretsOnlyFlowUseCase: GetSecretsOnlyFlowUseCase,
+    private val getLogsAppendedTotalUseCase: GetLogsAppendedTotalUseCase,
     private val formatLogLineUseCase: FormatLogLineUseCase,
     private val exportLogsToUriUseCase: ExportLogsToUriUseCase,
     private val loggingServiceDelegate: LoggingServiceDelegate,
@@ -100,6 +104,10 @@ internal class LogsEffectHandler @Inject constructor(
                         filters = filters,
                         showLogValues = params.showLogValues,
                         searchMode = params.searchMode,
+                        // O(1) read of the buffer's session counter, taken together with the
+                        // snapshot it belongs to: the "N new lines" chip is a difference of two
+                        // of these samples, so it stays exact while old lines are evicted
+                        appendedTotal = getLogsAppendedTotalUseCase(),
                     )
                 }
                     // A single failing upstream (a preferences listener that could not be
@@ -123,15 +131,29 @@ internal class LogsEffectHandler @Inject constructor(
             }
 
             is LogsSideEffect.ObservePreferences -> {
+                // "Keep screen on" and "only credentials & hashes" used to be menu check marks
+                // living in this screen's state only; both are settings switches now
+                // (Settings -> UI), so they are observed like every other option and the screen
+                // follows them live
                 combine(
                     getResumeLoggingWithBottomTouchFlowUseCase(),
                     getLogsTextSizeFlowUseCase(),
                     getLogsExpandedFlowUseCase(),
-                ) { resumeLoggingWithBottomTouch, textSize, logsExpanded ->
+                    getKeepScreenOnFlowUseCase(),
+                    getSecretsOnlyFlowUseCase(),
+                ) {
+                        resumeLoggingWithBottomTouch,
+                        textSize,
+                        logsExpanded,
+                        keepScreenOn,
+                        secretsOnly,
+                    ->
                     LogsCommand.PreferencesUpdated(
                         resumeLoggingWithBottomTouch = resumeLoggingWithBottomTouch,
                         textSize = textSize,
                         logsExpanded = logsExpanded,
+                        keepScreenOn = keepScreenOn,
+                        secretsOnly = secretsOnly,
                     )
                 }.restartable(LOGS_RELOAD_RETRY_MS).collect { command ->
                     runCatching { onCommand(command) }
@@ -144,10 +166,6 @@ internal class LogsEffectHandler @Inject constructor(
 
             is LogsSideEffect.SyncSelectedLines -> {
                 updateSelectedLogLinesUseCase(selectedLines = effect.lines)
-            }
-
-            is LogsSideEffect.SaveSearchMode -> {
-                updateSearchModeUseCase(effect.mode)
             }
 
             is LogsSideEffect.CreateRecordingFromLines -> {

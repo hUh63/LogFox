@@ -19,22 +19,38 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     }
 
     /**
-     * The display limit used to default to a flat 10_000 and is now derived from the heap. Any
-     * device that never touched the setting still has 10_000 stored explicitly, so it would keep
-     * the crowded old value forever - exactly the case the new default is meant to fix. A stored
-     * value that is exactly the legacy default is therefore moved once; anything else (including
-     * a deliberately lower value) is left alone.
+     * Moves the old numeric defaults to "unlimited" - once.
+     *
+     * Previous versions stored their default explicitly: 10_000 in older builds, then a
+     * heap-derived 12_000 / 24_000 / 40_000 / 60_000. To the user those values were "the
+     * default", not a decision, and now that the default means "keep every line" a device that
+     * never touched the setting would keep discarding lines forever. A stored value that is one
+     * of those defaults is therefore reset to 0; any other value (a limit the user typed, e.g.
+     * 50_000 or 3_000_000) is left alone.
+     *
+     * The boolean marker makes this a one-shot migration: a user who deliberately picks 60_000
+     * after the update must not have it reset again on the next start.
      */
     private fun migrateLegacyDisplayLimit() {
-        val newDefault = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT
-
-        if (newDefault <= LEGACY_DISPLAY_LIMIT) return
-
         val prefs = sharedPreferences
 
-        if (prefs.getInt(KEY_LOGS_DISPLAY_LIMIT, LEGACY_DISPLAY_LIMIT) == LEGACY_DISPLAY_LIMIT) {
-            prefs.edit().putInt(KEY_LOGS_DISPLAY_LIMIT, newDefault).apply()
+        if (prefs.getBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, false)) return
+
+        val stored = prefs.getInt(
+            KEY_LOGS_DISPLAY_LIMIT,
+            LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
+        )
+
+        val editor = prefs.edit()
+
+        if (stored in LEGACY_DISPLAY_LIMITS) {
+            editor.putInt(
+                KEY_LOGS_DISPLAY_LIMIT,
+                LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
+            )
         }
+
+        editor.putBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, true).apply()
     }
 
     override fun logsUpdateInterval(): Preference<Long> = longPreference(
@@ -65,6 +81,16 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     override fun logsExpanded(): Preference<Boolean> = booleanPreference(
         key = KEY_LOGS_EXPANDED,
         defaultValue = LogsSettingsRepository.LOGS_EXPANDED_DEFAULT,
+    )
+
+    override fun keepScreenOn(): Preference<Boolean> = booleanPreference(
+        key = KEY_KEEP_SCREEN_ON,
+        defaultValue = false,
+    )
+
+    override fun secretsOnly(): Preference<Boolean> = booleanPreference(
+        key = KEY_SECRETS_ONLY,
+        defaultValue = false,
     )
 
     override fun resumeLoggingWithBottomTouch(): Preference<Boolean> = booleanPreference(
@@ -123,13 +149,23 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     )
 
     private companion object {
-        const val LEGACY_DISPLAY_LIMIT = 10_000
+        /**
+         * Defaults older builds wrote into `pref_logs_display_limit`: the flat 10_000 first,
+         * then the heap-derived values (see `LogsSettingsRepository.logsDisplayLimitForHeap`).
+         */
+        val LEGACY_DISPLAY_LIMITS = setOf(10_000, 12_000, 24_000, 40_000, 60_000)
+
+        /** One-shot marker for [migrateLegacyDisplayLimit]. */
+        const val KEY_LOGS_DISPLAY_LIMIT_MIGRATED = "pref_logs_display_limit_migrated"
+
         const val KEY_LOGS_UPDATE_INTERVAL = "pref_logs_update_interval"
         const val KEY_LOGS_TEXT_SIZE = "pref_logs_text_size"
         const val KEY_LOGS_LEVEL_FILTERS = "pref_logs_level_filters"
         const val KEY_LOGS_PID_FILTER = "pref_logs_pid_filter"
         const val KEY_LOGS_DISPLAY_LIMIT = "pref_logs_display_limit"
         const val KEY_LOGS_EXPANDED = "pref_logs_expanded"
+        const val KEY_KEEP_SCREEN_ON = "pref_keep_screen_on"
+        const val KEY_SECRETS_ONLY = "pref_secrets_only"
         const val KEY_RESUME_LOGS_WITH_TOUCH = "pref_resume_logs_with_touch"
         const val KEY_EXPORT_LOGS_IN_ORIGINAL_FORMAT = "pref_export_logs_in_original_format"
         const val KEY_EXPORT_LOGS_GZIPPED = "pref_export_logs_gzipped"

@@ -215,9 +215,20 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         val existing = listLocked()
         val remaining = existing.filterNot { it.id == id }
 
-        if (remaining.size == existing.size) return false
+        if (remaining.size == existing.size) {
+            // Nothing to write: an earlier write failure is not this call's answer
+            writeFailed = false
 
-        write(remaining)
+            return false
+        }
+
+        val stored = write(remaining)
+
+        // A failed write left the recording on disk: saying "no such recording" (what the MCP
+        // tool did with a bare false) hid a storage error
+        writeFailed = !stored
+
+        stored
     }
 
     // A fresh formatter per call: SimpleDateFormat is not thread-safe and this is called from
@@ -272,7 +283,11 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
                 durationMs = json.optInt("d", 200),
             )
 
-            "key" -> json.optString("k").takeIf { it.isNotEmpty() }?.let(VirtualDisplayAction::Key)
+            "key" -> json.optString("k")
+                .let(VirtualDisplayAction::Key)
+                .normalized()
+                .takeIf { it.isNotEmpty() }
+                ?.let(VirtualDisplayAction::Key)
 
             "text" -> json.optString("v").let(VirtualDisplayAction::Text)
 
@@ -345,14 +360,21 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         }
 
         val temporary = File(target.parentFile, "${target.name}.tmp")
-        temporary.writeText(json.toString())
+        try {
+            temporary.writeText(json.toString())
 
-        // renameTo() refuses to replace an existing file on some file systems; fall back to
-        // removing the target first instead of silently keeping the old contents while the
-        // in-memory cache claims the new list
-        if (!temporary.renameTo(target)) {
-            if (target.exists() && !target.delete()) error("could not replace ${target.name}")
-            if (!temporary.renameTo(target)) error("could not move ${temporary.name}")
+            // renameTo() refuses to replace an existing file on some file systems; fall back to
+            // removing the target first instead of silently keeping the old contents while the
+            // in-memory cache claims the new list
+            if (!temporary.renameTo(target)) {
+                if (target.exists() && !target.delete()) error("could not replace ${target.name}")
+                if (!temporary.renameTo(target)) error("could not move ${temporary.name}")
+            }
+        } catch (throwable: Throwable) {
+            // A failed write used to leave recordings.json.tmp behind, once per attempt
+            runCatching { temporary.delete() }
+
+            throw throwable
         }
 
         cached = recordings

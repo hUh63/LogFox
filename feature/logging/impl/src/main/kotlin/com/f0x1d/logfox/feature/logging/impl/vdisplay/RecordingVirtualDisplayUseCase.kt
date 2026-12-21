@@ -38,13 +38,18 @@ internal class RecordingVirtualDisplayUseCase @Inject constructor(
         }
     }
 
-    override suspend fun perform(actions: List<VirtualDisplayAction>): Boolean {
-        val ran = delegate.perform(actions)
+    override suspend fun perform(actions: List<VirtualDisplayAction>): Boolean =
+        performDetailed(actions).ok
+
+    override suspend fun performDetailed(
+        actions: List<VirtualDisplayAction>,
+    ): VirtualDisplayUseCase.PerformResult {
+        val result = delegate.performDetailed(actions)
 
         // A script is a step list too: recording it keeps "record what I just did" honest when
         // the user pasted a script instead of tapping
-        if (ran) actions.forEach(recorder::append)
+        if (result.ok) actions.forEach(recorder::append)
 
-        return ran
+        return result
     }
 }

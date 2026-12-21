@@ -11,6 +11,7 @@ import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.takeLastMatching
 import com.f0x1d.logfox.mcp.impl.takeMatchingAfter
+import com.f0x1d.logfox.mcp.impl.takeMatchingFrom
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
@@ -172,6 +173,9 @@ class ReadLogsTool(
 
     override val outputSchema: JsonObject = logWindowOutputSchema
 
+    /** `wait_ms` / `mode=live` block for seconds: admitted against the long-poll budget. */
+    override val isLongPolling: Boolean = true
+
     override suspend fun call(params: JsonObject): ToolResult = try {
         val mode = params.stringOrNull("mode") ?: MODE_SNAPSHOT
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
@@ -194,6 +198,11 @@ class ReadLogsTool(
 
         var timedOut = false
         var waitedMs = 0L
+
+        // True when the caller's since_id belongs to a previous buffer (clear_logs or a
+        // collection restart renumbers the buffer from 0). The answer then starts at the oldest
+        // buffered line and says so, instead of claiming that nothing is new.
+        var cursorReset = false
 
         val lines = when (mode) {
             MODE_LIVE -> readLive(count, spec)
@@ -222,9 +231,16 @@ class ReadLogsTool(
                     awaitAfter(sinceId, count, spec, waitMs).also { awaited ->
                         timedOut = awaited.timedOut
                         waitedMs = awaited.waitedMs
+                        cursorReset = awaited.reset
                     }.lines
                 } else {
-                    snapshot.takeMatchingAfter(sinceId, count, spec)
+                    // The cursor is resolved once and tells us whether it is still valid: after a
+                    // clear the ids restart at 0, so `id > since_id` matched nothing forever and
+                    // the tool answered "No logs found" for a buffer full of unseen lines
+                    val resolved = snapshot.resolveSince(sinceId)
+                    cursorReset = resolved.second
+
+                    snapshot.takeMatchingFrom(resolved.first, count, spec)
                 }
             }
         }
@@ -235,6 +251,11 @@ class ReadLogsTool(
             val anchorId = sinceId?.toString() ?: "-"
 
             val what = when {
+                // Never report "no new logs" for a cursor that cannot match anything any more
+                cursorReset -> "Cursor #$anchorId is stale: the log buffer was cleared or " +
+                    "restarted, so no buffered line is newer than it (reset=true). " +
+                    "Re-read without since_id to get the current buffer."
+
                 timedOut -> {
                     val filtered = if (spec.isEmpty) "No new log lines" else "No line matching ${spec.describe()}"
 
@@ -249,6 +270,7 @@ class ReadLogsTool(
                 JsonObject().apply {
                     addProperty("mode", mode)
                     addProperty("count", 0)
+                    if (cursorReset) addProperty("reset", true)
 
                     // Without the current window a client cannot tell "nothing new yet" from
                     // "your since_id was evicted", which is the usual reason a poll looks stuck
@@ -270,6 +292,12 @@ class ReadLogsTool(
             // a 2000-line response used to allocate ~4000 short-lived objects
             ToolResult.text(
                 buildString {
+                    if (cursorReset) {
+                        append("Note: since_id #").append(sinceId)
+                        append(" is stale (the log buffer was cleared or restarted); ")
+                        append("the window below starts at the oldest buffered line.\n")
+                    }
+
                     lines.forEachIndexed { index, line ->
                         if (index > 0) append('\n')
 
@@ -284,6 +312,7 @@ class ReadLogsTool(
                     addProperty("mode", mode)
                     addProperty("filter", spec.describe())
                     addProperty("count", lines.size)
+                    if (cursorReset) addProperty("reset", true)
 
                     // Lets a client poll incrementally with since_id without parsing text
                     addProperty("first_id", lines.first().id)
@@ -293,6 +322,10 @@ class ReadLogsTool(
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        // Bad arguments (unknown level, bad regex) are the caller's fault: the REST alias then
+        // answers 400 instead of 500, so a gateway does not retry them
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
         ToolResult.Error("Failed to read logs: ${e.message}")
@@ -309,6 +342,7 @@ class ReadLogsTool(
         val lines: List<LogLine>,
         val timedOut: Boolean,
         val waitedMs: Long,
+        val reset: Boolean = false,
     )
 
     private suspend fun awaitAfter(
@@ -319,15 +353,40 @@ class ReadLogsTool(
     ): AwaitResult {
         val startedAt = System.currentTimeMillis()
 
+        // Ids only grow, so an update that adds a handful of lines does not have to re-scan the
+        // whole window: everything up to `scannedUpToId` was already inspected (and rejected) by
+        // an earlier emission. Without this, a filtered wait re-walked up to MAX_SCAN_PER_WAIT
+        // lines on every single buffer update - several times per second on a busy device.
+        var scannedUpToId = sinceId
+        var reset = false
+
         val batch = withTimeoutOrNull(waitMs.toLong()) {
             // The flow is the same snapshot stream the UI uses, so this resolves on the next
             // buffer update instead of polling on a timer. firstOrNull (not first) so an
             // upstream that ends quietly is reported as a timeout rather than an error.
             getLogsFlowUseCase().firstOrNull { lines ->
                 if (lines.isEmpty()) return@firstOrNull false
-                if (lines.last().id <= sinceId) return@firstOrNull false
 
-                val start = lines.firstIndexAfter(sinceId)
+                val resolved = lines.resolveSince(sinceId)
+
+                if (resolved.second) {
+                    // The buffer was cleared / restarted: the cursor belongs to the previous
+                    // buffer and every buffered line is new for the caller, so answer now
+                    // instead of waiting out the whole wait_ms for a line that can never arrive
+                    reset = true
+                    return@firstOrNull true
+                }
+
+                val start = resolved.first
+
+                // Nothing newer than what an earlier update already inspected
+                if (start >= lines.size) return@firstOrNull false
+
+                val from = if (scannedUpToId > sinceId) lines.firstIndexAfter(scannedUpToId) else start
+
+                if (from >= lines.size) return@firstOrNull false
+
+                scannedUpToId = lines.last().id
 
                 // A huge backlog is answered immediately instead of scanning it here: the
                 // caller asked for "what happened after #id", and holding the request would only
@@ -342,7 +401,7 @@ class ReadLogsTool(
 
                 if (spec.isEmpty) return@firstOrNull true
 
-                for (position in start until lines.size) {
+                for (position in from until lines.size) {
                     if (spec.matches(lines[position])) return@firstOrNull true
                 }
 
@@ -357,9 +416,12 @@ class ReadLogsTool(
         if (batch == null) return AwaitResult(emptyList(), timedOut = true, waitedMs = waitedMs)
 
         return AwaitResult(
+            // takeMatchingAfter resolves the same stale cursor to index 0, so a reset window
+            // starts at the oldest buffered line
             lines = batch.takeMatchingAfter(sinceId, count, spec),
             timedOut = false,
             waitedMs = waitedMs,
+            reset = reset,
         )
     }
 

@@ -10,10 +10,13 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLastLogUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogsAppendedTotalUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsPidFilterUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.LoadDmesgLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatBufferSizesUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.SetLogcatBufferSizeUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetSearchModeFlowUseCase
@@ -43,10 +46,13 @@ import com.f0x1d.logfox.feature.logging.impl.domain.GetLogcatSilentTagUseCaseImp
 import com.f0x1d.logfox.feature.logging.impl.domain.GetCaseSensitiveUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetBufferedLogsCountUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetLastLogUseCaseImpl
+import com.f0x1d.logfox.feature.logging.impl.domain.GetLogsAppendedTotalUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetLogsFlowUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetLogsPidFilterUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.LoadDmesgLogsUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetLogsSnapshotUseCaseImpl
+import com.f0x1d.logfox.feature.logging.impl.domain.GetLogcatBufferSizesUseCaseImpl
+import com.f0x1d.logfox.feature.logging.impl.domain.SetLogcatBufferSizeUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetQueryFlowUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetQueryUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.GetSearchModeFlowUseCaseImpl
@@ -125,7 +131,18 @@ internal interface LoggingUseCaseModule {
     fun bindGetLogsSnapshotUseCase(impl: GetLogsSnapshotUseCaseImpl): GetLogsSnapshotUseCase
 
     @Binds
+    fun bindGetLogsAppendedTotalUseCase(
+        impl: GetLogsAppendedTotalUseCaseImpl,
+    ): GetLogsAppendedTotalUseCase
+
+    @Binds
     fun bindGetBufferedLogsCountUseCase(impl: GetBufferedLogsCountUseCaseImpl): GetBufferedLogsCountUseCase
+
+    @Binds
+    fun bindGetLogcatBufferSizesUseCase(impl: GetLogcatBufferSizesUseCaseImpl): GetLogcatBufferSizesUseCase
+
+    @Binds
+    fun bindSetLogcatBufferSizeUseCase(impl: SetLogcatBufferSizeUseCaseImpl): SetLogcatBufferSizeUseCase
 
     @Binds
     fun bindGetLastLogUseCase(impl: GetLastLogUseCaseImpl): GetLastLogUseCase

@@ -43,6 +43,9 @@ internal val logWindowOutputSchema: JsonObject = objectSchema(
     "buffer_last_id" to prop("integer"),
     "timed_out" to prop("boolean"),
     "waited_ms" to prop("integer"),
+    // since_id belonged to a buffer that was cleared/restarted: the window starts at the
+    // oldest buffered line
+    "reset" to prop("boolean"),
     // read_logs(id=...) returns this shape instead of the window fields above
     "found" to prop("boolean"),
     "id" to prop("integer"),
@@ -56,6 +59,7 @@ internal val searchOutputSchema: JsonObject = objectSchema(
     "returned" to prop("integer"),
     "context" to prop("integer"),
     "since_id" to prop("integer"),
+    "reset" to prop("boolean"),
 )
 
 internal val queryOutputSchema: JsonObject = objectSchema(
@@ -71,6 +75,7 @@ internal val statsOutputSchema: JsonObject = objectSchema(
     "buffered" to prop("integer"),
     "since_id" to prop("integer"),
     "level" to prop("string"),
+    "reset" to prop("boolean"),
     "newest_id" to prop("integer"),
     "oldest_id" to prop("integer"),
     "levels" to prop("object"),
@@ -86,6 +91,7 @@ internal val timelineOutputSchema: JsonObject = objectSchema(
     "total" to prop("integer"),
     "scanned" to prop("integer"),
     "buckets" to arraySchema(),
+    "reset" to prop("boolean"),
 )
 
 internal val serverInfoOutputSchema: JsonObject = objectSchema(
@@ -96,4 +102,5 @@ internal val serverInfoOutputSchema: JsonObject = objectSchema(
     "bufferedLines" to prop("integer"),
     "filtersEnabled" to prop("integer"),
     "filters" to arraySchema(),
+    "limits" to prop("object"),
 )

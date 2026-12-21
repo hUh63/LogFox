@@ -27,7 +27,9 @@ import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.tools.ApkScanTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.CrashesTool
+import com.f0x1d.logfox.mcp.impl.tools.DnsEventsTool
 import com.f0x1d.logfox.mcp.impl.tools.ExportLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.HttpTransactionsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogTimelineTool
 import com.f0x1d.logfox.mcp.impl.tools.NotesTool
@@ -38,7 +40,11 @@ import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.StoredLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.UiDumpTool
 import com.f0x1d.logfox.mcp.impl.tools.VirtualDisplayTool
+import com.f0x1d.logfox.net.dns.DnsEventStore
+import com.f0x1d.logfox.net.proxy.HttpTransactionStore
+import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
 import com.f0x1d.logfox.mcp.impl.tools.LogSnapshotScan
 import androidx.preference.PreferenceManager
 import com.google.gson.Gson
@@ -52,9 +58,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import timber.log.Timber
+import java.io.File
 import java.net.BindException
-import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -81,6 +86,9 @@ class McpServerManagerImpl @Inject constructor(
     private val saveNoteUseCase: SaveNoteUseCase,
     private val getNoteOnceUseCase: GetNoteOnceUseCase,
     private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
+    private val dnsEventStore: DnsEventStore,
+    private val httpTransactionStore: HttpTransactionStore,
+    private val getSelectedTerminalUseCase: GetSelectedTerminalUseCase,
     private val gson: Gson,
     @ApplicationContext private val context: Context,
 ) : McpServerManager {
@@ -144,13 +152,6 @@ class McpServerManagerImpl @Inject constructor(
         }
 
         Timber.d("[MCP] Server start requested on port $port")
-        Timber.d("[MCP] Checking if port $port is free")
-
-        if (!isPortAvailable(port)) {
-            Timber.e("[MCP] Port $port is busy, failed to start server")
-
-            return "port $port is already in use"
-        }
 
         return try {
             // Building the tool map constructs every input/output schema; keeping it on the
@@ -171,6 +172,7 @@ class McpServerManagerImpl @Inject constructor(
                 getLogsFlowUseCase = getLogsFlowUseCase,
                 virtualDisplayUseCase = virtualDisplayUseCase,
                 virtualDisplayLogRecorder = virtualDisplayLogRecorder,
+                exportsDir = File(context.filesDir, ExportLogsTool.EXPORT_DIR),
             )
 
             // Publish the instance *before* starting: start() suspends on IO while binding,
@@ -200,6 +202,14 @@ class McpServerManagerImpl @Inject constructor(
             Timber.d("[MCP] Server start completed, isRunning=$isRunning")
 
             null
+        } catch (e: BindException) {
+            // The port was probed with a throwaway ServerSocket before binding, which is a
+            // time-of-check/time-of-use race: another process could take the port in between and
+            // the start then failed with the raw "bind failed: EADDRINUSE". Bind once and
+            // translate: the message the settings screen shows is the same either way.
+            Timber.e(e, "[MCP] Port $port is already in use")
+
+            "port $port is already in use"
         } catch (e: Exception) {
             Timber.e(e, "[MCP] Failed to start server on port $port")
 
@@ -315,16 +325,23 @@ class McpServerManagerImpl @Inject constructor(
 
     private fun publishStateInternal(error: String?) {
         runCatching {
-            PreferenceManager.getDefaultSharedPreferences(context)
+            val editor = PreferenceManager.getDefaultSharedPreferences(context)
                 .edit()
                 .putBoolean(PREF_MCP_SERVER_RUNNING, server != null)
                 .putInt(PREF_MCP_SERVER_ACTIVE_PORT, port)
                 .putString(PREF_MCP_SERVER_ERROR, error)
-                // The settings screen lives in another module and cannot see the tool map;
-                // publishing the names lets it show what the server actually offers. Sorted so
-                // the list reads the same on every start instead of following registration order.
-                .putString(PREF_MCP_TOOL_NAMES, tools.keys.sorted().joinToString(", "))
-                .apply()
+
+            // The settings screen lives in another module and cannot see the tool map;
+            // publishing the names lets it show what the server actually offers. Sorted so
+            // the list reads the same on every start instead of following registration order.
+            //
+            // Only when the map already exists: stopNow() runs from onDestroy and used to build
+            // the whole tool table (every input/output schema) just to publish its names.
+            if (toolsLazy.isInitialized()) {
+                editor.putString(PREF_MCP_TOOL_NAMES, tools.keys.sorted().joinToString(", "))
+            }
+
+            editor.apply()
         }
     }
 
@@ -346,6 +363,7 @@ class McpServerManagerImpl @Inject constructor(
             CrashesTool(
                 getAllCrashesFlowUseCase = getAllCrashesFlowUseCase,
                 getCrashAndLogByIdFlowUseCase = getCrashAndLogByIdFlowUseCase,
+                getLogsSnapshotUseCase = getLogsSnapshotUseCase,
             ),
             ApkScanTool(context = context),
             StoredLogsTool(context = context),
@@ -376,6 +394,12 @@ class McpServerManagerImpl @Inject constructor(
                 getBufferedLogsCountUseCase = getBufferedLogsCountUseCase,
                 getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase,
             ),
+            DnsEventsTool(eventStore = dnsEventStore),
+            HttpTransactionsTool(store = httpTransactionStore),
+            UiDumpTool(
+                context = context,
+                getSelectedTerminalUseCase = getSelectedTerminalUseCase,
+            ),
         ).forEach { tool ->
             result[tool.name] = tool
 
@@ -395,22 +419,5 @@ class McpServerManagerImpl @Inject constructor(
         const val PREF_MCP_SERVER_ACTIVE_PORT = "pref_mcp_server_active_port"
         const val PREF_MCP_SERVER_ERROR = "pref_mcp_server_error"
         const val PREF_MCP_TOOL_NAMES = "pref_mcp_tool_names"
-    }
-
-    private suspend fun isPortAvailable(port: Int): Boolean = withContext(Dispatchers.IO) {
-        try {
-            // Same options as McpHttpServer's bind: a probe without reuseAddress reported the
-            // port as taken on TIME_WAIT right after a restart, though bind would have succeeded
-            ServerSocket().use { socket ->
-                socket.reuseAddress = true
-                socket.bind(InetSocketAddress(McpHttpServer.HOST, port))
-            }
-
-            true
-        } catch (e: BindException) {
-            false
-        } catch (e: Exception) {
-            false
-        }
     }
 }

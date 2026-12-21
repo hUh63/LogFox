@@ -5,6 +5,7 @@ import androidx.preference.PreferenceManager
 import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.mcp.impl.buildQueryFromFilter
+import com.f0x1d.logfox.mcp.impl.McpHttpServer
 import kotlinx.coroutines.flow.first
 import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -81,6 +82,18 @@ class ServerInfoTool(
             )
 
             addProperty("filtersEnabled", filters.size)
+
+            // The server's own limits, so a client can tell "the server is refusing me because
+            // every slot is busy" from "the server is broken" without reading the source
+            add(
+                "limits",
+                JsonObject().apply {
+                    addProperty("max_clients", McpHttpServer.MAX_CLIENTS)
+                    addProperty("max_concurrent_requests", McpHttpServer.MAX_CONCURRENT_REQUESTS)
+                    addProperty("max_concurrent_streams", McpHttpServer.MAX_CONCURRENT_STREAMS)
+                    addProperty("stream_max_lifetime_ms", McpHttpServer.STREAM_MAX_LIFETIME_MS)
+                },
+            )
         }
 
         // Short human summary; the full machine-readable payload comes once in structuredContent

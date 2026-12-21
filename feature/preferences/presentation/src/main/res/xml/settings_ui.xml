@@ -85,6 +85,24 @@
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
             app:iconSpaceReserved="false" />
+        <!-- Moved out of the log page overflow menu: both are "set once" options, and the menu
+             check marks could not be found again. The preference framework stores them under
+             exactly the key LogsSettingsRepository reads, so the log screen follows the switch
+             live (see LogsEffectHandler.ObservePreferences) -->
+        <SwitchPreferenceCompat
+            android:title="@string/logs_keep_screen_on"
+            android:key="pref_keep_screen_on"
+            android:defaultValue="false"
+            app:singleLineTitle="false"
+            app:widgetLayout="@layout/preference_material_switch"
+            app:iconSpaceReserved="false" />
+        <SwitchPreferenceCompat
+            android:title="@string/logs_secrets_only"
+            android:key="pref_secrets_only"
+            android:defaultValue="false"
+            app:singleLineTitle="false"
+            app:widgetLayout="@layout/preference_material_switch"
+            app:iconSpaceReserved="false" />
         <SwitchPreferenceCompat
             android:title="@string/resume_logging_with_bottom_edge_touch"
             android:key="pref_resume_logs_with_touch"

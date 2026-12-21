@@ -72,6 +72,16 @@ internal data class LogsState(
     val pendingExportLines: List<LogLine>? = null,
     /** Same snapshot trick for "save current logs" (which exports the visible list). */
     val pendingSaveCurrentLines: List<LogLine>? = null,
+
+    /**
+     * Lines appended to the buffer in this collecting session, as last reported by the service.
+     *
+     * The "N new lines" chip is the difference between this and the value sampled while the list
+     * was following the tail. Counting the rows of the rendered list instead capped the chip at
+     * the buffer size (a full 40k buffer showed "40000 new lines" forever) and cost a scan.
+     * Defaults to 0 so a state built without it (tests, initial state) is still valid.
+     */
+    val appendedTotal: Long = 0L,
 ) {
 
     /** Whether anything is selected, in either representation. */

@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.logging.api.domain
 
+import java.util.Locale
+
 /**
  * One step of a script that drives a virtual display from the background.
  *
@@ -22,8 +24,21 @@ sealed interface VirtualDisplayAction {
         val durationMs: Int = 200,
     ) : VirtualDisplayAction
 
-    /** `input keyevent` with a name (`BACK`, `HOME`, `ENTER`) or a numeric code. */
-    data class Key(val key: String) : VirtualDisplayAction
+    /**
+     * `input keyevent` with a name (`BACK`, `HOME`, `ENTER`) or a numeric code.
+     *
+     * [key] is kept as typed so a recording round-trips, but every consumer goes through
+     * [normalized]: `keyevent KEYCODE_BACK`, `keyevent back` and `key BACK` all mean the same
+     * step, and only a normalized token is safe to put into the shell command.
+     */
+    data class Key(val key: String) : VirtualDisplayAction {
+
+        /** `BACK` for `keyevent KEYCODE_BACK` / `back`; empty when nothing usable was given. */
+        fun normalized(): String = key.trim()
+            .uppercase(Locale.ROOT)
+            .removePrefix("KEYCODE_")
+            .trim()
+    }
 
     /** `input text`. Android's `input` only accepts ASCII: non-ASCII is rejected by the shell. */
     data class Text(val text: String) : VirtualDisplayAction
@@ -97,7 +112,16 @@ object VirtualDisplayScript {
                     )
                 }
 
-                "key", "keyevent" -> VirtualDisplayAction.Key(rest.ifEmpty { return null })
+                "key", "keyevent" -> {
+                    // `key BACK`, `keyevent back` and `keyevent KEYCODE_BACK` are the same step:
+                    // the token is normalized once here so the executor never has to guess, and
+                    // a line with nothing usable left is dropped (and reported as skipped)
+                    val key = VirtualDisplayAction.Key(rest).normalized()
+
+                    if (key.isEmpty()) return null
+
+                    VirtualDisplayAction.Key(key)
+                }
 
                 "text" -> VirtualDisplayAction.Text(rest)
 

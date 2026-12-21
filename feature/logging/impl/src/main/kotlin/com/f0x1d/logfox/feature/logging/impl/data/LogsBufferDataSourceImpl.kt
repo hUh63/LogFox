@@ -36,6 +36,14 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
     private var total = 0
 
     /**
+     * Lines appended in this session, never decremented by an eviction; only [clear] resets it.
+     *
+     * The "N new lines" chip is a difference of two samples of this counter, so it stays exact
+     * when the buffer is full (and therefore evicts as many lines as it appends).
+     */
+    private var sessionAppendedTotal = 0L
+
+    /**
      * Bumped on every mutation. A cached snapshot is only reusable when this did not move: the
      * window size alone is not a change indicator, because a full buffer evicts as many lines
      * as it appends and therefore keeps the same size while its contents change.
@@ -51,10 +59,12 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
     // hop was pure overhead on the hottest path in the app.
     override suspend fun add(logLine: LogLine, limit: Int) {
         mutex.withLock {
-            // A limit of 0 (the setting accepted it) made every line evict itself: the list
-            // was always empty and lastLog() was always null, so restarts reset ids to 0 and
-            // crash context collection silently stopped working
-            val effectiveLimit = limit.coerceAtLeast(1)
+            // The default is "no limit" (0 / negative): nothing is evicted at all. A limit of 0
+            // used to mean the opposite - every line evicted itself, the list was always empty
+            // and lastLog() was always null, so restarts reset ids to 0 and crash context
+            // collection silently stopped working. That behaviour is only ever wanted for a
+            // positive limit now, hence the explicit "unlimited" branch instead of a coercion.
+            val effectiveLimit = if (limit <= 0) Int.MAX_VALUE else limit
 
             if (blocks.isEmpty() || tailFill == BLOCK_SIZE) {
                 blocks.add(arrayOfNulls(BLOCK_SIZE))
@@ -68,6 +78,7 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             blocks[blocks.size - 1][tailFill] = logLine
             tailFill++
             total++
+            sessionAppendedTotal++
             revision++
 
             while (total > effectiveLimit && blocks.isNotEmpty()) {
@@ -117,9 +128,17 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             headSkip = 0
             tailFill = 0
             total = 0
+            // A cleared buffer starts a new session: the "N new lines" counter has to start
+            // over as well, otherwise everything counted before the clear would look "new"
+            sessionAppendedTotal = 0L
             revision++
             snapshot = null
         }
+    }
+
+    override suspend fun appendedTotal(): Long = mutex.withLock {
+        // O(1): no snapshot, no scan
+        sessionAppendedTotal
     }
 
     override suspend fun lastLog(): LogLine? = mutex.withLock {

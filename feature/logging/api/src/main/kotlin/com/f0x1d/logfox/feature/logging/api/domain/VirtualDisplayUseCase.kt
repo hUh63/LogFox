@@ -25,7 +25,32 @@ interface VirtualDisplayUseCase {
          * whatever is on it) running. This is how the display can exist on its own.
          */
         const val ACTION_FINISH_LOGS = "com.f0x1d.logfox.action.VIRTUAL_DISPLAY_FINISH_LOGS"
+
+        /**
+         * Longest pause one `wait` step may insert. The executor clamps every step to this, and
+         * a caller that wants to slice a long script into batches (playback) needs the same
+         * number to know how much of the wait budget one step can consume.
+         */
+        const val MAX_WAIT_STEP_MS = 30_000L
     }
+
+    /**
+     * How a [performDetailed] call ended.
+     *
+     * [perform] only answers "did the whole script run": a script whose remaining steps were
+     * dropped (wait budget exhausted, display session gone, step that cannot be expressed as a
+     * shell command) looked exactly like a script that executed everything. Callers that report
+     * back to a user or an agent need to tell those apart.
+     */
+    data class PerformResult(
+        val ok: Boolean,
+        val ranSteps: Int = 0,
+        val skippedSteps: Int = 0,
+        val waitBudgetExhausted: Boolean = false,
+        val reason: String? = null,
+        /** Why steps were dropped, one entry per reason (a few at most). */
+        val skipReasons: List<String> = emptyList(),
+    )
 
     sealed interface Result {
         data class Ready(val displayId: Int) : Result
@@ -94,6 +119,17 @@ interface VirtualDisplayUseCase {
 
     /** Whether the log window is currently on the display (process-local, updated by the activity). */
     fun isLogWindowVisible(): Boolean = false
+
+    /**
+     * Whether the log window activity is really on the running display.
+     *
+     * [isLogWindowVisible] is only what the window activity told this process: it is false in a
+     * process that never hosted the activity (after a restart) while the window is still there,
+     * and it stays true when the window was killed from outside. Status answers and `log_window
+     * show` therefore verify against the display's task list, and say "hidden" when nothing is
+     * running instead of inventing a state.
+     */
+    suspend fun logWindowOnDisplay(): Boolean = isLogWindowVisible()
 
     /**
      * Re-applies [filter] to the window that is already on the display.
@@ -165,6 +201,14 @@ interface VirtualDisplayUseCase {
      * failed does not abort the rest, exactly like a shell script).
      */
     suspend fun perform(actions: List<VirtualDisplayAction>): Boolean
+
+    /**
+     * Same as [perform], but says how the batch ended: how many steps really ran, how many were
+     * dropped and why (a script step that cannot be turned into a shell command, the wait budget
+     * running out, the display session ending while the steps were running).
+     */
+    suspend fun performDetailed(actions: List<VirtualDisplayAction>): PerformResult =
+        PerformResult(ok = perform(actions), ranSteps = actions.size)
 
     /**
      * Last lines of the host log (`/data/local/tmp/vdisplay.log`), or null.

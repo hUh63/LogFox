@@ -1,0 +1,369 @@
+package com.f0x1d.logfox.net.proxy
+
+import android.app.Notification
+import android.content.Context
+import android.content.Intent
+import androidx.core.app.NotificationChannelCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.f0x1d.logfox.core.context.makeActivityPendingIntent
+import com.f0x1d.logfox.core.context.makeServicePendingIntent
+import com.f0x1d.logfox.core.context.sendService
+import com.f0x1d.logfox.core.ui.icons.Icons
+import com.f0x1d.logfox.feature.strings.Strings
+import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
+import javax.inject.Inject
+
+/**
+ * Foreground service that runs the local HTTP proxy for as long as the user wants to capture.
+ *
+ * Starting it: binds [HttpProxyServer] on a loopback port, remembers the current
+ * `http_proxy` value and points the system proxy at the local port through the selected
+ * terminal (root / Shizuku / ADB). Stopping it (or the process dying) puts the remembered value
+ * back - a device left pointing at a dead local port has no network at all, so the restore
+ * happens in every exit path and is idempotent.
+ *
+ * `START_NOT_STICKY`: a restart without the user asking for it would re-point the system proxy
+ * with no UI behind it.
+ */
+@AndroidEntryPoint
+class ProxyCaptureService : LifecycleService() {
+
+    companion object {
+        const val ACTION_STOP = "http_proxy.STOP"
+
+        /** SharedPreferences key holding the `http_proxy` value read before the capture. */
+        const val PREF_HTTP_PROXY_BACKUP = "pref_http_proxy_backup"
+
+        const val CHANNEL_ID = "http_proxy_capture"
+
+        private const val NOTIFICATION_ID = 14701
+
+        /** PendingIntent request codes (must not collide with the other notifications). */
+        private const val CONTENT_INTENT_ID = 14702
+        private const val STOP_INTENT_ID = 14703
+
+        /** How long `onDestroy` may wait for the restore command. */
+        private const val RESTORE_TIMEOUT_MS = 3_000L
+
+        /** Starts the capture (the service validates the terminal itself). */
+        fun start(context: Context) {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, ProxyCaptureService::class.java),
+                )
+            }.onFailure { Timber.w(it, "failed to start the HTTP proxy service") }
+        }
+
+        /** Asks the running service to stop and restore the system proxy. */
+        fun stop(context: Context) {
+            runCatching { context.sendService<ProxyCaptureService>(ACTION_STOP) }
+                .onFailure { Timber.w(it, "failed to stop the HTTP proxy service") }
+        }
+    }
+
+    @Inject
+    lateinit var store: HttpTransactionStore
+
+    @Inject
+    lateinit var state: HttpCaptureState
+
+    @Inject
+    lateinit var proxySystemSettings: ProxySystemSettings
+
+    @Inject
+    lateinit var getSelectedTerminalUseCase: GetSelectedTerminalUseCase
+
+    /** Serialises start/stop: both come from different sources (intent, notification, destroy). */
+    private val captureMutex = Mutex()
+
+    @Volatile
+    private var server: HttpProxyServer? = null
+
+    @Volatile
+    private var started = false
+
+    override fun onCreate() {
+        super.onCreate()
+
+        ensureChannel()
+
+        // A missing channel or icon used to kill the process with RemoteServiceException
+        val foregroundStarted = runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+            .onFailure { Timber.e(it, "failed to enter the foreground, stopping the capture") }
+            .isSuccess
+
+        if (!foregroundStarted) {
+            stopSelf()
+
+            return
+        }
+
+        lifecycleScope.launch { startCapture() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+
+        // Required on every start, also when the instance already exists (onCreate is not
+        // called again) - otherwise the process is killed with
+        // ForegroundServiceDidNotStartInTimeException
+        runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+            .onFailure { Timber.w(it, "failed to post the foreground notification") }
+
+        if (intent?.action == ACTION_STOP) {
+            lifecycleScope.launch {
+                stopCapture()
+
+                stopSelf()
+            }
+        }
+
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        // lifecycleScope is cancelled right after this method, so the server and the system
+        // proxy have to be cleaned up synchronously here
+        runCatching { server?.stop() }
+        server = null
+        started = false
+
+        restoreBlocking()
+
+        state.stopped()
+
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching { NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID) }
+
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- start / stop
+
+    private suspend fun startCapture() {
+        captureMutex.withLock {
+            if (started) return@withLock
+
+            val terminal = runCatching { getSelectedTerminalUseCase() }.getOrNull()
+
+            if (terminal == null) {
+                fail(getString(Strings.http_proxy_error_no_terminal))
+
+                return@withLock
+            }
+
+            // ensureAccess (not isSupported): starting the capture is an explicit user action,
+            // so the backend is allowed to show its own access prompt
+            val access = runCatching { terminal.ensureAccess() }.getOrDefault(false)
+
+            if (!access) {
+                fail(getString(Strings.http_proxy_error_no_terminal))
+
+                return@withLock
+            }
+
+            // A backup left behind by a killed process must be put back before a new one is
+            // taken, otherwise the dead local address would be stored as the original
+            val leftover = state.backup.value
+
+            if (leftover != null) {
+                val restored = proxySystemSettings.restore(terminal, leftover)
+
+                if (!restored.isSuccessful) {
+                    fail(
+                        getString(
+                            Strings.http_proxy_error_terminal,
+                            restored.errorOutput.trim().ifEmpty { "exit code ${restored.exitCode}" },
+                        ),
+                    )
+
+                    return@withLock
+                }
+
+                state.clearBackup()
+            }
+
+            val current = proxySystemSettings.read(terminal)
+
+            if (current.error != null) {
+                fail(getString(Strings.http_proxy_error_terminal, current.error))
+
+                return@withLock
+            }
+
+            val original = current.value ?: ProxySystemSettings.UNSET_VALUE
+
+            state.saveBackup(original)
+
+            val proxyServer = HttpProxyServer(store)
+
+            val port = try {
+                proxyServer.start()
+            } catch (e: Exception) {
+                Timber.e(e, "failed to bind the local proxy")
+
+                state.clearBackup()
+                fail(getString(Strings.http_proxy_error_server, e.message ?: e.javaClass.simpleName))
+
+                return@withLock
+            }
+
+            server = proxyServer
+
+            val written = proxySystemSettings.set(terminal, port)
+
+            if (!written.isSuccessful) {
+                runCatching { proxyServer.stop() }
+                server = null
+
+                // Nothing was changed on the device, but the backup has to go back anyway
+                proxySystemSettings.restore(terminal, original)
+                state.clearBackup()
+
+                fail(
+                    getString(
+                        Strings.http_proxy_error_proxy,
+                        written.errorOutput.trim().ifEmpty { "exit code ${written.exitCode}" },
+                    ),
+                )
+
+                return@withLock
+            }
+
+            started = true
+
+            state.started(port)
+            publishNotification()
+
+            Timber.i("HTTP proxy capture started on port %d", port)
+        }
+    }
+
+    private suspend fun stopCapture() {
+        captureMutex.withLock {
+            runCatching { server?.stop() }
+            server = null
+            started = false
+
+            val original = state.backup.value ?: return@withLock
+
+            val terminal = runCatching { getSelectedTerminalUseCase() }.getOrNull()
+
+            if (terminal == null) {
+                Timber.w("no terminal to restore the system proxy with")
+
+                return@withLock
+            }
+
+            val restored = proxySystemSettings.restore(terminal, original)
+
+            if (restored.isSuccessful) {
+                state.clearBackup()
+            } else {
+                Timber.w("failed to restore the system proxy: %s", restored.errorOutput)
+            }
+        }
+    }
+
+    /**
+     * The restore path of [onDestroy]. `lifecycleScope` is gone by then, so this blocks - with
+     * a deadline, because a wedged terminal must not hold the main thread down, and with the
+     * terminal call on its own dispatcher (the terminals switch to IO themselves).
+     */
+    private fun restoreBlocking() {
+        val original = state.backup.value ?: return
+
+        val terminal = runCatching { getSelectedTerminalUseCase() }.getOrNull()
+
+        if (terminal == null) {
+            Timber.w("no terminal to restore the system proxy with")
+
+            return
+        }
+
+        val restored = runCatching {
+            runBlocking {
+                withTimeoutOrNull(RESTORE_TIMEOUT_MS) {
+                    proxySystemSettings.restore(terminal, original).isSuccessful
+                }
+            }
+        }.getOrNull() ?: false
+
+        if (restored) {
+            state.clearBackup()
+        } else {
+            Timber.w("failed to restore the system proxy while stopping")
+        }
+    }
+
+    private fun fail(message: String) {
+        Timber.w("HTTP proxy capture failed: %s", message)
+
+        state.failed(message)
+        publishNotification()
+
+        stopSelf()
+    }
+
+    // ---------------------------------------------------------------- notification
+
+    private fun ensureChannel() {
+        runCatching {
+            NotificationManagerCompat.from(this).createNotificationChannel(
+                NotificationChannelCompat
+                    .Builder(CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
+                    .setName(getString(Strings.http_proxy_notification_channel))
+                    .setDescription(getString(Strings.http_proxy_notification_channel_desc))
+                    .setShowBadge(false)
+                    .build(),
+            )
+        }.onFailure { Timber.w(it, "failed to create the HTTP proxy notification channel") }
+    }
+
+    private fun publishNotification() {
+        runCatching {
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification())
+        }.onFailure { Timber.w(it, "failed to update the HTTP proxy notification") }
+    }
+
+    private fun buildNotification(): Notification {
+        val port = state.port.value
+        val error = state.lastError.value
+
+        val text = when {
+            error != null -> error
+
+            port > 0 -> getString(Strings.http_proxy_notification_text, port)
+
+            else -> getString(Strings.http_proxy_notification_starting)
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(Strings.http_proxy_notification_title))
+            .setContentText(text)
+            .setSmallIcon(Icons.ic_logfox)
+            .setOngoing(true)
+            .setContentIntent(makeActivityPendingIntent<HttpCaptureActivity>(CONTENT_INTENT_ID))
+            .addAction(
+                Icons.ic_clear,
+                getString(Strings.http_proxy_stop),
+                makeServicePendingIntent<ProxyCaptureService>(STOP_INTENT_ID) {
+                    action = ACTION_STOP
+                },
+            )
+            .build()
+    }
+}

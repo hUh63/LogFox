@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Own copy: feature/terminals/impl has a non-transitive R class, so the title used by
+         AdbTerminal has to exist in this module as well (same as terminal_default/root/shizuku). -->
+    <string name="terminal_adb">ADB (wireless)</string>
+</resources>

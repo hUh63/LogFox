@@ -19,4 +19,10 @@ dependencies {
     implementation(libs.timber)
     implementation(libs.libsu)
     implementation(libs.bundles.shizuku)
+
+    // Wireless ADB backend. kadb brings okio, bouncycastle, spake2 and hiddenapibypass
+    // transitively; conscrypt is pulled in explicitly because kadb looks up
+    // `org.conscrypt.OpenSSLProvider` reflectively to get TLSv1.3 on Android < 10.
+    implementation(libs.kadb)
+    implementation(libs.conscrypt.android)
 }

@@ -1,0 +1,228 @@
+package com.f0x1d.logfox.net.dns
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import timber.log.Timber
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Forwards the queries read from the tunnel to the upstream resolvers of the real network.
+ *
+ * A single [DatagramSocket] per attempt, `protect()`ed first: without it the socket would be
+ * routed back into our own tunnel and the query would either loop or die. Concurrency is bounded
+ * - a resolver storm must degrade into SERVFAIL answers, not into hundreds of blocked threads.
+ */
+class DnsRelay(
+    context: Context,
+    private val virtualDnsAddress: InetAddress,
+    private val protect: (DatagramSocket) -> Boolean,
+) {
+
+    private val connectivityManager: ConnectivityManager? = runCatching {
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }.getOrNull()
+
+    private val executor = Executors.newFixedThreadPool(
+        THREADS,
+        ThreadFactory { runnable -> Thread(runnable, "logfox-dns-relay").apply { isDaemon = true } },
+    )
+
+    private val inFlight = AtomicInteger(0)
+
+    @Volatile
+    private var upstreams: List<InetSocketAddress> = DEFAULT_UPSTREAMS
+
+    private var callbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = refreshUpstreams()
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = refreshUpstreams()
+    }
+
+    init {
+        refreshUpstreams()
+
+        val manager = connectivityManager
+        if (manager != null) {
+            callbackRegistered = runCatching { manager.registerDefaultNetworkCallback(networkCallback) }
+                .onFailure { Timber.w(it, "cannot watch the network for DNS server changes") }
+                .isSuccess
+        }
+    }
+
+    /**
+     * Resolves [query] (whose transaction id is [txid]) and hands the raw response to [onResult],
+     * or null when every upstream failed. [onResult] runs on a relay thread, never on the caller.
+     */
+    fun submit(query: ByteArray, txid: Int, onResult: (ByteArray?) -> Unit) {
+        if (inFlight.incrementAndGet() > MAX_IN_FLIGHT) {
+            inFlight.decrementAndGet()
+
+            onResult(null)
+
+            return
+        }
+
+        try {
+            executor.execute {
+                val response = try {
+                    resolve(query, txid)
+                } catch (e: Exception) {
+                    Timber.w(e, "DNS relay failed")
+
+                    null
+                }
+
+                inFlight.decrementAndGet()
+
+                onResult(response)
+            }
+        } catch (e: RejectedExecutionException) {
+            Timber.w(e, "DNS relay is shut down")
+
+            inFlight.decrementAndGet()
+
+            onResult(null)
+        }
+    }
+
+    fun close() {
+        if (callbackRegistered) {
+            callbackRegistered = false
+
+            runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+        }
+
+        executor.shutdownNow()
+    }
+
+    private fun resolve(query: ByteArray, txid: Int): ByteArray? {
+        val buffer = ByteArray(MAX_RESPONSE_SIZE)
+
+        for (upstream in upstreams) {
+            val response = tryUpstream(upstream, query, txid, buffer)
+            if (response != null) return response
+        }
+
+        return null
+    }
+
+    private fun tryUpstream(
+        upstream: InetSocketAddress,
+        query: ByteArray,
+        txid: Int,
+        buffer: ByteArray,
+    ): ByteArray? {
+        var socket: DatagramSocket? = null
+
+        try {
+            val datagramSocket = DatagramSocket()
+            socket = datagramSocket
+
+            // The socket has to be excluded from the tunnel before the first send
+            if (!runCatching { protect(datagramSocket) }.getOrDefault(false)) {
+                Timber.w("could not protect the upstream socket, skipping %s", upstream)
+            }
+
+            datagramSocket.send(DatagramPacket(query, query.size, upstream))
+
+            val deadlineNs = System.nanoTime() + UPSTREAM_TIMEOUT_MS * NANOS_PER_MS
+            var result: ByteArray? = null
+
+            while (result == null) {
+                val remainingMs = (deadlineNs - System.nanoTime()) / NANOS_PER_MS
+                if (remainingMs <= 0) break
+
+                datagramSocket.soTimeout = remainingMs.coerceIn(1L, UPSTREAM_TIMEOUT_MS).toInt()
+
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    datagramSocket.receive(packet)
+                } catch (e: SocketTimeoutException) {
+                    break
+                }
+
+                if (packet.length < DnsCodec.HEADER_SIZE) continue
+
+                // A late answer to an earlier query on a reused port must not be passed on
+                if (DnsCodec.readTxid(buffer, packet.length) != txid) continue
+
+                result = buffer.copyOfRange(0, packet.length)
+            }
+
+            return result
+        } catch (e: Exception) {
+            Timber.w(e, "upstream %s failed", upstream)
+
+            return null
+        } finally {
+            runCatching { socket?.close() }
+        }
+    }
+
+    /**
+     * Prefers the resolvers of the underlying (non-VPN) network. Without the VPN filter the list
+     * would point at our own tunnel address as soon as the tunnel becomes the default network,
+     * and every query would be relayed to itself.
+     */
+    private fun refreshUpstreams() {
+        val manager = connectivityManager ?: return
+
+        val discovered = runCatching {
+            manager.allNetworks
+                .asSequence()
+                .filter { network ->
+                    val capabilities = manager.getNetworkCapabilities(network) ?: return@filter false
+
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                }
+                .mapNotNull { network -> runCatching { manager.getLinkProperties(network) }.getOrNull() }
+                .flatMap { properties -> properties.dnsServers.asSequence() }
+                .filter { address -> !address.isLoopbackAddress && address != virtualDnsAddress }
+                .distinct()
+                .take(MAX_UPSTREAMS)
+                .toList()
+        }.onFailure {
+            Timber.w(it, "cannot read the DNS servers of the underlying network")
+        }.getOrNull().orEmpty()
+
+        upstreams = if (discovered.isEmpty()) {
+            DEFAULT_UPSTREAMS
+        } else {
+            discovered.map { address -> InetSocketAddress(address, DNS_PORT) }
+        }
+    }
+
+    private companion object {
+        const val THREADS = 4
+        const val MAX_IN_FLIGHT = 16
+        const val MAX_UPSTREAMS = 2
+
+        const val DNS_PORT = 53
+        const val UPSTREAM_TIMEOUT_MS = 1500L
+        const val NANOS_PER_MS = 1_000_000L
+        const val MAX_RESPONSE_SIZE = 4096
+
+        /** Last resort when the network reports no resolver at all. */
+        val DEFAULT_UPSTREAMS: List<InetSocketAddress> = runCatching {
+            listOf("223.5.5.5", "1.1.1.1").mapNotNull { text ->
+                Ipv4.parseAddress(text)?.let { bytes ->
+                    InetSocketAddress(InetAddress.getByAddress(bytes), DNS_PORT)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+}

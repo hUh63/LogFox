@@ -30,6 +30,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -66,6 +67,12 @@ class VirtualDisplayTool(
 
     /** Serialises the check-and-start of a background replay (see recordPlay). */
     private val backgroundLock = Any()
+
+    /**
+     * Suffix of the saved preview frames: the millisecond stamp alone let two captures in the
+     * same millisecond write to one file, so the second silently replaced the first.
+     */
+    private val previewCounter = java.util.concurrent.atomic.AtomicLong(0L)
 
     /**
      * The server is stopping: a background replay must not keep driving the display after the
@@ -288,6 +295,11 @@ class VirtualDisplayTool(
         "width" to prop("integer"),
         "height" to prop("integer"),
         "geometry_unknown" to prop("boolean"),
+        "image_processing_failed" to prop("boolean"),
+        "ran_steps" to prop("integer"),
+        "skipped_steps" to prop("integer"),
+        "wait_budget_exhausted" to prop("boolean"),
+        "reason" to prop("string"),
         "message" to prop("string"),
         "log_window" to prop("boolean"),
         "log_recording" to prop("boolean"),
@@ -331,7 +343,18 @@ class VirtualDisplayTool(
                 action,
             )
             "text" -> run(listOf(VirtualDisplayAction.Text(params.stringOrNull("text").orEmpty())), action)
-            "key" -> run(listOf(VirtualDisplayAction.Key(params.stringOrNull("key").orEmpty())), action)
+            "key" -> {
+                // A missing key used to become Key("") and be dropped as "unrunnable", so the
+                // tool answered "nothing to run: no valid step was parsed" for a typo in the
+                // parameter name
+                val key = params.stringOrNull("key")?.let(VirtualDisplayAction::Key)?.normalized()
+
+                if (key.isNullOrEmpty()) {
+                    return ToolResult.Error("key is required for action=key, e.g. BACK, HOME, ENTER")
+                }
+
+                run(listOf(VirtualDisplayAction.Key(key)), action)
+            }
             "launch" -> launch(params)
             "apps" -> apps(params)
             "record_start" -> recordStart(params)
@@ -368,8 +391,10 @@ class VirtualDisplayTool(
             "not running"
         }
         val shizuku = if (supported) "available" else "unavailable"
+        // Real state, not only what the window activity told this process: the flag is false
+        // after a restart while the window is still on the display. No display, no window.
         val windowVisible = displayId != null &&
-            runCatching { virtualDisplayUseCase.isLogWindowVisible() }.getOrDefault(false)
+            runCatching { virtualDisplayUseCase.logWindowOnDisplay() }.getOrDefault(false)
         val windowState = if (windowVisible) "shown" else "hidden"
         val logRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
         val stepRecording = runCatching { recorder.isRecording() }.getOrDefault(false)
@@ -742,18 +767,22 @@ class VirtualDisplayTool(
 
         val extension = if (mimeType == "image/png") "png" else "jpg"
         // Unique name per capture: concurrent clients used to overwrite each other's file
-        // while the structured result still pointed at the shared path
+        // while the structured result still pointed at the shared path. The millisecond stamp
+        // alone was not unique - two captures in the same millisecond overwrote one file - so a
+        // counter is appended.
         val previewDir = File(context.filesDir, "virtual_display")
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
             .format(java.util.Date())
-        val file = File(previewDir, "preview-$stamp.$extension")
+        val file = File(previewDir, "preview-$stamp-${previewCounter.incrementAndGet()}.$extension")
         runCatching {
             previewDir.mkdirs()
             file.writeBytes(imageBytes)
-            // Keep only the ten newest preview frames
+            // Keep only the ten newest preview frames, ordered by name: the name is the stamp
+            // plus the counter, so it sorts the same way as before but no longer ties when two
+            // files were written in the same millisecond
             previewDir.listFiles { f -> f.isFile && f.name.startsWith("preview-") }
-                ?.sortedByDescending { it.lastModified() }
-                ?.drop(10)
+                ?.sortedByDescending { f -> f.name }
+                ?.drop(PREVIEW_FILES_KEPT)
                 ?.forEach { old -> old.delete() }
         }.onFailure { Timber.w(it, "Saving the virtual display frame failed") }
 
@@ -776,20 +805,28 @@ class VirtualDisplayTool(
             addProperty("path", if (file.isFile) file.relativeTo(context.filesDir).path else "")
             addProperty("size", frame.size)
 
-            prepared?.let { image ->
-                // Without a known geometry the frame's own pixels are the only numbers left,
-                // and reporting those as width/height made a client tap in scaled coordinates.
-                // Omitting them and saying so is the honest answer: the text below points at
-                // action=status, which does report the geometry.
-                if (geometry != null) {
-                    addProperty("width", geometry.first)
-                    addProperty("height", geometry.second)
-                } else {
-                    addProperty("geometry_unknown", true)
-                }
+            // Without a known geometry the frame's own pixels are the only numbers left, and
+            // reporting those as width/height made a client tap in scaled coordinates. Omitting
+            // them and saying so is the honest answer: the text below points at action=status,
+            // which does report the geometry. These fields are set whether or not the frame could
+            // be re-encoded: when it could not, the answer used to carry neither width/height nor
+            // geometry_unknown, so a client had no way to tell "unknown" from "missing field".
+            if (geometry != null) {
+                addProperty("width", geometry.first)
+                addProperty("height", geometry.second)
+            } else {
+                addProperty("geometry_unknown", true)
+            }
 
+            val image = prepared
+
+            if (image != null) {
                 addProperty("preview_width", image.width)
                 addProperty("preview_height", image.height)
+            } else {
+                // Decoding / scaling the frame failed (OOM, a truncated image): the raw bytes are
+                // still attached, so say that the reported size is not the preview's
+                addProperty("image_processing_failed", true)
             }
         }
 
@@ -797,6 +834,9 @@ class VirtualDisplayTool(
             append("captured ").append(frame.size).append(" bytes")
             if (file.isFile) append(" into ").append(file.relativeTo(context.filesDir).path)
             if (inline) append(" (image attached)")
+            if (prepared == null) {
+                append(" - the frame could not be decoded for preview, the original bytes are attached")
+            }
             if (geometry == null) {
                 append(" - display geometry unknown, call action=status for width/height before tapping")
             }
@@ -888,14 +928,37 @@ class VirtualDisplayTool(
             return ToolResult.Error("nothing to run: no valid step was parsed")
         }
 
-        val ok = virtualDisplayUseCase.perform(actions)
+        val result = virtualDisplayUseCase.performDetailed(actions)
+
+        val text = buildString {
+            if (result.ok) {
+                append("ran ").append(result.ranSteps).append(" step(s) on the virtual display")
+            } else {
+                append("the steps failed")
+                result.reason?.let { reason -> append(": ").append(reason) }
+            }
+
+            // Dropped steps are reported instead of vanishing: a script whose wait budget ran out
+            // used to look like a script that ran
+            if (result.skippedSteps > 0) {
+                append(" - ").append(result.skippedSteps).append(" step(s) skipped")
+
+                if (result.skipReasons.isNotEmpty()) {
+                    append(": ").append(result.skipReasons.joinToString("; "))
+                }
+            }
+        }
 
         return ToolResult.text(
-            if (ok) "ran ${actions.size} step(s) on the virtual display" else "the steps failed",
+            text,
             JsonObject().apply {
                 addProperty("action", action)
-                addProperty("ok", ok)
+                addProperty("ok", result.ok)
                 addProperty("steps", actions.size)
+                addProperty("ran_steps", result.ranSteps)
+                addProperty("skipped_steps", result.skippedSteps)
+                addProperty("wait_budget_exhausted", result.waitBudgetExhausted)
+                result.reason?.let { reason -> addProperty("reason", reason) }
             },
         )
     }
@@ -1111,7 +1174,11 @@ class VirtualDisplayTool(
 
             play.job = backgroundScope.launch {
                 val played = runCatching {
-                    playRecordingUseCase(id, speed, repeat, intervalMs)
+                    // Same total budget as the background path: a foreground replay must not
+                    // keep one MCP request (and the display) busy for hours either
+                    withTimeoutOrNull(MAX_FOREGROUND_PLAY_MS) {
+                        playRecordingUseCase(id, speed, repeat, intervalMs)
+                    } ?: false
                 }.onFailure { throwable ->
                     // A cancelled replay must not be reported as "a round failed", and the
                     // cancellation must not be swallowed: rethrowing keeps the Job's state
@@ -1172,7 +1239,13 @@ class VirtualDisplayTool(
 
         play.job = backgroundScope.launch {
             val played = runCatching {
-                playRecordingUseCase(recordingId, speed, repeat, intervalMs)
+                // Total budget of a background replay: the per-round caps say nothing about how
+                // many rounds run, so repeat=100 with long gaps kept driving the display for
+                // hours after the caller had stopped asking. Running out ends the replay as a
+                // failed one instead of leaving it behind.
+                withTimeoutOrNull(MAX_BACKGROUND_PLAY_MS) {
+                    playRecordingUseCase(recordingId, speed, repeat, intervalMs)
+                } ?: false
             }.onFailure { throwable ->
                 // See recordPlay: a stop/cancel is not a failing round, and the cancellation
                 // itself must keep propagating
@@ -1266,6 +1339,13 @@ class VirtualDisplayTool(
 
         val deleted = recorder.delete(id)
 
+        if (!deleted && recorder.lastWriteFailed) {
+            // The recording is still on disk: answering "no such recording" hid a storage error
+            return ToolResult.Error(
+                "could not delete recording $id: the recordings file could not be written (storage error)",
+            )
+        }
+
         return ToolResult.text(
             if (deleted) "deleted recording $id" else "no such recording: $id",
             JsonObject().apply {
@@ -1294,6 +1374,9 @@ class VirtualDisplayTool(
 
         /** Width of the attached preview; enough to read a log line, small enough to ship. */
         const val MAX_PREVIEW_WIDTH = 720
+
+        /** How many saved preview frames are kept in the app's files directory. */
+        const val PREVIEW_FILES_KEPT = 10
     }
 
     private fun intProp(description: String): JsonObject = JsonObject().apply {

@@ -40,7 +40,11 @@ internal class SurvivalLogSinkImpl @Inject constructor(
     private var activeHost: Terminal? = null
 
     private fun isPrivileged(terminal: Terminal): Boolean =
-        terminal.type == TerminalType.Root || terminal.type == TerminalType.Shizuku
+        terminal.type == TerminalType.Root ||
+            terminal.type == TerminalType.Shizuku ||
+            // An ADB shell runs as the shell user too, so /data/local/tmp and the pid file are
+            // as writable as they are through Shizuku
+            terminal.type == TerminalType.Adb
 
     /**
      * Picks the terminal that will run the writer: the selected one when it is privileged,

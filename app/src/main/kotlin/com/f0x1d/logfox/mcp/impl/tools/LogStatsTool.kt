@@ -118,20 +118,26 @@ class LogStatsTool(
         val spec = try {
             params.toLogQuerySpec()
         } catch (e: IllegalArgumentException) {
-            return ToolResult.Error(e.message ?: "Invalid filter")
+            return ToolResult.Error(e.message ?: "Invalid filter", badRequest = true)
         }
 
         // An unknown level name used to be rejected with a clear message; keep that while the
         // spec itself parses every filter field (tag/contains/regex used to be ignored here
         // even though the docs promise every filtering tool accepts them)
         if (levelText != null && spec.level == null) {
-            return ToolResult.Error("Unknown level: $levelText")
+            return ToolResult.Error("Unknown level: $levelText", badRequest = true)
         }
+
+        var cursorReset = false
 
         val stats = withContext(Dispatchers.Default) {
             val lines = getLogsSnapshotUseCase()
 
-            val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
+            // A since_id from before a clear/restart matches nothing: the window starts at the
+            // oldest buffered line and the answer says so instead of reporting zero rows
+            val resolved = if (sinceId == null) 0 to false else lines.resolveSince(sinceId)
+            val start = resolved.first
+            cursorReset = resolved.second
 
             // One shared pass over the window; log_timeline reads the same scan instead of
             // walking the buffer again
@@ -167,6 +173,7 @@ class LogStatsTool(
             addProperty("total", stats.total)
             addProperty("buffered", stats.buffered)
             sinceId?.let { addProperty("since_id", it) }
+            if (cursorReset) addProperty("reset", true)
             levelText?.let { addProperty("level", it) }
             stats.newestId?.let { addProperty("newest_id", it) }
             stats.oldestId?.let { addProperty("oldest_id", it) }

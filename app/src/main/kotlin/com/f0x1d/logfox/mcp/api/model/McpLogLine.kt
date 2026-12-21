@@ -160,6 +160,41 @@ data class McpLogLine(
             return value.length + extra
         }
 
+        /**
+         * Length of [value] once escaped the way [appendJsonString] writes it, measured in UTF-8
+         * bytes instead of UTF-16 chars.
+         *
+         * The response budget used characters: a 256k-char payload of Chinese text or emoji is
+         * up to 3 bytes per char on the wire (~1 MB), while the cap was written for ASCII. A
+         * byte budget means the same thing for every language.
+         *
+         * Surrogate pairs (emoji) are counted as 3 + 3 bytes although UTF-8 encodes them in 4;
+         * over-counting keeps the budget a real upper bound.
+         */
+        fun jsonEscapedUtf8Length(value: String): Int {
+            var bytes = 0
+
+            for (index in value.indices) {
+                val char = value[index]
+
+                bytes += when {
+                    char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
+                        char == '\b' || char == '\u000C' -> 2
+
+                    // Gson is html-safe by default and escapes these five as \uXXXX (6 chars)
+                    char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' -> 6
+
+                    char < ' ' -> 6
+
+                    char.code < 0x80 -> 1
+                    char.code < 0x800 -> 2
+                    else -> 3
+                }
+            }
+
+            return bytes
+        }
+
         fun appendJsonString(builder: StringBuilder, value: String) {
             builder.append('"')
 

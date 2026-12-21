@@ -36,6 +36,10 @@ gson = "2.14.0"
 flow-preferences = "1.9.1"
 timber = "5.0.1"
 libsu = "6.0.0"
+# Wireless ADB: Kadb 2.1.1 is the last release built with Kotlin 2.3.x (2.1.2+ ship Kotlin 2.4
+# metadata, which this project's 2.3.x compiler refuses to read)
+kadb = "2.1.1"
+conscrypt = "2.10.0"
 junit = "4.13.2"
 robolectric = "4.16.1"
 roborazzi = "1.59.0"
@@ -91,6 +95,8 @@ gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
 flow-preferences = { module = "com.fredporciuncula:flow-preferences", version.ref = "flow-preferences" }
 timber = { module = "com.jakewharton.timber:timber", version.ref = "timber" }
 libsu = { module = "com.github.topjohnwu.libsu:core", version.ref = "libsu" }
+kadb = { module = "com.flyfishxu:kadb", version.ref = "kadb" }
+conscrypt-android = { module = "org.conscrypt:conscrypt-android", version.ref = "conscrypt" }
 junit = { module = "junit:junit", version.ref = "junit" }
 robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 roborazzi = { group = "io.github.takahirom.roborazzi", name = "roborazzi", version.ref = "roborazzi" }

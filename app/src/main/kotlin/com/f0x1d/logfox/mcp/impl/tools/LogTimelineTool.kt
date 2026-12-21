@@ -111,10 +111,14 @@ class LogTimelineTool(
         val spec = params.toLogQuerySpec()
 
         val snapshot = getLogsSnapshotUseCase()
-        val start = if (sinceId == null) 0 else snapshot.firstIndexAfter(sinceId)
+        // A cursor from before a clear/restart matches nothing any more: resolve it so the
+        // window starts at the oldest buffered line and the caller is told about it
+        val resolved = if (sinceId == null) 0 to false else snapshot.resolveSince(sinceId)
+        val start = resolved.first
+        val reset = resolved.second
 
         if (start >= snapshot.size) {
-            return emptyResult(sinceId = sinceId, scanned = 0, describe = spec.describe())
+            return emptyResult(sinceId = sinceId, scanned = 0, describe = spec.describe(), reset = reset)
         }
 
         // span_ms is parsed into the spec already (one clock read): reading the clock again
@@ -126,15 +130,17 @@ class LogTimelineTool(
         }
 
         if (result.total == 0) {
-            return emptyResult(sinceId = sinceId, scanned = result.scanned, describe = spec.describe())
+            return emptyResult(sinceId = sinceId, scanned = result.scanned, describe = spec.describe(), reset = reset)
         }
 
         ToolResult.text(
             result.render(spec.describe()),
-            result.toJson(),
+            result.toJson().apply { if (reset) addProperty("reset", true) },
         )
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP log_timeline failed")
         ToolResult.Error("Failed to build the timeline: ${e.message}")
@@ -206,16 +212,18 @@ class LogTimelineTool(
         )
     }
 
-    private fun emptyResult(sinceId: Long?, scanned: Int, describe: String): ToolResult =
+    private fun emptyResult(sinceId: Long?, scanned: Int, describe: String, reset: Boolean = false): ToolResult =
         ToolResult.text(
             "No lines in the requested range ($describe, scanned $scanned" +
-                (sinceId?.let { ", since_id=$it" } ?: "") + ").",
+                (sinceId?.let { ", since_id=$it" } ?: "") +
+                (if (reset) ", since_id is stale: the buffer was cleared or restarted" else "") + ").",
             JsonObject().apply {
                 addProperty("from_ms", 0L)
                 addProperty("to_ms", 0L)
                 addProperty("bucket_ms", 0L)
                 addProperty("total", 0)
                 addProperty("scanned", scanned)
+                if (reset) addProperty("reset", true)
                 add("buckets", JsonArray())
             },
         )

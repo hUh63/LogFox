@@ -25,7 +25,9 @@ import com.f0x1d.logfox.feature.preferences.api.domain.datetime.SetDateFormatUse
 import com.f0x1d.logfox.feature.preferences.api.domain.datetime.SetTimeFormatUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsDisplayLimitFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsDisplayLimitUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetKeepScreenOnFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedFlowUseCase
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetSecretsOnlyFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsLevelFiltersUseCase
@@ -120,7 +122,9 @@ import com.f0x1d.logfox.feature.preferences.impl.domain.datetime.SetDateFormatUs
 import com.f0x1d.logfox.feature.preferences.impl.domain.datetime.SetTimeFormatUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsDisplayLimitFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsDisplayLimitUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetKeepScreenOnFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsExpandedFlowUseCaseImpl
+import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetSecretsOnlyFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsExpandedUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsTextSizeFlowUseCaseImpl
 import com.f0x1d.logfox.feature.preferences.impl.domain.logs.GetLogsLevelFiltersUseCaseImpl
@@ -467,6 +471,16 @@ internal interface PreferencesModule {
     fun bindGetLogsExpandedFlowUseCase(
         impl: GetLogsExpandedFlowUseCaseImpl,
     ): GetLogsExpandedFlowUseCase
+
+    @Binds
+    fun bindGetKeepScreenOnFlowUseCase(
+        impl: GetKeepScreenOnFlowUseCaseImpl,
+    ): GetKeepScreenOnFlowUseCase
+
+    @Binds
+    fun bindGetSecretsOnlyFlowUseCase(
+        impl: GetSecretsOnlyFlowUseCaseImpl,
+    ): GetSecretsOnlyFlowUseCase
 
     // Terminal Use Cases
     @Binds

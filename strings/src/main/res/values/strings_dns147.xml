@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dns_capture">DNS capture</string>
+    <string name="dns_capture_channel">DNS capture</string>
+    <string name="dns_capture_notification_title">Capturing DNS queries</string>
+    <string name="dns_capture_notification_text">Only DNS traffic goes through the tunnel</string>
+    <string name="dns_capture_start">Start</string>
+    <string name="dns_capture_stop">Stop</string>
+    <string name="dns_capture_clear">Clear</string>
+    <string name="dns_capture_filter_all">All</string>
+    <string name="dns_capture_filter_ad">Ads</string>
+    <string name="dns_capture_filter_tracker">Trackers</string>
+    <string name="dns_capture_filter_video">Video</string>
+    <string name="dns_capture_empty">No DNS queries captured yet</string>
+    <string name="dns_capture_denied">VPN permission was not granted</string>
+    <string name="dns_capture_start_failed">Could not start the DNS tunnel</string>
+    <string name="dns_capture_stats">%1$d events · %2$d ads · %3$d trackers · %4$d video</string>
+    <string name="dns_capture_state_running">Tunnel is up</string>
+    <string name="dns_capture_state_stopped">Tunnel is down</string>
+    <string name="dns_capture_category_normal">normal</string>
+    <string name="dns_capture_category_ad">ad</string>
+    <string name="dns_capture_category_tracker">tracker</string>
+    <string name="dns_capture_category_video">video</string>
+    <string name="dns_capture_unknown_app">unknown app</string>
+    <string name="dns_capture_no_answer">no answer</string>
+    <string name="dns_capture_rcode">rcode %1$d</string>
+    <string name="dns_capture_uid_only">uid %1$d</string>
+    <string name="dns_capture_elapsed">%1$d ms</string>
+</resources>

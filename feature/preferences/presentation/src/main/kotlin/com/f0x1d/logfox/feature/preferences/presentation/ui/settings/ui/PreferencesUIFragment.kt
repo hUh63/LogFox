@@ -9,6 +9,7 @@ import com.f0x1d.logfox.core.compat.monetAvailable
 import com.f0x1d.logfox.core.context.catchingNotNumber
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
 import com.f0x1d.logfox.core.context.isOrientationManagedBySystem
+import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.core.tea.BaseStorePreferenceFragment
 import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.core.ui.preference.setupAsEditTextPreference
@@ -206,7 +207,7 @@ internal class PreferencesUIFragment :
         findPreference<Preference>("pref_logs_display_limit")?.apply {
             setupAsEditTextPreference(
                 setupViews = {
-                    it.textLayout.setHint(Strings.lines)
+                    it.textLayout.setHint(Strings.logs_display_limit_unlimited_hint)
                     it.text.inputType = InputType.TYPE_CLASS_NUMBER
                 },
                 setupDialog = { setIcon(Icons.ic_dialog_eye) },
@@ -216,20 +217,43 @@ internal class PreferencesUIFragment :
                 },
                 save = { context, value ->
                     context.catchingNotNumber {
-                        // The field accepted anything: "0" emptied the buffer on every line and
-                        // a typo could ask for millions of rows. Clamp to a sane window that
-                        // still scales past the adaptive default.
-                        val limit = value?.toInt()?.coerceIn(
-                            MIN_LOGS_DISPLAY_LIMIT,
-                            maxOf(
-                                MIN_LOGS_DISPLAY_LIMIT,
-                                LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT * 2,
-                            ),
-                        )
+                        // "No limit" (the default) is 0 - typed as 0 or left empty. Anything
+                        // else is a custom cap, stored as typed: there is no artificial upper
+                        // bound anymore, the old clamp to [1000, default * 2] silently rewrote
+                        // every larger value back onto the default.
+                        //
+                        // The rules, in one place:
+                        //  * negative        -> rejected with a message (a limit below zero has
+                        //                       no meaning, and it must not silently become
+                        //                       "unlimited" either)
+                        //  * 1 .. 99         -> rejected with a message: a custom cap below
+                        //                       MIN_CUSTOM_LOGS_DISPLAY_LIMIT lines is never what
+                        //                       the user meant, and it would make the list look
+                        //                       broken rather than filtered
+                        //  * 0 / blank       -> unlimited
+                        //  * >= 100          -> that exact cap
+                        val typed = value?.trim().orEmpty()
+                        val parsed = if (typed.isEmpty()) {
+                            LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED
+                        } else {
+                            typed.toInt()
+                        }
 
-                        context.currentFragment<PreferencesUIFragment>()?.submit(
-                            PreferencesUICommand.LogsDisplayLimitChanged(limit),
-                        )
+                        when {
+                            parsed < LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED ->
+                                context.toast(Strings.logs_display_limit_negative)
+
+                            parsed in 1 until MIN_CUSTOM_LOGS_DISPLAY_LIMIT -> context.toast(
+                                context.getString(
+                                    Strings.logs_display_limit_too_small,
+                                    MIN_CUSTOM_LOGS_DISPLAY_LIMIT,
+                                ),
+                            )
+
+                            else -> context.currentFragment<PreferencesUIFragment>()?.submit(
+                                PreferencesUICommand.LogsDisplayLimitChanged(parsed),
+                            )
+                        }
                     }
                 },
             )
@@ -272,8 +296,15 @@ internal class PreferencesUIFragment :
         findPreference<Preference>("pref_logs_update_interval")?.summary =
             state.logsUpdateInterval.toString()
         findPreference<Preference>("pref_logs_text_size")?.summary = state.logsTextSize.toString()
-        findPreference<Preference>("pref_logs_display_limit")?.summary =
-            state.logsDisplayLimit.toString()
+        findPreference<Preference>("pref_logs_display_limit")?.apply {
+            // 0 is not a line count, it is "no limit" - showing "0" read as "the list is
+            // always empty"
+            summary = if (state.logsDisplayLimit <= 0) {
+                getString(Strings.logs_display_limit_unlimited)
+            } else {
+                state.logsDisplayLimit.toString()
+            }
+        }
     }
 
     override fun handleSideEffect(sideEffect: PreferencesUISideEffect) {
@@ -290,6 +321,11 @@ internal class PreferencesUIFragment :
     }
 
     private companion object {
-        const val MIN_LOGS_DISPLAY_LIMIT = 1_000
+        /**
+         * Smallest custom cap the dialog accepts. Anything below it is rejected with a message
+         * instead of being stored: the default is "no limit" (0), so a tiny positive number is
+         * either a typo or a misunderstanding, and a 20-line list looks like a broken screen.
+         */
+        const val MIN_CUSTOM_LOGS_DISPLAY_LIMIT = 100
     }
 }

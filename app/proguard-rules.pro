@@ -22,3 +22,20 @@
 
 -keep,allowobfuscation,allowshrinking class com.google.gson.reflect.TypeToken
 -keep,allowobfuscation,allowshrinking class * extends com.google.gson.reflect.TypeToken
+
+# ---- Wireless ADB (kadb) -------------------------------------------------------------------
+# kadb loads the TLSv1.3 provider by name (org.conscrypt.OpenSSLProvider on Android) and uses
+# HiddenApiBypass on API < 29; the pairing handshake runs through spake2-java and BouncyCastle.
+# All of them are reached reflectively / through provider lookups, which R8 cannot see.
+-keep class org.conscrypt.** { *; }
+-dontwarn org.conscrypt.**
+-keep class org.bouncycastle.** { *; }
+-dontwarn org.bouncycastle.**
+-keep class com.flyfish233.crypto.** { *; }
+-dontwarn com.flyfish233.crypto.**
+-keep class org.lsposed.hiddenapibypass.** { *; }
+-dontwarn org.lsposed.hiddenapibypass.**
+-keep class com.flyfishxu.kadb.** { *; }
+-dontwarn com.flyfishxu.kadb.**
+# javax.security.auth.Destroyable is not on every Android release
+-dontwarn javax.security.auth.**

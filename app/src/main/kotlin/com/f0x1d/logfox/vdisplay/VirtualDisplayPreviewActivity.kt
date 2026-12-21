@@ -1207,7 +1207,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun toggleLogWindow() {
         lifecycleScope.launch {
-            val hide = virtualDisplayUseCase.isLogWindowVisible()
+            // Real state, not the process-local flag: after a restart the flag says "hidden"
+            // while the window is still on the display, and toggling then launched a second one
+            val hide = safely { virtualDisplayUseCase.logWindowOnDisplay() }.getOrDefault(false)
 
             val ok = if (hide) {
                 safely { virtualDisplayUseCase.closeLogWindow() }.getOrDefault(false)

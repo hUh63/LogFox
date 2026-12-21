@@ -12,6 +12,12 @@
             android:key="pref_selected_terminal_index"
             app:iconSpaceReserved="false" />
 
+        <Preference
+            android:title="@string/adb_wireless_setup"
+            android:summary="@string/adb_wireless_setup_desc"
+            android:key="pref_adb_pairing"
+            app:iconSpaceReserved="false" />
+
         <SwitchPreferenceCompat
             android:title="@string/fallback_to_default_terminal"
             android:summary="@string/fallback_to_default_terminal_desc"
@@ -58,6 +64,12 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            android:title="@string/logcat_buffer_size"
+            android:summary="@string/logcat_buffer_size_desc"
+            android:key="pref_logcat_buffer_size"
             app:iconSpaceReserved="false" />
     </PreferenceCategory>
 

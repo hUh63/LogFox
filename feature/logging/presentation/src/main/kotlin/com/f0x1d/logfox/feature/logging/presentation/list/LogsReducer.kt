@@ -62,6 +62,8 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                     expandedOverrides = emptyMap(),
                     logsChanged = true,
                     listRevision = state.listRevision + 1,
+                    // The buffer was emptied, so its session counter restarted as well
+                    appendedTotal = command.appendedTotal,
                 )
 
                 return@reduce if (state.selectedIds.isNotEmpty() || state.selectAllRange != null) {
@@ -148,6 +150,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 selectAllRange = selectAllRange,
                 logsChanged = true,
                 listRevision = state.listRevision + 1,
+                appendedTotal = command.appendedTotal,
             )
 
             if (selectedIds.size != state.selectedIds.size) {
@@ -164,8 +167,13 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 resumeLoggingWithBottomTouch = command.resumeLoggingWithBottomTouch,
                 textSize = command.textSize,
                 logsExpanded = command.logsExpanded,
+                // Driven by the settings (Settings -> UI) now, not by a menu check mark, so
+                // they arrive on the very same preference flow as the rest of the options
+                keepScreenOn = command.keepScreenOn,
+                secretsOnly = command.secretsOnly,
                 logsChanged = command.textSize != state.textSize ||
-                    command.logsExpanded != state.logsExpanded,
+                    command.logsExpanded != state.logsExpanded ||
+                    command.secretsOnly != state.secretsOnly,
             ).noSideEffects()
         }
 
@@ -414,36 +422,15 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             ).noSideEffects()
         }
 
-        is LogsCommand.ToggleSecretsOnly -> {
-            state.copy(
-                secretsOnly = !state.secretsOnly,
-                logsChanged = true,
-                listRevision = state.listRevision + 1,
-            ).noSideEffects()
-        }
-
-        is LogsCommand.ToggleKeepScreenOn -> {
-            state.copy(keepScreenOn = !state.keepScreenOn).noSideEffects()
-        }
-
-        is LogsCommand.SetSearchMode -> {
-            if (state.searchMode == command.mode) {
+        is LogsCommand.SetCrashOnly -> {
+            if (state.crashOnly == command.enabled) {
                 state.noSideEffects()
             } else {
-                // The new mode is applied immediately *and* written to the shared search data
-                // source, so the search bottom sheet shows the same mode as this screen and the
-                // choice survives the view model being re-created
-                state.copy(searchMode = command.mode, listRevision = state.listRevision + 1)
-                    .withSideEffects(LogsSideEffect.SaveSearchMode(command.mode))
-            }
-        }
-
-        is LogsCommand.SearchModeLoaded -> {
-            if (state.searchMode == command.mode) {
-                state.noSideEffects()
-            } else {
-                state.copy(searchMode = command.mode, listRevision = state.listRevision + 1)
-                    .noSideEffects()
+                state.copy(
+                    crashOnly = command.enabled,
+                    logsChanged = true,
+                    listRevision = state.listRevision + 1,
+                ).noSideEffects()
             }
         }
 

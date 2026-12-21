@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 终端后端名称，显示在终端选择器和设置页标题里 -->
+    <string name="terminal_adb">ADB（无线）</string>
+
+    <!-- 无线 ADB 设置页 -->
+    <string name="adb_wireless_setup">无线 ADB</string>
+    <string name="adb_wireless_setup_desc">通过 Wi-Fi 配对，把 ADB 当作终端使用</string>
+    <string name="adb_setup_unavailable">此版本不包含无线 ADB 页面</string>
+    <string name="adb_unavailable">无线 ADB 尚未连接：请先在「无线 ADB」页面完成配对或连接</string>
+    <string name="adb_setup_title">无线 ADB</string>
+    <string name="adb_setup_intro">在本机「开发者选项 → 无线调试」中打开开关，保持该页面打开，用其中的配对码完成配对。该页面需要 Android 11 及以上；Android 10 及以下请先在电脑上执行「adb tcpip 5555」，再用 5555 端口连接本机。</string>
+    <string name="adb_setup_host_hint">主机（手机 IP）</string>
+    <string name="adb_setup_connect_port_hint">连接端口</string>
+    <string name="adb_setup_pair_port_hint">配对端口</string>
+    <string name="adb_setup_pair_code_hint">配对码</string>
+    <string name="adb_setup_pair">配对</string>
+    <string name="adb_setup_connect">连接</string>
+    <string name="adb_setup_test">测试连接</string>
+    <string name="adb_setup_scan">扫描设备</string>
+    <string name="adb_setup_scanning">正在搜索无线调试设备…</string>
+    <string name="adb_setup_scan_title">无线调试设备</string>
+    <string name="adb_setup_scan_empty">未发现设备。请保持「无线调试」页面打开后重试。</string>
+    <string name="adb_setup_scan_failed">扫描失败：%1$s</string>
+    <string name="adb_setup_status_idle">尚未连接</string>
+    <string name="adb_setup_status_pairing">正在配对…</string>
+    <string name="adb_setup_status_connecting">正在连接…</string>
+    <string name="adb_setup_status_testing">正在测试…</string>
+    <string name="adb_setup_status_paired">已与 %1$s 配对</string>
+    <string name="adb_setup_status_connected">已连接到 %1$s:%2$d</string>
+    <string name="adb_setup_status_probe_ok">Shell 可用：%1$s</string>
+    <string name="adb_setup_status_failed">失败：%1$s</string>
+    <string name="adb_setup_invalid_host">请填写手机 IP 地址</string>
+    <string name="adb_setup_invalid_port">端口范围应为 1-65535</string>
+    <string name="adb_setup_invalid_code">请填写「无线调试」页面中显示的配对码</string>
+    <string name="adb_setup_device_entry">%1$s — %2$s:%3$d</string>
+
+    <!-- logcat -G 缓冲区大小 -->
+    <string name="logcat_buffer_size">Logcat 缓冲区大小</string>
+    <string name="logcat_buffer_size_desc">用「logcat -G」修改；需要 Root、Shizuku 或 ADB 终端</string>
+    <string name="logcat_buffer_current">当前：%1$s</string>
+    <string name="logcat_buffer_unknown">未知</string>
+    <string name="logcat_buffer_read_failed">无法读取当前大小：%1$s\n修改大小需要具备 shell 权限的终端（Root、Shizuku 或 ADB）。</string>
+    <string name="logcat_buffer_keep">不修改</string>
+    <string name="logcat_buffer_size_set_ok">缓冲区大小已设为 %1$s</string>
+    <string name="logcat_buffer_size_set_failed">设置缓冲区大小失败：%1$s</string>
+</resources>

@@ -28,6 +28,8 @@ internal class AddLogLineUseCaseImpl @Inject constructor(
                 cachedLimitAt = now
             }
 
+        // The limit is passed through as it is: 0 (the default, `LOGS_DISPLAY_LIMIT_UNLIMITED`)
+        // or any negative value means "no limit" and the buffer evicts nothing
         logsBufferDataSource.add(logLine, limit)
     }
 

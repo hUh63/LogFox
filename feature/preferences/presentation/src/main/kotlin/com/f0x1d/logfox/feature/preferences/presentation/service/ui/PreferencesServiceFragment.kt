@@ -16,6 +16,7 @@ import java.util.Collections
 import java.util.UUID
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.lifecycleScope
 import androidx.preference.Preference
 import androidx.preference.PreferenceManager
 import androidx.preference.SwitchPreferenceCompat
@@ -25,6 +26,8 @@ import com.f0x1d.logfox.core.tea.BaseStorePreferenceFragment
 import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.core.ui.preference.setupAsListPreference
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatBufferSizesUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.SetLogcatBufferSizeUseCase
 import com.f0x1d.logfox.feature.preferences.presentation.R
 import com.f0x1d.logfox.feature.preferences.presentation.service.PreferencesServiceCommand
 import com.f0x1d.logfox.feature.preferences.presentation.service.PreferencesServiceSideEffect
@@ -34,10 +37,15 @@ import com.f0x1d.logfox.feature.preferences.presentation.service.PreferencesServ
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
+import javax.inject.Inject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @AndroidEntryPoint
 internal class PreferencesServiceFragment :
@@ -50,6 +58,14 @@ internal class PreferencesServiceFragment :
         >() {
 
     override val viewModel by viewModels<PreferencesServiceViewModel>()
+
+    // Terminal-dependent actions of this screen (logcat buffer resize) go through the same
+    // use cases the rest of the app uses, so they run on whichever backend is selected
+    @Inject
+    lateinit var getLogcatBufferSizesUseCase: GetLogcatBufferSizesUseCase
+
+    @Inject
+    lateinit var setLogcatBufferSizeUseCase: SetLogcatBufferSizeUseCase
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(requireContext())
@@ -84,7 +100,109 @@ internal class PreferencesServiceFragment :
         }
 
         setupMcpPreferences()
+
+        setupWirelessAdbPreference()
+        setupLogcatBufferPreference()
     }
+
+    /**
+     * Opens the wireless ADB setup screen.
+     *
+     * That screen has to live in the `app` module (it needs the concrete connection manager and
+     * a layout), and a feature module may not reference app classes - so it is addressed by its
+     * class name. The string is the one declared in the manifest fragment for this change.
+     */
+    private fun setupWirelessAdbPreference() {
+        findPreference<Preference>(PREF_ADB_PAIRING)?.setOnPreferenceClickListener {
+            val intent = Intent().setClassName(requireContext().packageName, ADB_SETUP_ACTIVITY)
+
+            // No manifest entry yet: a toast beats an ActivityNotFoundException
+            runCatching { startActivity(intent) }
+                .onFailure { requireContext().toast(Strings.adb_setup_unavailable) }
+
+            true
+        }
+    }
+
+    private fun setupLogcatBufferPreference() {
+        findPreference<Preference>(PREF_LOGCAT_BUFFER_SIZE)?.setOnPreferenceClickListener {
+            showLogcatBufferSizeDialog()
+
+            true
+        }
+    }
+
+    /**
+     * Reads `logcat -g` first and lets the user pick the new size from the dialog.
+     *
+     * The read is started here, on the click, and never while the screen is being built: asking
+     * the terminal forks a shell, and doing that from onCreatePreferences made opening the
+     * settings page wait for a timeout when the backend is unavailable.
+     */
+    private fun showLogcatBufferSizeDialog() {
+        lifecycleScope.launch {
+            val sizes = withContext(Dispatchers.IO) { getLogcatBufferSizesUseCase() }
+
+            val ctx = context ?: return@launch
+
+            val currentText = sizes.fold(
+                onSuccess = { map ->
+                    map.entries.joinToString("\n") { (name, sizeKiB) -> "$name: ${formatBufferSize(sizeKiB)}" }
+                        .ifEmpty { ctx.getString(Strings.logcat_buffer_unknown) }
+                },
+                onFailure = { throwable ->
+                    ctx.getString(Strings.logcat_buffer_read_failed, throwable.readableMessage())
+                },
+            )
+
+            val labels = listOf(ctx.getString(Strings.logcat_buffer_keep)) +
+                LOGCAT_BUFFER_OPTIONS_KIB.map { formatBufferSize(it) }
+
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle(Strings.logcat_buffer_size)
+                // The list is prefixed with a newline by the format string, so the sizes end up
+                // under the "Current:" line instead of next to it
+                .setMessage(ctx.getString(Strings.logcat_buffer_current, "\n$currentText"))
+                .setSingleChoiceItems(labels.toTypedArray(), 0) { dialog, which ->
+                    dialog.dismiss()
+
+                    // Index 0 is "do not change": the dialog is a viewer in that case
+                    if (which > 0) applyLogcatBufferSize(LOGCAT_BUFFER_OPTIONS_KIB[which - 1])
+                }
+                .setNegativeButton(Strings.close, null)
+                .show()
+        }
+    }
+
+    private fun applyLogcatBufferSize(sizeKiB: Int) {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                setLogcatBufferSizeUseCase(
+                    buffers = SetLogcatBufferSizeUseCase.DEFAULT_BUFFERS,
+                    sizeKiB = sizeKiB,
+                )
+            }
+
+            val ctx = context ?: return@launch
+
+            result.fold(
+                onSuccess = {
+                    ctx.toast(ctx.getString(Strings.logcat_buffer_size_set_ok, formatBufferSize(sizeKiB)))
+                },
+                onFailure = { throwable ->
+                    ctx.toast(
+                        ctx.getString(Strings.logcat_buffer_size_set_failed, throwable.readableMessage()),
+                    )
+                },
+            )
+        }
+    }
+
+    private fun formatBufferSize(sizeKiB: Int): String =
+        if (sizeKiB >= 1024 && sizeKiB % 1024 == 0) "${sizeKiB / 1024} MiB" else "$sizeKiB KiB"
+
+    private fun Throwable.readableMessage(): String =
+        message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
 
     private fun setupMcpPreferences() {
         findPreference<SwitchPreferenceCompat>(PREF_MCP_SERVER_ENABLED)?.apply {
@@ -612,6 +730,9 @@ internal class PreferencesServiceFragment :
                     when (sideEffect.type) {
                         TerminalType.Root -> Strings.root_unavailable
                         TerminalType.Shizuku -> Strings.shizuku_unavailable
+                        // No saved address / no network: tapping ADB in the picker must say
+                        // where to pair instead of a generic "unavailable"
+                        TerminalType.Adb -> Strings.adb_unavailable
                         else -> Strings.terminal_unavailable
                     },
                 )
@@ -648,6 +769,16 @@ internal class PreferencesServiceFragment :
 
         private const val PREF_MCP_SERVER_ENABLED = "pref_mcp_server_enabled"
         private const val PREF_MCP_SERVER_ENABLED_DEFAULT_V2 = "pref_mcp_server_enabled_default_v2"
+
+        // Keys from res/xml/settings_service.xml
+        private const val PREF_ADB_PAIRING = "pref_adb_pairing"
+        private const val PREF_LOGCAT_BUFFER_SIZE = "pref_logcat_buffer_size"
+
+        /** The setup screen lives in the app module; a feature module only sees its name. */
+        private const val ADB_SETUP_ACTIVITY = "com.f0x1d.logfox.adb.AdbSetupActivity"
+
+        /** Sizes offered after "do not change": 256 KiB, 1 MiB, 4 MiB, 16 MiB. */
+        private val LOGCAT_BUFFER_OPTIONS_KIB = listOf(256, 1024, 4096, 16384)
         private const val PREF_MCP_SERVER_PORT = "pref_mcp_server_port"
         private const val PREF_MCP_SERVER_STATUS = "pref_mcp_server_status"
         private const val PREF_MCP_SERVER_TOKEN = "pref_mcp_server_token"

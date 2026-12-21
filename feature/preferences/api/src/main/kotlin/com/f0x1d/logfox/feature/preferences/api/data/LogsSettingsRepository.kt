@@ -14,14 +14,23 @@ interface LogsSettingsRepository {
         /** Empty string: every process is collected (no `--pid` filter on logcat). */
         const val LOGS_PID_FILTER_DEFAULT = ""
 
-        // A flat 10_000 lines was both wasteful (a device with a 512 MB heap can hold far more)
-        // and cramped at the same time. The default is now derived from the heap budget: a log
-        // line costs roughly 400-600 bytes once the strings are counted, so a heap / 8 budget
-        // with a 2x safety factor still leaves plenty of room for the UI copies.
-        val LOGS_DISPLAY_LIMIT_DEFAULT: Int = logsDisplayLimitForHeap(
-            Runtime.getRuntime().maxMemory(),
-        )
+        /**
+         * `logsDisplayLimit()` value that means "keep every line".
+         *
+         * The default used to be a number (10_000 first, then a heap-derived 12k/24k/40k/60k),
+         * which silently dropped the oldest lines of a session - and made the "N new lines" chip
+         * stop at the buffer size. Keeping everything is the default now; a user who wants a cap
+         * sets one explicitly.
+         */
+        const val LOGS_DISPLAY_LIMIT_UNLIMITED = 0
 
+        val LOGS_DISPLAY_LIMIT_DEFAULT: Int = LOGS_DISPLAY_LIMIT_UNLIMITED
+
+        /**
+         * Heap-derived limit of the previous versions. Nothing uses it as a default anymore -
+         * it is kept because the migration in `LogsSettingsLocalDataSourceImpl` has to recognise
+         * the values it wrote, and for callers that still want a budget-based number.
+         */
         fun logsDisplayLimitForHeap(heapBytes: Long): Int {
             val heapMb = heapBytes / (1024L * 1024L)
 
@@ -39,6 +48,18 @@ interface LogsSettingsRepository {
     fun logsDisplayLimit(): PreferenceStateFlow<Int>
     fun logsExpanded(): PreferenceStateFlow<Boolean>
     fun logsLevelFilters(): PreferenceStateFlow<String>
+
+    /**
+     * Whether the screen should stay on while the log list is open. Lives in the settings now
+     * (Settings -> UI) instead of a menu check mark, so it is a plain persisted preference.
+     */
+    fun keepScreenOn(): PreferenceStateFlow<Boolean>
+
+    /**
+     * "Only credentials & hashes" filter. Also a settings switch now; the filter itself is
+     * unchanged (`LogSecretFocus`).
+     */
+    fun secretsOnly(): PreferenceStateFlow<Boolean>
 
     /**
      * Process id the collector is limited to, as typed by the user. Empty (the default) means

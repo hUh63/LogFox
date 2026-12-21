@@ -9,6 +9,7 @@ import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import com.f0x1d.logfox.feature.terminals.impl.AdbTerminal as AdbTerminalImpl
 import com.f0x1d.logfox.feature.terminals.impl.RootTerminal as RootTerminalImpl
 import com.f0x1d.logfox.feature.terminals.impl.ShizukuTerminal as ShizukuTerminalImpl
 
@@ -21,10 +22,13 @@ internal object TerminalsModule {
         defaultTerminal: DefaultTerminal,
         rootTerminal: RootTerminalImpl,
         shizukuTerminal: ShizukuTerminalImpl,
+        adbTerminal: AdbTerminalImpl,
     ): Map<TerminalType, Terminal> = mapOf(
         TerminalType.Default to defaultTerminal,
         TerminalType.Root to rootTerminal,
         TerminalType.Shizuku to shizukuTerminal,
+        // Same map the terminal picker and the logging service read: ADB needs no extra wiring
+        TerminalType.Adb to adbTerminal,
     )
 
     @Provides

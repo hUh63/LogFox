@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_inspect_title">Layout inspector</string>
+    <string name="ui_inspect_dump">Dump screen</string>
+    <string name="ui_inspect_search_hint">Filter text / id / class</string>
+    <string name="ui_inspect_status_idle">Tap \"Dump screen\" to read the current UI hierarchy</string>
+    <string name="ui_inspect_status_dumping">Dumping the current screen…</string>
+    <string name="ui_inspect_status_count">%1$d nodes, rotation %2$d</string>
+    <string name="ui_inspect_status_filtered">%1$d of %2$d nodes match</string>
+    <string name="ui_inspect_hint">Reads the screen with uiautomator through the selected terminal (Root / Shizuku / ADB). The screen pauses for a moment while dumping.</string>
+    <string name="ui_inspect_error_default_terminal">The selected terminal is \"Default\", which is a plain app process: pick a Root / Shizuku / ADB terminal in the settings to read the screen.</string>
+    <string name="ui_inspect_error_unavailable">uiautomator is not reachable through the selected terminal: pick a Root / Shizuku / ADB terminal, or grant it access.</string>
+    <string name="ui_inspect_error_idle">uiautomator could not get the UI idle: stay on the screen you want to inspect, pause animations (or a video) and try again. Protected (FLAG_SECURE) screens can not be dumped.</string>
+    <string name="ui_inspect_error_no_root">uiautomator found no window to dump: the screen may be locked, off, or an app still starting.</string>
+    <string name="ui_inspect_error_timeout">The dump did not finish in time. Try again.</string>
+    <string name="ui_inspect_error_failed">The dump failed.</string>
+    <string name="ui_inspect_copy_xpath">Copy XPath</string>
+    <string name="ui_inspect_copy_tap">Copy tap</string>
+    <string name="ui_inspect_copy_details">Copy details</string>
+</resources>

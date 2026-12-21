@@ -172,9 +172,15 @@ class SearchAndStatsTool(
         val topLimit = (params.intOrNull("top") ?: DEFAULT_TOP).coerceIn(1, MAX_TOP)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
 
+        var cursorReset = false
+
         val result = withContext(Dispatchers.Default) {
             val lines = getLogsSnapshotUseCase()
-            val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
+            // Stale cursor (buffer cleared/restarted): start at the oldest buffered line and
+            // report it, instead of scanning an empty window forever
+            val resolved = if (sinceId == null) 0 to false else lines.resolveSince(sinceId)
+            val start = resolved.first
+            cursorReset = resolved.second
 
             val levelCounts = IntArray(LogLevel.entries.size)
             val tags = HashMap<String, Int>()
@@ -247,6 +253,7 @@ class SearchAndStatsTool(
             addProperty("matched", result.matched)
             addProperty("filter", spec.describe())
             sinceId?.let { addProperty("since_id", it) }
+            if (cursorReset) addProperty("reset", true)
             result.newestId?.let { addProperty("newest_id", it) }
             result.oldestId?.let { addProperty("oldest_id", it) }
             addProperty("sample_truncated", result.sampleTruncated)

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Logs page UI rework (1.147): display limit "unlimited" + validation hints -->
+    <string name="logs_display_limit_unlimited">无限制</string>
+    <string name="logs_display_limit_unlimited_hint">0 或留空 = 无限制</string>
+    <string name="logs_display_limit_negative">上限不能为负数</string>
+    <string name="logs_display_limit_too_small">自定义上限最小为 %1$d 行</string>
+</resources>

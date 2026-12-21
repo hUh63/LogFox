@@ -1,0 +1,1051 @@
+package com.f0x1d.logfox.net.proxy
+
+import timber.log.Timber
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.nio.charset.Charset
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * A small HTTP proxy that records what passes through it.
+ *
+ * Bound to `127.0.0.1` on an ephemeral port (never exposed to the network), started and stopped
+ * by [ProxyCaptureService]. Plain HTTP requests are forwarded and recorded with their headers,
+ * status, sizes and a bounded text preview of the response body. `CONNECT` is tunnelled: the
+ * bytes are pumped through untouched (no TLS interception), only host, port and the two byte
+ * counters are recorded.
+ *
+ * Everything is streamed. A response body is never buffered in memory: it is copied in
+ * [COPY_BUFFER] sized chunks straight to the client while the first [MAX_PREVIEW_BYTES] of a
+ * textual body are also collected for the preview.
+ *
+ * Framing: the proxy always answers the client with `Connection: close` and asks the upstream
+ * with the same, so a body is either delimited by `Content-Length`, by chunked encoding, or by
+ * the connection closing - no keep-alive state machine has to be tracked on either side.
+ */
+class HttpProxyServer(
+    private val store: HttpTransactionStore,
+) {
+
+    companion object {
+        /** The proxy only ever listens on loopback. */
+        const val LOOPBACK = "127.0.0.1"
+
+        /** How long a client may take to send the request head. */
+        private const val CLIENT_READ_TIMEOUT_MS = 10_000
+
+        private const val UPSTREAM_CONNECT_TIMEOUT_MS = 10_000
+
+        /** Idle time allowed while reading the upstream response. */
+        private const val UPSTREAM_READ_TIMEOUT_MS = 30_000
+
+        /** Request/response head cap - a malicious client must not be able to make us buffer. */
+        private const val MAX_HEAD_BYTES = 32 * 1024
+
+        private const val MAX_HEADER_LINES = 256
+
+        /** A single header line longer than this is dropped instead of being buffered. */
+        private const val MAX_LINE_BYTES = 8 * 1024
+
+        /** Bytes of a textual body kept as the preview. */
+        private const val MAX_PREVIEW_BYTES = 64 * 1024
+
+        private const val COPY_BUFFER = 8 * 1024
+
+        private const val MAX_CONNECTIONS = 16
+
+        private const val BACKLOG = 50
+
+        private const val DEFAULT_HTTP_PORT = 80
+        private const val DEFAULT_HTTPS_PORT = 443
+    }
+
+    private val running = AtomicBoolean(false)
+
+    private val connections: MutableSet<Socket> =
+        Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var workers: ExecutorService? = null
+
+    @Volatile
+    private var pipes: ExecutorService? = null
+
+    @Volatile
+    private var acceptThread: Thread? = null
+
+    /** The port the proxy listens on, `-1` when it is not running. */
+    @Volatile
+    var port: Int = -1
+        private set
+
+    val isRunning: Boolean get() = running.get()
+
+    /**
+     * Binds the loopback socket and starts accepting connections.
+     *
+     * @return the chosen port
+     * @throws IOException when the socket could not be bound
+     */
+    @Throws(IOException::class)
+    fun start(): Int {
+        if (running.get()) return port
+
+        val socket = ServerSocket()
+
+        try {
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(InetAddress.getByName(LOOPBACK), 0), BACKLOG)
+        } catch (e: IOException) {
+            closeQuietly(socket)
+
+            throw e
+        }
+
+        serverSocket = socket
+        port = socket.localPort
+
+        workers = newPool("http-proxy-worker", MAX_CONNECTIONS)
+        pipes = newPool("http-proxy-pipe", MAX_CONNECTIONS * 2)
+
+        running.set(true)
+
+        acceptThread = Thread({ acceptLoop(socket) }, "http-proxy-accept").apply {
+            isDaemon = true
+            start()
+        }
+
+        Timber.i("HTTP proxy listening on %s:%d", LOOPBACK, port)
+
+        return port
+    }
+
+    /** Closes the listener, every open connection and the pools. Safe to call twice. */
+    fun stop() {
+        running.set(false)
+
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+
+        connections.forEach { closeQuietly(it) }
+        connections.clear()
+
+        runCatching { workers?.shutdownNow() }
+        runCatching { pipes?.shutdownNow() }
+        workers = null
+        pipes = null
+
+        acceptThread?.interrupt()
+        acceptThread = null
+
+        port = -1
+    }
+
+    // ---------------------------------------------------------------- accept / dispatch
+
+    private fun acceptLoop(socket: ServerSocket) {
+        while (running.get() && !socket.isClosed) {
+            val client = try {
+                socket.accept()
+            } catch (e: IOException) {
+                if (running.get()) Timber.w(e, "HTTP proxy accept failed")
+
+                break
+            }
+
+            val executor = workers
+
+            if (executor == null) {
+                closeQuietly(client)
+
+                break
+            }
+
+            try {
+                executor.execute { handleConnection(client) }
+            } catch (e: RejectedExecutionException) {
+                // The pool is shutting down or saturated: refuse instead of queueing forever
+                closeQuietly(client)
+            }
+        }
+    }
+
+    private fun handleConnection(client: Socket) {
+        connections.add(client)
+
+        try {
+            client.soTimeout = CLIENT_READ_TIMEOUT_MS
+            client.tcpNoDelay = true
+
+            val clientInput = BufferedInputStream(client.getInputStream(), COPY_BUFFER)
+            val clientOutput = BufferedOutputStream(client.getOutputStream(), COPY_BUFFER)
+
+            when (val head = readHead(clientInput)) {
+                is HeadRead.Closed -> return
+
+                is HeadRead.TooLarge -> {
+                    writeSimpleResponse(clientOutput, 431, "Request Header Fields Too Large")
+
+                    return
+                }
+
+                is HeadRead.Ok -> handleHead(client, clientInput, clientOutput, head.text)
+            }
+        } catch (e: IOException) {
+            Timber.d(e, "HTTP proxy connection failed")
+        } catch (e: Exception) {
+            Timber.w(e, "HTTP proxy connection crashed")
+        } finally {
+            connections.remove(client)
+            closeQuietly(client)
+        }
+    }
+
+    private fun handleHead(
+        client: Socket,
+        clientInput: InputStream,
+        clientOutput: OutputStream,
+        head: String,
+    ) {
+        val requestLine = parseRequestLine(head)
+
+        if (requestLine == null) {
+            writeSimpleResponse(clientOutput, 400, "Bad Request")
+
+            return
+        }
+
+        val (method, target, version) = requestLine
+        val headers = parseHeaders(head)
+
+        if (method.equals("CONNECT", ignoreCase = true)) {
+            handleConnect(client, clientInput, clientOutput, target, headers)
+        } else {
+            handleHttp(clientInput, clientOutput, method, target, version, headers)
+        }
+    }
+
+    // ---------------------------------------------------------------- CONNECT (https tunnel)
+
+    private fun handleConnect(
+        client: Socket,
+        clientInput: InputStream,
+        clientOutput: OutputStream,
+        target: String,
+        headers: List<Pair<String, String>>,
+    ) {
+        val startedAt = System.currentTimeMillis()
+        val authority = parseAuthority(target, DEFAULT_HTTPS_PORT)
+
+        if (authority == null) {
+            writeSimpleResponse(clientOutput, 400, "Bad Request")
+
+            return
+        }
+
+        val host = authority.first
+        val upstreamPort = authority.second
+
+        val upstream = Socket()
+
+        try {
+            upstream.connect(InetSocketAddress(host, upstreamPort), UPSTREAM_CONNECT_TIMEOUT_MS)
+        } catch (e: Exception) {
+            closeQuietly(upstream)
+
+            store.add(
+                HttpTransaction(
+                    timestamp = startedAt,
+                    kind = HttpTransaction.Kind.CONNECT_FAILED,
+                    method = "CONNECT",
+                    scheme = "https",
+                    host = host,
+                    port = upstreamPort,
+                    reqHeaders = headers,
+                    durationMs = System.currentTimeMillis() - startedAt,
+                    error = describeError(e),
+                ),
+            )
+
+            writeSimpleResponse(clientOutput, 502, "Bad Gateway")
+
+            return
+        }
+
+        val bytesUp = AtomicLong(0L)
+        val bytesDown = AtomicLong(0L)
+        val finished = AtomicBoolean(false)
+
+        // Closing both sides is what unblocks the direction that is still reading
+        val finish = {
+            if (finished.compareAndSet(false, true)) {
+                connections.remove(upstream)
+                closeQuietly(upstream)
+                closeQuietly(client)
+            }
+        }
+
+        connections.add(upstream)
+
+        var pipeTask: java.util.concurrent.Future<*>? = null
+
+        try {
+            clientOutput.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+            clientOutput.flush()
+
+            upstream.tcpNoDelay = true
+            upstream.soTimeout = UPSTREAM_READ_TIMEOUT_MS
+
+            val upstreamInput = BufferedInputStream(upstream.getInputStream(), COPY_BUFFER)
+            val upstreamOutput = BufferedOutputStream(upstream.getOutputStream(), COPY_BUFFER)
+
+            val executor = pipes
+
+            if (executor != null) {
+                // Client -> upstream on a pool thread, upstream -> client on this one. Both
+                // loops only end on EOF or on an exception, and either end closes both sockets.
+                pipeTask = runCatching {
+                    executor.submit {
+                        try {
+                            pump(clientInput, upstreamOutput, bytesUp)
+                        } catch (e: IOException) {
+                            Timber.v(e, "HTTP proxy tunnel (upload) ended")
+                        } finally {
+                            finish()
+                        }
+                    }
+                }.getOrNull()
+            }
+
+            try {
+                pump(upstreamInput, clientOutput, bytesDown)
+            } catch (e: IOException) {
+                Timber.v(e, "HTTP proxy tunnel (download) ended")
+            } finally {
+                finish()
+            }
+
+            // Give the other direction a moment to notice the closed sockets so its counter is
+            // included in the recorded size
+            runCatching { pipeTask?.get(500, TimeUnit.MILLISECONDS) }
+        } catch (e: IOException) {
+            Timber.d(e, "HTTP proxy tunnel failed")
+
+            finish()
+        }
+
+        store.add(
+            HttpTransaction(
+                timestamp = startedAt,
+                kind = HttpTransaction.Kind.HTTPS_TUNNEL,
+                method = "CONNECT",
+                scheme = "https",
+                host = host,
+                port = upstreamPort,
+                statusCode = 200,
+                reqHeaders = headers,
+                reqBytes = bytesUp.get(),
+                respBytes = bytesDown.get(),
+                durationMs = System.currentTimeMillis() - startedAt,
+            ),
+        )
+    }
+
+    // ---------------------------------------------------------------- plain HTTP forwarding
+
+    private fun handleHttp(
+        clientInput: InputStream,
+        clientOutput: OutputStream,
+        method: String,
+        target: String,
+        version: String,
+        headers: List<Pair<String, String>>,
+    ) {
+        val startedAt = System.currentTimeMillis()
+        val parsed = parseTarget(target, headers)
+
+        if (parsed == null) {
+            writeSimpleResponse(clientOutput, 400, "Bad Request")
+
+            return
+        }
+
+        val upstream = Socket()
+
+        var error: String? = null
+        var statusCode: Int? = null
+        var respHeaders: List<Pair<String, String>> = emptyList()
+        var contentType: String? = null
+        var contentEncoding: String? = null
+        var reqBytes = 0L
+        var respBytes = 0L
+        var bodyPreview: String? = null
+        var bodyTruncated = false
+        var responseStarted = false
+
+        try {
+            upstream.connect(InetSocketAddress(parsed.host, parsed.port), UPSTREAM_CONNECT_TIMEOUT_MS)
+            upstream.tcpNoDelay = true
+            upstream.soTimeout = UPSTREAM_READ_TIMEOUT_MS
+
+            connections.add(upstream)
+
+            val upstreamOutput = BufferedOutputStream(upstream.getOutputStream(), COPY_BUFFER)
+
+            upstreamOutput.write(forwardHead(method, parsed, version, headers).toByteArray(Charsets.ISO_8859_1))
+            upstreamOutput.flush()
+
+            reqBytes = forwardBody(
+                input = clientInput,
+                output = upstreamOutput,
+                framing = requestFraming(headers),
+                preview = null,
+            )
+
+            upstreamOutput.flush()
+
+            val upstreamInput = BufferedInputStream(upstream.getInputStream(), COPY_BUFFER)
+
+            when (val responseHead = readHead(upstreamInput)) {
+                is HeadRead.Closed -> error = "the upstream closed the connection without a response"
+
+                is HeadRead.TooLarge -> error = "the upstream response head is larger than $MAX_HEAD_BYTES bytes"
+
+                is HeadRead.Ok -> {
+                    val code = parseStatusCode(responseHead.text)
+
+                    if (code == null) {
+                        error = "malformed status line from the upstream"
+                    } else {
+                        statusCode = code
+                        respHeaders = parseHeaders(responseHead.text)
+                        contentType = headerValue(respHeaders, "Content-Type")
+                        contentEncoding = headerValue(respHeaders, "Content-Encoding")
+
+                        val charset = charsetOf(contentType)
+                        val previewAllowed = HttpTransaction.isTextualContentType(contentType) &&
+                            (contentEncoding == null || contentEncoding.equals("identity", ignoreCase = true))
+
+                        val preview = if (previewAllowed) PreviewBuffer(MAX_PREVIEW_BYTES) else null
+
+                        clientOutput.write(
+                            clientResponseHead(code, responseHead.text)
+                                .toByteArray(Charsets.ISO_8859_1),
+                        )
+                        clientOutput.flush()
+                        responseStarted = true
+
+                        respBytes = forwardBody(
+                            input = upstreamInput,
+                            output = clientOutput,
+                            framing = responseFraming(respHeaders, code, method),
+                            preview = preview,
+                        )
+
+                        clientOutput.flush()
+
+                        if (preview != null) {
+                            bodyPreview = preview.text(charset)
+                            bodyTruncated = preview.truncated
+                        }
+                    }
+                }
+            }
+        } catch (e: SocketTimeoutException) {
+            error = "timed out: ${describeError(e)}"
+        } catch (e: Exception) {
+            error = describeError(e)
+        } finally {
+            connections.remove(upstream)
+            closeQuietly(upstream)
+        }
+
+        if (error != null && !responseStarted) {
+            runCatching { writeSimpleResponse(clientOutput, 502, "Bad Gateway") }
+        }
+
+        store.add(
+            HttpTransaction(
+                timestamp = startedAt,
+                kind = HttpTransaction.Kind.HTTP,
+                method = method.uppercase(),
+                scheme = parsed.scheme,
+                host = parsed.host,
+                port = parsed.port,
+                path = parsed.pathAndQuery,
+                statusCode = statusCode,
+                contentType = contentType,
+                contentEncoding = contentEncoding,
+                reqHeaders = headers,
+                respHeaders = respHeaders,
+                reqBytes = reqBytes,
+                respBytes = respBytes,
+                durationMs = System.currentTimeMillis() - startedAt,
+                bodyPreview = bodyPreview,
+                bodyTruncated = bodyTruncated,
+                error = error,
+            ),
+        )
+    }
+
+    /**
+     * The request head sent to the upstream: the same headers the client sent, minus the ones
+     * that only describe the client's connection to us, with the request line rewritten to
+     * origin form (`GET /path?query HTTP/1.1`) and `Connection: close` appended.
+     */
+    private fun forwardHead(
+        method: String,
+        target: Target,
+        version: String,
+        headers: List<Pair<String, String>>,
+    ): String = buildString {
+        append(method).append(' ').append(target.pathAndQuery).append(' ').append(version).append("\r\n")
+
+        var hasHost = false
+
+        headers.forEach { (name, value) ->
+            when {
+                name.equals("Proxy-Connection", ignoreCase = true) -> Unit
+                name.equals("Proxy-Authorization", ignoreCase = true) -> Unit
+                name.equals("Connection", ignoreCase = true) -> Unit
+                name.equals("Keep-Alive", ignoreCase = true) -> Unit
+
+                else -> {
+                    if (name.equals("Host", ignoreCase = true)) hasHost = true
+
+                    append(name).append(": ").append(value).append("\r\n")
+                }
+            }
+        }
+
+        if (!hasHost) append("Host: ").append(target.host).append("\r\n")
+
+        append("Connection: close\r\n")
+        append("\r\n")
+    }
+
+    /**
+     * The response head forwarded to the client: the upstream status line and headers with the
+     * hop-by-hop ones removed and `Connection: close` appended. The body is then streamed with
+     * its original framing, so `Transfer-Encoding: chunked` and `Content-Length` stay as they
+     * were.
+     */
+    private fun clientResponseHead(statusCode: Int, upstreamHead: String): String {
+        val statusLine = upstreamHead.substringBefore("\r\n")
+        val headers = parseHeaders(upstreamHead)
+
+        return buildString {
+            append(statusLine).append("\r\n")
+
+            headers.forEach { (name, value) ->
+                when {
+                    name.equals("Connection", ignoreCase = true) -> Unit
+                    name.equals("Keep-Alive", ignoreCase = true) -> Unit
+                    name.equals("Proxy-Connection", ignoreCase = true) -> Unit
+
+                    else -> append(name).append(": ").append(value).append("\r\n")
+                }
+            }
+
+            append("Connection: close\r\n")
+            append("\r\n")
+        }
+    }
+
+    // ---------------------------------------------------------------- body forwarding
+
+    private sealed interface Framing {
+        object None : Framing
+        class Length(val bytes: Long) : Framing
+        object Chunked : Framing
+        object UntilClose : Framing
+    }
+
+    private fun requestFraming(headers: List<Pair<String, String>>): Framing {
+        val transferEncoding = headerValue(headers, "Transfer-Encoding")
+
+        if (transferEncoding != null && transferEncoding.contains("chunked", ignoreCase = true)) {
+            return Framing.Chunked
+        }
+
+        val length = headerValue(headers, "Content-Length")?.trim()?.toLongOrNull()
+
+        if (length != null && length >= 0) return Framing.Length(length)
+
+        // A request without a length is treated as having no body: reading until EOF would
+        // deadlock, the client is waiting for a response while we wait for its end of stream
+        return Framing.None
+    }
+
+    private fun responseFraming(
+        headers: List<Pair<String, String>>,
+        statusCode: Int,
+        method: String,
+    ): Framing {
+        if (statusCode in 100..199 || statusCode == 204 || statusCode == 304) return Framing.None
+
+        if (method.equals("HEAD", ignoreCase = true)) return Framing.None
+
+        val transferEncoding = headerValue(headers, "Transfer-Encoding")
+
+        if (transferEncoding != null && transferEncoding.contains("chunked", ignoreCase = true)) {
+            return Framing.Chunked
+        }
+
+        val length = headerValue(headers, "Content-Length")?.trim()?.toLongOrNull()
+
+        if (length != null && length >= 0) return Framing.Length(length)
+
+        return Framing.UntilClose
+    }
+
+    /**
+     * Streams a body in [COPY_BUFFER] sized chunks, counting the payload bytes and feeding the
+     * [preview] (payload only - chunked framing is not part of it).
+     */
+    private fun forwardBody(
+        input: InputStream,
+        output: OutputStream,
+        framing: Framing,
+        preview: PreviewBuffer?,
+    ): Long {
+        val buffer = ByteArray(COPY_BUFFER)
+
+        return when (framing) {
+            is Framing.None -> 0L
+
+            is Framing.Length -> {
+                var remaining = framing.bytes
+                var total = 0L
+
+                while (remaining > 0) {
+                    val wanted = minOf(buffer.size.toLong(), remaining).toInt()
+                    val read = input.read(buffer, 0, wanted)
+
+                    if (read == -1) break
+
+                    if (read > 0) {
+                        output.write(buffer, 0, read)
+                        output.flush()
+                        preview?.append(buffer, read)
+                        total += read
+                        remaining -= read
+                    }
+                }
+
+                total
+            }
+
+            is Framing.Chunked -> {
+                var total = 0L
+
+                while (true) {
+                    val sizeLine = readLine(input) ?: break
+
+                    val size = sizeLine.substringBefore(';').trim().toLongOrNull(16) ?: break
+
+                    output.write("$sizeLine\r\n".toByteArray(Charsets.ISO_8859_1))
+
+                    if (size == 0L) {
+                        // Trailer section ends with an empty line
+                        while (true) {
+                            val trailer = readLine(input) ?: break
+
+                            output.write("$trailer\r\n".toByteArray(Charsets.ISO_8859_1))
+
+                            if (trailer.isEmpty()) break
+                        }
+
+                        output.flush()
+
+                        break
+                    }
+
+                    var remaining = size
+
+                    while (remaining > 0) {
+                        val wanted = minOf(buffer.size.toLong(), remaining).toInt()
+                        val read = input.read(buffer, 0, wanted)
+
+                        if (read == -1) break
+
+                        if (read > 0) {
+                            output.write(buffer, 0, read)
+                            preview?.append(buffer, read)
+                            total += read
+                            remaining -= read
+                        }
+                    }
+
+                    output.flush()
+
+                    // The CRLF that terminates the chunk data
+                    readLine(input)
+
+                    output.write("\r\n".toByteArray(Charsets.ISO_8859_1))
+                }
+
+                total
+            }
+
+            is Framing.UntilClose -> {
+                var total = 0L
+
+                while (true) {
+                    val read = input.read(buffer)
+
+                    if (read == -1) break
+
+                    if (read > 0) {
+                        output.write(buffer, 0, read)
+                        output.flush()
+                        preview?.append(buffer, read)
+                        total += read
+                    }
+                }
+
+                total
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /** Copies [input] to [output] until EOF, counting the bytes into [counter]. */
+    private fun pump(input: InputStream, output: OutputStream, counter: AtomicLong) {
+        val buffer = ByteArray(COPY_BUFFER)
+
+        while (true) {
+            val read = input.read(buffer)
+
+            if (read == -1) break
+
+            if (read > 0) {
+                output.write(buffer, 0, read)
+                output.flush()
+                counter.addAndGet(read.toLong())
+            }
+        }
+    }
+
+    private sealed interface HeadRead {
+        class Ok(val text: String) : HeadRead
+        object Closed : HeadRead
+        object TooLarge : HeadRead
+    }
+
+    /**
+     * Reads a request/response head (up to and including the empty line) one byte at a time -
+     * the stream stays positioned right at the body.
+     */
+    private fun readHead(input: InputStream): HeadRead {
+        val head = ByteArrayOutputStream(512)
+        var matched = 0
+
+        while (true) {
+            val byte = input.read()
+
+            if (byte == -1) return HeadRead.Closed
+
+            head.write(byte)
+
+            if (head.size() > MAX_HEAD_BYTES) return HeadRead.TooLarge
+
+            matched = when {
+                byte == '\r'.code && (matched == 0 || matched == 2) -> matched + 1
+                byte == '\n'.code && (matched == 1 || matched == 3) -> matched + 1
+                byte == '\r'.code -> 1
+                else -> 0
+            }
+
+            if (matched == 4) return HeadRead.Ok(String(head.toByteArray(), Charsets.ISO_8859_1))
+        }
+    }
+
+    /** Reads one CRLF (or LF) terminated line, `null` on EOF before any byte. */
+    private fun readLine(input: InputStream): String? {
+        val line = ByteArrayOutputStream(64)
+
+        while (true) {
+            val byte = input.read()
+
+            if (byte == -1) {
+                return if (line.size() == 0) null else String(line.toByteArray(), Charsets.ISO_8859_1)
+            }
+
+            if (byte == '\n'.code) {
+                return String(line.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
+            }
+
+            line.write(byte)
+
+            if (line.size() > MAX_LINE_BYTES) {
+                return String(line.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
+            }
+        }
+    }
+
+    /** `Triple(method, target, version)` or `null` when the request line is not usable. */
+    private fun parseRequestLine(head: String): Triple<String, String, String>? {
+        val line = head.substringBefore("\r\n").trim()
+
+        if (line.isEmpty()) return null
+
+        val parts = line.split(' ', limit = 3)
+
+        if (parts.size < 3) return null
+
+        val method = parts[0].trim()
+        val target = parts[1].trim()
+        val version = parts[2].trim()
+
+        if (method.isEmpty() || target.isEmpty() || !version.startsWith("HTTP/")) return null
+
+        return Triple(method, target, version)
+    }
+
+    private fun parseStatusCode(head: String): Int? {
+        val parts = head.substringBefore("\r\n").trim().split(' ', limit = 3)
+
+        if (parts.size < 2) return null
+
+        return parts[1].toIntOrNull()?.takeIf { it in 100..599 }
+    }
+
+    private fun parseHeaders(head: String): List<Pair<String, String>> {
+        val lines = head.split("\r\n")
+
+        if (lines.size <= 1) return emptyList()
+
+        val headers = ArrayList<Pair<String, String>>(minOf(lines.size, MAX_HEADER_LINES))
+
+        for (index in 1 until lines.size) {
+            val line = lines[index]
+
+            if (line.isEmpty()) break
+
+            if (headers.size >= MAX_HEADER_LINES) break
+
+            val colon = line.indexOf(':')
+
+            if (colon <= 0) continue
+
+            headers.add(line.substring(0, colon).trim() to line.substring(colon + 1).trim())
+        }
+
+        return headers
+    }
+
+    private fun headerValue(headers: List<Pair<String, String>>, name: String): String? =
+        headers.firstOrNull { (headerName, _) -> headerName.equals(name, ignoreCase = true) }?.second
+
+    private fun charsetOf(contentType: String?): Charset {
+        val charsetName = contentType
+            ?.split(';')
+            ?.drop(1)
+            ?.map { it.trim() }
+            ?.firstOrNull { it.startsWith("charset", ignoreCase = true) }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.trim('"')
+            ?: return Charsets.UTF_8
+
+        return runCatching { Charset.forName(charsetName) }.getOrDefault(Charsets.UTF_8)
+    }
+
+    private class Target(
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val pathAndQuery: String,
+    )
+
+    /**
+     * Resolves what the client asked for into an upstream target.
+     *
+     * A proxy request normally carries an absolute URI (`GET http://host/path HTTP/1.1`). Some
+     * clients send origin form (`GET /path`), in which case the `Host` header supplies the
+     * destination. Anything that is not plain HTTP (an `https://` absolute URI) is rejected -
+     * the request would have to be tunnelled, not forwarded in clear text.
+     */
+    private fun parseTarget(target: String, headers: List<Pair<String, String>>): Target? {
+        if (target.startsWith("/")) {
+            val hostHeader = headerValue(headers, "Host") ?: return null
+            val authority = parseAuthority(hostHeader, DEFAULT_HTTP_PORT) ?: return null
+
+            return Target("http", authority.first, authority.second, target)
+        }
+
+        val url = runCatching { URL(target) }.getOrNull() ?: return null
+        val scheme = url.protocol?.lowercase() ?: return null
+
+        if (scheme != "http") return null
+
+        val host = url.host?.takeIf { it.isNotBlank() } ?: return null
+        val port = if (url.port > 0) url.port else DEFAULT_HTTP_PORT
+        val file = url.file.orEmpty()
+        val pathAndQuery = when {
+            file.isEmpty() -> "/"
+            file.startsWith("/") -> file
+            else -> "/$file"
+        }
+
+        return Target(scheme, host, port, pathAndQuery)
+    }
+
+    /** `host:port` / `host` / `[::1]:443` / `user@host:port` -> host and port. */
+    private fun parseAuthority(authority: String, defaultPort: Int): Pair<String, Int>? {
+        var value = authority.trim()
+
+        if (value.isEmpty()) return null
+
+        val at = value.lastIndexOf('@')
+
+        if (at >= 0) value = value.substring(at + 1)
+
+        value = value.substringBefore('/')
+
+        var host: String
+        var port: Int
+
+        if (value.startsWith("[")) {
+            val end = value.indexOf(']')
+
+            if (end < 0) return null
+
+            host = value.substring(1, end)
+
+            val rest = value.substring(end + 1)
+
+            port = if (rest.startsWith(":")) {
+                rest.substring(1).toIntOrNull() ?: return null
+            } else {
+                defaultPort
+            }
+        } else {
+            val colon = value.lastIndexOf(':')
+
+            if (colon >= 0) {
+                host = value.substring(0, colon)
+                port = value.substring(colon + 1).toIntOrNull() ?: return null
+            } else {
+                host = value
+                port = defaultPort
+            }
+        }
+
+        if (host.isEmpty()) return null
+
+        if (port !in 1..65535) return null
+
+        return host to port
+    }
+
+    private fun writeSimpleResponse(output: OutputStream, code: Int, reason: String) {
+        val body = "$code $reason".toByteArray(Charsets.UTF_8)
+
+        val head = "HTTP/1.1 $code $reason\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Length: ${body.size}\r\n" +
+            "Connection: close\r\n\r\n"
+
+        runCatching {
+            output.write(head.toByteArray(Charsets.ISO_8859_1))
+            output.write(body)
+            output.flush()
+        }
+    }
+
+    private fun describeError(error: Throwable): String =
+        error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+
+    private fun closeQuietly(socket: Socket?) {
+        runCatching { socket?.close() }
+    }
+
+    private fun closeQuietly(socket: ServerSocket?) {
+        runCatching { socket?.close() }
+    }
+
+    private fun newPool(name: String, threads: Int): ExecutorService {
+        val counter = AtomicInteger(1)
+
+        val factory = ThreadFactory { runnable ->
+            Thread(runnable, "$name-${counter.getAndIncrement()}").apply { isDaemon = true }
+        }
+
+        return Executors.newFixedThreadPool(threads, factory)
+    }
+
+    /**
+     * Collects the first [limit] bytes of a textual body.
+     *
+     * The rest of the body keeps streaming to the client; only this buffer stops growing, at
+     * which point [truncated] is set so the record says so.
+     */
+    private class PreviewBuffer(private val limit: Int) {
+
+        private val buffer = ByteArrayOutputStream(1024)
+
+        var truncated: Boolean = false
+            private set
+
+        fun append(source: ByteArray, length: Int) {
+            if (truncated) return
+
+            val room = limit - buffer.size()
+
+            if (room <= 0) {
+                truncated = true
+
+                return
+            }
+
+            if (length > room) {
+                buffer.write(source, 0, room)
+                truncated = true
+            } else {
+                buffer.write(source, 0, length)
+            }
+        }
+
+        fun text(charset: Charset): String? {
+            if (buffer.size() == 0) return null
+
+            return sanitize(String(buffer.toByteArray(), charset))
+        }
+
+        /** Control characters would make the preview unreadable (and unprintable) in a dialog. */
+        private fun sanitize(text: String): String = buildString(text.length) {
+            text.forEach { char ->
+                when {
+                    char == '\n' || char == '\r' || char == '\t' -> append(char)
+                    char.code < 0x20 || char.code == 0x7F -> append(' ')
+                    else -> append(char)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Terminal backend name, shown in the terminal picker and in the setup screen title -->
+    <string name="terminal_adb">ADB (wireless)</string>
+
+    <!-- Wireless ADB setup screen -->
+    <string name="adb_wireless_setup">Wireless ADB</string>
+    <string name="adb_wireless_setup_desc">Pair over Wi-Fi and use ADB as the terminal</string>
+    <string name="adb_setup_unavailable">This build has no wireless ADB screen</string>
+    <string name="adb_unavailable">Wireless ADB is not connected yet: pair or connect in «Wireless ADB» first</string>
+    <string name="adb_setup_title">Wireless ADB</string>
+    <string name="adb_setup_intro">Open «Developer options → Wireless debugging» on this phone, keep that screen open and pair with the code it shows. That screen exists on Android 11 and newer; on Android 10 and older run «adb tcpip 5555» on a computer first, then connect to this phone on port 5555.</string>
+    <string name="adb_setup_host_hint">Host (phone IP)</string>
+    <string name="adb_setup_connect_port_hint">Connect port</string>
+    <string name="adb_setup_pair_port_hint">Pair port</string>
+    <string name="adb_setup_pair_code_hint">Pairing code</string>
+    <string name="adb_setup_pair">Pair</string>
+    <string name="adb_setup_connect">Connect</string>
+    <string name="adb_setup_test">Test</string>
+    <string name="adb_setup_scan">Scan</string>
+    <string name="adb_setup_scanning">Searching for wireless debugging devices…</string>
+    <string name="adb_setup_scan_title">Wireless debugging devices</string>
+    <string name="adb_setup_scan_empty">No device found. Keep the Wireless debugging screen open and try again.</string>
+    <string name="adb_setup_scan_failed">Scan failed: %1$s</string>
+    <string name="adb_setup_status_idle">Not connected</string>
+    <string name="adb_setup_status_pairing">Pairing…</string>
+    <string name="adb_setup_status_connecting">Connecting…</string>
+    <string name="adb_setup_status_testing">Testing…</string>
+    <string name="adb_setup_status_paired">Paired with %1$s</string>
+    <string name="adb_setup_status_connected">Connected to %1$s:%2$d</string>
+    <string name="adb_setup_status_probe_ok">Shell works: %1$s</string>
+    <string name="adb_setup_status_failed">Failed: %1$s</string>
+    <string name="adb_setup_invalid_host">Enter the phone IP address</string>
+    <string name="adb_setup_invalid_port">Enter a port between 1 and 65535</string>
+    <string name="adb_setup_invalid_code">Enter the pairing code shown in Wireless debugging</string>
+    <string name="adb_setup_device_entry">%1$s — %2$s:%3$d</string>
+
+    <!-- logcat -G buffer size -->
+    <string name="logcat_buffer_size">Logcat buffer size</string>
+    <string name="logcat_buffer_size_desc">Changed with «logcat -G»; needs a Root, Shizuku or ADB terminal</string>
+    <string name="logcat_buffer_current">Current: %1$s</string>
+    <string name="logcat_buffer_unknown">unknown</string>
+    <string name="logcat_buffer_read_failed">Could not read the current sizes: %1$s\nResizing needs a terminal with shell access (Root, Shizuku or ADB).</string>
+    <string name="logcat_buffer_keep">Do not change</string>
+    <string name="logcat_buffer_size_set_ok">Buffer size set to %1$s</string>
+    <string name="logcat_buffer_size_set_failed">Could not set the buffer size: %1$s</string>
+</resources>

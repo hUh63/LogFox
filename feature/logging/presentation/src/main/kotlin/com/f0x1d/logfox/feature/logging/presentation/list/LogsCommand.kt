@@ -15,12 +15,20 @@ internal sealed interface LogsCommand {
         val filters: List<UserFilter>,
         val showLogValues: ShowLogValues,
         val searchMode: LogSearchMode = LogSearchMode.NORMAL,
+        /** Buffer session counter, used for the exact "N new lines" chip. */
+        val appendedTotal: Long = 0L,
     ) : LogsCommand
 
     data class PreferencesUpdated(
         val resumeLoggingWithBottomTouch: Boolean,
         val textSize: Int,
         val logsExpanded: Boolean,
+        /**
+         * "Keep screen on" and "only credentials & hashes" are settings switches now
+         * (Settings -> UI), so they arrive through the same preference flow as the rest.
+         */
+        val keepScreenOn: Boolean = false,
+        val secretsOnly: Boolean = false,
     ) : LogsCommand
 
     data class ItemClicked(val logLineId: Long) : LogsCommand
@@ -91,14 +99,13 @@ internal sealed interface LogsCommand {
 
     data object ToggleCrashOnly : LogsCommand
 
-    data object ToggleSecretsOnly : LogsCommand
-
-    data object ToggleKeepScreenOn : LogsCommand
-
-    data class SetSearchMode(val mode: LogSearchMode) : LogsCommand
-
-    /** The persisted mode was loaded/changed elsewhere (the search bottom sheet). */
-    data class SearchModeLoaded(val mode: LogSearchMode) : LogsCommand
+    /**
+     * Sets "only crashes & errors" explicitly instead of toggling it.
+     *
+     * The chip in the level-filter row is the switch for it now, and "show all levels" has to be
+     * able to clear it without reading (and racing with) the current state.
+     */
+    data class SetCrashOnly(val enabled: Boolean) : LogsCommand
 
     /**
      * "Only this tag / PID / package": the three quick filters are mutually exclusive, the

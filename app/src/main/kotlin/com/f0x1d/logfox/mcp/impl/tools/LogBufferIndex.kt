@@ -39,3 +39,27 @@ internal fun List<LogLine>.firstIndexAfter(sinceId: Long): Int {
 
     return low
 }
+
+/**
+ * Resolves a `since_id` cursor against this buffer.
+ *
+ * Returns the index of the first line newer than [sinceId] and whether the cursor is stale.
+ *
+ * Ids are assigned by the collection pipeline and restart at 0 whenever the buffer is cleared or
+ * collection restarts. A client that keeps polling with an id from the previous buffer therefore
+ * matched nothing forever: `read_logs` long-polled the full `wait_ms` on every call and
+ * `search_logs` answered "no logs found" - a silent lie, because the buffer was actually full of
+ * lines the caller had never seen.
+ *
+ * A cursor above the newest buffered id cannot be answered normally - nothing newer exists - and
+ * the only way to get there is a buffer that was renumbered after a clear/restart (or a caller
+ * that invented the id). Either way every buffered line is new for the caller: the answer starts
+ * at index 0 and the caller is told about it (`reset: true`).
+ */
+internal fun List<LogLine>.resolveSince(sinceId: Long): Pair<Int, Boolean> {
+    if (isEmpty()) return 0 to false
+
+    if (last().id < sinceId) return 0 to true
+
+    return firstIndexAfter(sinceId) to false
+}

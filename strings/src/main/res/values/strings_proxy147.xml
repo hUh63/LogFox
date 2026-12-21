@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="http_proxy_title">HTTP proxy capture</string>
+    <string name="http_proxy_start">Start</string>
+    <string name="http_proxy_stop">Stop</string>
+    <string name="http_proxy_clear">Clear</string>
+    <string name="http_proxy_empty">No requests captured yet</string>
+    <string name="http_proxy_hint">Only apps that honour the system HTTP proxy are captured. Setting the global proxy needs a terminal (Root, Shizuku or ADB). HTTPS is only tunnelled: the host and the byte counts are recorded, the content is not decrypted.</string>
+    <string name="http_proxy_status_running">Proxy: running</string>
+    <string name="http_proxy_status_stopped">Proxy: stopped</string>
+    <string name="http_proxy_status_port">Local port: %d</string>
+    <string name="http_proxy_status_port_none">Local port: -</string>
+    <string name="http_proxy_status_proxy_set">System proxy: 127.0.0.1:%d</string>
+    <string name="http_proxy_status_proxy_not_set">System proxy: not set</string>
+    <string name="http_proxy_status_backup">Original proxy: %s</string>
+    <string name="http_proxy_status_backup_none">Original proxy: no backup</string>
+    <string name="http_proxy_notification_title">LogFox HTTP proxy</string>
+    <string name="http_proxy_notification_text">Capturing on 127.0.0.1:%d</string>
+    <string name="http_proxy_notification_starting">Starting the local proxy…</string>
+    <string name="http_proxy_notification_channel">HTTP proxy capture</string>
+    <string name="http_proxy_notification_channel_desc">Status of the local HTTP proxy capture</string>
+    <string name="http_proxy_error_no_terminal">No privileged terminal is available. Pick Root, Shizuku or ADB in the settings first</string>
+    <string name="http_proxy_error_terminal">Terminal command failed: %s</string>
+    <string name="http_proxy_error_server">Could not open the local proxy port: %s</string>
+    <string name="http_proxy_error_proxy">Could not set the system proxy: %s</string>
+    <string name="http_proxy_details_title">Request details</string>
+    <string name="http_proxy_details_request_headers">Request headers</string>
+    <string name="http_proxy_details_response_headers">Response headers</string>
+    <string name="http_proxy_details_body">Response body</string>
+    <string name="http_proxy_details_body_none">Response body: not stored (binary or empty)</string>
+    <string name="http_proxy_details_truncated">(truncated)</string>
+    <string name="http_proxy_details_error">Error: %s</string>
+    <string name="http_proxy_details_copy">Copy</string>
+    <string name="http_proxy_details_close">Close</string>
+    <string name="http_proxy_copied">Copied to the clipboard</string>
+    <string name="http_proxy_kind_tunnel">HTTPS tunnel - content is not decrypted</string>
+    <string name="http_proxy_kind_connect_failed">CONNECT failed</string>
+</resources>

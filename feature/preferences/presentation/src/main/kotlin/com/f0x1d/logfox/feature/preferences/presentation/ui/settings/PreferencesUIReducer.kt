@@ -107,9 +107,13 @@ constructor() : Reducer<PreferencesUIState, PreferencesUICommand, PreferencesUIS
         }
 
         is PreferencesUICommand.LogsDisplayLimitChanged -> {
-            val limit =
-                command.limit?.coerceAtLeast(1)
-                    ?: LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT
+            // 0 (or an empty field, which arrives as null) means "no limit" and is the default:
+            // nothing is evicted from the buffer. A positive value is a custom cap and is stored
+            // as typed - the old clamp to [1000, default * 2] made every larger limit silently
+            // collapse back onto the default. Negative input never reaches the store: the screen
+            // rejects it with a message (see PreferencesUIFragment).
+            val limit = (command.limit ?: LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED)
+                .coerceAtLeast(LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED)
             state.copy(logsDisplayLimit = limit).withSideEffects(
                 PreferencesUISideEffect.SaveLogsDisplayLimit(limit),
             )

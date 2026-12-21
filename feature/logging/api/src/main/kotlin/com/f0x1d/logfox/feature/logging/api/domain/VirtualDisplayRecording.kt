@@ -75,10 +75,13 @@ interface VirtualDisplayRecorder {
     fun cancel()
 
     /**
-     * True when the last [stop]/[save] had steps to store but writing the file failed.
+     * True when the last [stop]/[save]/[delete] had something to store but writing the file
+     * failed.
      *
-     * [stop] returns null both for "nothing was captured" and for "the write failed"; without
-     * this flag the UI reported a full recording as "nothing was recorded".
+     * [stop] returns null both for "nothing was captured" and for "the write failed", and
+     * [delete] returns false for both "no such recording" and "the file could not be written";
+     * without this flag the UI reported a full recording as "nothing was recorded" and a
+     * storage error as "no such recording".
      */
     val lastWriteFailed: Boolean get() = false
 

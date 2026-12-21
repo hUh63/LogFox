@@ -147,17 +147,8 @@ class ExportLogsTool(
         val spec = try {
             params.toLogQuerySpec()
         } catch (e: IllegalArgumentException) {
+            // Unknown level / min_level / bad regex: toLogQuerySpec validates all of them now
             return ToolResult.Error(e.message ?: "Invalid filter", badRequest = true)
-        }
-
-        val levelText = params.stringOrNull("level")?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-        if (levelText != null && spec.level == null) {
-            return ToolResult.Error("Unknown level: $levelText", badRequest = true)
-        }
-
-        val minLevelText = params.stringOrNull("min_level")?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-        if (minLevelText != null && spec.minLevel == null) {
-            return ToolResult.Error("Unknown min_level: $minLevelText", badRequest = true)
         }
 
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
@@ -166,7 +157,11 @@ class ExportLogsTool(
 
         val result = withContext(Dispatchers.IO) {
             val lines = getLogsSnapshotUseCase()
-            val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
+            // A since_id from before a clear/restart would export an empty file that looks like
+            // "there was nothing to export": start at the oldest buffered line and say so
+            val resolved = if (sinceId == null) 0 to false else lines.resolveSince(sinceId)
+            val start = resolved.first
+            val reset = resolved.second
 
             val dir = File(context.filesDir, EXPORT_DIR).also { it.mkdirs() }
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
@@ -230,17 +225,26 @@ class ExportLogsTool(
                 scanned = scanned,
                 lastId = lastId,
                 truncated = truncated,
-            )
+                reset = reset,
+            ).also {
+                // Exports used to accumulate forever (16 MB each): keep the 10 newest, plus the
+                // rest of the last 7 days up to 20 files
+                pruneExports(dir, keep = file)
+            }
         }
 
         Timber.d("MCP export_logs: ${result.path} lines=${result.lines} size=${result.size}")
 
         val structured = JsonObject().apply {
             addProperty("path", result.path)
+            // The file is served by the MCP HTTP server, so a client can download it without
+            // shell access to the app's private storage
+            addProperty("url", "/exports/${result.path.substringAfterLast('/')}")
             addProperty("size", result.size)
             addProperty("lines", result.lines)
             addProperty("scanned", result.scanned)
             addProperty("truncated", result.truncated)
+            if (result.reset) addProperty("reset", true)
             result.lastId?.let { addProperty("last_id", it) }
             sinceId?.let { addProperty("since_id", it) }
         }
@@ -248,6 +252,11 @@ class ExportLogsTool(
         val text = buildString {
             append("Exported ").append(result.lines).append(" line(s) (")
             append(result.size).append(" bytes) to ").append(result.path)
+            append(" [url: /exports/").append(result.path.substringAfterLast('/')).append(']')
+            if (result.reset) {
+                append(" [since_id was stale: the log buffer was cleared or restarted, so the ")
+                append("current buffer was exported instead]")
+            }
             if (result.truncated) {
                 append(" [truncated: narrow the filter or use since_id to continue]")
             }
@@ -268,7 +277,32 @@ class ExportLogsTool(
         val scanned: Int,
         val lastId: Long?,
         val truncated: Boolean,
+        val reset: Boolean = false,
     )
+
+    /**
+     * Keeps the export directory bounded: the 10 newest files are always kept, files ranked
+     * 10..20 only while they are younger than [RETAIN_WINDOW_MS], anything beyond is deleted.
+     */
+    private fun pruneExports(dir: File, keep: File) {
+        runCatching {
+            val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".log") }
+                ?.sortedByDescending { it.lastModified() }
+                ?: return
+
+            val cutoff = System.currentTimeMillis() - RETAIN_WINDOW_MS
+
+            files.forEachIndexed { index, file ->
+                if (file.absolutePath == keep.absolutePath) return@forEachIndexed
+
+                val tooOld = file.lastModified() < cutoff
+                val overCap = index >= MAX_RETAINED_EXPORTS
+                val beyondNewest = index >= ALWAYS_KEPT_EXPORTS && tooOld
+
+                if (overCap || beyondNewest) runCatching { file.delete() }
+            }
+        }
+    }
 
     private fun uniqueFile(dir: File, name: String): File {
         val stem = name.substringBeforeLast('.', name)
@@ -289,12 +323,24 @@ class ExportLogsTool(
         return candidate
     }
 
-    private companion object {
+    internal companion object {
+        /** Directory under `filesDir` that holds the exported logs (also served by the server). */
         const val EXPORT_DIR = "exports"
+
         const val DEFAULT_COUNT = 5_000
         const val MAX_COUNT = 50_000
         const val MAX_FILE_BYTES = 16L * 1024 * 1024
         const val MAX_NAME_ATTEMPTS = 1_000
+
+        /** Newest exports that are never deleted. */
+        const val ALWAYS_KEPT_EXPORTS = 10
+
+        /** Hard cap on the number of exports that may stay on disk. */
+        const val MAX_RETAINED_EXPORTS = 20
+
+        /** Beyond [ALWAYS_KEPT_EXPORTS]: files older than this are deleted. */
+        const val RETAIN_WINDOW_MS = 7L * 24 * 60 * 60 * 1000
+
         val UNSAFE_NAME_CHARS = Regex("[^A-Za-z0-9._-]")
     }
 }

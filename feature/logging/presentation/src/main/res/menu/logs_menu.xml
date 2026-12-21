@@ -15,6 +15,8 @@
         android:visible="false"
         app:showAsAction="ifRoom" />
 
+    <!-- The search mode (normal / invert / regex) is picked inside the search panel; this screen
+         follows it through the shared search data source and shows it in the toolbar subtitle -->
     <item
         android:id="@+id/search_item"
         android:icon="@drawable/ic_search"
@@ -27,57 +29,15 @@
         android:title="@string/filters"
         app:showAsAction="ifRoom" />
 
-    <item
-        android:id="@+id/crash_only_item"
-        android:title="@string/logs_crash_only"
-        android:checkable="true"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/secrets_only_item"
-        android:title="@string/logs_secrets_only"
-        android:checkable="true"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/keep_screen_on_item"
-        android:title="@string/logs_keep_screen_on"
-        android:checkable="true"
-        app:showAsAction="never" />
+    <!-- "Only crashes & errors" is a chip in the level-filter row now, "only credentials &
+         hashes" and "keep screen on" are switches in Settings -> UI: none of them is a menu
+         entry anymore, an overflow menu was the wrong place for state the user sets once -->
 
     <!-- Only shown while a "only this tag / PID / package" quick filter is active -->
     <item
         android:id="@+id/clear_quick_filters_item"
         android:title="@string/quick_filter_clear"
         android:visible="false"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/search_mode_item"
-        android:title="@string/logs_search_mode"
-        app:showAsAction="never">
-        <menu>
-            <item
-                android:id="@+id/search_mode_normal_item"
-                android:title="@string/logs_search_mode_normal"
-                android:checkable="true"
-                app:showAsAction="never" />
-            <item
-                android:id="@+id/search_mode_invert_item"
-                android:title="@string/logs_search_mode_invert"
-                android:checkable="true"
-                app:showAsAction="never" />
-            <item
-                android:id="@+id/search_mode_regex_item"
-                android:title="@string/logs_search_mode_regex"
-                android:checkable="true"
-                app:showAsAction="never" />
-        </menu>
-    </item>
-
-    <item
-        android:id="@+id/logs_stats_item"
-        android:title="@string/logs_stats_title"
         app:showAsAction="never" />
 
     <item
@@ -142,8 +102,21 @@
                 android:title="@string/virtual_display"
                 app:showAsAction="never" />
             <item
+                android:id="@+id/dns_capture_item"
+                android:title="@string/dns_capture"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/http_capture_item"
+                android:title="@string/http_proxy_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/ui_inspect_item"
+                android:title="@string/ui_inspect_title"
+                app:showAsAction="never" />
+            <!-- No icon: a bare text row in the overflow menu, the icon is what made this
+                 entry look different from the rest of the group for no reason -->
+            <item
                 android:id="@+id/save_current_log_item"
-                android:icon="@drawable/ic_save"
                 android:title="@string/save_all_logs"
                 app:showAsAction="never" />
             <item
@@ -156,6 +129,11 @@
                 app:showAsAction="never" />
         </menu>
     </item>
+
+    <item
+        android:id="@+id/logs_stats_item"
+        android:title="@string/logs_stats_title"
+        app:showAsAction="never" />
 
     <item
         android:id="@+id/exit_item"

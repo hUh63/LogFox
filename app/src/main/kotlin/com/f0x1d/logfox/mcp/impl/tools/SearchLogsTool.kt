@@ -206,12 +206,18 @@ class SearchLogsTool(
             matcher = { content -> needle.isEmpty() || content.contains(needle, ignoreCase = true) }
         }
 
+        var cursorReset = false
+
         val result = withContext(Dispatchers.Default) {
             val lines = getLogsSnapshotUseCase()
 
             // Incremental search: skip everything the caller has already seen instead of
-            // scanning the whole buffer again on every poll (O(log n) start index)
-            val start = if (sinceId == null) 0 else lines.firstIndexAfter(sinceId)
+            // scanning the whole buffer again on every poll (O(log n) start index).
+            // A cursor above the newest id means the buffer was cleared/restarted: search from
+            // the oldest buffered line and report it instead of "no matches" forever.
+            val resolved = if (sinceId == null) 0 to false else lines.resolveSince(sinceId)
+            val start = resolved.first
+            cursorReset = resolved.second
 
             var matched = 0
             var truncated = false
@@ -287,11 +293,20 @@ class SearchLogsTool(
             addProperty("returned", returned)
             addProperty("truncated", truncated)
             sinceId?.let { addProperty("since_id", it) }
+            if (cursorReset) addProperty("reset", true)
             if (contextLines > 0) addProperty("context", contextLines)
         }
 
         if (matched == 0) {
-            return ToolResult.text("No matches (scanned $scanned buffered lines).", structured)
+            val what = if (cursorReset) {
+                "No matches (scanned $scanned buffered lines). since_id #$sinceId is stale: " +
+                    "the log buffer was cleared or restarted, so the search was run over the " +
+                    "current buffer instead (reset=true)."
+            } else {
+                "No matches (scanned $scanned buffered lines)."
+            }
+
+            return ToolResult.text(what, structured)
         }
 
         ToolResult.text(

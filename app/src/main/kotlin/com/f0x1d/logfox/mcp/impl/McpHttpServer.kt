@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -45,6 +46,7 @@ import timber.log.Timber
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.OutputStreamWriter
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -82,19 +84,34 @@ internal class McpHttpServer(
     // Lets a resource report whether the hidden display is up, so an agent stops guessing
     private val virtualDisplayUseCase: VirtualDisplayUseCase,
     private val virtualDisplayLogRecorder: VirtualDisplayLogRecorder,
+    // Where `export_logs` writes its files; served back by `GET /exports/<name>` so a client
+    // can download an export without shell access to the app's private storage
+    private val exportsDir: File,
 ) {
 
     private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         Timber.e(throwable, "[MCP] Uncaught exception in server scope")
     }
 
-    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
+    /**
+     * The server's own dispatcher.
+     *
+     * The accept loop, every accepted connection and every stream used to run on
+     * `Dispatchers.IO`, whose pool is shared with the whole app: 32 connections plus 8 streams
+     * could pin most of it and starve the app's own file/database work. A private view of the
+     * same pool bounds how much this server can take.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val ioDispatcher = Dispatchers.IO.limitedParallelism(IO_PARALLELISM)
+
+    private var scope = CoroutineScope(SupervisorJob() + ioDispatcher + scopeExceptionHandler)
     private val running = AtomicBoolean(false)
 
     /** Cheap observability: exposed by /health and the server_info tool. */
     private val requestsServed = java.util.concurrent.atomic.AtomicLong()
     private val connectionsServed = java.util.concurrent.atomic.AtomicLong()
     private val responseNanos = java.util.concurrent.atomic.AtomicLong()
+    private val startedAtMs = SystemClock.elapsedRealtime()
 
     // Denominator of avg_response_ms: only non-streaming requests are timed, so a 15-minute SSE
     // stream must not be counted as one slow request here
@@ -102,6 +119,22 @@ internal class McpHttpServer(
 
     /** Non-streaming responses whose write/flush deadline expired (a stalled client). */
     private val writeTimeouts = java.util.concurrent.atomic.AtomicLong()
+
+    /** Requests rejected with 503 because no execution slot became free in time. */
+    private val rejectedBusy = java.util.concurrent.atomic.AtomicLong()
+
+    /** Streams rejected with 429 because every stream slot was taken. */
+    private val rejectedStreams = java.util.concurrent.atomic.AtomicLong()
+
+    /** How long requests waited for an execution slot: the "am I queued" signal. */
+    private val queueNanos = java.util.concurrent.atomic.AtomicLong()
+    private val queueWaits = java.util.concurrent.atomic.AtomicLong()
+
+    /** Requests currently running (holding an execution slot). */
+    private val activeRequests = java.util.concurrent.atomic.AtomicInteger()
+
+    /** Streams aborted because the client stopped reading (a write made no progress). */
+    private val streamStalls = java.util.concurrent.atomic.AtomicLong()
 
     // start() switches to an IO thread to bind. If the service is destroyed inside that
     // window, stop() sees serverSocket == null, so the freshly bound socket used to stay
@@ -126,17 +159,22 @@ internal class McpHttpServer(
     // and exhaust the shared IO pool
     private val requestSemaphore = Semaphore(MAX_CONCURRENT_REQUESTS)
 
+    // Long polling (read_logs with wait_ms / mode=live) sleeps for up to 20 s while it holds a
+    // slot. When it shared the request budget, 8 idle waits stopped every other tool call and
+    // even the /health check with a 503, so it gets a small budget of its own.
+    private val longPollSemaphore = Semaphore(MAX_CONCURRENT_LONG_POLLS)
+
     private var serverSocket: ServerSocket? = null
 
     // suspend + IO: binding a ServerSocket on the main thread throws
     // NetworkOnMainThreadException under StrictMode and blocks the UI otherwise
-    suspend fun start() = withContext(Dispatchers.IO) {
+    suspend fun start() = withContext(ioDispatcher) {
         // A stopped instance is dead for good: the manager creates a new one on restart
         check(!stopped.get()) { "server was stopped" }
 
         // stop() cancels the scope, so a restarted instance needs a fresh one
         if (scope.coroutineContext[Job]?.isActive != true) {
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
+            scope = CoroutineScope(SupervisorJob() + ioDispatcher + scopeExceptionHandler)
         }
 
         val socket = ServerSocket()
@@ -266,7 +304,7 @@ internal class McpHttpServer(
             // Only requests whose body was fully consumed may be followed by another one:
             // readRequest closes the connection itself for oversized or unauthorized bodies.
             while (running.get()) {
-                val request = readRequest(input)?.copy(connectionId = connectionId) ?: break
+                val request = readRequest(input, client)?.copy(connectionId = connectionId) ?: break
 
                 requestsServed.incrementAndGet()
 
@@ -293,6 +331,7 @@ internal class McpHttpServer(
                     // so 32 idle /logs streams could occupy all MAX_CLIENTS slots forever
                     if (activeStreams.incrementAndGet() > MAX_CONCURRENT_STREAMS) {
                         activeStreams.decrementAndGet()
+                        rejectedStreams.incrementAndGet()
 
                         writeJson(
                             output,
@@ -305,30 +344,52 @@ internal class McpHttpServer(
                     }
 
                     try {
-                        route(request, routeOutput)
+                        route(request, routeOutput, client)
                     } finally {
                         activeStreams.decrementAndGet()
                     }
                 } else {
-                    val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
-                        requestSemaphore.acquire()
-                    } != null
+                    // Metadata requests (/health, /tools, initialize, ...) take no permit at all
+                    // and long polls (read_logs with wait_ms / mode=live) are admitted against
+                    // their own budget: with one shared budget, 8 sleeping read_logs calls
+                    // answered every other tool call - and /health - with a 503.
+                    val semaphore = admissionSemaphore(request)
 
-                    if (!admitted) {
-                        writeJson(
-                            output,
-                            JsonObject().apply { addProperty("error", "Server busy, retry later") },
-                            status = "503 Service Unavailable",
-                            extraHeaders = mapOf("Connection" to "close"),
-                        )
+                    if (semaphore == null) {
+                        if (!routeGuarded(client, request, routeOutput)) break
+                    } else {
+                        val queueStart = SystemClock.elapsedRealtime()
+                        val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
+                            semaphore.acquire()
+                        } != null
 
-                        break
-                    }
+                        if (!admitted) {
+                            rejectedBusy.incrementAndGet()
 
-                    try {
-                        routeWithWriteDeadline(client, request, routeOutput)
-                    } finally {
-                        requestSemaphore.release()
+                            writeJson(
+                                output,
+                                JsonObject().apply { addProperty("error", "Server busy, retry later") },
+                                status = "503 Service Unavailable",
+                                extraHeaders = mapOf("Connection" to "close"),
+                            )
+
+                            break
+                        }
+
+                        queueNanos.addAndGet(SystemClock.elapsedRealtime() - queueStart)
+                        queueWaits.incrementAndGet()
+                        activeRequests.incrementAndGet()
+
+                        var handled = true
+
+                        try {
+                            handled = routeGuarded(client, request, routeOutput)
+                        } finally {
+                            activeRequests.decrementAndGet()
+                            semaphore.release()
+                        }
+
+                        if (!handled) break
                     }
                 }
 
@@ -373,7 +434,7 @@ internal class McpHttpServer(
      */
     private suspend fun routeWithWriteDeadline(client: Socket, request: HttpRequest, output: OutputStream) {
         coroutineScope {
-            val job = launch { route(request, output) }
+            val job = launch { route(request, output, client) }
 
             if (withTimeoutOrNull(WRITE_DEADLINE_MS) { job.join() } == null) {
                 runCatching { client.close() }
@@ -381,6 +442,106 @@ internal class McpHttpServer(
                 throw WriteDeadlineException()
             }
         }
+    }
+
+    /**
+     * Runs the request handler and answers 500 when it throws something unexpected.
+     *
+     * A Throwable escaping `route` used to reach the connection handler, which only logged it
+     * and closed the socket: the client saw a bare EOF and - for a non-idempotent call
+     * (clear_logs, notes) - could not tell whether the work had happened, so it retried.
+     *
+     * @return false when the connection must not be reused any more
+     */
+    private suspend fun routeGuarded(
+        client: Socket,
+        request: HttpRequest,
+        output: OutputStream,
+    ): Boolean = try {
+        routeWithWriteDeadline(client, request, output)
+        true
+    } catch (deadline: WriteDeadlineException) {
+        throw deadline
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Timber.e(throwable, "[MCP] ${request.method} ${request.path} failed")
+
+        runCatching {
+            writeJson(
+                output,
+                JsonObject().apply {
+                    addProperty("error", "Internal error (${throwable.javaClass.simpleName})")
+                },
+                status = "500 Internal Server Error",
+                extraHeaders = mapOf("Connection" to "close"),
+            )
+        }
+
+        false
+    }
+
+    /**
+     * Which budget a non-streaming request is admitted against, or `null` for "no permit".
+     *
+     * - `null`: metadata requests, which only read in-memory state. They used to need a request
+     *   permit, so a busy tool budget made `/health`, `/tools` and the `initialize` handshake
+     *   answer 503 and a client concluded the server was down.
+     * - [longPollSemaphore]: a call that sleeps waiting for device output instead of working.
+     * - [requestSemaphore]: everything that actually runs a tool.
+     */
+    private fun admissionSemaphore(request: HttpRequest): Semaphore? = when {
+        isMetaRequest(request) -> null
+        isLongPollRequest(request) -> longPollSemaphore
+        else -> requestSemaphore
+    }
+
+    private fun isMetaRequest(request: HttpRequest): Boolean {
+        if (request.method == METHOD_OPTIONS) return true
+
+        val path = request.path
+
+        if (path == "/health" || path == "/help" || path == "/" || path == "/tools" || path == "/filters") {
+            return true
+        }
+
+        // POST /messages answers 202 at once and takes a permit of its own for the work
+        if (path == "/messages" || path == "/mcp/messages") return true
+
+        if (path == "/mcp") {
+            if (request.method == "DELETE") return true
+
+            // JSON-RPC metadata: initialize / ping / tools/list / resources/list. Only a
+            // tools/call or a resources/read can run work, and both are recognised by the
+            // method name in the body - a false positive merely costs a permit.
+            if (request.method == "POST") {
+                val body = request.body
+
+                return !body.contains(METHOD_TOOLS_CALL_QUOTED) &&
+                    !body.contains(METHOD_RESOURCES_READ_QUOTED)
+            }
+        }
+
+        return false
+    }
+
+    /**
+     * A call that blocks on device output rather than working: `read_logs` with `wait_ms` or
+     * `mode=live`. Only those move to the long-poll budget - a plain `read_logs` snapshot is a
+     * normal request and keeps using the request budget.
+     */
+    private fun isLongPollRequest(request: HttpRequest): Boolean {
+        val body = request.body
+
+        if (!body.contains(LONG_WAIT_WAIT_MS_QUOTED) && !body.contains(LONG_WAIT_LIVE_QUOTED)) return false
+
+        val name = if (request.path.startsWith("/tools/") && request.path.endsWith("/call")) {
+            request.path.removePrefix("/tools/").removeSuffix("/call")
+        } else {
+            TOOL_READ_LOGS.takeIf { body.contains("\"$TOOL_READ_LOGS\"") }
+        }
+
+        return tools[name]?.isLongPolling == true
     }
 
     /**
@@ -457,7 +618,7 @@ internal class McpHttpServer(
         return LAN_HOST.matches(host)
     }
 
-    private suspend fun route(request: HttpRequest, output: OutputStream) {
+    private suspend fun route(request: HttpRequest, output: OutputStream, client: Socket) {
         val path = request.path
 
         Timber.d("[MCP] ${request.method} $path")
@@ -488,7 +649,9 @@ internal class McpHttpServer(
             return
         }
 
-        if (!isAuthorized(request)) {
+        // Both checks already ran while the request was read (before the body was allocated), so
+        // the answer reuses that verdict instead of hashing the token a second time per request
+        if (!request.authorized) {
             writeJson(
                 output,
                 JsonObject().apply { addProperty("error", "Unauthorized") },
@@ -499,7 +662,7 @@ internal class McpHttpServer(
             return
         }
 
-        if (!isAllowedOrigin(request)) {
+        if (!request.originAllowed) {
             // A browser always sends Origin. Rejecting it stops any visited web page from
             // firing a "simple request" (no preflight) at /logs/clear or reading /logs via
             // DNS rebinding
@@ -536,12 +699,23 @@ internal class McpHttpServer(
                         "avg_response_ms",
                         if (timed == 0L) 0L else responseNanos.get() / timed / 1_000_000,
                     )
+                    // Time spent waiting for an execution slot: the difference between
+                    // "queued" and "busy scanning"
+                    val waits = queueWaits.get()
+                    addProperty("avg_queue_ms", if (waits == 0L) 0L else queueNanos.get() / waits / 1_000_000)
+                    addProperty("active_requests", activeRequests.get())
+                    addProperty("long_polls_active", MAX_CONCURRENT_LONG_POLLS - longPollSemaphore.availablePermits)
                     // One look at /health is enough to tell "queued" from "busy scanning"
                     addProperty("active_streams", activeStreams.get())
                     addProperty("free_request_slots", requestSemaphore.availablePermits)
                     addProperty("free_client_slots", clientSemaphore.availablePermits)
                     addProperty("sessions", sessions.size)
                     addProperty("write_timeouts", writeTimeouts.get())
+                    addProperty("stream_stalls", streamStalls.get())
+                    addProperty("rejected_busy", rejectedBusy.get())
+                    addProperty("rejected_streams", rejectedStreams.get())
+                    addProperty("uptime_s", (SystemClock.elapsedRealtime() - startedAtMs) / 1_000)
+                    addProperty("buffer_lines", bufferedLineCount())
                 },
             )
 
@@ -554,7 +728,7 @@ internal class McpHttpServer(
                 mapOf("Cache-Control" to "no-cache", "Connection" to "close"),
             )
 
-            path == "/sse" || path == "/mcp/sse" -> handleSse(output)
+            path == "/sse" || path == "/mcp/sse" -> handleSse(output, client)
 
             path == "/messages" || path == "/mcp/messages" -> {
                 if (request.method == "POST") {
@@ -584,6 +758,27 @@ internal class McpHttpServer(
 
             path == "/mcp" && request.method == "DELETE" -> handleMcpDelete(request, output)
 
+            // `GET /exports/<name>` downloads a file that `export_logs` wrote. The export tool
+            // used to answer with a path inside the app's private storage that no client could
+            // read: the answer was useless without shell access.
+            path.startsWith("/exports/") && request.method == "GET" -> handleExportDownload(path, output)
+
+            path.startsWith("/exports/") -> writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Method Not Allowed") },
+                status = "405 Method Not Allowed",
+                extraHeaders = mapOf("Allow" to "GET", "Connection" to "close"),
+            )
+
+            // /logs is a one-way SSE stream: only GET opens it. A POST used to be accepted and
+            // then held a stream slot until the client gave up.
+            path == "/logs" && request.method != "GET" -> writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Method Not Allowed") },
+                status = "405 Method Not Allowed",
+                extraHeaders = mapOf("Allow" to "GET", "Connection" to "close"),
+            )
+
             path == "/logs" -> {
                 // Optional server-side filters: a client that only cares about errors stops
                 // receiving (and paying for) every debug line at the source.
@@ -599,6 +794,7 @@ internal class McpHttpServer(
                 } else {
                     handleLogsSse(
                         output = output,
+                        client = client,
                         level = level,
                         tagFilter = request.query["tag"]?.trim()?.takeIf { it.isNotEmpty() },
                     )
@@ -644,7 +840,50 @@ internal class McpHttpServer(
 
     // region MCP transport
 
-    private suspend fun handleSse(output: OutputStream) {
+    /**
+     * Closes the socket of a stream that makes no write progress.
+     *
+     * A socket has a read timeout but no write timeout: with a client that stops reading (closed
+     * lid, frozen app, paused emulator) `flush()` blocks for up to [STREAM_MAX_LIFETIME_MS] while
+     * the stream holds a thread and a stream slot. Closing the socket makes the blocked write
+     * throw, which ends the stream and frees the slot. One watchdog per stream, always cancelled
+     * with it.
+     */
+    private inner class StreamWriteWatchdog(private val client: Socket) {
+        @Volatile
+        private var lastProgressAt = SystemClock.elapsedRealtime()
+
+        private var job: Job? = null
+
+        /** Recorded after every successful write/flush. */
+        fun progress() {
+            lastProgressAt = SystemClock.elapsedRealtime()
+        }
+
+        fun start() {
+            job = scope.launch {
+                while (running.get()) {
+                    delay(WRITE_STALL_TICK_MS)
+
+                    if (SystemClock.elapsedRealtime() - lastProgressAt > WRITE_STALL_MS) {
+                        streamStalls.incrementAndGet()
+
+                        Timber.w("[MCP] Stream write stalled for %d ms, closing the socket", WRITE_STALL_MS)
+                        runCatching { client.close() }
+
+                        return@launch
+                    }
+                }
+            }
+        }
+
+        fun stop() {
+            job?.cancel()
+            job = null
+        }
+    }
+
+    private suspend fun handleSse(output: OutputStream, client: Socket) {
         val session = McpSession(UUID.randomUUID().toString())
 
         sessions[session.id] = session
@@ -653,15 +892,20 @@ internal class McpHttpServer(
         // used to turn into three syscalls on the raw socket
         val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
 
+        val watchdog = StreamWriteWatchdog(client)
+        watchdog.start()
+
         try {
             // Both writes are inside try: they used to sit outside, so a client that
             // disconnected immediately left a session in the map forever and every later
             // POST kept pushing responses into a channel nobody reads
             writeSseHeaders(buffered)
+            watchdog.progress()
             // The client posts to the URL we hand out here, so it must carry the token
             val endpointSuffix = token.takeIf { it.isNotEmpty() }?.let { "&token=$it" }.orEmpty()
 
             writeEvent(buffered, EVENT_ENDPOINT, "/messages?sessionId=${session.id}$endpointSuffix")
+            watchdog.progress()
 
             Timber.d("[MCP] SSE opened, sessionId=${session.id}")
 
@@ -682,8 +926,10 @@ internal class McpHttpServer(
                 if (response == null) {
                     buffered.write(SSE_KEEPALIVE_BYTES)
                     buffered.flush()
+                    watchdog.progress()
                 } else {
                     writeEvent(buffered, EVENT_MESSAGE, gson.toJson(response))
+                    watchdog.progress()
                 }
             }
         } catch (throwable: Throwable) {
@@ -691,6 +937,8 @@ internal class McpHttpServer(
 
             Timber.d("[MCP] SSE closed for ${session.id}: ${throwable.message}")
         } finally {
+            watchdog.stop()
+
             sessions.remove(session.id)
             session.channel.close()
 
@@ -731,6 +979,15 @@ internal class McpHttpServer(
             return
         }
 
+        if (jsonNestingTooDeep(request.body)) {
+            writeJson(
+                output,
+                errorResponse(null, -32700, "JSON nesting too deep (max $MAX_JSON_DEPTH)"),
+                status = "400 Bad Request",
+            )
+            return
+        }
+
         val message = parseJson(request.body)
 
         if (message == null) {
@@ -749,10 +1006,14 @@ internal class McpHttpServer(
         scope.launch {
             // The HTTP request's permit is released as soon as 202 is written, so the work done
             // here must take a permit of its own: otherwise a single SSE connection could run
-            // unlimited concurrent tool calls outside the request budget
-            val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) { requestSemaphore.acquire() } != null
+            // unlimited concurrent tool calls outside the request budget.
+            // A long poll takes the long-poll budget instead, exactly like the /mcp path.
+            val admission = admissionSemaphore(request) ?: requestSemaphore
+            val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) { admission.acquire() } != null
 
             if (!admitted) {
+                rejectedBusy.incrementAndGet()
+
                 runCatching {
                     withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
                         session.channel.send(
@@ -786,6 +1047,8 @@ internal class McpHttpServer(
                 } catch (cancelled: RequestCancelledException) {
                     // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
                     null
+                } catch (duplicate: DuplicateRequestException) {
+                    errorResponse(message.get("id"), -32600, "Duplicate in-flight request id")
                 } catch (e: Throwable) {
                     // Throwable, not Exception: an Error (OOM while building a big result, ...)
                     // escaping this detached launch killed the whole process (the scope has a
@@ -799,7 +1062,7 @@ internal class McpHttpServer(
                     errorResponse(message.get("id"), -32603, "Internal error (${e::class.java.simpleName})")
                 }
             } finally {
-                requestSemaphore.release()
+                admission.release()
             }
 
             if (response != null) {
@@ -840,6 +1103,15 @@ internal class McpHttpServer(
             writeJson(
                 output,
                 errorResponse(null, -32600, "JSON-RPC batches are not supported by protocol $PROTOCOL_VERSION"),
+                status = "400 Bad Request",
+            )
+            return
+        }
+
+        if (jsonNestingTooDeep(request.body)) {
+            writeJson(
+                output,
+                errorResponse(null, -32700, "JSON nesting too deep (max $MAX_JSON_DEPTH)"),
                 status = "400 Bad Request",
             )
             return
@@ -913,6 +1185,10 @@ internal class McpHttpServer(
         } catch (cancelled: RequestCancelledException) {
             // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
             null
+        } catch (duplicate: DuplicateRequestException) {
+            // The same id is still running: answering -32600 tells the client that the first
+            // request is alive instead of silently replacing it
+            errorResponse(message.get("id"), -32600, "Duplicate in-flight request id")
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Timber.e(e, "[MCP] /mcp error")
@@ -980,6 +1256,14 @@ internal class McpHttpServer(
             return errorResponse(id, -32600, "Invalid Request")
         }
 
+        // JSON-RPC 2.0 requires jsonrpc:"2.0". Only a *present but wrong* value is rejected: a
+        // client that omits the field entirely keeps working exactly as it did.
+        val jsonrpc = message.stringOrNull("jsonrpc")
+
+        if (jsonrpc != null && jsonrpc != JSONRPC_VERSION) {
+            return errorResponse(id, -32600, "Invalid Request: jsonrpc must be \"$JSONRPC_VERSION\"")
+        }
+
         // Notifications never receive a response
         if (id == null || id.isJsonNull) {
             // notifications/cancelled is the one notification with a side effect: abort the
@@ -999,7 +1283,7 @@ internal class McpHttpServer(
             )
             METHOD_PING -> successResponse(id, JsonObject())
             METHOD_TOOLS_LIST -> successResponse(id, toolsListJson())
-            METHOD_TOOLS_CALL -> successResponse(id, callTool(message.objOrNull("params")))
+            METHOD_TOOLS_CALL -> handleToolsCall(id, message.objOrNull("params"))
             METHOD_RESOURCES_LIST -> successResponse(id, resourcesListJson())
             METHOD_RESOURCES_READ -> {
                 val params = message.objOrNull("params")
@@ -1027,6 +1311,9 @@ internal class McpHttpServer(
     /** Raised when notifications/cancelled aborted the request that is running now. */
     private class RequestCancelledException : Exception()
 
+    /** Raised when a JSON-RPC id that is still in flight is sent again. */
+    private class DuplicateRequestException : Exception()
+
     /** In-flight JSON-RPC requests by id, so notifications/cancelled can find and cancel one. */
     private val inFlightRequests = ConcurrentHashMap<String, Job>()
 
@@ -1053,10 +1340,22 @@ internal class McpHttpServer(
         val key = requestKey(scope, id) ?: return block()
 
         return coroutineScope {
-            val deferred = async { block() }
+            // The map points at a Job of our own, which is the parent of the work. Two things
+            // follow: notifications/cancelled still reaches the running work through it, and a
+            // duplicate id is rejected before any work starts - putting the deferred in
+            // unconditionally let the second request overwrite (and orphan) the first one, so
+            // neither could be cancelled and the wrong entry was removed afterwards.
+            val slot = Job(coroutineContext[Job])
 
-            inFlightRequests[key] = deferred
-            deferred.invokeOnCompletion { inFlightRequests.remove(key, deferred) }
+            if (inFlightRequests.putIfAbsent(key, slot) != null) {
+                slot.cancel()
+
+                throw DuplicateRequestException()
+            }
+
+            slot.invokeOnCompletion { inFlightRequests.remove(key, slot) }
+
+            val deferred = async(slot) { block() }
 
             try {
                 deferred.await()
@@ -1102,20 +1401,45 @@ internal class McpHttpServer(
         addProperty("instructions", "Use read_logs to read Android logcat logs, get_stored_logs for stored crash/recording logs.")
     }
 
-    private suspend fun callTool(params: JsonObject?): JsonObject {
+    /**
+     * `tools/call`: validates the envelope before anything runs.
+     *
+     * An unknown tool and a non-object `arguments` value are protocol errors (-32602) in the MCP
+     * specification - the tool never ran. Answering them with a tool *result* (`isError: true`)
+     * left a client unable to tell "my call was malformed" from "the tool failed": the first
+     * needs a fix on its side, the second is data. The message still lists the available tools.
+     */
+    private suspend fun handleToolsCall(id: JsonElement, params: JsonObject?): JsonObject {
         val name = params?.stringOrNull("name")
 
         if (name.isNullOrEmpty()) {
-            return toolErrorJson("Missing tool name")
+            return errorResponse(id, -32602, "Invalid params: missing tool name")
         }
 
+        if (!tools.containsKey(name)) {
+            return errorResponse(id, -32602, "Unknown tool: $name (available: ${tools.keys.joinToString()})")
+        }
+
+        val arguments = params?.get("arguments")
+
+        if (arguments != null && !arguments.isJsonNull && !arguments.isJsonObject) {
+            return errorResponse(id, -32602, "Invalid params: arguments must be an object")
+        }
+
+        return successResponse(id, callTool(params))
+    }
+
+    private suspend fun callTool(params: JsonObject?): JsonObject {
+        val name = params?.stringOrNull("name").orEmpty()
         val tool = tools[name]
 
         if (tool == null) {
+            // handleToolsCall already answered -32602 for an unknown tool; this is the safety
+            // net for a direct callTool (a resource resolving a tool by name)
             return toolErrorJson("Unknown tool: $name (available: ${tools.keys.joinToString()})")
         }
 
-        val arguments = params.objOrNull("arguments") ?: JsonObject()
+        val arguments = params?.objOrNull("arguments") ?: JsonObject()
 
         val result = tool.call(arguments)
 
@@ -1214,7 +1538,13 @@ internal class McpHttpServer(
     private suspend fun virtualDisplayJson(): JsonObject {
         val now = SystemClock.elapsedRealtime()
 
-        val windowVisible = runCatching { virtualDisplayUseCase.isLogWindowVisible() }.getOrDefault(false)
+        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+        // Real state: the process-local flag is false after a restart while the window is still
+        // on the display, and true for a window that was killed from outside. Nothing running
+        // means nothing to show.
+        val windowVisible = displayId != null &&
+            runCatching { virtualDisplayUseCase.logWindowOnDisplay() }.getOrDefault(false)
         val logRecording = virtualDisplayLogRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
 
         virtualDisplayCache?.let { (at, value) ->
@@ -1230,7 +1560,6 @@ internal class McpHttpServer(
             }
         }
 
-        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
         val size = if (displayId != null) {
             runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull()
         } else {
@@ -1262,6 +1591,17 @@ internal class McpHttpServer(
             }
         }
     }
+
+    /**
+     * Lines currently buffered, for `/health`.
+     *
+     * Bounded: the flow is not a state holder, so a stalled upstream must not make a health
+     * check hang. An unknown count (-1) is more useful than a hung endpoint.
+     */
+    private suspend fun bufferedLineCount(): Int =
+        withTimeoutOrNull(HEALTH_BUFFER_LOOKUP_MS) {
+            getLogsFlowUseCase().firstOrNull()?.size
+        } ?: -1
 
     @Volatile
     private var notesResourceCache: Pair<Long, JsonElement?>? = null
@@ -1315,7 +1655,7 @@ internal class McpHttpServer(
             add("content", blocksJson(result.content))
 
             // Protocol 2025-06-18: machine-readable payload alongside the text. It used to be
-            // exempt from MAX_CONTENT_CHARS, so a tool whose text was truncated (a notes search,
+            // exempt from MAX_CONTENT_BYTES, so a tool whose text was truncated (a notes search,
             // stored_logs) still shipped the whole payload a second time in structured form.
             result.structured?.takeIf(::fitsStructuredBudget)?.let { add("structuredContent", it) }
         }
@@ -1350,22 +1690,39 @@ internal class McpHttpServer(
         // writeJson then repeated. A counting writer measures without allocating the text.
         val counter = CountingWriter()
         gson.toJson(structured, counter)
-        val length = counter.count
+        val bytes = counter.bytes
 
-        if (length <= MAX_CONTENT_CHARS) return true
+        if (bytes <= MAX_CONTENT_BYTES) return true
 
-        Log.w(TAG, "Dropping structuredContent of $length chars (budget $MAX_CONTENT_CHARS)")
+        Log.w(TAG, "Dropping structuredContent of $bytes bytes (budget $MAX_CONTENT_BYTES)")
 
         return false
     }
 
-    /** Sink that only counts characters, used to measure JSON payloads without building them. */
+    /**
+     * Sink that only counts UTF-8 bytes, used to measure JSON payloads without building them.
+     *
+     * Bytes, not chars: the budget is a wire budget, and a payload of Chinese text or emoji is
+     * up to 3 bytes per UTF-16 char.
+     */
     private class CountingWriter : java.io.Writer() {
-        var count: Long = 0L
+        var bytes: Long = 0L
             private set
 
         override fun write(cbuf: CharArray, off: Int, len: Int) {
-            count += len
+            var added = 0
+
+            for (index in off until off + len) {
+                val code = cbuf[index].code
+
+                added += when {
+                    code < 0x80 -> 1
+                    code < 0x800 -> 2
+                    else -> 3
+                }
+            }
+
+            bytes += added
         }
 
         override fun flush() = Unit
@@ -1410,21 +1767,22 @@ internal class McpHttpServer(
             val text = block.text ?: block.data?.toString().orEmpty()
             // Count what actually goes on the wire: a control character becomes a 6-char
             // escape (logcat stacks/binary dumps are full of them), so a budget on raw chars
-            // let a 256k-char text grow to ~1.5 MB of JSON
-            val cost = McpLogLine.jsonEscapedLength(text)
-            val remaining = MAX_CONTENT_CHARS - used
+            // let a 256k-char text grow to ~1.5 MB of JSON. The budget is in UTF-8 bytes, so
+            // the cap means the same thing for ASCII, Chinese and emoji.
+            val cost = McpLogLine.jsonEscapedUtf8Length(text)
+            val remaining = MAX_CONTENT_BYTES - used
 
             if (cost > remaining) {
-                // The budget is in escaped characters: taking `remaining` RAW chars could
-                // still be up to 6x over it for control-character-heavy text
+                // The budget is in escaped bytes: taking `remaining` RAW chars could still be
+                // up to 6x over it for control-character-heavy text
                 val prefix = takeWithinEscapedBudget(text, remaining)
                 add(textBlockJson(prefix))
-                used += McpLogLine.jsonEscapedLength(prefix)
+                used += McpLogLine.jsonEscapedUtf8Length(prefix)
 
-                val notice = "\n[TRUNCATED: response exceeded $MAX_CONTENT_CHARS characters, " +
+                val notice = "\n[TRUNCATED: response exceeded $MAX_CONTENT_BYTES bytes, " +
                     "narrow the query (count/limit/since_id)]"
                 add(textBlockJson(notice))
-                used += McpLogLine.jsonEscapedLength(notice)
+                used += McpLogLine.jsonEscapedUtf8Length(notice)
 
                 break
             }
@@ -1439,10 +1797,10 @@ internal class McpHttpServer(
         addProperty("text", text)
     }
 
-    /** Longest prefix of [text] whose JSON-escaped length fits [budget]. */
+    /** Longest prefix of [text] whose JSON-escaped UTF-8 length fits [budget]. */
     private fun takeWithinEscapedBudget(text: String, budget: Int): String {
         if (budget <= 0) return ""
-        if (McpLogLine.jsonEscapedLength(text) <= budget) return text
+        if (McpLogLine.jsonEscapedUtf8Length(text) <= budget) return text
 
         var low = 0
         var high = text.length
@@ -1450,7 +1808,7 @@ internal class McpHttpServer(
         while (low < high) {
             val mid = (low + high + 1) ushr 1
 
-            if (McpLogLine.jsonEscapedLength(text.substring(0, mid)) <= budget) low = mid else high = mid - 1
+            if (McpLogLine.jsonEscapedUtf8Length(text.substring(0, mid)) <= budget) low = mid else high = mid - 1
         }
 
         // Never split a surrogate pair
@@ -1465,6 +1823,7 @@ internal class McpHttpServer(
 
     private suspend fun handleLogsSse(
         output: OutputStream,
+        client: Socket,
         level: LogLevel? = null,
         tagFilter: String? = null,
     ) {
@@ -1473,6 +1832,12 @@ internal class McpHttpServer(
         val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
 
         writeSseHeaders(buffered)
+
+        // A client that stops reading blocks flush() for the whole stream lifetime. Started
+        // right before the loop that owns the matching `stop()` in its finally, so a failure
+        // above cannot leave a watchdog running.
+        val watchdog = StreamWriteWatchdog(client)
+        watchdog.progress()
 
         Timber.d("[MCP] GET /logs")
 
@@ -1550,6 +1915,8 @@ internal class McpHttpServer(
         // Bounded lifetime: see handleSse - a non-reading client blocks flush() forever
         val deadline = SystemClock.elapsedRealtime() + STREAM_MAX_LIFETIME_MS
 
+        watchdog.start()
+
         try {
             while (running.get() && SystemClock.elapsedRealtime() < deadline) {
                 val wait = if (pendingEvents > 0) SSE_FLUSH_INTERVAL_MS else SSE_KEEPALIVE_MS
@@ -1563,10 +1930,12 @@ internal class McpHttpServer(
                 if (line == null) {
                     if (pendingEvents > 0) {
                         writer.flush()
+                        watchdog.progress()
                         pendingEvents = 0
                     } else {
                         writer.write(SSE_KEEPALIVE_TEXT)
                         writer.flush()
+                        watchdog.progress()
                     }
                 } else {
                     eventBuilder.setLength(0)
@@ -1580,6 +1949,7 @@ internal class McpHttpServer(
 
                     if (pendingEvents >= SSE_BATCH_MAX_EVENTS) {
                         writer.flush()
+                        watchdog.progress()
                         pendingEvents = 0
                     }
                 }
@@ -1589,11 +1959,83 @@ internal class McpHttpServer(
 
             Timber.d("[MCP] /logs stream closed: ${throwable.message}")
         } finally {
+            watchdog.stop()
+
             runCatching { writer.flush() }
             collecting.cancel()
             lines.close()
         }
     }
+
+    /**
+     * `GET /exports/<name>`: the file that `export_logs` wrote.
+     *
+     * The name comes from the URL, so it is whitelisted and then resolved canonically: a path
+     * that escapes `filesDir/exports` (`..`, an absolute path, an encoded separator) is refused
+     * before the file is touched. The body is streamed, but the whole response stays inside the
+     * non-streaming budget (a request permit plus [WRITE_DEADLINE_MS]) and the connection is
+     * closed afterwards, so a slow reader cannot camp on a stream slot.
+     */
+    private suspend fun handleExportDownload(path: String, output: OutputStream) {
+        val name = path.removePrefix("/exports/")
+
+        if (!isSafeExportName(name)) {
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Invalid export name") },
+                status = "400 Bad Request",
+                extraHeaders = mapOf("Connection" to "close"),
+            )
+
+            return
+        }
+
+        val directory = exportsDir.canonicalFile
+        val file = File(directory, name).canonicalFile
+
+        // Canonical form: only a file that really lives in the export directory is served
+        if (file.parentFile != directory || !file.isFile) {
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Not found: $path") },
+                status = "404 Not Found",
+                extraHeaders = mapOf("Connection" to "close"),
+            )
+
+            return
+        }
+
+        val size = file.length().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+        writeHead(
+            output,
+            "200 OK",
+            CONTENT_TYPE_TEXT,
+            size,
+            mapOf("Connection" to "close", "Cache-Control" to "no-store"),
+        )
+
+        file.inputStream().use { input ->
+            val buffer = ByteArray(EXPORT_COPY_BUFFER_BYTES)
+
+            while (true) {
+                val count = input.read(buffer)
+
+                if (count <= 0) break
+
+                output.write(buffer, 0, count)
+            }
+        }
+
+        output.flush()
+    }
+
+    /** Letters, digits and `. _ -` only, `.log` suffix, no path separator and no `..`. */
+    private fun isSafeExportName(name: String): Boolean =
+        name.length in 5..MAX_EXPORT_NAME_CHARS &&
+            name.endsWith(EXPORT_SUFFIX) &&
+            !name.contains("..") &&
+            EXPORT_NAME.matches(name)
 
     /**
      * REST alias for a tool call.
@@ -1828,8 +2270,8 @@ internal class McpHttpServer(
 
     private class WriteDeadlineException : Exception()
 
-    private fun readRequest(input: BufferedInputStream): HttpRequest? = try {
-        readRequestInner(input)
+    private fun readRequest(input: BufferedInputStream, socket: Socket): HttpRequest? = try {
+        readRequestInner(input, socket)
     } catch (tooLong: LineTooLongException) {
         // A header line over the limit used to end the header block mid-way: the rest of the
         // headers was read as the body, or as the next request line on a reused socket
@@ -1844,10 +2286,10 @@ internal class McpHttpServer(
         null
     }
 
-    private fun readRequestInner(input: BufferedInputStream): HttpRequest? {
+    private fun readRequestInner(input: BufferedInputStream, socket: Socket): HttpRequest? {
         val headerDeadline = SystemClock.elapsedRealtime() + HEADER_PHASE_TIMEOUT_MS
 
-        val requestLine = readLine(input, headerDeadline) ?: return null
+        val requestLine = readLine(input, headerDeadline, socket) ?: return null
         val parts = requestLine.split(' ')
 
         if (parts.size < 2) {
@@ -1863,7 +2305,7 @@ internal class McpHttpServer(
         var headerBytes = requestLine.length + 2
 
         while (true) {
-            val line = readLine(input, headerDeadline) ?: break
+            val line = readLine(input, headerDeadline, socket) ?: break
 
             if (line.isEmpty()) {
                 break
@@ -1964,18 +2406,30 @@ internal class McpHttpServer(
         // let any device on the LAN (no token needed) make the app reserve up to
         // MAX_BODY_BYTES per connection - 32 concurrent ones were enough to OOM the process.
         // The body is never read for a request that is going to be rejected anyway.
-        if (!isAuthorized(unread) || !isAllowedOrigin(unread)) {
+        //
+        // The verdict is carried on the request so route() does not hash the token a second
+        // time for the same request.
+        val authorized = isAuthorized(unread)
+        val originAllowed = isAllowedOrigin(unread)
+        val checked = unread.copy(authorized = authorized, originAllowed = originAllowed)
+
+        if (!authorized || !originAllowed) {
             // Rejected before the body was read: the leftover bytes must not be parsed as a
             // follow-up request on this socket
-            return unread.copy(keepAlive = false)
+            return checked.copy(keepAlive = false)
         }
 
-        return unread.copy(
-            body = readBody(input, contentLength, SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS),
+        return checked.copy(
+            body = readBody(
+                input,
+                contentLength,
+                SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS,
+                socket,
+            ),
         )
     }
 
-    private fun readBody(input: BufferedInputStream, length: Int, deadlineAt: Long): String {
+    private fun readBody(input: BufferedInputStream, length: Int, deadlineAt: Long, socket: Socket): String {
         if (length <= 0) {
             return ""
         }
@@ -1985,6 +2439,11 @@ internal class McpHttpServer(
         var checks = 0
 
         while (read < length) {
+            // Every blocking read is bounded by what is left of the body budget, so the whole
+            // body can never take longer than BODY_PHASE_TIMEOUT_MS - a trickling client used to
+            // stay under the idle socket timeout and stretch this phase for minutes
+            armReadDeadline(socket, deadlineAt)
+
             val count = input.read(buffer, read, length - read)
 
             if (count < 0) {
@@ -2002,37 +2461,71 @@ internal class McpHttpServer(
         return String(buffer, 0, read, Charsets.UTF_8)
     }
 
-    private fun readLine(input: BufferedInputStream, deadlineAt: Long = Long.MAX_VALUE): String? {
+    /**
+     * Bounds the *next* blocking read by what is left of [deadlineAt].
+     *
+     * A socket read timeout only fires between reads, so a client that sent one byte every 14 s
+     * (just under [SOCKET_TIMEOUT_MS]) kept a connection slot alive for minutes: the deadline was
+     * only checked every 32 bytes *after* they had already arrived. Arming `soTimeout` with the
+     * remaining budget makes the next read itself fail when the budget runs out, so a trickle can
+     * no longer stretch a phase beyond its deadline.
+     */
+    private fun armReadDeadline(socket: Socket, deadlineAt: Long) {
+        val remaining = deadlineAt - SystemClock.elapsedRealtime()
+
+        runCatching {
+            socket.soTimeout = remaining.coerceIn(1L, SOCKET_TIMEOUT_MS.toLong()).toInt()
+        }
+    }
+
+    /**
+     * Reads one CRLF/LF terminated line.
+     *
+     * Reads whole chunks from the buffered stream instead of one byte at a time: the header
+     * parser used to make one `read()` call per character (an HTTP request head is a few hundred
+     * of them). Bytes after the newline stay in [input]'s own buffer for the next call.
+     */
+    private fun readLine(
+        input: BufferedInputStream,
+        deadlineAt: Long = Long.MAX_VALUE,
+        socket: Socket? = null,
+    ): String? {
         val buffer = ByteArrayOutputStream(128)
+        val chunk = ByteArray(LINE_READ_CHUNK_BYTES)
         var checked = 0
 
         while (true) {
-            val byte = input.read()
+            if (socket != null) armReadDeadline(socket, deadlineAt)
 
-            // Checked every 32 bytes: reading a char is already a syscall, reading the clock
-            // for each of them would double the cost of the header parser
-            if ((++checked and 0x1F) == 0 && SystemClock.elapsedRealtime() > deadlineAt) {
-                throw HeaderTimeoutException()
-            }
+            val count = input.read(chunk)
 
-            if (byte == -1) {
+            if (count < 0) {
                 return if (buffer.size() == 0) null else buffer.toString("UTF-8")
             }
 
-            if (byte == '\n'.code) {
-                break
-            }
+            for (index in 0 until count) {
+                val byte = chunk[index].toInt() and 0xFF
 
-            if (byte != '\r'.code) {
-                // A request line / header without a newline used to grow this buffer until
-                // the process ran out of memory. Refuse the connection instead.
-                if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
+                // Checked every 32 bytes: reading the clock for every byte of a header would
+                // cost more than the parse itself (the armed socket deadline above is what
+                // really bounds a trickling client)
+                if ((++checked and 0x1F) == 0 && SystemClock.elapsedRealtime() > deadlineAt) {
+                    throw HeaderTimeoutException()
+                }
 
-                buffer.write(byte)
+                if (byte == '\n'.code) {
+                    return buffer.toString("UTF-8")
+                }
+
+                if (byte != '\r'.code) {
+                    // A request line / header without a newline used to grow this buffer until
+                    // the process ran out of memory. Refuse the connection instead.
+                    if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
+
+                    buffer.write(byte)
+                }
             }
         }
-
-        return buffer.toString("UTF-8")
     }
 
     // URLDecoder is form decoding: a '+' in a query value (e.g. tag=foo+bar) used to turn into
@@ -2119,13 +2612,48 @@ internal class McpHttpServer(
         // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
         // request. Gson can serialise straight into the byte buffer instead - and the buffer
         // is then written to the socket as-is (no second copy for Content-Length).
-        val buffer = ByteArrayOutputStream(1024)
+        //
+        // The buffer used to start at 1 KB and double ~10 times for a big result, copying
+        // itself on every step; the size hint below avoids that.
+        val buffer = ByteArrayOutputStream(estimateJsonBytes(value))
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
         writeHead(output, status, CONTENT_TYPE_JSON, buffer.size(), extraHeaders)
         buffer.writeTo(output)
         output.flush()
+    }
+
+    /**
+     * Rough byte size of the JSON response, without serialising it.
+     *
+     * Only the text payloads of the response envelope are looked at (`content[].text`), which is
+     * where 99% of a tool result lives. Deliberately shallow: measuring exactly would cost the
+     * serialisation this is meant to save.
+     */
+    private fun estimateJsonBytes(value: JsonElement): Int {
+        var estimate = 512
+
+        if (value is JsonObject) {
+            val content = value.get("content")
+
+            if (content != null && content.isJsonArray) {
+                for (element in content.asJsonArray) {
+                    if (element !is JsonObject) continue
+
+                    val text = element.get("text") ?: continue
+
+                    if (!text.isJsonPrimitive) continue
+
+                    val length = runCatching { text.asString.length }.getOrNull() ?: continue
+
+                    // +50%: the escapes and a possible structuredContent copy
+                    estimate += length + length / 2
+                }
+            }
+        }
+
+        return estimate.coerceIn(512, MAX_JSON_PREALLOC_BYTES)
     }
 
     private fun writeRawJson(
@@ -2189,9 +2717,49 @@ internal class McpHttpServer(
         return body.toString()
     }
 
-    private fun parseJson(body: String): JsonObject? = runCatching {
-        JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
-    }.getOrNull()
+    private fun parseJson(body: String): JsonObject? {
+        if (jsonNestingTooDeep(body)) return null
+
+        return runCatching {
+            JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
+        }.getOrNull()
+    }
+
+    /**
+     * Linear scan for JSON nested deeper than [MAX_JSON_DEPTH].
+     *
+     * A deeply nested body makes Gson's recursive parser (and a later `toString()` of the parsed
+     * tree) overflow the stack; a StackOverflowError is an `Error`, so it escapes every
+     * `catch (Exception)` in this file and used to kill the whole app process. Text inside a
+     * string is skipped - a `{` in a log message is not nesting.
+     */
+    private fun jsonNestingTooDeep(raw: String): Boolean {
+        var depth = 0
+        var inString = false
+        var escaped = false
+
+        for (char in raw) {
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+
+                continue
+            }
+
+            when (char) {
+                '"' -> inString = true
+
+                '{', '[' -> if (++depth > MAX_JSON_DEPTH) return true
+
+                '}', ']' -> if (depth > 0) depth--
+            }
+        }
+
+        return false
+    }
 
     private fun successResponse(id: JsonElement?, result: JsonElement): JsonObject = JsonObject().apply {
         addProperty("jsonrpc", "2.0")
@@ -2220,7 +2788,7 @@ internal class McpHttpServer(
         // requests that already received 202 Accepted - the client just waited until its
         // own timeout. Backpressure suspends the producing coroutine (which holds a request
         // permit), so a slow reader throttles itself instead of losing data or OOMing.
-        // 16, not 1024: each queued response can be up to MAX_CONTENT_CHARS (~512 KB), so the
+        // 16, not 1024: each queued response can be up to MAX_CONTENT_BYTES (~512 KB), so the
         // old capacity allowed a non-reading client to pin ~500 MB
         val channel = Channel<JsonObject>(capacity = 16)
     }
@@ -2323,6 +2891,10 @@ internal class McpHttpServer(
         val keepAlive: Boolean = true,
         /** Per-socket id, used to scope anonymous MCP requests away from each other. */
         val connectionId: String = "",
+        /** Verdict of the token check, decided while the request was read. */
+        val authorized: Boolean = true,
+        /** Verdict of the Origin/Host check, decided while the request was read. */
+        val originAllowed: Boolean = true,
     )
 
     private data class McpResource(
@@ -2401,6 +2973,9 @@ internal class McpHttpServer(
 
         private const val TAG = "McpHttpServer"
 
+        /** The only JSON-RPC envelope version this server speaks. */
+        private const val JSONRPC_VERSION = "2.0"
+
         private const val METHOD_INITIALIZE = "initialize"
         private const val METHOD_PING = "ping"
         private const val METHOD_TOOLS_LIST = "tools/list"
@@ -2421,6 +2996,9 @@ internal class McpHttpServer(
             "process_info",
             "server_info",
             "get_stored_logs",
+            "dns_events",
+            "http_transactions",
+            "ui_dump",
         )
 
         /** Tools that can drop data: clients should ask the user first (destructiveHint). */
@@ -2435,7 +3013,7 @@ internal class McpHttpServer(
         private const val SSE_KEEPALIVE_MS = 15_000L
 
         /** Upper bound of one SSE stream: a non-reading client cannot hold a stream slot forever. */
-        private const val STREAM_MAX_LIFETIME_MS = 30 * 60 * 1000L
+        const val STREAM_MAX_LIFETIME_MS = 30 * 60 * 1000L
 
         /** Longest a buffered log event may sit before being flushed. */
         private const val SSE_FLUSH_INTERVAL_MS = 100L
@@ -2453,7 +3031,7 @@ internal class McpHttpServer(
         private const val SSE_END_TEXT = "\n\n"
         private const val SSE_KEEPALIVE_TEXT = ": keepalive  \n\n"
         private val SSE_KEEPALIVE_BYTES = SSE_KEEPALIVE_TEXT.toByteArray(Charsets.UTF_8)
-        private const val MAX_CONCURRENT_STREAMS = 8
+        const val MAX_CONCURRENT_STREAMS = 8
 
         /** Longest a request may wait for a free execution slot before it is rejected. */
         private const val QUEUE_TIMEOUT_MS = 15_000L
@@ -2483,8 +3061,54 @@ internal class McpHttpServer(
         private val SERVICE_BUSY_RESPONSE_BYTES =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()
 
-        /** Hard cap on the textual payload of one tool result (~256 KB of UTF-16). */
-        private const val MAX_CONTENT_CHARS = 256_000
+        /** Hard cap on the textual payload of one tool result, in UTF-8 bytes (~512 KB). */
+        private const val MAX_CONTENT_BYTES = 512 * 1024
+
+        /** Cap on the up-front JSON buffer: a huge payload must not be reserved twice. */
+        private const val MAX_JSON_PREALLOC_BYTES = 2 * 1024 * 1024
+
+        /** Deepest JSON nesting accepted in a request body (a stack-overflow guard). */
+        private const val MAX_JSON_DEPTH = 32
+
+        /** Threads this server may use out of the shared IO pool. */
+        private const val IO_PARALLELISM = 8
+
+        /** Long waits (read_logs with wait_ms / mode=live) that may sleep at the same time. */
+        private const val MAX_CONCURRENT_LONG_POLLS = 4
+
+        /**
+         * How long a client may make no write progress before its socket is closed.
+         *
+         * Three times [SSE_KEEPALIVE_MS]: an idle stream still writes a keepalive every 15 s, so
+         * a healthy stream never comes close - only a client that stopped reading does.
+         */
+        private const val WRITE_STALL_MS = 45_000L
+
+        /** How often a stream checks whether its writes are still making progress. */
+        private const val WRITE_STALL_TICK_MS = 5_000L
+
+        /** Chunk size of the header line reader (it used to read one byte per call). */
+        private const val LINE_READ_CHUNK_BYTES = 512
+
+        /** Bounded wait for the buffered line count reported by /health. */
+        private const val HEALTH_BUFFER_LOOKUP_MS = 250L
+
+        private const val EXPORT_SUFFIX = ".log"
+        private const val MAX_EXPORT_NAME_CHARS = 80
+        private const val EXPORT_COPY_BUFFER_BYTES = 16 * 1024
+
+        /** Only these file names may be downloaded from /exports (no separators, no `..`). */
+        private val EXPORT_NAME = Regex("[A-Za-z0-9._-]+")
+
+        /** Quoted JSON-RPC method names, used to tell metadata calls from real work. */
+        private const val METHOD_TOOLS_CALL_QUOTED = "\"tools/call\""
+        private const val METHOD_RESOURCES_READ_QUOTED = "\"resources/read\""
+
+        /** Markers of a read_logs call that blocks waiting for output. */
+        private const val LONG_WAIT_WAIT_MS_QUOTED = "\"wait_ms\""
+        private const val LONG_WAIT_LIVE_QUOTED = "\"live\""
+
+        private const val TOOL_READ_LOGS = "read_logs"
 
         /** How long a resource read may reuse the last notes listing. */
         private const val RESOURCE_CACHE_MS = 2_000L
@@ -2508,8 +3132,8 @@ internal class McpHttpServer(
          * still covering the realistic polling bursts an assistant generates.
          */
         private const val MAX_REQUESTS_PER_CONNECTION = 128
-        private const val MAX_CLIENTS = 32
-        private const val MAX_CONCURRENT_REQUESTS = 16
+        const val MAX_CLIENTS = 32
+        const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L
 
         private val ENDPOINTS = listOf(
@@ -2522,6 +3146,7 @@ internal class McpHttpServer(
             Triple("/filters", "GET", "Alias of tool server_info (its filters field is the old get_filters answer)"),
             Triple("/tools", "GET", "List tools"),
             Triple("/tools/{name}/call", "POST", "Call tool"),
+            Triple("/exports/{name}", "GET", "Download a file written by export_logs"),
             Triple("/mcp", "POST", "Streamable HTTP JSON-RPC (Mcp-Session-Id from initialize)"),
             Triple("/mcp", "GET", "Optional server -> client SSE stream"),
             Triple("/mcp", "DELETE", "End the Streamable HTTP session"),

@@ -19,6 +19,10 @@ internal class LogsSettingsRepositoryImpl @Inject constructor(
 
     override fun logsExpanded(): PreferenceStateFlow<Boolean> = localDataSource.logsExpanded().asPreferenceStateFlow()
 
+    override fun keepScreenOn(): PreferenceStateFlow<Boolean> = localDataSource.keepScreenOn().asPreferenceStateFlow()
+
+    override fun secretsOnly(): PreferenceStateFlow<Boolean> = localDataSource.secretsOnly().asPreferenceStateFlow()
+
     override fun logsLevelFilters(): PreferenceStateFlow<String> =
         localDataSource.logsLevelFilters().asPreferenceStateFlow()
 
