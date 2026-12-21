@@ -15,7 +15,10 @@ import com.f0x1d.logfox.core.context.makeActivityPendingIntent
 import com.f0x1d.logfox.core.context.makeServicePendingIntent
 import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.feature.strings.Strings
-import dagger.hilt.android.AndroidEntryPoint
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +27,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetAddress
-import javax.inject.Inject
 
 /**
  * DNS-only VPN: the tunnel is routed for exactly one address (the virtual resolver), so business
@@ -37,11 +39,13 @@ import javax.inject.Inject
  * The service is `START_NOT_STICKY` on purpose: a capture restarted by the system after a kill
  * would run without the user knowing, and the tun descriptor is gone anyway.
  */
-@AndroidEntryPoint
 class DnsVpnService : VpnService() {
 
-    @Inject
-    lateinit var eventStore: DnsEventStore
+    // A VpnService is not one of the base classes @AndroidEntryPoint accepts, so the store is
+    // pulled in through an entry point instead.
+    private val eventStore: DnsEventStore by lazy {
+        EntryPointAccessors.fromApplication(applicationContext, DnsEntryPoint::class.java).eventStore
+    }
 
     private var tunInterface: ParcelFileDescriptor? = null
 
@@ -390,4 +394,10 @@ class DnsVpnService : VpnService() {
             }.onFailure { Timber.w(it, "DNS capture: could not ask the service to stop") }
         }
     }
+}
+
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+private interface DnsEntryPoint {
+    val eventStore: DnsEventStore
 }
