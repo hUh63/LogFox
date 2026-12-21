@@ -27,6 +27,18 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    packaging {
+        jniLibs {
+            // conscrypt ships one JNI library per ABI (~10.6 MB in total). Wireless ADB only
+            // needs it on devices older than Android 10 (kadb looks up org.conscrypt on API
+            // < 29), and those are arm; the x86 copies would only add ~5.9 MB to the APK.
+            excludes += listOf(
+                "lib/x86/libconscrypt_jni.so",
+                "lib/x86_64/libconscrypt_jni.so",
+            )
+        }
+    }
 }
 
 androidComponents.onVariants { variant ->
