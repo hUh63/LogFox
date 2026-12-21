@@ -45,6 +45,13 @@
         android:checkable="true"
         app:showAsAction="never" />
 
+    <!-- Only shown while a "only this tag / PID / package" quick filter is active -->
+    <item
+        android:id="@+id/clear_quick_filters_item"
+        android:title="@string/quick_filter_clear"
+        android:visible="false"
+        app:showAsAction="never" />
+
     <item
         android:id="@+id/search_mode_item"
         android:title="@string/logs_search_mode"

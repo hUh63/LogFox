@@ -106,6 +106,9 @@ internal class SafeRegex private constructor(
             while (iterator.hasNext() && (cache.size > CACHE_SIZE || cacheWeight > CACHE_MAX_WEIGHT)) {
                 val eldest = iterator.next()
                 cacheWeight -= eldest.value.weight
+                // Drop the evicted engine's per-thread NFA buffers as well (clearCache did
+                // this, eviction did not)
+                eldest.value.linear?.releaseThreadLocals()
                 iterator.remove()
             }
         }

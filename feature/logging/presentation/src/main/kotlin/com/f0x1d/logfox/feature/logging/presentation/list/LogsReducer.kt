@@ -4,6 +4,7 @@ import com.f0x1d.logfox.core.tea.ReduceResult
 import com.f0x1d.logfox.core.tea.Reducer
 import com.f0x1d.logfox.core.tea.noSideEffects
 import com.f0x1d.logfox.core.tea.withSideEffects
+import com.f0x1d.logfox.feature.filters.api.model.CompiledLogQuery
 import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
 import com.f0x1d.logfox.feature.filters.api.model.filterAndSearch
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
@@ -19,6 +20,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             val paramsChanged = command.query != state.query ||
                 command.filters != state.filters ||
                 command.caseSensitive != state.caseSensitive ||
+                command.searchMode != state.searchMode ||
                 command.showLogValues != state.showLogValues
 
             // The service pushes a buffer snapshot every few hundred milliseconds even
@@ -53,6 +55,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                     query = command.query,
                     caseSensitive = command.caseSensitive,
                     filters = command.filters,
+                    searchMode = command.searchMode,
                     showLogValues = command.showLogValues,
                     selectedIds = emptySet(),
                     selectAllRange = null,
@@ -138,6 +141,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 query = command.query,
                 caseSensitive = command.caseSensitive,
                 filters = command.filters,
+                searchMode = command.searchMode,
                 showLogValues = command.showLogValues,
                 expandedOverrides = expandedOverrides,
                 selectedIds = selectedIds,
@@ -323,7 +327,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
         is LogsCommand.CopySelectedLogs -> {
             state.withSideEffects(
-                LogsSideEffect.FormatAndCopyLogs(lines = state.selectedLines()),
+                LogsSifect.FormatAndCopyLogs(lines = state.selectedLines()),
             )
         }
 
@@ -426,8 +430,47 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             if (state.searchMode == command.mode) {
                 state.noSideEffects()
             } else {
+                // The new mode is applied immediately *and* written to the shared search data
+                // source, so the search bottom sheet shows the same mode as this screen and the
+                // choice survives the view model being re-created
+                state.copy(searchMode = command.mode, listRevision = state.listRevision + 1)
+                    .withSideEffects(LogsSideEffect.SaveSearchMode(command.mode))
+            }
+        }
+
+        is LogsCommand.SearchModeLoaded -> {
+            if (state.searchMode == command.mode) {
+                state.noSideEffects()
+            } else {
                 state.copy(searchMode = command.mode, listRevision = state.listRevision + 1)
                     .noSideEffects()
+            }
+        }
+
+        is LogsCommand.ApplyQuickFilter -> {
+            // Mutually exclusive by construction: the command sets exactly the field the user
+            // picked and resets the other two, so the three filters can never stack up into a
+            // combination the user cannot clear in one tap
+            state.copy(
+                quickTag = command.tag,
+                quickPid = command.pid,
+                quickPackage = command.packageName,
+                logsChanged = true,
+                listRevision = state.listRevision + 1,
+            ).noSideEffects()
+        }
+
+        is LogsCommand.ClearQuickFilters -> {
+            if (state.quickTag == null && state.quickPid == null && state.quickPackage == null) {
+                state.noSideEffects()
+            } else {
+                state.copy(
+                    quickTag = null,
+                    quickPid = null,
+                    quickPackage = null,
+                    logsChanged = true,
+                    listRevision = state.listRevision + 1,
+                ).noSideEffects()
             }
         }
 
@@ -572,41 +615,35 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
     /**
      * The visibility predicate [LogsViewStateMapper] applies, as a reusable lambda: filters are
      * compiled once per call instead of once per line, and no intermediate list is built.
+     *
+     * The query itself is compiled by [CompiledLogQuery], the very same class the mapper uses:
+     * this method used to carry its own copy of the regex/normal/inverted rule *without* the
+     * mapper's [isExpensiveRegex] guard and 8 KiB text cap, so an exponential pattern froze the
+     * main thread here, and copy/export ("save current logs", "copy selected") could see a
+     * different set of lines than the screen.
      */
     private fun LogsState.visibleLineMatcher(): (LogLine) -> Boolean {
         val matcher = filters.compileMatcher()
-        val query = query
-        val caseSensitive = caseSensitive
-        val searchMode = searchMode
-        val queryRegex = if (query != null && searchMode == LogSearchMode.REGEX) {
-            runCatching {
-                Regex(query, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
-            }.getOrNull()
-        } else {
-            null
-        }
+        val compiledQuery = CompiledLogQuery.of(
+            mode = searchMode,
+            query = query,
+            caseSensitive = caseSensitive,
+        )
         val levels = levelFilters
         val crashOnlyFilter = crashOnly
         val secretsOnlyFilter = secretsOnly
+        val quickTagFilter = quickTag
+        val quickPidFilter = quickPid
+        val quickPackageFilter = quickPackage
 
         return { line ->
-            val queryMatches = when {
-                query == null -> true
-
-                searchMode == LogSearchMode.REGEX && queryRegex != null ->
-                    queryRegex.containsMatchIn(line.tag) || queryRegex.containsMatchIn(line.content)
-
-                else -> {
-                    val matched = line.tag.contains(query, ignoreCase = !caseSensitive) ||
-                        line.content.contains(query, ignoreCase = !caseSensitive)
-                    if (searchMode == LogSearchMode.INVERT) !matched else matched
-                }
-            }
-
             matcher.matches(line) &&
                 (!crashOnlyFilter || LogCrashFocus.matches(line)) &&
                 (!secretsOnlyFilter || LogSecretFocus.matches(line)) &&
-                queryMatches &&
+                (quickTagFilter == null || line.tag == quickTagFilter) &&
+                (quickPidFilter == null || line.pid == quickPidFilter.toString()) &&
+                (quickPackageFilter == null || line.packageName == quickPackageFilter) &&
+                compiledQuery.matches(line) &&
                 (levels.isEmpty() || line.level in levels)
         }
     }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quick_filter_tag">只看此 Tag</string>
+    <string name="quick_filter_pid">只看此 PID</string>
+    <string name="quick_filter_package">只看此包名</string>
+    <string name="quick_filter_clear">清除快速过滤</string>
+    <string name="logs_search_mode_invert_short">反选</string>
+    <string name="logs_search_mode_regex_short">正则</string>
+    <string name="search_hint_normal">包含文本</string>
+    <string name="search_hint_invert">不包含（反选）</string>
+    <string name="search_hint_regex">正则表达式</string>
+    <string name="invalid_regex_hint">表达式无效或过于复杂，将按普通文本搜索</string>
+</resources>

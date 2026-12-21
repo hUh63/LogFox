@@ -399,7 +399,12 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         setIntent(intent)
 
         readFilter(intent)
-        statusView.text = describeFilter(0)
+
+        // The status text is written by render(), from the number of lines it actually kept:
+        // writing "0 lines" here made the window claim an empty filter for a whole throttle
+        // window even though the new filter matched plenty. Forgetting the cached text makes
+        // the next render set it again.
+        lastStatusText = ""
 
         // Re-render with the new filter right away instead of waiting for the next log batch
         // (with logging paused the old subset stayed on screen)

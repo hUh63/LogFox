@@ -24,6 +24,8 @@ internal class LogQuerySpec(
     val tag: String? = null,
     val contains: String? = null,
     val regex: SafeRegex? = null,
+    /** Lines below this level are rejected ("errors and above" = WARNING/ERROR/FATAL). */
+    val minLevel: LogLevel? = null,
     /** Lines older than this epoch-ms are rejected. */
     val fromTime: Long? = null,
     /** Lines newer than this epoch-ms are rejected. */
@@ -35,10 +37,11 @@ internal class LogQuerySpec(
         get() = tag != null || contains != null || regex != null
 
     val isEmpty: Boolean
-        get() = level == null && !hasContentPredicate && fromTime == null && toTime == null
+        get() = level == null && !hasContentPredicate && fromTime == null && toTime == null && minLevel == null
 
     fun matches(line: LogLine): Boolean {
         if (level != null && line.level != level) return false
+        if (minLevel != null && line.level.ordinal < minLevel.ordinal) return false
 
         // Time range: lets every filter tool answer "what happened in the last minute" without
         // the client pulling the whole buffer and filtering it itself
@@ -58,9 +61,10 @@ internal class LogQuerySpec(
     fun describe(): String {
         if (isEmpty) return "all lines"
 
-        val parts = ArrayList<String>(5)
+        val parts = ArrayList<String>(7)
 
         level?.let { parts.add("level=${it.letter}") }
+        minLevel?.let { parts.add("min_level=${it.letter}") }
         tag?.let { parts.add("tag~\"$it\"") }
         contains?.let { parts.add("contains~\"$it\"") }
         regex?.let { parts.add("regex~/${it.source}/") }
@@ -109,6 +113,7 @@ internal fun JsonObject.toLogQuerySpec(): LogQuerySpec {
         tag = stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() },
         contains = stringOrNull("contains")?.takeIf { it.isNotEmpty() },
         regex = regex,
+        minLevel = parseLogLevel(stringOrNull("min_level")),
         fromTime = fromMs,
         toTime = toMs,
     )
@@ -208,6 +213,16 @@ internal fun JsonObject.addTimeRangeSchema() {
         JsonObject().apply {
             addProperty("type", "integer")
             addProperty("description", "Only lines with timestamp <= this epoch-millisecond value")
+        },
+    )
+    properties.add(
+        "min_level",
+        JsonObject().apply {
+            addProperty("type", "string")
+            addProperty(
+                "description",
+                "Only lines at or above this level: V/D/I/W/E/F (e.g. min_level=E = errors and fatal)",
+            )
         },
     )
     if (!properties.has("span_ms")) properties.add(

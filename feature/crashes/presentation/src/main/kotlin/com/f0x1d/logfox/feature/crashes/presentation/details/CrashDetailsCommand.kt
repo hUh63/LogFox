@@ -4,6 +4,7 @@ import com.f0x1d.logfox.feature.crashes.api.data.MappingImportResult
 
 import android.net.Uri
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
+import com.f0x1d.logfox.feature.crashes.api.model.ProcessExitInfo
 
 internal sealed interface CrashDetailsCommand {
     data class CrashLoaded(
@@ -18,6 +19,9 @@ internal sealed interface CrashDetailsCommand {
     data object CrashNotFound : CrashDetailsCommand
 
     data class BlacklistStatusLoaded(val blacklisted: Boolean?) : CrashDetailsCommand
+
+    /** System recorded exit reasons of the crash's app (Android 11+), newest first. */
+    data class ExitReasonsLoaded(val exitReasons: List<ProcessExitInfo>) : CrashDetailsCommand
 
     data class PreferencesUpdated(
         val wrapCrashLogLines: Boolean,

@@ -11,6 +11,9 @@ interface LogsSettingsRepository {
         /** Empty string: no level filter (every level is shown). */
         const val LOGS_LEVEL_FILTERS_DEFAULT = ""
 
+        /** Empty string: every process is collected (no `--pid` filter on logcat). */
+        const val LOGS_PID_FILTER_DEFAULT = ""
+
         // A flat 10_000 lines was both wasteful (a device with a 512 MB heap can hold far more)
         // and cramped at the same time. The default is now derived from the heap budget: a log
         // line costs roughly 400-600 bytes once the strings are counted, so a heap / 8 budget
@@ -36,6 +39,13 @@ interface LogsSettingsRepository {
     fun logsDisplayLimit(): PreferenceStateFlow<Int>
     fun logsExpanded(): PreferenceStateFlow<Boolean>
     fun logsLevelFilters(): PreferenceStateFlow<String>
+
+    /**
+     * Process id the collector is limited to, as typed by the user. Empty (the default) means
+     * every process: the raw string is stored so that a half typed value is not lost, parsing
+     * happens in `GetLogsPidFilterUseCase`.
+     */
+    fun logsPidFilter(): PreferenceStateFlow<String>
     fun resumeLoggingWithBottomTouch(): PreferenceStateFlow<Boolean>
     fun exportLogsInOriginalFormat(): PreferenceStateFlow<Boolean>
 

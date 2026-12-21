@@ -23,6 +23,9 @@ class LogsAdapter(
     private val onCopyClick: (LogLineItem) -> Unit,
     private val onCreateFilterClick: (LogLineItem) -> Unit,
     private val onAddNoteClick: (LogLineItem) -> Unit,
+    private val onOnlyTagClick: (LogLineItem) -> Unit,
+    private val onOnlyPidClick: (LogLineItem) -> Unit,
+    private val onOnlyPackageClick: (LogLineItem) -> Unit,
 ) : BaseIncrementalAdapter<LogLineItem, ItemLogBinding>() {
 
     override fun keyOf(item: LogLineItem): Long = item.logLineId
@@ -34,5 +37,8 @@ class LogsAdapter(
         onCopyClick = onCopyClick,
         onCreateFilterClick = onCreateFilterClick,
         onAddNoteClick = onAddNoteClick,
+        onOnlyTagClick = onOnlyTagClick,
+        onOnlyPidClick = onOnlyPidClick,
+        onOnlyPackageClick = onOnlyPackageClick,
     )
 }

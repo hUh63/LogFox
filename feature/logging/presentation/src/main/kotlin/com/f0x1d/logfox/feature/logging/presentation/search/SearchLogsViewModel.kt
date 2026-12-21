@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.logging.presentation.search
 import com.f0x1d.logfox.core.tea.BaseStoreViewModel
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetSearchModeUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 
@@ -13,10 +14,12 @@ internal class SearchLogsViewModel @Inject constructor(
     viewStateMapper: SearchLogsViewStateMapper,
     getQueryUseCase: GetQueryUseCase,
     getCaseSensitiveUseCase: GetCaseSensitiveUseCase,
+    getSearchModeUseCase: GetSearchModeUseCase,
 ) : BaseStoreViewModel<SearchLogsViewState, SearchLogsState, SearchLogsCommand, SearchLogsSideEffect>(
     initialState = SearchLogsState(
         query = getQueryUseCase(),
         caseSensitive = getCaseSensitiveUseCase(),
+        searchMode = getSearchModeUseCase(),
     ),
     reducer = reducer,
     effectHandlers = listOf(effectHandler),
@@ -24,5 +27,6 @@ internal class SearchLogsViewModel @Inject constructor(
     initialSideEffects = listOf(
         SearchLogsSideEffect.LoadQuery,
         SearchLogsSideEffect.LoadCaseSensitive,
+        SearchLogsSideEffect.LoadSearchMode,
     ),
 )

@@ -21,7 +21,8 @@ internal data class ParsedLogLine(
 /**
  * Hand-written parser for the one format this app actually requests.
  *
- * `LoggingRepository.COMMAND` is `logcat -b main,system,crash -v uid -v epoch`; the buffer
+ * `LoggingRepository.command()` is `logcat -b main,system,crash -v uid -v epoch` (plus an
+ * optional `--pid=<pid>`); the buffer
  * selection does not change the line format, the `-v uid -v epoch` pair does, i.e.
  *
  * ```

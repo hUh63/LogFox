@@ -108,7 +108,6 @@ class LogTimelineTool(
     override suspend fun call(params: JsonObject): ToolResult = try {
         val buckets = (params.intOrNull("buckets") ?: DEFAULT_BUCKETS).coerceIn(1, MAX_BUCKETS)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
-        val spanMs = params.get("span_ms")?.let { runCatching { it.asLong }.getOrNull() }
         val spec = params.toLogQuerySpec()
 
         val snapshot = getLogsSnapshotUseCase()
@@ -118,9 +117,9 @@ class LogTimelineTool(
             return emptyResult(sinceId = sinceId, scanned = 0, describe = spec.describe())
         }
 
-        val floorTime = spanMs
-            ?.coerceAtLeast(1L)
-            ?.let { System.currentTimeMillis() - it }
+        // span_ms is parsed into the spec already (one clock read): reading the clock again
+        // here made the timeline window disagree with the spec by a few milliseconds
+        val floorTime = spec.fromTime
 
         val result = withContext(Dispatchers.Default) {
             aggregate(snapshot, start, floorTime, spec, buckets)

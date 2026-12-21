@@ -19,6 +19,15 @@ internal data class LogsState(
     val query: String?,
     /** Normal / inverted / regex search mode (see [LogSearchMode]). */
     val searchMode: LogSearchMode = LogSearchMode.NORMAL,
+    /**
+     * "Only this tag / PID / package" quick filters, set from a long press on a log line.
+     *
+     * They are mutually exclusive (applying one clears the other two) and live in memory only:
+     * they are a "show me this one thing right now" gesture, not a saved filter.
+     */
+    val quickTag: String? = null,
+    val quickPid: Int? = null,
+    val quickPackage: String? = null,
     val levelFilters: Set<LogLevel>,
     /** "Only crashes / errors" noise filter (kept in memory only, like the pause state). */
     val crashOnly: Boolean = false,

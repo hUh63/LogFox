@@ -14,6 +14,7 @@ internal sealed interface LogsCommand {
         val caseSensitive: Boolean,
         val filters: List<UserFilter>,
         val showLogValues: ShowLogValues,
+        val searchMode: LogSearchMode = LogSearchMode.NORMAL,
     ) : LogsCommand
 
     data class PreferencesUpdated(
@@ -95,6 +96,21 @@ internal sealed interface LogsCommand {
     data object ToggleKeepScreenOn : LogsCommand
 
     data class SetSearchMode(val mode: LogSearchMode) : LogsCommand
+
+    /** The persisted mode was loaded/changed elsewhere (the search bottom sheet). */
+    data class SearchModeLoaded(val mode: LogSearchMode) : LogsCommand
+
+    /**
+     * "Only this tag / PID / package": the three quick filters are mutually exclusive, the
+     * reducer keeps only the one that was passed.
+     */
+    data class ApplyQuickFilter(
+        val tag: String? = null,
+        val pid: Int? = null,
+        val packageName: String? = null,
+    ) : LogsCommand
+
+    data object ClearQuickFilters : LogsCommand
 
     data object ExportFailed : LogsCommand
 }

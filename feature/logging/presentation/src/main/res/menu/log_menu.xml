@@ -17,6 +17,18 @@
         android:icon="@drawable/ic_save" />
 
     <item
+        android:id="@+id/only_tag_item"
+        android:title="@string/quick_filter_tag" />
+
+    <item
+        android:id="@+id/only_pid_item"
+        android:title="@string/quick_filter_pid" />
+
+    <item
+        android:id="@+id/only_package_item"
+        android:title="@string/quick_filter_package" />
+
+    <item
         android:id="@+id/create_filter_item"
         android:title="@string/create_filter"
         android:icon="@drawable/ic_filter" />

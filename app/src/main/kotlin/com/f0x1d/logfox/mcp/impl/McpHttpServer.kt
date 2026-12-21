@@ -100,6 +100,9 @@ internal class McpHttpServer(
     // stream must not be counted as one slow request here
     private val timedResponses = java.util.concurrent.atomic.AtomicLong()
 
+    /** Non-streaming responses whose write/flush deadline expired (a stalled client). */
+    private val writeTimeouts = java.util.concurrent.atomic.AtomicLong()
+
     // start() switches to an IO thread to bind. If the service is destroyed inside that
     // window, stop() sees serverSocket == null, so the freshly bound socket used to stay
     // open with nobody owning it while the manager reported "not running" - every later
@@ -344,6 +347,10 @@ internal class McpHttpServer(
                 // polling gets a new socket, while a single connection can never pin a slot forever
                 if (++served >= MAX_REQUESTS_PER_CONNECTION) break
             }
+        } catch (deadline: WriteDeadlineException) {
+            // A client that stopped reading: the response write was cut at the deadline
+            writeTimeouts.incrementAndGet()
+            Timber.w("[MCP] Closed a connection whose response write exceeded %d ms", WRITE_DEADLINE_MS)
         } catch (timeout: java.net.SocketTimeoutException) {
             // An idle keep-alive connection simply expired - not an error worth logging
         } catch (throwable: Throwable) {
@@ -371,7 +378,7 @@ internal class McpHttpServer(
             if (withTimeoutOrNull(WRITE_DEADLINE_MS) { job.join() } == null) {
                 runCatching { client.close() }
                 job.cancel()
-                throw java.net.SocketTimeoutException("response write deadline exceeded")
+                throw WriteDeadlineException()
             }
         }
     }
@@ -426,10 +433,26 @@ internal class McpHttpServer(
             hostHeader.substringBefore(']').removePrefix("[")
         } else {
             hostHeader.substringBefore(':')
-        }
+        }.lowercase(Locale.ROOT)
 
         // DNS rebinding uses an attacker-controlled host name that resolves to the device
         if (host == "localhost" || host == "127.0.0.1" || host == "::1") return true
+
+        // IPv6 LAN clients (fc00::/7 unique-local, fe80::/10 link-local): every one of them
+        // used to get a 403, so devices on an IPv6-only LAN could not reach the server at all
+        if (host.contains(':')) {
+            if (host.startsWith("fc") || host.startsWith("fd") ||
+                host.startsWith("fe8") || host.startsWith("fe9") ||
+                host.startsWith("fea") || host.startsWith("feb")
+            ) {
+                return true
+            }
+
+            return runCatching {
+                val address = java.net.InetAddress.getByName(host)
+                address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress
+            }.getOrDefault(false)
+        }
 
         return LAN_HOST.matches(host)
     }
@@ -518,6 +541,7 @@ internal class McpHttpServer(
                     addProperty("free_request_slots", requestSemaphore.availablePermits)
                     addProperty("free_client_slots", clientSemaphore.availablePermits)
                     addProperty("sessions", sessions.size)
+                    addProperty("write_timeouts", writeTimeouts.get())
                 },
             )
 
@@ -1393,13 +1417,14 @@ internal class McpHttpServer(
             if (cost > remaining) {
                 // The budget is in escaped characters: taking `remaining` RAW chars could
                 // still be up to 6x over it for control-character-heavy text
-                add(textBlockJson(takeWithinEscapedBudget(text, remaining)))
-                add(
-                    textBlockJson(
-                        "\n[TRUNCATED: response exceeded $MAX_CONTENT_CHARS characters, " +
-                            "narrow the query (count/limit/since_id)]",
-                    ),
-                )
+                val prefix = takeWithinEscapedBudget(text, remaining)
+                add(textBlockJson(prefix))
+                used += McpLogLine.jsonEscapedLength(prefix)
+
+                val notice = "\n[TRUNCATED: response exceeded $MAX_CONTENT_CHARS characters, " +
+                    "narrow the query (count/limit/since_id)]"
+                add(textBlockJson(notice))
+                used += McpLogLine.jsonEscapedLength(notice)
 
                 break
             }
@@ -1799,6 +1824,10 @@ internal class McpHttpServer(
 
     private class HeaderTimeoutException : Exception()
 
+    private class BodyTimeoutException : Exception()
+
+    private class WriteDeadlineException : Exception()
+
     private fun readRequest(input: BufferedInputStream): HttpRequest? = try {
         readRequestInner(input)
     } catch (tooLong: LineTooLongException) {
@@ -1808,6 +1837,10 @@ internal class McpHttpServer(
     } catch (timeout: HeaderTimeoutException) {
         // Slowloris: a socket read timeout only fires between reads, so one byte every 14 s kept
         // a connection alive forever. The header block now has a hard wall-clock deadline.
+        null
+    } catch (bodyTimeout: BodyTimeoutException) {
+        // Same slow-send trick for the body: the socket read timeout alone let a client drip
+        // one byte every 14 s for hours while holding a client slot
         null
     }
 
@@ -1937,16 +1970,19 @@ internal class McpHttpServer(
             return unread.copy(keepAlive = false)
         }
 
-        return unread.copy(body = readBody(input, contentLength))
+        return unread.copy(
+            body = readBody(input, contentLength, SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS),
+        )
     }
 
-    private fun readBody(input: BufferedInputStream, length: Int): String {
+    private fun readBody(input: BufferedInputStream, length: Int, deadlineAt: Long): String {
         if (length <= 0) {
             return ""
         }
 
         val buffer = ByteArray(length)
         var read = 0
+        var checks = 0
 
         while (read < length) {
             val count = input.read(buffer, read, length - read)
@@ -1956,6 +1992,11 @@ internal class McpHttpServer(
             }
 
             read += count
+
+            // Four bytes per seconds trickles used to bypass the idle socket timeout
+            if ((++checks and 0x1F) == 0 && SystemClock.elapsedRealtime() > deadlineAt) {
+                throw BodyTimeoutException()
+            }
         }
 
         return String(buffer, 0, read, Charsets.UTF_8)
@@ -2196,14 +2237,18 @@ internal class McpHttpServer(
         private var headWritten = false
         private var headerDone = false
 
+        /** Last 4 bytes written, packed; avoids copying the whole head buffer on every write. */
+        private var tail = 0
+
         val closing: Boolean get() = delegate.closing
 
         override fun write(b: Int) {
             if (headerDone) return
 
             head.write(b)
+            pushTail(b)
 
-            if (b == '\n'.code && endsWithHeaderBreak()) finishHead()
+            if (tail == CRLFCRLF) finishHead()
         }
 
         override fun write(b: ByteArray) = write(b, 0, b.size)
@@ -2220,17 +2265,19 @@ internal class McpHttpServer(
 
             head.write(b, off, len)
 
-            if (endsWithHeaderBreak()) finishHead()
+            var index = off
+            val end = off + len
+
+            while (index < end) {
+                pushTail(b[index].toInt() and 0xFF)
+                index++
+            }
+
+            if (tail == CRLFCRLF) finishHead()
         }
 
-        private fun endsWithHeaderBreak(): Boolean {
-            val size = head.size()
-
-            return size >= 4 &&
-                head.toByteArray()[size - 4] == '\r'.code.toByte() &&
-                head.toByteArray()[size - 3] == '\n'.code.toByte() &&
-                head.toByteArray()[size - 2] == '\r'.code.toByte() &&
-                head.toByteArray()[size - 1] == '\n'.code.toByte()
+        private fun pushTail(b: Int) {
+            tail = (tail shl 8) or (b and 0xFF)
         }
 
         private fun finishHead() {
@@ -2370,6 +2417,8 @@ internal class McpHttpServer(
             "search_logs",
             "log_stats",
             "log_timeline",
+            "search_and_stats",
+            "process_info",
             "server_info",
             "get_stored_logs",
         )
@@ -2414,6 +2463,12 @@ internal class McpHttpServer(
 
         /** Beyond this a HEAD response head is considered pathological and is not buffered. */
         private const val MAX_HEADERS_BYTES_FOR_HEAD = 64 * 1024
+
+        /** Wall-clock budget for reading the request body (slow-send protection). */
+        private const val BODY_PHASE_TIMEOUT_MS = 8_000L
+
+        /** "\r\n\r\n" packed into an Int by [HeadOnlyOutputStream]. */
+        private const val CRLFCRLF = 0x0D0A0D0A
 
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */
         private const val REQUEST_TIMEOUT_MS = 30_000L

@@ -51,6 +51,10 @@ internal class PreferencesMenuFragment :
             send(PreferencesMenuCommand.NotificationsSettingsClicked)
             true
         }
+        findPreference<Preference>("pref_settings_data_viewer")?.setOnPreferenceClickListener {
+            send(PreferencesMenuCommand.DataViewerClicked)
+            true
+        }
         findPreference<Preference>("pref_settings_links")?.setOnPreferenceClickListener {
             send(PreferencesMenuCommand.LinksClicked)
             true
@@ -116,6 +120,12 @@ internal class PreferencesMenuFragment :
             is PreferencesMenuSideEffect.NavigateToLinks -> {
                 findNavController().navigate(
                     Directions.action_settingsMenuFragment_to_settingsLinksFragment,
+                )
+            }
+
+            is PreferencesMenuSideEffect.NavigateToDataViewer -> {
+                findNavController().navigate(
+                    Directions.action_settingsMenuFragment_to_dataViewerFragment,
                 )
             }
 

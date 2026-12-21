@@ -13,8 +13,20 @@ interface LoggingRepository {
          * `events` and `radio` are deliberately left out: their records have a completely
          * different text format (`event[N]`, `[R]`), so the line parser would drop them or
          * fold them into the previous record as continuation lines.
+         *
+         * With a positive [pid] the collector only receives that process' lines. `--pid=<pid>`
+         * is a single, shell safe token and is placed after the buffer/format options and
+         * before `-T`/`-d`, which is where logcat expects it.
          */
-        val COMMAND = arrayOf("logcat", "-b", "main,system,crash", "-v", "uid", "-v", "epoch")
+        fun command(pid: Int? = null): Array<String> {
+            val command = arrayOf("logcat", "-b", "main,system,crash", "-v", "uid", "-v", "epoch")
+
+            return if (pid != null && pid > 0) {
+                command + "--pid=$pid"
+            } else {
+                command
+            }
+        }
 
         val DUMP_FLAG = arrayOf("-d")
     }
@@ -23,6 +35,7 @@ interface LoggingRepository {
         terminal: Terminal,
         startingId: Long = 0,
         startLogsTime: Long? = null,
+        pid: Int? = null,
     ): Flow<LogLine>
 
     fun dumpLogs(terminal: Terminal): Flow<LogLine>

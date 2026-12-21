@@ -28,6 +28,10 @@ internal class PreferencesMenuReducer @Inject constructor(private val timberLogF
             state.withSideEffects(PreferencesMenuSideEffect.NavigateToNotificationsSettings)
         }
 
+        is PreferencesMenuCommand.DataViewerClicked -> {
+            state.withSideEffects(PreferencesMenuSideEffect.NavigateToDataViewer)
+        }
+
         is PreferencesMenuCommand.LinksClicked -> {
             state.withSideEffects(PreferencesMenuSideEffect.NavigateToLinks)
         }

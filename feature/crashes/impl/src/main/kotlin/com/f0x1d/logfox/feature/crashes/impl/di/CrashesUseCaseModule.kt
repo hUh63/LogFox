@@ -15,6 +15,7 @@ import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesGroupsFlowUseCas
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashByIdFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashesSearchQueryFlowUseCase
+import com.f0x1d.logfox.feature.crashes.api.domain.GetProcessExitReasonsUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.FlushPendingCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ProcessLogLineCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.UpdateCrashesSearchQueryUseCase
@@ -29,10 +30,10 @@ import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashReportUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashToFileUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ExportCrashToZipUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetAllCrashesFlowUseCaseImpl
-import com.f0x1d.logfox.feature.crashes.impl.domain.GetAllCrashesGroupsFlowUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetCrashAndLogByIdFlowUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetCrashByIdFlowUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.GetCrashesSearchQueryFlowUseCaseImpl
+import com.f0x1d.logfox.feature.crashes.impl.domain.GetProcessExitReasonsUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.FlushPendingCrashesUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.ProcessLogLineCrashesUseCaseImpl
 import com.f0x1d.logfox.feature.crashes.impl.domain.UpdateCrashesSearchQueryUseCaseImpl
@@ -118,4 +119,9 @@ internal interface CrashesUseCaseModule {
     fun bindExportCrashToZipUseCase(
         impl: ExportCrashToZipUseCaseImpl,
     ): ExportCrashToZipUseCase
+
+    @Binds
+    fun bindGetProcessExitReasonsUseCase(
+        impl: GetProcessExitReasonsUseCaseImpl,
+    ): GetProcessExitReasonsUseCase
 }

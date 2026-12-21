@@ -20,7 +20,7 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
             // not drop the user's search or the replacement they applied
             val sameLog = state.originalCrashLog === command.crashLog ||
                 (state.originalCrashLog != null && state.originalCrashLog == command.crashLog)
-            state.copy(
+            val newState = state.copy(
                 crash = command.crash,
                 crashLog = command.crashLog,
                 originalCrashLog = command.crashLog,
@@ -31,8 +31,22 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
                 searchMatchRanges = if (sameLog) state.searchMatchRanges else emptyList(),
                 diagnosisText = if (sameLog) state.diagnosisText else command.diagnosisText,
                 loaded = true,
-            ).noSideEffects()
+            )
+
+            // The crash flow re-emits the same row on every DB write (a new log line, a mapping
+            // import, ...): the exit history is only re-read when the app changed
+            if (state.crash?.packageName != command.crash.packageName) {
+                newState.withSideEffects(
+                    CrashDetailsSideEffect.LoadExitReasons(command.crash.packageName),
+                )
+            } else {
+                newState.noSideEffects()
+            }
         }
+
+        is CrashDetailsCommand.ExitReasonsLoaded -> state.copy(
+            exitReasons = command.exitReasons,
+        ).noSideEffects()
 
         is CrashDetailsCommand.CrashNotFound -> state.copy(
             crash = null,
@@ -40,6 +54,7 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
             originalCrashLog = null,
             searchMatchRanges = emptyList(),
             diagnosisText = null,
+            exitReasons = emptyList(),
             loaded = true,
         ).noSideEffects()
 

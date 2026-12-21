@@ -12,6 +12,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.BroadcastLogEventUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.CrashBufferDump
 import com.f0x1d.logfox.feature.logging.api.domain.GetLastLogUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogsPidFilterUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.StartLoggingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.SurvivalLogSink
@@ -58,6 +59,7 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     private val getDefaultTerminalUseCase: GetDefaultTerminalUseCase,
     private val exitTerminalUseCase: ExitTerminalUseCase,
     private val getLogsUpdateIntervalUseCase: GetLogsUpdateIntervalUseCase,
+    private val getLogsPidFilterUseCase: GetLogsPidFilterUseCase,
     private val shouldFallbackToDefaultTerminalUseCase: ShouldFallbackToDefaultTerminalUseCase,
     private val broadcastLogEventUseCase: BroadcastLogEventUseCase,
     private val survivalLogSink: SurvivalLogSink,
@@ -219,6 +221,9 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                             terminal = effect.terminal,
                             startingId = collectionId,
                             lastLogTime = resumeTime,
+                            // Read once when collection starts: a changed pid filter is applied
+                            // by the next start (the settings screen restarts logging)
+                            pid = getLogsPidFilterUseCase(),
                         ).catch { throwable ->
                             // Cancellation must stay cancellation, otherwise a normal stop
                             // was reported as an error and triggered an extra restart

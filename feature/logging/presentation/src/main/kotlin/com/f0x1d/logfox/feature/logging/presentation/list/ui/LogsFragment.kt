@@ -136,7 +136,18 @@ internal class LogsFragment :
 
     /** Inputs of the last rendered toolbar subtitle and placeholder text. */
     private var lastSubtitleQuery: String? = null
-    private var lastSubtitleFiltersSize: Int = -1
+
+    /**
+     * The whole filter list, not just its size: two different filter sets of the same length
+     * (or a filter edited in place) produced the same subtitle.
+     */
+    private var lastSubtitleFilters: List<UserFilter>? = null
+
+    /** The search mode the subtitle was built with (it is shown as a `-` / `re:` prefix). */
+    private var lastSubtitleSearchMode: LogSearchMode? = null
+
+    /** The quick filter ("only this tag / PID / package") label shown in the subtitle. */
+    private var lastSubtitleQuickLabel: String? = null
     private var lastPlaceholderText: Int = 0
 
     /** Filter the window on the virtual display is showing; null until one is mirrored. */
@@ -187,6 +198,7 @@ internal class LogsFragment :
     private var lastRenderedCrashOnly: Boolean? = null
     private var lastRenderedSecretsOnly: Boolean? = null
     private var lastRenderedSearchMode: LogSearchMode? = null
+    private var lastRenderedQuickFilters: Boolean? = null
     private var lastRenderedKeepScreenOn: Boolean? = null
     private var lastRenderedSelecting: Boolean? = null
     private var lastRenderedSelectedCount: Int = -1
@@ -226,6 +238,18 @@ internal class LogsFragment :
             onAddNoteClick = { item ->
                 addNote(item)
             },
+            onOnlyTagClick = { item ->
+                // "Show me only this tag": the reducer makes the three quick filters mutually
+                // exclusive, so applying one clears the others
+                if (item.tag.isNotEmpty()) send(LogsCommand.ApplyQuickFilter(tag = item.tag))
+            },
+            onOnlyPidClick = { item ->
+                item.pid.toIntOrNull()?.let { pid -> send(LogsCommand.ApplyQuickFilter(pid = pid)) }
+            },
+            onOnlyPackageClick = { item ->
+                item.packageName?.takeIf { it.isNotEmpty() }
+                    ?.let { packageName -> send(LogsCommand.ApplyQuickFilter(packageName = packageName)) }
+            },
         )
     }
 
@@ -263,7 +287,9 @@ internal class LogsFragment :
         lastNewLogsCount = -1
         followedLogId = -1L
         lastSubtitleQuery = null
-        lastSubtitleFiltersSize = -1
+        lastSubtitleFilters = null
+        lastSubtitleSearchMode = null
+        lastSubtitleQuickLabel = null
         lastPlaceholderText = 0
         lastRenderedLastId = -1L
         lastSummaryUpdateAt = 0L
@@ -289,6 +315,7 @@ internal class LogsFragment :
         lastRenderedCrashOnly = null
         lastRenderedSecretsOnly = null
         lastRenderedSearchMode = null
+        lastRenderedQuickFilters = null
         lastRenderedKeepScreenOn = null
 
         requireContext().isHorizontalOrientation.also { horizontalOrientation ->
@@ -392,6 +419,9 @@ internal class LogsFragment :
             }
             setClickListenerOn(R.id.keep_screen_on_item) {
                 send(LogsCommand.ToggleKeepScreenOn)
+            }
+            setClickListenerOn(R.id.clear_quick_filters_item) {
+                send(LogsCommand.ClearQuickFilters)
             }
             findItem(R.id.search_mode_item)?.subMenu?.apply {
                 setClickListenerOn(R.id.search_mode_normal_item) {
@@ -970,12 +1000,28 @@ internal class LogsFragment :
                 lastRenderedSecretsOnly = domain.secretsOnly
             }
         }
-        if (lastRenderedSearchMode != state.searchMode) {
-            lastRenderedSearchMode = state.searchMode
+        // Read from the store, like crashOnly/secretsOnly: the mapped state lags behind, and the
+        // check marks must never disagree with the mode the list is filtering with. The guard is
+        // only recorded once the sub menu was actually found (it does not exist before the menu
+        // is inflated), otherwise the check marks would stay on the wrong entry.
+        if (lastRenderedSearchMode != domain.searchMode) {
             binding.toolbar.menu.findItem(R.id.search_mode_item)?.subMenu?.apply {
-                findItem(R.id.search_mode_normal_item)?.isChecked = state.searchMode == LogSearchMode.NORMAL
-                findItem(R.id.search_mode_invert_item)?.isChecked = state.searchMode == LogSearchMode.INVERT
-                findItem(R.id.search_mode_regex_item)?.isChecked = state.searchMode == LogSearchMode.REGEX
+                findItem(R.id.search_mode_normal_item)?.isChecked = domain.searchMode == LogSearchMode.NORMAL
+                findItem(R.id.search_mode_invert_item)?.isChecked = domain.searchMode == LogSearchMode.INVERT
+                findItem(R.id.search_mode_regex_item)?.isChecked = domain.searchMode == LogSearchMode.REGEX
+                lastRenderedSearchMode = domain.searchMode
+            }
+        }
+
+        // "Clear quick filters" only exists while one of them is active
+        val hasQuickFilters = domain.quickTag != null ||
+            domain.quickPid != null ||
+            domain.quickPackage != null
+
+        if (lastRenderedQuickFilters != hasQuickFilters) {
+            binding.toolbar.menu.findItem(R.id.clear_quick_filters_item)?.let { item ->
+                if (item.isVisible != hasQuickFilters) item.isVisible = hasQuickFilters
+                lastRenderedQuickFilters = hasQuickFilters
             }
         }
         lastVisibleLogs = state.logs
@@ -1059,11 +1105,24 @@ internal class LogsFragment :
             )
         }
         step("query_and_filters") {
+            // The active "only this tag / PID / package" quick filter, as a short label: the
+            // list is filtered by it, so the summary has to name it (a list that is missing
+            // lines with no visible reason reads as a broken filter)
+            val quickLabel = domain.quickTag?.let { tag ->
+                getString(Strings.quick_filter_tag) + " " + tag
+            } ?: domain.quickPid?.let { pid ->
+                getString(Strings.quick_filter_pid) + " " + pid
+            } ?: domain.quickPackage?.let { packageName ->
+                getString(Strings.quick_filter_package) + " " + packageName
+            }
+
             binding.processQueryAndFilters(
                 query = state.query,
+                searchMode = domain.searchMode,
                 filters = state.filters,
                 levels = levelFilters,
                 visibleCount = items.size,
+                quickLabel = quickLabel,
             )
         }
         step("selected_items") {
@@ -1191,9 +1250,11 @@ internal class LogsFragment :
 
     private fun FragmentLogsBinding.processQueryAndFilters(
         query: String?,
+        searchMode: LogSearchMode,
         filters: List<UserFilter>,
         levels: Set<LogLevel>,
         visibleCount: Int,
+        quickLabel: String?,
     ) {
         // Levels get their own full-width line: inside the toolbar the subtitle only got the
         // space left of the title and actions, so "Showing levels: V" was clipped.
@@ -1244,17 +1305,35 @@ internal class LogsFragment :
         // Read from the cache so the per-tick path does not re-format the string just to
         // test whether a level summary is active
         val hasLevelSummary = lastSummaryLevels?.isNotEmpty() == true
-        val hasSubtitle = query != null || filters.isNotEmpty()
+        val hasSubtitle = query != null || filters.isNotEmpty() || quickLabel != null
 
-        if (query != lastSubtitleQuery || filters.size != lastSubtitleFiltersSize) {
+        // Every input of the subtitle is compared: the mode and the quick filter are part of
+        // the text, and the filter list is compared as a value (two different filter sets of
+        // the same size used to leave the old subtitle on screen)
+        if (query != lastSubtitleQuery ||
+            filters != lastSubtitleFilters ||
+            searchMode != lastSubtitleSearchMode ||
+            quickLabel != lastSubtitleQuickLabel
+        ) {
             lastSubtitleQuery = query
-            lastSubtitleFiltersSize = filters.size
+            lastSubtitleFilters = filters
+            lastSubtitleSearchMode = searchMode
+            lastSubtitleQuickLabel = quickLabel
 
             toolbar.subtitle = buildString {
                 if (query != null) {
+                    // The mode as a prefix, the way a search query is written: "-text" shows
+                    // the lines that do NOT contain it, "re:text" is a regular expression.
+                    // Without it the toolbar looked the same in all three modes.
+                    when (searchMode) {
+                        LogSearchMode.INVERT -> append("-")
+                        LogSearchMode.REGEX -> append("re:")
+                        LogSearchMode.NORMAL -> Unit
+                    }
+
                     append(query)
 
-                    if (filters.isNotEmpty()) {
+                    if (filters.isNotEmpty() || quickLabel != null) {
                         append(", ")
                     }
                 }
@@ -1263,6 +1342,14 @@ internal class LogsFragment :
                     append(
                         resources.getQuantityString(Plurals.filters_count, filters.size, filters.size),
                     )
+
+                    if (quickLabel != null) {
+                        append(", ")
+                    }
+                }
+
+                if (quickLabel != null) {
+                    append(quickLabel)
                 }
             }.ifEmpty { null }
         }

@@ -5,6 +5,8 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
 import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
 
@@ -39,7 +41,21 @@ internal class PlayVirtualDisplayRecordingUseCaseImpl @Inject constructor(
 
                 if (round > 0 && gap > 0) delay(gap)
 
-                if (!virtualDisplayUseCase.perform(actions)) return@withoutCapture false
+                // One round must not pin the display forever either: the waits inside
+                // perform() are bounded per call, so a round can only run long through many
+                // steps. The timeout returns null, which is reported as a failed replay
+                // instead of being taken for a successful round.
+                val performed = withTimeoutOrNull(MAX_ROUND_MS) {
+                    virtualDisplayUseCase.perform(actions)
+                }
+
+                if (performed != true) {
+                    if (performed == null) {
+                        Timber.w("Replay round did not finish within %d ms, aborting", MAX_ROUND_MS)
+                    }
+
+                    return@withoutCapture false
+                }
 
                 round++
             }
@@ -56,5 +72,12 @@ internal class PlayVirtualDisplayRecordingUseCaseImpl @Inject constructor(
         const val MAX_REPEAT = 100
 
         const val MAX_INTERVAL_MS = 10 * 60 * 1000L
+
+        /**
+         * Longest one round may take. perform() already caps its own waits, but a recording with
+         * hundreds of steps could still keep one round running for minutes while the caller
+         * waits for an answer.
+         */
+        const val MAX_ROUND_MS = 120_000L
     }
 }

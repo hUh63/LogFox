@@ -329,6 +329,27 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return if (first is StateProbe.Unknown) probeState() else first
     }
 
+    /**
+     * Display id of an adaptive host that came up just after [startWith] gave up waiting.
+     *
+     * Each probe is bounded by [ADAPTIVE_RECOVERY_PROBE_MS] and there are only
+     * [ADAPTIVE_RECOVERY_CHECKS] of them, so the recovery stays small next to the 5 s deadline
+     * of one privileged call. A probe that answers "no state" is not fatal either: the caller
+     * still falls back to the bundled host, it just does not disable the adaptive one.
+     */
+    private suspend fun awaitAdaptiveDisplayId(): Int? {
+        repeat(ADAPTIVE_RECOVERY_CHECKS) {
+            // The host is still starting: give it a moment before asking again
+            delay(ADAPTIVE_RECOVERY_INTERVAL_MS)
+
+            val probe = withTimeoutOrNull(ADAPTIVE_RECOVERY_PROBE_MS) { probeState() }
+
+            if (probe is StateProbe.Running) return probe.displayId
+        }
+
+        return null
+    }
+
     override suspend fun start(
         filter: VirtualDisplayFilter,
         size: String?,
@@ -369,7 +390,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     // Unknown counts as alive here: starting a second host on top of a live
                     // one would leave two displays and one state file
                     if (probeHostAlive() != HostProbe.Gone) {
-                        return@withContext launchOn(existing, filter, showLogWindow)
+                        return@withContext launchOn(existing, filter, showLogWindow, size = safeSize)
                     }
 
                     // The state file outlives a host that crashed or was killed
@@ -382,7 +403,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // it, so probing it there only costs a deploy + app_process start every time
                 if (!isAdaptiveDisabled() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                     // Preferred build: display size/density read from the real main display
-                    val adaptiveId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = safeSize)
+                    val reportedId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = safeSize)
+
+                    // One missed state file is not proof that the jar is incompatible: the
+                    // host start already waits ~3.6 s, and a slow device can bring the display
+                    // up right after that. Probing twice more stays well inside the 5 s budget
+                    // of a single privileged call and keeps a slow start from disabling the
+                    // adaptive host for [ADAPTIVE_RETRY_MS].
+                    val adaptiveId = reportedId ?: awaitAdaptiveDisplayId()
 
                     if (adaptiveId != null) {
                         knownDisplayId = adaptiveId
@@ -393,7 +421,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                         hostSuspectDead = false
                         lastEmptyStateAt = 0L
 
-                        return@withContext launchOn(adaptiveId, filter, showLogWindow)
+                        return@withContext launchOn(adaptiveId, filter, showLogWindow, size = safeSize)
                     }
 
                     // That build could not start here (old ART, hidden-API enforcement, ...).
@@ -425,15 +453,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 hostSuspectDead = false
                 lastEmptyStateAt = 0L
 
-                launchOn(legacyId, filter, showLogWindow)
-            }
-
-            // Only a start that really produced a display replaces the remembered parameters:
-            // a failed start used to poison restart() with a filter/size that never took effect
-            if (result is VirtualDisplayUseCase.Result.Ready) {
-                lastFilter = filter
-                lastSize = safeSize
-                lastShowLogWindow = showLogWindow
+                launchOn(legacyId, filter, showLogWindow, size = null)
             }
 
             result
@@ -446,27 +466,44 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return start(lastFilter, lastSize, lastShowLogWindow)
     }
 
+    /**
+     * Puts the log window (or bare display) on [displayId] and remembers what [start] asked for.
+     *
+     * The write-back lives here rather than at the end of [start]: every path of start() returns
+     * through this function, and two of them returned early, so a start that reused a running
+     * host or the adaptive host never updated [lastFilter]/[lastSize]/[lastShowLogWindow] -
+     * restart() then reproduced the parameters of an older display. Only a start that really
+     * produced a display ([VirtualDisplayUseCase.Result.Ready]) replaces them: a failed start
+     * used to poison restart() with a filter/size that never took effect.
+     */
     private suspend fun launchOn(
         displayId: Int,
         filter: VirtualDisplayFilter,
         showLogWindow: Boolean = true,
+        size: String? = null,
     ): VirtualDisplayUseCase.Result {
-        if (!showLogWindow) {
+        val result = if (!showLogWindow) {
             // Bare display mode: the display exists on its own, no log window on top of it.
             // The in-memory flag is false after a process restart even though the window is
             // still on the display, so probe it like updateFilter() does
             if (logWindowVisible || detectLogWindow(displayId)) closeLogWindowLocked()
 
-            return VirtualDisplayUseCase.Result.Ready(displayId)
-        }
-
-        if (!showOnDisplay(displayId, filter)) {
-            return VirtualDisplayUseCase.Result.Failed(
+            VirtualDisplayUseCase.Result.Ready(displayId)
+        } else if (!showOnDisplay(displayId, filter)) {
+            VirtualDisplayUseCase.Result.Failed(
                 "Display $displayId was created but the log window could not be started on it.",
             )
+        } else {
+            VirtualDisplayUseCase.Result.Ready(displayId)
         }
 
-        return VirtualDisplayUseCase.Result.Ready(displayId)
+        if (result is VirtualDisplayUseCase.Result.Ready) {
+            lastFilter = filter
+            lastSize = size
+            lastShowLogWindow = showLogWindow
+        }
+
+        return result
     }
 
     override suspend fun launchLogWindow(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
@@ -1008,7 +1045,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 shizukuTerminal.executeNow(
                     "sh",
                     "-c",
-                    "input -d $displayId swipe $fromX $fromY $toX $toY $durationMs",
+                    "input -d $displayId swipe $fromX $fromY $toX $toY ${durationMs.coerceIn(1, MAX_SWIPE_MS)}",
                 )
             }.onFailure { Timber.w(it, "Swiping display $displayId failed") }
                 .getOrNull()
@@ -1033,6 +1070,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         var skippedSteps = 0
         val batch = ArrayList<String>(MAX_BATCH_STEPS)
 
+        // Whether the batch being assembled contains an `am start` step: only that command
+        // reports its failure as text on stdout (see flushBatch)
+        var batchHasStart = false
+
+        // Total time this call has spent sleeping in `wait` steps. Bounded by
+        // [MAX_SCRIPT_WAIT_MS]: the waits run while actionMutex is held, so a script asking for
+        // minutes of pauses pinned every other input call of the app.
+        var totalWaitMs = 0L
+        var waitBudgetExhausted = false
+
         // Estimated cost of the steps collected in [batch]: every step is a process of its own
         // (see BATCH_STEP_COST_MS / BATCH_START_COST_MS), and a batch is cut before its
         // estimate crosses [MAX_BATCH_MILLIS] - the deadline of one executeNow call
@@ -1049,28 +1096,60 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     append("( ").append(line).append(" ) || { VD_FAIL=1; echo VD_STEP_FAIL; }\n")
                 }
 
-                append("echo VD_ACTIONS_DONE fail=\$VD_FAIL")
+                append("echo VD_ACTIONS_DONE fail=\\$VD_FAIL")
             }
 
+            val hasStart = batchHasStart
+
             val ok = runCatching {
-                shizukuTerminal.executeNow("sh", "-c", script).output
-                    .contains("VD_ACTIONS_DONE fail=0")
+                val output = shizukuTerminal.executeNow("sh", "-c", script).output
+
+                // The trailing marker only covers the exit codes. `am start` prints its own
+                // "Error: Activity class ... does not exist" / "Permission Denial" and can
+                // still exit 0 (the fallback echo of the component hides it too), so a batch
+                // with a start step also has to be free of those lines. Batches without one are
+                // not checked: a `text` step may legitimately contain the word "Error:".
+                output.contains("VD_ACTIONS_DONE fail=0") && (!hasStart ||
+                    (!output.contains("Error:") && !output.contains("Permission Denial")))
             }.onFailure { Timber.w(it, "Running ${batch.size} display action(s) failed") }
                 .getOrDefault(false)
 
             if (!ok) allOk = false
             ranAny = true
             batch.clear()
+            batchHasStart = false
             batchCostMs = 0L
         }
 
         actions.forEach { action ->
+            // The wait budget is spent: the remaining steps are not executed and the call
+            // reports a failure instead of silently claiming the whole script ran
+            if (waitBudgetExhausted) {
+                skippedSteps++
+                return@forEach
+            }
+
             if (action is VirtualDisplayAction.Wait) {
+                val remaining = MAX_SCRIPT_WAIT_MS - totalWaitMs
+
+                if (remaining <= 0L) {
+                    waitBudgetExhausted = true
+                    allOk = false
+                    skippedSteps++
+                    Timber.w("Script wait budget of %d ms exhausted, dropping the remaining steps", MAX_SCRIPT_WAIT_MS)
+                    return@forEach
+                }
+
                 flushBatch()
                 ranAny = true
-                // Bounded: the wait runs while actionMutex is held, so a script (or a corrupted
-                // recording) asking to sleep for hours pinned every other input call of the app
-                delay(action.millis.coerceIn(0L, MAX_WAIT_MS))
+
+                // Bounded per step and in total: the wait runs while actionMutex is held, so a
+                // script (or a corrupted recording) asking to sleep for hours pinned every
+                // other input call of the app
+                val pause = minOf(action.millis.coerceIn(0L, MAX_WAIT_MS), remaining)
+
+                totalWaitMs += pause
+                delay(pause)
             } else {
                 val line = action.toShellCommand()
 
@@ -1089,16 +1168,27 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // steps in one batch timed out as a whole.
                 val costMs = if (action is VirtualDisplayAction.Start) BATCH_START_COST_MS else BATCH_STEP_COST_MS
 
+                // A swipe blocks for its own duration: without counting it a batch could ask
+                // the shell to sleep for more than the 5 s deadline of the call
+                val swipeMs = (action as? VirtualDisplayAction.Swipe)
+                    ?.durationMs
+                    ?.coerceIn(0, MAX_SWIPE_MS) ?: 0
+
+                val totalCostMs = costMs + swipeMs
+
                 if (batch.isNotEmpty() && (
                         batch.size >= MAX_BATCH_STEPS ||
-                            batchCostMs + costMs > MAX_BATCH_MILLIS
+                            batchCostMs + totalCostMs > MAX_BATCH_MILLIS
                         )
                 ) {
                     flushBatch()
                 }
 
                 batch.add(line)
-                batchCostMs += costMs
+                batchCostMs += totalCostMs
+
+                if (action is VirtualDisplayAction.Start) batchHasStart = true
+
                 ranSteps++
             }
         }
@@ -1115,7 +1205,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         is VirtualDisplayAction.Tap -> "input -d \$D tap $x $y"
 
         is VirtualDisplayAction.Swipe ->
-            "input -d \$D swipe $fromX $fromY $toX $toY ${durationMs.coerceAtLeast(1)}"
+            "input -d \$D swipe $fromX $fromY $toX $toY ${durationMs.coerceIn(1, MAX_SWIPE_MS)}"
 
         is VirtualDisplayAction.Key -> {
             // Only a plain key name/code: `input` takes one token here, and anything else
@@ -1192,6 +1282,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             captureFailures = 0
             hostSuspectDead = false
             lastEmptyStateAt = SystemClock.elapsedRealtime()
+
+            // The cached screencap frame belongs to the display that is being torn down: a
+            // multi-megabyte PNG kept alive, and (worse) a frame that a new session's first
+            // poll could still be served from if the display id happened to be reused
+            lastScreencapBytes = null
+            lastScreencapAt = 0L
+            lastScreencapDisplayId = -1
 
             // Apps left open on the display would be reparented onto the phone's screen when
             // the display is released: finish them first so nothing jumps in front of the user
@@ -1809,6 +1906,31 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
          * input call of the process.
          */
         const val MAX_WAIT_MS = 30_000L
+
+        /**
+         * Longest total time one [perform] call may spend in `wait` steps. The waits run while
+         * [actionMutex] is held, so a script (or a corrupted recording) summing to minutes
+         * blocked every other input call of the app for that long. Exceeding it stops the
+         * remaining steps and makes the call report a failure.
+         */
+        const val MAX_SCRIPT_WAIT_MS = 60_000L
+
+        /**
+         * Upper bound of one swipe's duration. `input swipe` blocks for exactly that long
+         * inside the privileged batch, whose deadline is 5 s: an unbounded value (a mistyped
+         * script or MCP parameter) made the whole batch time out.
+         */
+        const val MAX_SWIPE_MS = 5_000
+
+        /**
+         * Extra probes for an adaptive host whose state file was not there yet when [startWith]
+         * stopped waiting (~3.6 s). Two short probes keep the recovery inside the 5 s deadline
+         * of one privileged call, and let a slow device start instead of disabling the adaptive
+         * host for [ADAPTIVE_RETRY_MS].
+         */
+        const val ADAPTIVE_RECOVERY_CHECKS = 2
+        const val ADAPTIVE_RECOVERY_INTERVAL_MS = 200L
+        const val ADAPTIVE_RECOVERY_PROBE_MS = 600L
 
     }
 }

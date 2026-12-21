@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="crash_exit_reasons_title">系统记录的退出原因</string>
+    <string name="logs_pid_filter_title">只采集指定 PID 的日志</string>
+    <string name="logs_pid_filter_desc">留空 = 全部；填写进程 PID 后重启日志采集生效</string>
+</resources>

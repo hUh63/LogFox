@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.Spannable
 import android.text.style.BackgroundColorSpan
+import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.MenuItem
 import android.view.View
@@ -38,6 +39,7 @@ import com.f0x1d.logfox.core.ui.theme.Colors
 import com.f0x1d.logfox.core.ui.view.setClickListenerOn
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
+import com.f0x1d.logfox.feature.crashes.api.model.ProcessExitInfo
 import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.crashes.presentation.R
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.DialogReplaceBinding
@@ -56,6 +58,9 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.inject.Inject
 import dev.chrisbanes.insetter.applyInsetter
 
@@ -91,6 +96,11 @@ internal class CrashDetailsFragment :
 
     /** Chinese diagnosis currently shown in the diagnosis card (null = hidden). */
     private var shownDiagnosis: String? = null
+
+    /** Exit reasons already rendered into the exit reasons card (compared structurally). */
+    private var shownExitReasons: List<ProcessExitInfo> = emptyList()
+
+    private val exitReasonTimeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
     /** Pending debounced search keystroke. */
     private var searchDebounceJob: Job? = null
@@ -289,6 +299,17 @@ internal class CrashDetailsFragment :
             shownDiagnosis = state.diagnosisText
             binding.diagnosisCard.isVisible = !state.diagnosisText.isNullOrEmpty()
             binding.diagnosisText.text = state.diagnosisText.orEmpty()
+        }
+
+        // System exit history (Android 11+): empty on older devices and for apps the system
+        // keeps quiet about, in which case the whole card stays hidden
+        if (shownExitReasons != state.exitReasons) {
+            shownExitReasons = state.exitReasons
+            binding.exitReasonsCard.isVisible = state.exitReasons.isNotEmpty()
+            binding.exitReasonsContainer.removeAllViews()
+            state.exitReasons.forEach { exitInfo ->
+                binding.exitReasonsContainer.addView(exitReasonRow(exitInfo))
+            }
         }
 
         // Switch visibility here and not inside setupFor(): the preference is applied
@@ -496,6 +517,30 @@ internal class CrashDetailsFragment :
 
             // Business logic side effects are handled by EffectHandler
             else -> Unit
+        }
+    }
+
+    /** One line of the exit reasons card: `2026-12-20 18:01:02 · 被系统杀死（低内存）`. */
+    private fun exitReasonRow(exitInfo: ProcessExitInfo): TextView = TextView(requireContext()).apply {
+        val textColorValue = TypedValue()
+
+        if (context.theme.resolveAttribute(android.R.attr.textColorPrimary, textColorValue, true)) {
+            setTextColor(textColorValue.data)
+        }
+
+        textSize = 13f
+        setPadding(0, 0, 0, (4 * resources.displayMetrics.density).toInt())
+        text = buildString {
+            append(exitReasonTimeFormat.format(Date(exitInfo.timestamp)))
+            append(" · ")
+            append(exitInfo.reasonLabel)
+
+            val description = exitInfo.description?.trim().orEmpty()
+
+            if (description.isNotEmpty()) {
+                append("\n")
+                append(description)
+            }
         }
     }
 

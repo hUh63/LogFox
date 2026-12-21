@@ -15,6 +15,7 @@ internal class CrashDetailsViewStateMapper @Inject constructor() : ViewStateMapp
         searchQuery = state.searchQuery,
         searchMatchRanges = state.searchMatchRanges,
         diagnosisText = state.diagnosisText,
+        exitReasons = state.exitReasons,
         loaded = state.loaded,
     )
 }

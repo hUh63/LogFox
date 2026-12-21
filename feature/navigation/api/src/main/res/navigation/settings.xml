@@ -43,6 +43,13 @@
         app:exitAnim="@anim/nav_default_exit_anim"
         app:popEnterAnim="@anim/nav_default_pop_enter_anim"
         app:popExitAnim="@anim/nav_default_pop_exit_anim" />
+    <action
+        android:id="@+id/action_settingsMenuFragment_to_dataViewerFragment"
+        app:destination="@id/dataViewerFragment"
+        app:enterAnim="@anim/nav_default_enter_anim"
+        app:exitAnim="@anim/nav_default_exit_anim"
+        app:popEnterAnim="@anim/nav_default_pop_enter_anim"
+        app:popExitAnim="@anim/nav_default_pop_exit_anim" />
 
     <fragment
         android:id="@+id/settingsUIFragment"
@@ -68,4 +75,9 @@
         android:id="@+id/settingsLinksFragment"
         android:name="com.f0x1d.logfox.feature.preferences.presentation.links.ui.PreferencesLinksFragment"
         android:label="SettingsLinksFragment" />
+
+    <fragment
+        android:id="@+id/dataViewerFragment"
+        android:name="com.f0x1d.logfox.feature.dataviewer.presentation.ui.DataViewerFragment"
+        android:label="DataViewerFragment" />
 </navigation>

@@ -22,6 +22,9 @@ internal sealed interface CrashDetailsSideEffect {
 
     data object ReloadCrash : CrashDetailsSideEffect
 
+    /** Reads the system exit history of [packageName] (Android 11+; empty list below that). */
+    data class LoadExitReasons(val packageName: String) : CrashDetailsSideEffect
+
     data class FindInLog(val query: String, val text: String) : CrashDetailsSideEffect
 
     data class MappingImported(val result: MappingImportResult) : CrashDetailsSideEffect

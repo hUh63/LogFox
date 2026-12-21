@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="data_viewer">Data viewer</string>
+    <string name="data_viewer_local_databases">App databases</string>
+    <string name="data_viewer_local_shared_preferences">App SharedPreferences</string>
+    <string name="data_viewer_remote">Other app (Root / Shizuku)</string>
+    <string name="data_viewer_database">Database</string>
+    <string name="data_viewer_table">Table</string>
+    <string name="data_viewer_file">File</string>
+    <string name="data_viewer_package_hint">Package name, e.g. com.example.app</string>
+    <string name="data_viewer_load">Load</string>
+    <string name="data_viewer_previous">Previous page</string>
+    <string name="data_viewer_next">Next page</string>
+    <string name="data_viewer_export">Export database</string>
+    <string name="data_viewer_exported">Database exported</string>
+    <string name="data_viewer_error">Failed to read the data</string>
+    <string name="data_viewer_empty">Nothing to show</string>
+    <string name="data_viewer_package_name_required">Enter the package name of the app</string>
+</resources>

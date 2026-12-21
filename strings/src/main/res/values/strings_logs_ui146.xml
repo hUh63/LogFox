@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quick_filter_tag">Only this tag</string>
+    <string name="quick_filter_pid">Only this PID</string>
+    <string name="quick_filter_package">Only this package</string>
+    <string name="quick_filter_clear">Clear quick filters</string>
+    <string name="logs_search_mode_invert_short">Invert</string>
+    <string name="logs_search_mode_regex_short">Regex</string>
+    <string name="search_hint_normal">Contains text</string>
+    <string name="search_hint_invert">Does NOT contain</string>
+    <string name="search_hint_regex">Regular expression</string>
+    <string name="invalid_regex_hint">Invalid or too complex expression - will be searched as plain text</string>
+</resources>

@@ -29,10 +29,11 @@ internal class LoggingRepositoryImpl @Inject constructor(
         terminal: Terminal,
         startingId: Long,
         startLogsTime: Long?,
+        pid: Int?,
     ): Flow<LogLine> = flow {
         val formattedTimestamp = startLogsTime?.let { formatTimestampForLogcat(effectiveStartTime(it)) }
 
-        val command = LoggingRepository.COMMAND + if (formattedTimestamp == null) {
+        val command = LoggingRepository.command(pid) + if (formattedTimestamp == null) {
             emptyArray()
         } else {
             arrayOf("-T", formattedTimestamp)
@@ -51,7 +52,8 @@ internal class LoggingRepositoryImpl @Inject constructor(
     }.flowOn(ioDispatcher)
 
     override fun dumpLogs(terminal: Terminal): Flow<LogLine> = flow {
-        val command = LoggingRepository.COMMAND + LoggingRepository.DUMP_FLAG
+        // A dump is a one-off snapshot of the whole buffer: never narrowed to one process
+        val command = LoggingRepository.command() + LoggingRepository.DUMP_FLAG
 
         emitLines(
             terminal = terminal,

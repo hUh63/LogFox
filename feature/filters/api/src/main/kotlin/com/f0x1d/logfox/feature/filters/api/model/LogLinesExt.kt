@@ -1,6 +1,90 @@
 package com.f0x1d.logfox.feature.filters.api.model
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
+
+/** Text above this length is only matched on its prefix by user regexes. */
+private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
+
+/**
+ * The quick-search query, compiled once.
+ *
+ * The list mapper and the reducer each carried their own copy of the "normal / inverted /
+ * regex" rule, and they did not agree: the reducer had no [isExpensiveRegex] guard and no
+ * 8 KiB cap on the matched text, so a pathological pattern froze the main thread there while
+ * the mapper refused to run it - and the export/copy paths (which go through the reducer)
+ * saw a different set of lines than the screen.
+ *
+ * The semantics are the mapper's, which is what the list has always shown:
+ *  * NORMAL - literal `contains` on tag or content,
+ *  * INVERT - the same, negated,
+ *  * REGEX - [Regex.containsMatchIn] over at most [MAX_REGEX_TEXT_CHARS] of tag and content;
+ *    a pattern that does not compile, is too long or backtracks exponentially
+ *    ([isExpensiveRegex]) falls back to the literal search instead of hiding every line.
+ */
+class CompiledLogQuery private constructor(
+    private val mode: LogSearchMode,
+    private val query: String?,
+    private val caseSensitive: Boolean,
+    private val regex: Regex?,
+    /** REGEX mode, but the pattern did not compile: searched as plain text instead. */
+    val invalidRegex: Boolean,
+    /** REGEX mode, but the pattern is exponential (or too long): searched as plain text. */
+    val expensiveFallback: Boolean,
+) {
+
+    /** True when [logLine] passes the query (already accounting for the inverted mode). */
+    fun matches(logLine: LogLine): Boolean {
+        val pattern = query ?: return true
+
+        val matched = if (mode == LogSearchMode.REGEX && regex != null) {
+            // Bound the text handed to the engine: a single merged dump line can be tens of
+            // KB, and backtracking cost grows with the input length
+            regex.containsMatchIn(logLine.tag.take(MAX_REGEX_TEXT_CHARS)) ||
+                regex.containsMatchIn(logLine.content.take(MAX_REGEX_TEXT_CHARS))
+        } else {
+            val ignoreCase = !caseSensitive
+            logLine.tag.contains(pattern, ignoreCase = ignoreCase) ||
+                logLine.content.contains(pattern, ignoreCase = ignoreCase)
+        }
+
+        return if (mode == LogSearchMode.INVERT) !matched else matched
+    }
+
+    companion object {
+        fun of(mode: LogSearchMode, query: String?, caseSensitive: Boolean): CompiledLogQuery {
+            var compiled: Regex? = null
+            var invalid = false
+            var expensive = false
+
+            if (query != null && mode == LogSearchMode.REGEX) {
+                // A user-typed pattern runs against every buffered line on every tick. Refuse
+                // to compile exponential shapes and cap the length; an unused regex cannot be
+                // interrupted by cancelling the coroutine.
+                if (isExpensiveRegex(query)) {
+                    expensive = true
+                } else {
+                    val result = runCatching {
+                        Regex(query, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
+                    }
+
+                    compiled = result.getOrNull()
+
+                    if (compiled == null) invalid = true
+                }
+            }
+
+            return CompiledLogQuery(
+                mode = mode,
+                query = query,
+                caseSensitive = caseSensitive,
+                regex = compiled,
+                invalidRegex = invalid,
+                expensiveFallback = expensive,
+            )
+        }
+    }
+}
 
 fun LogLine.suits(filters: List<UserFilter>) = listOf(this)
     .filterAndSearch(filters)

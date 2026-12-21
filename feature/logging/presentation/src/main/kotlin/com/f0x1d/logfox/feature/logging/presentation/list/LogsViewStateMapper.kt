@@ -2,10 +2,10 @@ package com.f0x1d.logfox.feature.logging.presentation.list
 
 import com.f0x1d.logfox.core.tea.ViewStateMapper
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
+import com.f0x1d.logfox.feature.filters.api.model.CompiledLogQuery
 import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
-import com.f0x1d.logfox.feature.filters.api.model.isExpensiveRegex
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
@@ -63,23 +63,24 @@ internal class LogsViewStateMapper @Inject constructor(
         val levels: Set<LogLevel>,
         val crashOnly: Boolean,
         val secretsOnly: Boolean,
+        val quickTag: String?,
+        val quickPid: Int?,
+        val quickPackage: String?,
         private val matcher: LogFilterMatcher,
     ) {
-        /** Regex compiled once per visibility change; null when the pattern is invalid. */
-        private val queryRegex: Regex? = run {
-            val pattern = query
-
-            // A user-typed pattern runs against every buffered line on every tick. Refuse to
-            // compile exponential shapes (they fall back to the literal search below) and cap
-            // the length; an unused regex cannot be interrupted by cancelling the coroutine.
-            if (pattern != null && searchMode == LogSearchMode.REGEX && !isExpensiveRegex(pattern)) {
-                runCatching {
-                    Regex(pattern, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
-                }.getOrNull()
-            } else {
-                null
-            }
-        }
+        /**
+         * The query, compiled once per visibility change.
+         *
+         * [CompiledLogQuery] is the shared implementation the reducer uses as well: a
+         * user-typed pattern runs against every buffered line on every tick, so exponential
+         * shapes are refused (they fall back to the literal search) and the matched text is
+         * capped - an unused regex cannot be interrupted by cancelling the coroutine.
+         */
+        private val compiledQuery: CompiledLogQuery = CompiledLogQuery.of(
+            mode = searchMode,
+            query = query,
+            caseSensitive = caseSensitive,
+        )
 
         fun isFor(state: LogsState): Boolean =
             (filters === state.filters || filters == state.filters) &&
@@ -88,6 +89,9 @@ internal class LogsViewStateMapper @Inject constructor(
                 searchMode == state.searchMode &&
                 crashOnly == state.crashOnly &&
                 secretsOnly == state.secretsOnly &&
+                quickTag == state.quickTag &&
+                quickPid == state.quickPid &&
+                quickPackage == state.quickPackage &&
                 (levels === state.levelFilters || levels == state.levelFilters)
 
         fun matches(logLine: LogLine): Boolean {
@@ -101,37 +105,19 @@ internal class LogsViewStateMapper @Inject constructor(
 
             if (secretsOnly && !LogSecretFocus.matches(logLine)) return false
 
+            // The "only this tag / PID / package" quick filters set from a long press
+            if (quickTag != null && logLine.tag != quickTag) return false
+
+            if (quickPid != null && logLine.pid != quickPid.toString()) return false
+
+            if (quickPackage != null && logLine.packageName != quickPackage) return false
+
             if (!matcher.matches(logLine)) return false
 
-            if (query == null) return true
-
-            val matched = when (searchMode) {
-                LogSearchMode.REGEX -> {
-                    val regex = queryRegex
-                        // An invalid pattern falls back to a literal search instead of
-                        // silently showing nothing
-                        ?: return logLine.tag.contains(query, ignoreCase = !caseSensitive) ||
-                            logLine.content.contains(query, ignoreCase = !caseSensitive)
-                    // Bound the text handed to the engine: a single merged dump line can be
-                    // tens of KB and backtracking cost grows with the input length
-                    regex.containsMatchIn(logLine.tag.take(MAX_REGEX_TEXT_CHARS)) ||
-                        regex.containsMatchIn(logLine.content.take(MAX_REGEX_TEXT_CHARS))
-                }
-
-                else -> {
-                    val ignoreCase = !caseSensitive
-                    logLine.tag.contains(query, ignoreCase = ignoreCase) ||
-                        logLine.content.contains(query, ignoreCase = ignoreCase)
-                }
-            }
-
-            return if (searchMode == LogSearchMode.INVERT) !matched else matched
+            return compiledQuery.matches(logLine)
         }
 
         companion object {
-            /** Text above this length is only matched on its prefix by user regexes. */
-            private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
-
             fun create(state: LogsState) = Visibility(
                 filters = state.filters,
                 query = state.query,
@@ -140,6 +126,9 @@ internal class LogsViewStateMapper @Inject constructor(
                 levels = state.levelFilters,
                 crashOnly = state.crashOnly,
                 secretsOnly = state.secretsOnly,
+                quickTag = state.quickTag,
+                quickPid = state.quickPid,
+                quickPackage = state.quickPackage,
                 matcher = state.filters.compileMatcher(),
             )
         }

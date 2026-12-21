@@ -14,6 +14,9 @@ class LogViewHolder(
     private val onCopyClick: (LogLineItem) -> Unit,
     private val onCreateFilterClick: (LogLineItem) -> Unit,
     private val onAddNoteClick: (LogLineItem) -> Unit,
+    private val onOnlyTagClick: (LogLineItem) -> Unit,
+    private val onOnlyPidClick: (LogLineItem) -> Unit,
+    private val onOnlyPackageClick: (LogLineItem) -> Unit,
 ) : BaseViewHolder<LogLineItem, ItemLogBinding>(binding) {
 
     /**
@@ -53,6 +56,22 @@ class LogViewHolder(
 
                 R.id.create_filter_item -> {
                     onCreateFilterClick(item)
+                    true
+                }
+
+                // "Only this tag / PID / package": a one-tap quick filter on this very line
+                R.id.only_tag_item -> {
+                    onOnlyTagClick(item)
+                    true
+                }
+
+                R.id.only_pid_item -> {
+                    onOnlyPidClick(item)
+                    true
+                }
+
+                R.id.only_package_item -> {
+                    onOnlyPackageClick(item)
                     true
                 }
 

@@ -27,10 +27,10 @@ class StoredLogsTool(
     override val name: String = "get_stored_logs"
 
     override val description: String =
-        "Inspect LogFox stored logs (crash dumps and recordings under files/crashes and " +
-            "files/recordings). Call with list_only=true to get the file inventory, then call " +
-            "again with path=<file> to read one file. Without arguments it returns everything " +
-            "(capped), which is rarely what you want."
+        "Inspect LogFox stored logs (crash dumps, recordings and exports under files/crashes, " +
+            "files/recordings and files/exports). Call with list_only=true to get the file " +
+            "inventory, then call again with path=<file> to read one file. Without arguments " +
+            "it returns everything (capped), which is rarely what you want."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -94,6 +94,7 @@ class StoredLogsTool(
     private fun roots(): List<File> = listOf(
         File(context.filesDir, "crashes"),
         File(context.filesDir, "recordings"),
+        File(context.filesDir, "exports"),
     )
 
     /**

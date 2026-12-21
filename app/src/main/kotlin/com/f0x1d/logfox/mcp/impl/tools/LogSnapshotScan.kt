@@ -41,11 +41,13 @@ internal class LogSnapshotScan private constructor(
 ) {
 
     private class Key(
+        val epoch: Long,
         val firstId: Long,
         val lastId: Long,
         val size: Int,
         val start: Int,
         val level: LogLevel?,
+        val minLevel: LogLevel?,
         val tag: String?,
         val contains: String?,
         val regexSource: String?,
@@ -59,12 +61,14 @@ internal class LogSnapshotScan private constructor(
         override fun equals(other: Any?): Boolean {
             if (other !is Key) return false
 
-            return firstId == other.firstId &&
+            return epoch == other.epoch &&
+                firstId == other.firstId &&
                 lastId == other.lastId &&
                 size == other.size &&
                 start == other.start &&
                 floorTime == other.floorTime &&
                 level == other.level &&
+                minLevel == other.minLevel &&
                 tag == other.tag &&
                 contains == other.contains &&
                 regexSource == other.regexSource &&
@@ -73,12 +77,14 @@ internal class LogSnapshotScan private constructor(
         }
 
         override fun hashCode(): Int {
-            var result = firstId.hashCode()
+            var result = epoch.hashCode()
+            result = 31 * result + firstId.hashCode()
             result = 31 * result + lastId.hashCode()
             result = 31 * result + size
             result = 31 * result + start
             result = 31 * result + (floorTime?.hashCode() ?: 0)
             result = 31 * result + (level?.hashCode() ?: 0)
+            result = 31 * result + (minLevel?.hashCode() ?: 0)
             result = 31 * result + (tag?.hashCode() ?: 0)
             result = 31 * result + (contains?.hashCode() ?: 0)
             result = 31 * result + (regexSource?.hashCode() ?: 0)
@@ -94,24 +100,44 @@ internal class LogSnapshotScan private constructor(
 
         private val lock = Any()
 
-        private var cachedKey: Key? = null
-        private var cachedScan: LogSnapshotScan? = null
+        /**
+         * A handful of recent scans, not one: `log_stats` (no floorTime) and `log_timeline`
+         * (floorTime = now - span) alternate in every agent session, so a single slot missed
+         * 100% of the time and both rescanned the whole window on every call.
+         */
+        private const val CACHE_SIZE = 4
+
+        private val cache = object : LinkedHashMap<Key, LogSnapshotScan>(CACHE_SIZE, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, LogSnapshotScan>?): Boolean =
+                size > CACHE_SIZE
+        }
 
         // Same-key requests share one build: the second caller waits on the first instead of
         // serialising behind the global lock or starting a duplicate scan
         private val inFlight = HashMap<Key, java.util.concurrent.FutureTask<LogSnapshotScan>>()
 
         /**
-         * Drops the cached scan (and the arrays / regex spec it referenced).
+         * Bumped when the buffer looks like it was cleared (ids restarted from a lower value).
+         * Without it a cleared-and-refilled buffer whose ids happened to end up the same could
+         * hit a scan of the previous buffer.
+         */
+        private var epoch = 0L
+        private var lastFirstId = -1L
+
+        /** Waiter bound: a slow build must not pin a Default thread forever. */
+        private const val SCAN_WAIT_MS = 5_000L
+
+        /**
+         * Drops the cached scans (and the arrays / regex spec they referenced).
          *
          * Called when the MCP server stops: the cache used to be process-static and kept the
          * last SafeRegex, its LinearRegex ThreadLocal arrays and up to MBs of scan arrays alive.
          */
         fun clearCache() {
             synchronized(lock) {
-                cachedKey = null
-                cachedScan = null
+                cache.clear()
                 inFlight.clear()
+                lastFirstId = -1L
             }
         }
 
@@ -121,13 +147,27 @@ internal class LogSnapshotScan private constructor(
             spec: LogQuerySpec,
             floorTime: Long? = null,
         ): LogSnapshotScan {
+            val firstId = if (lines.isEmpty()) -1L else lines.first().id
+            var epochSnapshot = 0L
+
+            synchronized(lock) {
+                if (firstId >= 0) {
+                    if (lastFirstId >= 0 && firstId < lastFirstId) epoch++
+                    lastFirstId = firstId
+                }
+
+                epochSnapshot = epoch
+            }
+
             // Only plain fields in the key: holding LogQuerySpec pinned its SafeRegex/NFA
             val key = Key(
-                firstId = if (lines.isEmpty()) -1L else lines.first().id,
+                epoch = epochSnapshot,
+                firstId = firstId,
                 lastId = if (lines.isEmpty()) -1L else lines.last().id,
                 size = lines.size,
                 start = start,
                 level = spec.level,
+                minLevel = spec.minLevel,
                 tag = spec.tag,
                 contains = spec.contains,
                 regexSource = spec.regex?.source,
@@ -142,7 +182,7 @@ internal class LogSnapshotScan private constructor(
             // The lock only guards the cache lookup: the scan itself used to run inside it,
             // serialising every stats/timeline call behind one global lock
             synchronized(lock) {
-                cachedScan?.let { if (cachedKey == key) return it }
+                cache[key]?.let { return it }
 
                 val existing = inFlight[key]
 
@@ -163,7 +203,11 @@ internal class LogSnapshotScan private constructor(
             if (owner) pending.run()
 
             val scan = try {
-                pending.get()
+                pending.get(SCAN_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (e: java.util.concurrent.TimeoutException) {
+                // The owner is taking too long: do the work here instead of blocking forever
+                synchronized(lock) { inFlight.remove(key, pending) }
+                return build(lines, start, spec, floorTime)
             } catch (e: java.util.concurrent.ExecutionException) {
                 synchronized(lock) { inFlight.remove(key, pending) }
                 throw e.cause ?: e
@@ -174,8 +218,8 @@ internal class LogSnapshotScan private constructor(
             }
 
             synchronized(lock) {
-                cachedKey = key
-                cachedScan = scan
+                // The owner also runs this; a waiter that raced the same result just re-puts it
+                cache[key] = scan
                 inFlight.remove(key, pending)
             }
 

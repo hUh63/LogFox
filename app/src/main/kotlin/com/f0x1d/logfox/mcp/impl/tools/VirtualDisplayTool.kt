@@ -22,6 +22,7 @@ import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -92,6 +93,10 @@ class VirtualDisplayTool(
 
         @Volatile
         var success: Boolean = false
+
+        /** `record_play_stop` (or a cancelled request) ended it, not a failing round. */
+        @Volatile
+        var cancelled: Boolean = false
     }
 
     override val name: String = "virtual_display"
@@ -282,6 +287,7 @@ class VirtualDisplayTool(
         "mime_type" to prop("string"),
         "width" to prop("integer"),
         "height" to prop("integer"),
+        "geometry_unknown" to prop("boolean"),
         "message" to prop("string"),
         "log_window" to prop("boolean"),
         "log_recording" to prop("boolean"),
@@ -756,6 +762,13 @@ class VirtualDisplayTool(
             ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
             ?: true
 
+        // Taps are in display pixels while the attached frame is downscaled (720 px):
+        // width/height are the display geometry a client has to tap in, the frame's own
+        // pixels are reported separately so no one taps using the preview's coordinates
+        val geometry = parseVirtualDisplayGeometry(
+            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
+        )
+
         val structured = JsonObject().apply {
             addProperty("action", "preview")
             addProperty("ok", true)
@@ -763,15 +776,18 @@ class VirtualDisplayTool(
             addProperty("path", if (file.isFile) file.relativeTo(context.filesDir).path else "")
             addProperty("size", frame.size)
 
-            // Taps are in display pixels while the attached frame is downscaled (720 px):
-            // width/height are the display geometry a client has to tap in, the frame's own
-            // pixels are reported separately so no one taps using the preview's coordinates
-            val geometry = parseVirtualDisplayGeometry(
-                runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
-            )
             prepared?.let { image ->
-                addProperty("width", geometry?.first ?: image.width)
-                addProperty("height", geometry?.second ?: image.height)
+                // Without a known geometry the frame's own pixels are the only numbers left,
+                // and reporting those as width/height made a client tap in scaled coordinates.
+                // Omitting them and saying so is the honest answer: the text below points at
+                // action=status, which does report the geometry.
+                if (geometry != null) {
+                    addProperty("width", geometry.first)
+                    addProperty("height", geometry.second)
+                } else {
+                    addProperty("geometry_unknown", true)
+                }
+
                 addProperty("preview_width", image.width)
                 addProperty("preview_height", image.height)
             }
@@ -781,6 +797,9 @@ class VirtualDisplayTool(
             append("captured ").append(frame.size).append(" bytes")
             if (file.isFile) append(" into ").append(file.relativeTo(context.filesDir).path)
             if (inline) append(" (image attached)")
+            if (geometry == null) {
+                append(" - display geometry unknown, call action=status for width/height before tapping")
+            }
         }
 
         structured.addProperty("mime_type", mimeType)
@@ -1052,11 +1071,17 @@ class VirtualDisplayTool(
         val pauseBudgetMs = if (background) MAX_BACKGROUND_PLAY_MS else MAX_FOREGROUND_PLAY_MS
         val intervalMs = requestedIntervalMs.coerceIn(0L, pauseBudgetMs / repeat)
 
-        if (background) {
-            if (recorder.get(id) == null) {
-                return ToolResult.Error("unknown recording id: $id")
-            }
+        // The target is looked up on both paths: an unknown id used to start a foreground
+        // replay that could only answer "replay failed (unknown id, no running display, or a
+        // round failed)", which says nothing about the typo that caused it
+        val recording = recorder.get(id)
+            ?: return ToolResult.Error("unknown recording id: $id (use action=record_list)")
 
+        if (recording.actions.isEmpty()) {
+            return ToolResult.Error("recording $id has no steps to replay")
+        }
+
+        if (background) {
             // Check + start under one lock: two concurrent background requests both passed the
             // "is something running" check and the first replay became an unstoppable orphan
             synchronized(backgroundLock) {
@@ -1087,6 +1112,15 @@ class VirtualDisplayTool(
             play.job = backgroundScope.launch {
                 val played = runCatching {
                     playRecordingUseCase(id, speed, repeat, intervalMs)
+                }.onFailure { throwable ->
+                    // A cancelled replay must not be reported as "a round failed", and the
+                    // cancellation must not be swallowed: rethrowing keeps the Job's state
+                    // honest, `cancelled` tells record_play_status what happened
+                    if (throwable is CancellationException) {
+                        play.cancelled = true
+
+                        throw throwable
+                    }
                 }.getOrDefault(false)
 
                 play.success = played
@@ -1107,10 +1141,14 @@ class VirtualDisplayTool(
         val played = play.success
 
         return ToolResult.text(
-            if (played) {
-                "replayed recording $id at ${speed}x" + if (repeat > 1) " x$repeat" else ""
-            } else {
-                "replay failed (unknown id, no running display, or a round failed)"
+            when {
+                played -> "replayed recording $id at ${speed}x" + if (repeat > 1) " x$repeat" else ""
+
+                // The id was validated above, so the remaining reasons are a missing display,
+                // a failed round, or a stop
+                play.cancelled -> "replay of recording $id was cancelled"
+
+                else -> "replay failed (no running display, or a round failed)"
             },
             JsonObject().apply {
                 addProperty("action", "record_play")
@@ -1119,6 +1157,7 @@ class VirtualDisplayTool(
                 addProperty("speed", speed)
                 addProperty("repeat", repeat)
                 addProperty("interval_ms", intervalMs)
+                addProperty("cancelled", play.cancelled)
             },
         )
     }
@@ -1134,6 +1173,14 @@ class VirtualDisplayTool(
         play.job = backgroundScope.launch {
             val played = runCatching {
                 playRecordingUseCase(recordingId, speed, repeat, intervalMs)
+            }.onFailure { throwable ->
+                // See recordPlay: a stop/cancel is not a failing round, and the cancellation
+                // itself must keep propagating
+                if (throwable is CancellationException) {
+                    play.cancelled = true
+
+                    throw throwable
+                }
             }.getOrDefault(false)
 
             play.success = played
@@ -1164,6 +1211,7 @@ class VirtualDisplayTool(
             play == null -> "no background replay has been started"
             running -> "background replay ${play.id} is running"
             play.success -> "background replay ${play.id} finished ok"
+            play.cancelled -> "background replay ${play.id} was cancelled"
             else -> "background replay ${play.id} stopped (cancelled or a round failed)"
         }
 
@@ -1176,6 +1224,7 @@ class VirtualDisplayTool(
                     addProperty("task", current.id)
                     addProperty("finished", current.finished)
                     addProperty("success", current.success)
+                    addProperty("cancelled", current.cancelled)
                 }
             },
         )
@@ -1186,10 +1235,20 @@ class VirtualDisplayTool(
 
         synchronized(backgroundLock) {
             val play = backgroundPlay
+
             wasRunning = play?.job?.isActive == true
 
-            play?.job?.cancel()
-            backgroundPlay = null
+            if (play != null) {
+                // The handle is kept: record_play_status used to answer "no background replay
+                // has been started" right after a stop, which is not what happened. Marking it
+                // cancelled keeps the last state readable; the next record_play replaces it
+                if (wasRunning) {
+                    play.cancelled = true
+                    play.job?.cancel()
+                }
+
+                play.finished = true
+            }
         }
 
         return ToolResult.text(

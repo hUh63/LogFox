@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="crash_exit_reasons_title">System-recorded exit reasons</string>
+    <string name="logs_pid_filter_title">Only collect logs of one PID</string>
+    <string name="logs_pid_filter_desc">Empty = all processes; enter a process PID and restart log collection to apply</string>
+</resources>

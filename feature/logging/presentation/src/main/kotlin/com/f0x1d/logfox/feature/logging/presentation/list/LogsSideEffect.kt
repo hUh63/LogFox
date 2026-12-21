@@ -64,6 +64,14 @@ internal sealed interface LogsSideEffect {
     data class PersistLevelFilters(val levels: Set<LogLevel>) :
         LogsSideEffect
 
+    /**
+     * Persists the search mode in the shared search data source.
+     *
+     * It only lived in [LogsState], so the search bottom sheet could not show it, the list and
+     * the panel disagreed, and re-creating the screen silently went back to "normal".
+     */
+    data class SaveSearchMode(val mode: LogSearchMode) : LogsSideEffect
+
     data object RestartLogging : LogsSideEffect
 
     data object KillService : LogsSideEffect

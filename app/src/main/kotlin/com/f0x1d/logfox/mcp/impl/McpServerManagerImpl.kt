@@ -27,10 +27,13 @@ import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.tools.ApkScanTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.CrashesTool
+import com.f0x1d.logfox.mcp.impl.tools.ExportLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogTimelineTool
 import com.f0x1d.logfox.mcp.impl.tools.NotesTool
+import com.f0x1d.logfox.mcp.impl.tools.ProcessInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.QueryTool
+import com.f0x1d.logfox.mcp.impl.tools.SearchAndStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
@@ -349,6 +352,9 @@ class McpServerManagerImpl @Inject constructor(
             SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             LogTimelineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
+            ExportLogsTool(context = context, getLogsSnapshotUseCase = getLogsSnapshotUseCase),
+            SearchAndStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
+            ProcessInfoTool(context = context, getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             NotesTool(
                 getNoteSummariesUseCase = getNoteSummariesUseCase,
                 searchNoteSummariesUseCase = searchNoteSummariesUseCase,

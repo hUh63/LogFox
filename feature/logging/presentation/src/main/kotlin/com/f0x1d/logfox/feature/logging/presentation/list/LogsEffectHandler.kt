@@ -10,8 +10,12 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatSilentTagUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetSearchModeFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetShowLogValuesFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.UpdateSearchModeUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateSelectedLogLinesUseCase
+import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
+import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedFlowUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
@@ -34,6 +38,8 @@ internal class LogsEffectHandler @Inject constructor(
     private val getLogcatSilentTagUseCase: GetLogcatSilentTagUseCase,
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val getCaseSensitiveFlowUseCase: GetCaseSensitiveFlowUseCase,
+    private val getSearchModeFlowUseCase: GetSearchModeFlowUseCase,
+    private val updateSearchModeUseCase: UpdateSearchModeUseCase,
     private val getAllEnabledFiltersFlowUseCase: GetAllEnabledFiltersFlowUseCase,
     private val updateSelectedLogLinesUseCase: UpdateSelectedLogLinesUseCase,
     private val createRecordingFromLinesUseCase: CreateRecordingFromLinesUseCase,
@@ -64,19 +70,36 @@ internal class LogsEffectHandler @Inject constructor(
             }
 
             is LogsSideEffect.LoadLogs -> {
-                combine(
-                    getLogsFlowUseCase(),
-                    getAllEnabledFiltersFlowUseCase(),
+                // `combine` holds at most five flows and the query alone now has five inputs
+                // (query, case sensitivity, shown values and the persisted search mode): they
+                // are combined into one object first, and that flow is combined with the logs
+                // and the enabled filters
+                val queryParams = combine(
                     getQueryFlowUseCase(),
                     getCaseSensitiveFlowUseCase(),
                     getShowLogValuesFlowUseCase(),
-                ) { logs, filters, query, caseSensitive, showLogValues ->
-                    LogsCommand.LogsLoaded(
-                        logs = logs,
+                    getSearchModeFlowUseCase(),
+                ) { query, caseSensitive, showLogValues, searchMode ->
+                    QueryParams(
                         query = query,
                         caseSensitive = caseSensitive,
-                        filters = filters,
                         showLogValues = showLogValues,
+                        searchMode = searchMode,
+                    )
+                }
+
+                combine(
+                    getLogsFlowUseCase(),
+                    getAllEnabledFiltersFlowUseCase(),
+                    queryParams,
+                ) { logs, filters, params ->
+                    LogsCommand.LogsLoaded(
+                        logs = logs,
+                        query = params.query,
+                        caseSensitive = params.caseSensitive,
+                        filters = filters,
+                        showLogValues = params.showLogValues,
+                        searchMode = params.searchMode,
                     )
                 }
                     // A single failing upstream (a preferences listener that could not be
@@ -121,6 +144,10 @@ internal class LogsEffectHandler @Inject constructor(
 
             is LogsSideEffect.SyncSelectedLines -> {
                 updateSelectedLogLinesUseCase(selectedLines = effect.lines)
+            }
+
+            is LogsSideEffect.SaveSearchMode -> {
+                updateSearchModeUseCase(effect.mode)
             }
 
             is LogsSideEffect.CreateRecordingFromLines -> {
@@ -186,6 +213,14 @@ internal class LogsEffectHandler @Inject constructor(
         /** Delay before re-subscribing a combine whose upstream completed exceptionally. */
         const val LOGS_RELOAD_RETRY_MS = 1_000L
     }
+
+    /** The query inputs, bundled so `combine` stays within its five-flow limit. */
+    private data class QueryParams(
+        val query: String?,
+        val caseSensitive: Boolean,
+        val showLogValues: ShowLogValues,
+        val searchMode: LogSearchMode,
+    )
 }
 
 /**

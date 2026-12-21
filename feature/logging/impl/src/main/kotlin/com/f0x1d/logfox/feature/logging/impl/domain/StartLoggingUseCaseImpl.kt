@@ -17,9 +17,11 @@ internal class StartLoggingUseCaseImpl @Inject constructor(
         terminal: Terminal,
         startingId: Long,
         lastLogTime: Long?,
+        pid: Int?,
     ): Flow<LogLine> = loggingRepository.startLogging(
         terminal = terminal,
         startingId = startingId,
+        pid = pid,
         // A buffered timestamp can be in the future (clock change, an old line from a device
         // with a skewed clock). `logcat -T <future>` then prints nothing at all until that
         // moment, which looks exactly like "logging stopped after switching backends"

@@ -63,26 +63,37 @@ object VirtualDisplayScript {
         .toList()
 
     private fun parseLine(line: String): VirtualDisplayAction? {
-        val keyword = line.substringBefore(' ').lowercase()
-        val rest = line.substringAfter(' ', "").trim()
+        // Split on the first whitespace (a space, a tab, or several of them): the keyword is
+        // one word, everything after it is the argument. Splitting on ' ' alone broke a
+        // tab-separated script (the keyword came out whole and the line was dropped) and
+        // trimmed the inner spacing of a `text` step.
+        val trimmed = line.trim()
+        val splitIndex = trimmed.indexOfFirst { character -> character.isWhitespace() }
+        val keyword = (if (splitIndex < 0) trimmed else trimmed.substring(0, splitIndex)).lowercase()
+        val rest = if (splitIndex < 0) "" else trimmed.substring(splitIndex).trimStart()
 
         return runCatching {
             when (keyword) {
                 "tap", "click" -> {
                     val parts = rest.split(WHITESPACE)
 
-                    VirtualDisplayAction.Tap(parts[0].toInt(), parts[1].toInt())
+                    // Negative pixels are not a typo the shell should decide about: a tap
+                    // outside the display is never what a script meant
+                    VirtualDisplayAction.Tap(
+                        parts[0].toInt().coerceAtLeast(0),
+                        parts[1].toInt().coerceAtLeast(0),
+                    )
                 }
 
                 "swipe" -> {
                     val parts = rest.split(WHITESPACE)
 
                     VirtualDisplayAction.Swipe(
-                        fromX = parts[0].toInt(),
-                        fromY = parts[1].toInt(),
-                        toX = parts[2].toInt(),
-                        toY = parts[3].toInt(),
-                        durationMs = parts.getOrNull(4)?.toInt() ?: 200,
+                        fromX = parts[0].toInt().coerceAtLeast(0),
+                        fromY = parts[1].toInt().coerceAtLeast(0),
+                        toX = parts[2].toInt().coerceAtLeast(0),
+                        toY = parts[3].toInt().coerceAtLeast(0),
+                        durationMs = parts.getOrNull(4)?.toInt()?.coerceAtLeast(0) ?: 200,
                     )
                 }
 

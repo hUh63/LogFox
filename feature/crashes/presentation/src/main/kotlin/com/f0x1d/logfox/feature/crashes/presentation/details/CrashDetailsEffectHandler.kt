@@ -12,6 +12,7 @@ import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashReportUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashToFileUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ExportCrashToZipUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
+import com.f0x1d.logfox.feature.crashes.api.domain.GetProcessExitReasonsUseCase
 import com.f0x1d.logfox.feature.crashes.presentation.details.di.CrashId
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.preferences.api.domain.crashes.GetUseSeparateNotificationsChannelsForCrashesFlowUseCase
@@ -34,7 +35,8 @@ internal class CrashDetailsEffectHandler @Inject constructor(
     private val deleteCrashUseCase: DeleteCrashUseCase,
     private val checkAppDisabledUseCase: CheckAppDisabledUseCase,
     private val exportCrashToFileUseCase: ExportCrashToFileUseCase,
-    private val exportCrashReportUseCase: ExportCrashReportUseCase,
+    private val exportCrashReportUseCase: ExportCrashReportUse,
+  ,
     private val exportCrashToZipUseCase: ExportCrashToZipUseCase,
     private val getWrapCrashLogLinesFlowUseCase: GetWrapCrashLogLinesFlowUseCase,
     private val setWrapCrashLogLinesUseCase: SetWrapCrashLogLinesUseCase,
@@ -91,6 +93,14 @@ internal class CrashDetailsEffectHandler @Inject constructor(
                     val diagnosisText = diagnoseCached(crashLog)
                     onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog, diagnosisText))
                 }
+            }
+
+            is CrashDetailsSideEffect.LoadExitReasons -> {
+                // Empty on Android 10 and older, and for packages the system refuses to share
+                // its exit history for: the section simply stays hidden
+                val exitReasons = getProcessExitReasonsUseCase(effect.packageName)
+
+                onCommand(CrashDetailsCommand.ExitReasonsLoaded(exitReasons))
             }
 
             is CrashDetailsSideEffect.FindInLog -> {

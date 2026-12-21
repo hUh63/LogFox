@@ -4,6 +4,7 @@ import com.f0x1d.logfox.core.di.DefaultDispatcher
 import com.f0x1d.logfox.core.tea.BaseStoreViewModel
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.GetSearchModeUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetShowLogValuesUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsExpandedUseCase
@@ -27,12 +28,17 @@ internal class LogsViewModel @Inject constructor(
     getShowLogValuesUseCase: GetShowLogValuesUseCase,
     getQueryUseCase: GetQueryUseCase,
     getCaseSensitiveUseCase: GetCaseSensitiveUseCase,
+    getSearchModeUseCase: GetSearchModeUseCase,
     @DefaultDispatcher defaultDispatcher: CoroutineDispatcher,
 ) : BaseStoreViewModel<LogsViewState, LogsState, LogsCommand, LogsSideEffect>(
     initialState = LogsState(
         logs = emptyList(),
         paused = false,
         query = getQueryUseCase(),
+        // Restored from the shared search data source: the mode used to live only in this
+        // state, so the search panel could not show it and a re-created screen silently went
+        // back to "normal"
+        searchMode = getSearchModeUseCase(),
         // Restored, not reset: the chips used to live only in this view model, so re-creating
         // the screen (switching the backend does) silently showed every level again. Unknown
         // names are dropped, so a level removed in a future build cannot break the screen.
