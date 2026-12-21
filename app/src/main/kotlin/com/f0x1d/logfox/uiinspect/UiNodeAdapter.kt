@@ -6,6 +6,7 @@ import androidx.core.view.isVisible
 import androidx.core.view.updatePaddingRelative
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.databinding.ItemUiNodeBinding
+import com.f0x1d.logfox.feature.strings.Strings
 
 /**
  * The dumped hierarchy as a list: every row is indented by its depth, so the tree shape stays
@@ -36,6 +37,22 @@ class UiNodeAdapter(
     }
 
     fun submit(newNodes: List<UiNode>) {
+        // A dump replaces the whole tree, and the ids are stable, so a full refresh is what the
+        // list really does - DiffUtil would walk 1000 nodes to report "everything changed"
+        if (nodes.size == newNodes.size) {
+            var same = true
+
+            for (index in nodes.indices) {
+                if (nodes[index] !== newNodes[index]) {
+                    same = false
+
+                    break
+                }
+            }
+
+            if (same) return
+        }
+
         nodes = newNodes
         notifyDataSetChanged()
     }
@@ -57,9 +74,17 @@ class UiNodeAdapter(
         val depth = node.depth.coerceIn(0, MAX_INDENT_DEPTH)
         val start = ((BASE_INDENT_DP + depth * INDENT_STEP_DP) * density).toInt()
 
-        holder.itemBinding.nodeRow.updatePaddingRelative(start = start)
+        // updatePaddingRelative() calls requestLayout() even when the padding does not change,
+        // and a recycled row is indented to the depth of whatever node lands in it: only touch
+        // the padding when the indent really moved
+        if (holder.appliedIndent != start) {
+            holder.appliedIndent = start
 
-        holder.itemBinding.nodeClass.text = node.simpleClassName.ifEmpty { "(unknown)" }
+            holder.itemBinding.nodeRow.updatePaddingRelative(start = start)
+        }
+
+        holder.itemBinding.nodeClass.text =
+            node.simpleClassName.ifEmpty { context.getString(Strings.ui_inspect_unknown_node) }
 
         val flags = node.flagsText
         holder.itemBinding.nodeFlags.isVisible = flags.isNotEmpty()
@@ -76,5 +101,9 @@ class UiNodeAdapter(
         holder.itemBinding.nodeRow.setOnClickListener { onClick(node) }
     }
 
-    class Holder(val itemBinding: ItemUiNodeBinding) : RecyclerView.ViewHolder(itemBinding.root)
+    class Holder(val itemBinding: ItemUiNodeBinding) : RecyclerView.ViewHolder(itemBinding.root) {
+
+        /** The start padding this row currently carries, so an unchanged indent skips a relayout. */
+        var appliedIndent: Int = -1
+    }
 }

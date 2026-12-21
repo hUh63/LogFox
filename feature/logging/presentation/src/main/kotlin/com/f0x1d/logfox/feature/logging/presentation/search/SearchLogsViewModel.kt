@@ -16,6 +16,9 @@ internal class SearchLogsViewModel @Inject constructor(
     getCaseSensitiveUseCase: GetCaseSensitiveUseCase,
     getSearchModeUseCase: GetSearchModeUseCase,
 ) : BaseStoreViewModel<SearchLogsViewState, SearchLogsState, SearchLogsCommand, SearchLogsSideEffect>(
+    // The history starts empty and is loaded by LoadHistory below: it lives in
+    // SharedPreferences, and the first read of a preferences file is a synchronous disk read
+    // that has no business happening in a view model constructor on the main thread
     initialState = SearchLogsState(
         query = getQueryUseCase(),
         caseSensitive = getCaseSensitiveUseCase(),
@@ -28,5 +31,6 @@ internal class SearchLogsViewModel @Inject constructor(
         SearchLogsSideEffect.LoadQuery,
         SearchLogsSideEffect.LoadCaseSensitive,
         SearchLogsSideEffect.LoadSearchMode,
+        SearchLogsSideEffect.LoadHistory,
     ),
 )

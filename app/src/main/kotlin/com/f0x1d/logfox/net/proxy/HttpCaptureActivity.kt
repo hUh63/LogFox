@@ -7,12 +7,14 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.f0x1d.logfox.R
 import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.databinding.ActivityHttpCaptureBinding
 import com.f0x1d.logfox.databinding.ItemHttpTransactionBinding
@@ -64,6 +66,7 @@ class HttpCaptureActivity : AppCompatActivity() {
         binding.recycler.adapter = adapter
         binding.buttonToggle.setOnClickListener { toggle() }
         binding.buttonClear.setOnClickListener { store.clear() }
+        binding.buttonRepair.setOnClickListener { repairSystemProxy() }
 
         collect()
     }
@@ -119,6 +122,44 @@ class HttpCaptureActivity : AppCompatActivity() {
 
         binding.textError.isVisible = status.error != null
         binding.textError.text = status.error.orEmpty()
+
+        // Only while there is nothing running: a leftover backup means a capture was killed
+        // while `http_proxy` still pointed at our loopback port, and the device has no network
+        binding.buttonRepair.isVisible = status.backup != null && !status.running
+    }
+
+    /**
+     * Puts the original system proxy back by hand.
+     *
+     * The service already does this when it starts and when it stops, and the application does
+     * it on start ([HttpCaptureState.repairIfNeeded]) - but a user whose device has no network
+     * at all must not have to start a capture just to undo one.
+     */
+    private fun repairSystemProxy() {
+        lifecycleScope.launch {
+            val terminal = runCatching { getSelectedTerminalUseCase() }.getOrNull()
+
+            if (terminal == null) {
+                toast(Strings.http_proxy_error_no_terminal)
+
+                return@launch
+            }
+
+            // ensureAccess, not isSupported: putting the proxy back is an explicit user action
+            val access = runCatching { terminal.ensureAccess() }.getOrDefault(false)
+
+            if (!access) {
+                toast(Strings.http_proxy_error_no_terminal)
+
+                return@launch
+            }
+
+            val repaired = runCatching { state.repairIfNeeded(terminal) }.getOrDefault(false)
+
+            state.clearError()
+
+            toast(if (repaired) Strings.http_proxy_repair_done else Strings.http_proxy_repair_failed)
+        }
     }
 
     /**
@@ -173,7 +214,7 @@ class HttpCaptureActivity : AppCompatActivity() {
 
     /** The text shown in the dialog and copied to the clipboard. Headers are already masked. */
     private fun describe(transaction: HttpTransaction): String = buildString {
-        append(transaction.method ?: "-").append(' ').append(transaction.url).append('\n')
+        append(transaction.method ?: getString(Strings.http_proxy_row_none)).append(' ').append(transaction.url).append('\n')
 
         when (transaction.kind) {
             HttpTransaction.Kind.HTTPS_TUNNEL ->
@@ -183,19 +224,19 @@ class HttpCaptureActivity : AppCompatActivity() {
                 append(getString(Strings.http_proxy_kind_connect_failed))
 
             HttpTransaction.Kind.HTTP ->
-                append(transaction.statusCode?.toString() ?: "-")
+                append(transaction.statusCode?.toString() ?: getString(Strings.http_proxy_row_none))
         }
 
-        append("  ").append(formatDuration(transaction.durationMs))
+        append("  ").append(formatDuration(this@HttpCaptureActivity, transaction.durationMs))
 
         transaction.contentType?.let { contentType ->
             append("  ").append(contentType)
         }
 
         append('\n')
-        append("↑ ").append(formatBytes(transaction.reqBytes))
+        append("↑ ").append(formatBytes(this@HttpCaptureActivity, transaction.reqBytes))
         append("  ")
-        append("↓ ").append(formatBytes(transaction.respBytes))
+        append("↓ ").append(formatBytes(this@HttpCaptureActivity, transaction.respBytes))
         append('\n')
 
         transaction.error?.let { error ->
@@ -269,9 +310,11 @@ class HttpCaptureActivity : AppCompatActivity() {
  * One row per captured transaction: method, host, status (coloured), path, time, size and
  * duration.
  *
- * [submitList] ignores an emission that does not change the first row: the store publishes the
- * whole list, and a proxy that keeps capturing would otherwise re-layout the list every 200 ms
- * even when the visible rows are the same.
+ * [submitList] diffs against what is on screen instead of calling `notifyDataSetChanged()`: the
+ * store republishes the whole (newest first) list every 200 ms while a capture runs, and rebinding
+ * every visible row five times a second made a busy proxy scroll like a slideshow. The store only
+ * ever prepends a row and only ever drops from the tail, so the diff is a lookup plus two range
+ * notifications - no DiffUtil, no per-emission copy.
  */
 private class HttpTransactionsAdapter(
     private val onClick: (HttpTransaction) -> Unit,
@@ -280,12 +323,57 @@ private class HttpTransactionsAdapter(
     private val items = ArrayList<HttpTransaction>()
 
     fun submitList(list: List<HttpTransaction>) {
-        if (items.size == list.size && items.firstOrNull()?.id == list.firstOrNull()?.id) return
+        // Same size and same head: nothing was captured and nothing was dropped
+        if (items.size == list.size && (list.isEmpty() || items.first().id == list.first().id)) return
 
+        val oldSize = items.size
+
+        val added = if (oldSize == 0) list.size else indexOfId(list, items.first().id)
+
+        // `-1`: the row that was on screen is gone (the list was cleared, or the ring buffer
+        // wrapped past a paused collector). A full rebind is rare and always correct
+        if (added < 0) {
+            replaceAll(list)
+
+            return
+        }
+
+        val kept = minOf(oldSize, list.size - added)
+
+        for (index in 0 until kept) {
+            if (items[index].id != list[added + index].id) {
+                replaceAll(list)
+
+                return
+            }
+        }
+
+        val removed = oldSize - kept
+
+        if (added == 0 && removed == 0) return
+
+        if (added > 0) items.addAll(0, list.subList(0, added))
+
+        if (removed > 0) items.subList(added + kept, items.size).clear()
+
+        if (added > 0) notifyItemRangeInserted(0, added)
+
+        if (removed > 0) notifyItemRangeRemoved(added + kept, removed)
+    }
+
+    private fun replaceAll(list: List<HttpTransaction>) {
         items.clear()
         items.addAll(list)
 
         notifyDataSetChanged()
+    }
+
+    private fun indexOfId(list: List<HttpTransaction>, id: Long): Int {
+        for (index in list.indices) {
+            if (list[index].id == id) return index
+        }
+
+        return -1
     }
 
     override fun getItemCount(): Int = items.size
@@ -309,59 +397,77 @@ private class HttpTransactionsAdapter(
         private val onClick: (HttpTransaction) -> Unit,
     ) : RecyclerView.ViewHolder(binding.root) {
 
-        private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-
         fun bind(transaction: HttpTransaction) {
-            binding.textMethod.text = transaction.method ?: "-"
+            val context = binding.root.context
+            val none = context.getString(Strings.http_proxy_row_none)
+
+            binding.textMethod.text = transaction.method ?: none
             binding.textHost.text = transaction.authority
             binding.textPath.text = transaction.path ?: transaction.kind.name
             binding.textStatus.text = when {
                 transaction.statusCode != null -> transaction.statusCode.toString()
-                transaction.failed -> "ERR"
-                else -> "-"
+                transaction.failed -> context.getString(Strings.http_proxy_row_error)
+                else -> none
             }
-            binding.textStatus.setTextColor(statusColor(transaction))
-            binding.textTime.text = timeFormat.format(Date(transaction.timestamp))
-            binding.textSize.text = formatBytes(transaction.respBytes)
-            binding.textDuration.text = formatDuration(transaction.durationMs)
+            binding.textStatus.setTextColor(statusColor(context, transaction))
+            binding.textTime.text = timeText(transaction.timestamp)
+            binding.textSize.text = formatBytes(context, transaction.respBytes)
+            binding.textDuration.text = formatDuration(context, transaction.durationMs)
             binding.root.setOnClickListener { onClick(transaction) }
         }
     }
 }
 
-// ARGB colours instead of theme attributes: the status is a semantic colour (green / red) the
-// Material scheme has no slot for
-private val COLOR_OK = 0xFF43A047.toInt()
-private val COLOR_REDIRECT = 0xFF1E88E5.toInt()
-private val COLOR_CLIENT_ERROR = 0xFFFB8C00.toInt()
-private val COLOR_ERROR = 0xFFE53935.toInt()
-private val COLOR_NEUTRAL = 0xFF9E9E9E.toInt()
+/**
+ * `HH:mm:ss` of a row timestamp, one formatter per thread instead of one per view holder: a
+ * scrolling list allocated a SimpleDateFormat (and its calendar) for every recycled row that was
+ * bound, and the formatter only ever runs on the thread that binds.
+ */
+private object RowTimeFormat {
 
-private fun statusColor(transaction: HttpTransaction): Int {
-    if (transaction.failed) return COLOR_ERROR
+    private val formatters = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    }
 
-    val code = transaction.statusCode ?: return COLOR_NEUTRAL
+    fun format(timestamp: Long): String {
+        val formatter: SimpleDateFormat = formatters.get()!!
 
-    return when {
-        code in 200..299 -> COLOR_OK
-        code in 300..399 -> COLOR_REDIRECT
-        code in 400..499 -> COLOR_CLIENT_ERROR
-        code >= 500 -> COLOR_ERROR
-        else -> COLOR_NEUTRAL
+        return formatter.format(Date(timestamp))
     }
 }
 
-private fun formatBytes(bytes: Long): String = when {
-    bytes < 0 -> "-"
-    bytes < 1024 -> "$bytes B"
-    bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-    else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+private fun timeText(timestamp: Long): String = RowTimeFormat.format(timestamp)
+
+private fun statusColor(context: Context, transaction: HttpTransaction): Int {
+    if (transaction.failed) return ContextCompat.getColor(context, R.color.net148_status_error)
+
+    val code = transaction.statusCode
+        ?: return ContextCompat.getColor(context, R.color.net148_status_neutral)
+
+    val color = when {
+        code in 200..299 -> R.color.net148_status_ok
+        code in 300..399 -> R.color.net148_status_redirect
+        code in 400..499 -> R.color.net148_status_client_error
+        code >= 500 -> R.color.net148_status_error
+        else -> R.color.net148_status_neutral
+    }
+
+    return ContextCompat.getColor(context, color)
 }
 
-private fun formatDuration(ms: Long): String = when {
-    ms < 0 -> "-"
-    ms < 1000 -> "$ms ms"
-    ms < 60_000 -> String.format(Locale.US, "%.2f s", ms / 1000.0)
-    else -> String.format(Locale.US, "%.1f min", ms / 60_000.0)
+private fun formatBytes(context: Context, bytes: Long): String = when {
+    bytes < 0 -> context.getString(Strings.http_proxy_row_none)
+    bytes < 1024 -> context.getString(Strings.http_proxy_size_bytes, bytes)
+    bytes < 1024 * 1024 -> context.getString(Strings.http_proxy_size_kb, bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 ->
+        context.getString(Strings.http_proxy_size_mb, bytes / (1024.0 * 1024.0))
+    else ->
+        context.getString(Strings.http_proxy_size_gb, bytes / (1024.0 * 1024.0 * 1024.0))
+}
+
+private fun formatDuration(context: Context, ms: Long): String = when {
+    ms < 0 -> context.getString(Strings.http_proxy_row_none)
+    ms < 1000 -> context.getString(Strings.http_proxy_duration_ms, ms)
+    ms < 60_000 -> context.getString(Strings.http_proxy_duration_seconds, ms / 1000.0)
+    else -> context.getString(Strings.http_proxy_duration_minutes, ms / 60_000.0)
 }

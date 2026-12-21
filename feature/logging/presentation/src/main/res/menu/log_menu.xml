@@ -12,6 +12,11 @@
         android:icon="@drawable/ic_copy" />
 
     <item
+        android:id="@+id/share_line_item"
+        android:title="@string/share_this_line"
+        android:icon="@drawable/ic_share" />
+
+    <item
         android:id="@+id/add_note_item"
         android:title="@string/add_note"
         android:icon="@drawable/ic_save" />

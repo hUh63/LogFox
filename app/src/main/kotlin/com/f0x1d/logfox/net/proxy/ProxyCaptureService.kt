@@ -17,8 +17,11 @@ import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -54,8 +57,15 @@ class ProxyCaptureService : LifecycleService() {
         private const val CONTENT_INTENT_ID = 14702
         private const val STOP_INTENT_ID = 14703
 
-        /** How long `onDestroy` may wait for the restore command. */
+        /** How long the background restore started by `onDestroy` may take. */
         private const val RESTORE_TIMEOUT_MS = 3_000L
+
+        /**
+         * Runs the restore that `onDestroy` starts. Deliberately not the service's own scope:
+         * `lifecycleScope` is cancelled the moment `onDestroy` returns and this work has to be
+         * able to finish afterwards.
+         */
+        private val restoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         /** Starts the capture (the service validates the terminal itself). */
         fun start(context: Context) {
@@ -135,15 +145,17 @@ class ProxyCaptureService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        // lifecycleScope is cancelled right after this method, so the server and the system
-        // proxy have to be cleaned up synchronously here
+        // The listener and the pools are ours: they are stopped synchronously. The system proxy
+        // is NOT: `settings put` goes through a root / Shizuku / ADB shell (a binder round trip
+        // that can take seconds), so it is restored on an IO scope that outlives the service.
+        // The main thread used to be blocked here for up to RESTORE_TIMEOUT_MS.
         runCatching { server?.stop() }
         server = null
         started = false
 
-        restoreBlocking()
-
         state.stopped()
+
+        restoreAsync()
 
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         runCatching { NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID) }
@@ -204,9 +216,14 @@ class ProxyCaptureService : LifecycleService() {
                 return@withLock
             }
 
-            val original = current.value ?: ProxySystemSettings.UNSET_VALUE
+            val original = ProxySystemSettings.restoreValue(current.value ?: ProxySystemSettings.UNSET_VALUE)
 
-            state.saveBackup(original)
+            // Written to disk synchronously and BEFORE `settings put` below: the process may be
+            // killed between the two, and a device left on our loopback port without a backup on
+            // disk has no network at all and nothing to repair it from
+            if (!state.saveBackup(original)) {
+                Timber.w("the system proxy backup could not be written to disk")
+            }
 
             val proxyServer = HttpProxyServer(store)
 
@@ -279,11 +296,17 @@ class ProxyCaptureService : LifecycleService() {
     }
 
     /**
-     * The restore path of [onDestroy]. `lifecycleScope` is gone by then, so this blocks - with
-     * a deadline, because a wedged terminal must not hold the main thread down, and with the
-     * terminal call on its own dispatcher (the terminals switch to IO themselves).
+     * The restore path of [onDestroy], off the main thread.
+     *
+     * `lifecycleScope` is already gone by then, so the work runs on [restoreScope], which is not
+     * tied to this service instance. The backup stays on disk until the command actually
+     * succeeded: a process killed in the middle of it leaves the backup behind and
+     * [HttpCaptureState.repairIfNeeded] puts the original value back on the next app start.
+     *
+     * Idempotent: writing the same original value twice changes nothing, and the backup is only
+     * cleared once it worked.
      */
-    private fun restoreBlocking() {
+    private fun restoreAsync() {
         val original = state.backup.value ?: return
 
         val terminal = runCatching { getSelectedTerminalUseCase() }.getOrNull()
@@ -294,18 +317,24 @@ class ProxyCaptureService : LifecycleService() {
             return
         }
 
-        val restored = runCatching {
-            runBlocking {
-                withTimeoutOrNull(RESTORE_TIMEOUT_MS) {
+        restoreScope.launch {
+            val restored = withTimeoutOrNull(RESTORE_TIMEOUT_MS) {
+                try {
                     proxySystemSettings.restore(terminal, original).isSuccessful
-                }
-            }
-        }.getOrNull() ?: false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.w(e, "failed to restore the system proxy while stopping")
 
-        if (restored) {
-            state.clearBackup()
-        } else {
-            Timber.w("failed to restore the system proxy while stopping")
+                    false
+                }
+            } ?: false
+
+            if (restored) {
+                state.clearBackup()
+            } else {
+                Timber.w("failed to restore the system proxy while stopping")
+            }
         }
     }
 

@@ -24,9 +24,9 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 command.showLogValues != state.showLogValues
 
             // The service pushes a buffer snapshot every few hundred milliseconds even
-            // when nothing arrived. Bumping listRevision for those re-filtered,
-            // re-formatted and re-diffed the whole list (up to 10k rows) several times a
-            // second, which showed up as jank, GC churn and battery drain
+            // when nothing arrived. Re-filtering, re-formatting and re-diffing the whole list
+            // (up to 10k rows) for those several times a second showed up as jank, GC churn
+            // and battery drain
             //
             // The last row is compared as a whole, not just its content: a continuation
             // line can change the tag/level/time as well, and ids are reused after a
@@ -60,8 +60,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                     selectedIds = emptySet(),
                     selectAllRange = null,
                     expandedOverrides = emptyMap(),
-                    logsChanged = true,
-                    listRevision = state.listRevision + 1,
                     // The buffer was emptied, so its session counter restarted as well
                     appendedTotal = command.appendedTotal,
                 )
@@ -73,6 +71,49 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 }
             }
 
+            // A new session behind the reducer's back ("clear logs" from another screen, a
+            // service restart): the buffer was emptied and started collecting again, so the ids
+            // restart at 0 while the old snapshot is still non-empty. The tail id - and the head
+            // id - go *backwards* in that case, which a growing buffer can never do. The session
+            // counter does the same, and it is the signal that still works when the new session
+            // has already grown past the old tail (a few hundred lines arrive between two ticks).
+            //
+            // Clipping the selection to the new id range (the pruning below) is not enough: the
+            // new session's ids 0..40 fall inside the old bounds just as well, so the old
+            // selection, the old "select all" bounds and the old expansion flags stuck to
+            // completely unrelated lines.
+            val previousHeadId = state.logs.firstOrNull()?.id ?: -1L
+            val previousTailId = state.logs.lastOrNull()?.id ?: -1L
+            val newHeadId = command.logs.firstOrNull()?.id ?: -1L
+            val newTailId = command.logs.lastOrNull()?.id ?: -1L
+
+            val sessionRestarted = state.logs.isNotEmpty() &&
+                command.logs.isNotEmpty() &&
+                (newTailId < previousTailId ||
+                    newHeadId < previousHeadId ||
+                    command.appendedTotal < state.appendedTotal)
+
+            if (sessionRestarted) {
+                val restarted = state.copy(
+                    logs = command.logs,
+                    query = command.query,
+                    caseSensitive = command.caseSensitive,
+                    filters = command.filters,
+                    searchMode = command.searchMode,
+                    showLogValues = command.showLogValues,
+                    selectedIds = emptySet(),
+                    selectAllRange = null,
+                    expandedOverrides = emptyMap(),
+                    appendedTotal = command.appendedTotal,
+                )
+
+                return@reduce if (state.hasSelection()) {
+                    restarted.withSideEffects(LogsSideEffect.SyncSelectedLines(emptyList()))
+                } else {
+                    restarted.noSideEffects()
+                }
+            }
+
             // Drop selection/expand entries of lines that were already evicted from the
             // buffer: the sets were only ever added to, so they grew for the whole session (and
             // ids are reused after a clear, leaking stale expand state into new lines).
@@ -81,13 +122,9 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             // the very same line nothing was lost and neither set has to be rebuilt - which also
             // keeps their identity stable, letting the view state mapper reuse the previous rows
             // instead of mapping the whole buffer again.
-            // The head moving covers eviction and "clear" from the UI. Ids also go backwards when
-            // the service restarts with an empty buffer behind the reducer's back (the new
-            // session's first line can even share its id with the old head), so a shrinking tail
-            // id counts as a reset as well - otherwise selection/expansion from the dead session
-            // would stick to unrelated new lines.
-            val headMoved = state.logs.firstOrNull()?.id != command.logs.firstOrNull()?.id ||
-                (command.logs.lastOrNull()?.id ?: -1L) < (state.logs.lastOrNull()?.id ?: -1L)
+            // The head moving covers eviction and "clear" from the UI (a restart behind the
+            // reducer's back is handled above, where the whole selection is dropped).
+            val headMoved = previousHeadId != newHeadId
 
             val needsPruning = headMoved &&
                 (state.selectedIds.isNotEmpty() || state.expandedOverrides.isNotEmpty() ||
@@ -148,8 +185,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 expandedOverrides = expandedOverrides,
                 selectedIds = selectedIds,
                 selectAllRange = selectAllRange,
-                logsChanged = true,
-                listRevision = state.listRevision + 1,
                 appendedTotal = command.appendedTotal,
             )
 
@@ -171,9 +206,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 // they arrive on the very same preference flow as the rest of the options
                 keepScreenOn = command.keepScreenOn,
                 secretsOnly = command.secretsOnly,
-                logsChanged = command.textSize != state.textSize ||
-                    command.logsExpanded != state.logsExpanded ||
-                    command.secretsOnly != state.secretsOnly,
             ).noSideEffects()
         }
 
@@ -184,15 +216,15 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 val expanded = state.expandSelection()
                 val newIds = expanded.selectedIds.toggle(command.logLineId)
 
-                expanded.copy(selectedIds = newIds, logsChanged = true)
+                expanded.copy(selectedIds = newIds)
                     .withSideEffects(LogsSideEffect.SyncSelectedLines(expanded.logsByIds(newIds)))
             } else {
                 val currentExpanded = state.expandedOverrides.getOrElse(command.logLineId) {
                     state.logsExpanded
                 }
                 state.copy(
-                    expandedOverrides = state.expandedOverrides + (command.logLineId to !currentExpanded),
-                    logsChanged = true,
+                    expandedOverrides = state.expandedOverrides +
+                        (command.logLineId to !currentExpanded),
                 ).noSideEffects()
             }
         }
@@ -206,7 +238,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 expanded.selectedIds - command.logLineId
             }
 
-            expanded.copy(selectedIds = newIds, logsChanged = true)
+            expanded.copy(selectedIds = newIds)
                 .withSideEffects(LogsSideEffect.SyncSelectedLines(expanded.logsByIds(newIds)))
         }
 
@@ -224,21 +256,29 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 state.copy(
                     selectedIds = emptySet(),
                     selectAllRange = range,
-                    logsChanged = true,
                 ).noSideEffects()
             }
         }
 
         is LogsCommand.ClearSelection -> {
-            state.copy(selectedIds = emptySet(), selectAllRange = null, logsChanged = true)
+            state.copy(selectedIds = emptySet(), selectAllRange = null)
                 .withSideEffects(LogsSideEffect.SyncSelectedLines(emptyList()))
         }
 
         is LogsCommand.SelectedToRecording -> {
-            state.withSideEffects(
-                LogsSideEffect.CreateRecordingFromLines(lines = state.selectedLines()),
-                LogsSideEffect.NavigateToRecordings,
-            )
+            val lines = state.selectedLines()
+
+            if (lines.isEmpty()) {
+                // The selection can be non-empty in the state while the active filter hides
+                // every selected row (selection mode stays on, see LogsViewState.selecting):
+                // recording nothing is worse than doing nothing
+                state.noSideEffects()
+            } else {
+                state.withSideEffects(
+                    LogsSideEffect.CreateRecordingFromLines(lines = lines),
+                    LogsSideEffect.NavigateToRecordings,
+                )
+            }
         }
 
         is LogsCommand.ExportSelectedClicked -> {
@@ -299,18 +339,58 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             state.withSideEffects(LogsSideEffect.ShowExportFailed)
         }
 
+        is LogsCommand.ShareLogsAsText -> {
+            val lines = state.shareLines()
+
+            if (lines.isEmpty()) {
+                // Same reason as the export entries: asking the system for a share target and
+                // handing it an empty payload looks like a broken button
+                state.withSideEffects(LogsSideEffect.ShowShareFailed)
+            } else {
+                state.withSideEffects(LogsSideEffect.FormatAndShareLogs(lines))
+            }
+        }
+
+        is LogsCommand.ShareLogsAsFile -> {
+            val lines = state.shareLines()
+
+            if (lines.isEmpty()) {
+                state.withSideEffects(LogsSideEffect.ShowShareFailed)
+            } else {
+                state.withSideEffects(LogsSideEffect.WriteLogsForShare(lines))
+            }
+        }
+
+        is LogsCommand.ShareLog -> {
+            val index = state.logs.indexOfId(command.logLineId)
+            val logLine = if (index < 0) null else state.logs[index]
+
+            if (logLine == null) return@reduce state.noSideEffects()
+
+            state.withSideEffects(LogsSideEffect.FormatAndShareLog(logLine))
+        }
+
+        is LogsCommand.ShareFormattedText -> {
+            state.withSideEffects(LogsSideEffect.LaunchShareText(command.text))
+        }
+
+        is LogsCommand.ShareFileReady -> {
+            state.withSideEffects(LogsSideEffect.LaunchShareFile(command.uri))
+        }
+
+        is LogsCommand.ShareFailed -> {
+            state.withSideEffects(LogsSideEffect.ShowShareFailed)
+        }
+
         is LogsCommand.SwitchState -> {
-            state.copy(
-                paused = !state.paused,
-                logsChanged = state.paused,
-            ).noSideEffects()
+            state.copy(paused = !state.paused).noSideEffects()
         }
 
         is LogsCommand.Pause -> {
             if (state.paused) {
                 state.noSideEffects()
             } else {
-                state.copy(paused = true, logsChanged = false).noSideEffects()
+                state.copy(paused = true).noSideEffects()
             }
         }
 
@@ -318,7 +398,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             if (!state.paused) {
                 state.noSideEffects()
             } else {
-                state.copy(paused = false, logsChanged = true).noSideEffects()
+                state.copy(paused = false).noSideEffects()
             }
         }
 
@@ -334,9 +414,15 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
 
         is LogsCommand.CopySelectedLogs -> {
-            state.withSideEffects(
-                LogsSideEffect.FormatAndCopyLogs(lines = state.selectedLines()),
-            )
+            val lines = state.selectedLines()
+
+            if (lines.isEmpty()) {
+                // Same as the export entry: a selection hidden by the active filter has nothing
+                // to copy, and an empty clipboard plus a "copied" snackbar is a lie
+                state.noSideEffects()
+            } else {
+                state.withSideEffects(LogsSideEffect.FormatAndCopyLogs(lines = lines))
+            }
         }
 
         is LogsCommand.CopyFormattedText -> {
@@ -395,8 +481,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         is LogsCommand.SetLevelFilter -> {
             state.copy(
                 levelFilters = command.levels,
-                logsChanged = true,
-                listRevision = state.listRevision + 1,
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(command.levels))
         }
 
@@ -409,28 +493,18 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             state.copy(
                 levelFilters = levels,
-                logsChanged = true,
-                listRevision = state.listRevision + 1,
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
         is LogsCommand.ToggleCrashOnly -> {
-            state.copy(
-                crashOnly = !state.crashOnly,
-                logsChanged = true,
-                listRevision = state.listRevision + 1,
-            ).noSideEffects()
+            state.copy(crashOnly = !state.crashOnly).noSideEffects()
         }
 
         is LogsCommand.SetCrashOnly -> {
             if (state.crashOnly == command.enabled) {
                 state.noSideEffects()
             } else {
-                state.copy(
-                    crashOnly = command.enabled,
-                    logsChanged = true,
-                    listRevision = state.listRevision + 1,
-                ).noSideEffects()
+                state.copy(crashOnly = command.enabled).noSideEffects()
             }
         }
 
@@ -442,8 +516,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 quickTag = command.tag,
                 quickPid = command.pid,
                 quickPackage = command.packageName,
-                logsChanged = true,
-                listRevision = state.listRevision + 1,
             ).noSideEffects()
         }
 
@@ -455,8 +527,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                     quickTag = null,
                     quickPid = null,
                     quickPackage = null,
-                    logsChanged = true,
-                    listRevision = state.listRevision + 1,
                 ).noSideEffects()
             }
         }
@@ -485,7 +555,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 // wrote out lines that no longer exist anywhere in the UI
                 pendingExportLines = null,
                 pendingSaveCurrentLines = null,
-                logsChanged = true,
             ).withSideEffects(
                 LogsSideEffect.ClearLogs,
                 // The shared selection data source is read by the extended-copy screen and by
@@ -503,6 +572,16 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             state.withSideEffects(LogsSideEffect.KillService)
         }
     }
+
+    /**
+     * The range the share entries act on.
+     *
+     * Exactly the same choice "copy selected" / "export selected" make: the selection while the
+     * list is in selection mode, the rows the query and the filters left visible otherwise - so
+     * what is shared is what is on screen (and not, for example, the whole 60k line buffer).
+     */
+    private fun LogsState.shareLines(): List<LogLine> =
+        if (hasSelection()) selectedLines() else visibleLogs()
 
     private fun LogsState.selectedLines(): List<LogLine> {
         val range = selectAllRange

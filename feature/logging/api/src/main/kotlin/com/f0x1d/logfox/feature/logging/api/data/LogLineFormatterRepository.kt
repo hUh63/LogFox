@@ -20,4 +20,11 @@ interface LogLineFormatterRepository {
     fun formatForExportSequence(lines: Sequence<LogLine>): Sequence<String> = lines.map(::formatForExport)
 
     fun formatOriginal(lines: List<LogLine>): List<String> = lines.map(::formatOriginal)
+
+    /**
+     * Lazy variant of [formatOriginal] for streaming a copy/share into one buffer (one settings
+     * snapshot): the list variant keeps every formatted line alive next to the joined text.
+     */
+    fun formatOriginalSequence(lines: Sequence<LogLine>): Sequence<String> =
+        lines.map(::formatOriginal)
 }

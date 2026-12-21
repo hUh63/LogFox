@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Credentials / algorithm sniffer panel -->
+    <string name="sensitive_title">Credentials &amp; algorithms</string>
+    <string name="sensitive_stats">%1$d matches captured (%2$d shown)</string>
+    <string name="sensitive_clear">Clear</string>
+    <string name="sensitive_empty">Nothing yet: a JWT, a secret, a digest or a cipher name in the log will show up here</string>
+    <string name="sensitive_filter_all">All</string>
+    <string name="sensitive_filter_jwt">JWT</string>
+    <string name="sensitive_filter_secret">Secrets</string>
+    <string name="sensitive_filter_hash">Hashes</string>
+    <string name="sensitive_filter_algorithm">Algorithms</string>
+
+    <string name="sensitive_kind_jwt">JWT</string>
+    <string name="sensitive_kind_labeled_secret">Labelled credential</string>
+    <string name="sensitive_kind_base64">Base64 blob</string>
+    <string name="sensitive_kind_hex_md5">MD5 digest</string>
+    <string name="sensitive_kind_hex_sha1">SHA-1 digest</string>
+    <string name="sensitive_kind_hex_sha224">SHA-224 digest</string>
+    <string name="sensitive_kind_hex_sha256">SHA-256 digest</string>
+    <string name="sensitive_kind_hex_sha384">SHA-384 digest</string>
+    <string name="sensitive_kind_hex_sha512">SHA-512 digest</string>
+    <string name="sensitive_kind_hex_other">Hex string</string>
+    <string name="sensitive_kind_uuid">UUID</string>
+    <string name="sensitive_kind_algorithm">Algorithm name</string>
+
+    <string name="sensitive_detail_value">Value</string>
+    <string name="sensitive_detail_desc">What it is</string>
+    <string name="sensitive_detail_source">Source</string>
+    <string name="sensitive_detail_line">Original line</string>
+    <string name="sensitive_truncated">(cut at 4096 characters)</string>
+    <string name="sensitive_copy_value">Copy value</string>
+    <string name="sensitive_copy_line">Copy line</string>
+    <string name="sensitive_copied">Copied</string>
+</resources>

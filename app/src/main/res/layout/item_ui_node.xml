@@ -35,7 +35,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:maxLines="1"
-            android:textSize="10sp"
+            android:textSize="12sp"
             tools:text="click · scroll" />
     </LinearLayout>
 
@@ -46,7 +46,7 @@
         android:ellipsize="end"
         android:fontFamily="monospace"
         android:maxLines="1"
-        android:textSize="11sp"
+        android:textSize="12sp"
         tools:ignore="SpUsage"
         tools:text="toolbar" />
 

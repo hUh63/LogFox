@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Virtual display log recording stopped because its file could not be written (storage full, permission). -->
+    <string name="virtual_display_log_record_write_failed">Log recording stopped: the recording file could not be written</string>
+</resources>

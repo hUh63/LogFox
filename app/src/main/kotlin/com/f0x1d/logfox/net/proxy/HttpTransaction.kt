@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.net.proxy
 
+import java.util.Locale
+
 /**
  * One captured exchange of the local HTTP proxy.
  *
@@ -44,7 +46,7 @@ data class HttpTransaction(
      * Computed once per instance: a list of 1000 rows re-evaluates this on every bind
      * otherwise.
      */
-    private val baseContentType: String? = contentType?.substringBefore(';')?.trim()?.lowercase()
+    private val baseContentType: String? = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
 
     val isImage: Boolean get() = baseContentType?.startsWith("image/") == true
 
@@ -102,7 +104,10 @@ data class HttpTransaction(
             "x-csrf-token",
         )
 
-        fun isSensitiveHeader(name: String): Boolean = name.trim().lowercase() in SENSITIVE_HEADERS
+        fun isSensitiveHeader(name: String): Boolean =
+            // Locale.ROOT: under a Turkish locale `Authorization`.lowercase() has a dotless i
+            // and the header was not masked any more
+            name.trim().lowercase(Locale.ROOT) in SENSITIVE_HEADERS
 
         fun maskHeaders(headers: List<Pair<String, String>>): List<Pair<String, String>> =
             headers.map { (name, value) -> name to if (isSensitiveHeader(name)) MASK else value }
@@ -123,7 +128,7 @@ data class HttpTransaction(
          * `bodyPreview` empty for them instead of storing a garbled copy of the bytes.
          */
         fun isTextualContentType(contentType: String?): Boolean {
-            val baseType = contentType?.substringBefore(';')?.trim()?.lowercase() ?: return false
+            val baseType = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) ?: return false
 
             return when {
                 baseType.startsWith("text/") -> true

@@ -21,4 +21,8 @@
     <color name="level_error_on_background">@color/red_on_container</color>
     <color name="level_warning_background">@color/yellow_container</color>
     <color name="level_warning_on_background">@color/yellow_on_container</color>
+
+    <!-- Search hit inside a log row: a translucent amber that stays readable behind the row
+         text in both the light and the dark theme (the row text keeps its own colour). -->
+    <color name="log_search_highlight">#66FFC107</color>
 </resources>

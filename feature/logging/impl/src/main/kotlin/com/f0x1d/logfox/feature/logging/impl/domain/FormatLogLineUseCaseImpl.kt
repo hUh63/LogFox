@@ -9,12 +9,21 @@ internal class FormatLogLineUseCaseImpl @Inject constructor(
     private val logLineFormatterRepository: LogLineFormatterRepository,
 ) : FormatLogLineUseCase {
 
+    /**
+     * The line as the list renders it, not as an export would write it: copying a row and
+     * sharing a row have to produce the text the user is looking at. "Export in original
+     * format" is honoured by the export use case (which goes through `formatForExport`), and
+     * nowhere else.
+     */
     override fun invoke(
         logLine: LogLine,
-    ): String = logLineFormatterRepository.formatForExport(
+    ): String = logLineFormatterRepository.formatOriginal(
         logLine = logLine,
     )
 
     override fun invoke(lines: List<LogLine>): List<String> =
-        logLineFormatterRepository.formatForExport(lines)
+        logLineFormatterRepository.formatOriginal(lines)
+
+    override fun formatSequence(lines: Sequence<LogLine>): Sequence<String> =
+        logLineFormatterRepository.formatOriginalSequence(lines)
 }

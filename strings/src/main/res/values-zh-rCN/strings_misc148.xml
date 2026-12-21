@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 笔记：保存编辑后的笔记 -->
+    <string name="note_save_failed">保存笔记失败</string>
+    <string name="note_saved_as_new">原笔记已不存在，内容已存为新笔记</string>
+
+    <!-- 无线 ADB：x86 设备缺少 conscrypt JNI 库 -->
+    <string name="adb_conscrypt_unsupported">此设备为 x86 且低于 Android 10，安装包未打包 conscrypt 库，无法使用无线 ADB</string>
+</resources>

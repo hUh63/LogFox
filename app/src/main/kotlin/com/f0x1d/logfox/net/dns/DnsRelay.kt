@@ -156,6 +156,15 @@ class DnsRelay(
 
                 if (packet.length < DnsCodec.HEADER_SIZE) continue
 
+                // A datagram that filled the whole receive buffer was cut off by the socket:
+                // handing a truncated answer on would make the client parse garbage. Dropping it
+                // leaves the client its own retry (TCP, or the next upstream)
+                if (packet.length >= buffer.size) {
+                    Timber.w("upstream %s answered with a truncated datagram", upstream)
+
+                    continue
+                }
+
                 // A late answer to an earlier query on a reused port must not be passed on
                 if (DnsCodec.readTxid(buffer, packet.length) != txid) continue
 
@@ -214,7 +223,13 @@ class DnsRelay(
         const val DNS_PORT = 53
         const val UPSTREAM_TIMEOUT_MS = 1500L
         const val NANOS_PER_MS = 1_000_000L
-        const val MAX_RESPONSE_SIZE = 4096
+        /**
+         * The 4096 byte buffer cut off every answer that used to be answered over TCP instead:
+         * the truncated datagram failed to parse and the client got a SERVFAIL for a query that
+         * had in fact been resolved. 12320 is the largest DNS message that fits a 1280 byte IPv6
+         * MTU without fragmentation.
+         */
+        const val MAX_RESPONSE_SIZE = 12320
 
         /** Last resort when the network reports no resolver at all. */
         val DEFAULT_UPSTREAMS: List<InetSocketAddress> = runCatching {

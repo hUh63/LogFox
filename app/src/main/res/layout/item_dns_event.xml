@@ -21,7 +21,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
-            android:textSize="11sp"
+            android:textSize="12sp"
             tools:ignore="SpUsage" />
 
         <TextView
@@ -32,7 +32,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textSize="11sp"
+            android:textSize="12sp"
             android:textStyle="bold"
             tools:ignore="SpUsage" />
 
@@ -42,7 +42,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:fontFamily="monospace"
-            android:textSize="11sp"
+            android:textSize="12sp"
             tools:ignore="SpUsage" />
     </LinearLayout>
 
@@ -64,7 +64,7 @@
         android:ellipsize="end"
         android:fontFamily="monospace"
         android:maxLines="2"
-        android:textSize="11sp"
+        android:textSize="12sp"
         tools:ignore="SpUsage" />
 
     <TextView
@@ -74,7 +74,7 @@
         android:layout_marginTop="2dp"
         android:ellipsize="end"
         android:maxLines="1"
-        android:textSize="11sp"
+        android:textSize="12sp"
         tools:ignore="SpUsage" />
 
 </LinearLayout>

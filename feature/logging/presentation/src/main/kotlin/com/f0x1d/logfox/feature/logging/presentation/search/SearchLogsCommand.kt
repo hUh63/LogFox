@@ -16,4 +16,17 @@ internal sealed interface SearchLogsCommand {
     data object ToggleCaseSensitive : SearchLogsCommand
 
     data class SetSearchMode(val mode: LogSearchMode) : SearchLogsCommand
+
+    /** Ask the effect handler for the persisted history (never read on the main thread). */
+    data object LoadHistory : SearchLogsCommand
+
+    data class HistoryLoaded(val entries: List<SearchHistoryEntry>) : SearchLogsCommand
+
+    /** The field changed: only the history chips are narrowed down, nothing is searched yet. */
+    data class HistoryFilterChanged(val text: String?) : SearchLogsCommand
+
+    /** A history chip was tapped: apply its query *and* the mode it was saved with. */
+    data class ApplyHistoryEntry(val entry: SearchHistoryEntry) : SearchLogsCommand
+
+    data object ClearHistory : SearchLogsCommand
 }

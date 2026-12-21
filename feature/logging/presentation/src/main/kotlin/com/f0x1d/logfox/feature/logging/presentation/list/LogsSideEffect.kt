@@ -21,6 +21,15 @@ internal sealed interface LogsSideEffect {
 
     data class FormatAndCopyLogs(val lines: List<LogLine>) : LogsSideEffect
 
+    /** Formats one line for "share this line" (it is already display formatted). */
+    data class FormatAndShareLog(val logLine: LogLine) : LogsSideEffect
+
+    /** Formats the shared range as one text blob, on the IO dispatcher and with a line cap. */
+    data class FormatAndShareLogs(val lines: List<LogLine>) : LogsSideEffect
+
+    /** Writes the shared range into `cacheDir/share/logfox-<yyyyMMdd-HHmmss>.txt`. */
+    data class WriteLogsForShare(val lines: List<LogLine>) : LogsSideEffect
+
     data object PrepareExport : LogsSideEffect
 
     data object PrepareSaveCurrentLogs : LogsSideEffect
@@ -43,6 +52,14 @@ internal sealed interface LogsSideEffect {
     ) : LogsSideEffect, ReliableSideEffect
 
     data class CopyText(val text: String) : LogsSideEffect, ReliableSideEffect
+
+    /** Opens the system share sheet with [text] as `EXTRA_TEXT`. */
+    data class LaunchShareText(val text: String) : LogsSideEffect, ReliableSideEffect
+
+    /** Opens the system share sheet with the content [uri] as `EXTRA_STREAM`. */
+    data class LaunchShareFile(val uri: Uri) : LogsSideEffect, ReliableSideEffect
+
+    data object ShowShareFailed : LogsSideEffect, ReliableSideEffect
 
     data object NavigateToSearch : LogsSideEffect, ReliableSideEffect
 

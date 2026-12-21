@@ -22,17 +22,22 @@ data class LogLine(
         formatTime: (Long) -> String = { Date(it).toLocaleString() },
     ): String = values.run {
         buildString {
-            if (date) append(formatDate(this@LogLine.dateAndTime) + " ")
-            if (time) append(formatTime(this@LogLine.dateAndTime) + " ")
-            if (uid) append(this@LogLine.uid + " ")
-            if (pid) append(this@LogLine.pid + " ")
-            if (tid) append(this@LogLine.tid + " ")
-            if (packageName &&
-                this@LogLine.packageName != null
-            ) {
-                append(this@LogLine.packageName + " ")
+            // Every part is appended as its own piece: `append(value + " ")` built a temporary
+            // string per field, i.e. up to eight throw-away strings per line on the hot path
+            if (date) append(formatDate(this@LogLine.dateAndTime)).append(' ')
+            if (time) append(formatTime(this@LogLine.dateAndTime)).append(' ')
+            if (uid) append(this@LogLine.uid).append(' ')
+            if (pid) append(this@LogLine.pid).append(' ')
+            if (tid) append(this@LogLine.tid).append(' ')
+            if (packageName) {
+                val linePackageName = this@LogLine.packageName
+
+                if (linePackageName != null) append(linePackageName).append(' ')
             }
-            if (tag) append(this@LogLine.tag + if (content) ": " else "")
+            if (tag) {
+                append(this@LogLine.tag)
+                if (content) append(": ")
+            }
             if (content) append(this@LogLine.content)
         }
     }

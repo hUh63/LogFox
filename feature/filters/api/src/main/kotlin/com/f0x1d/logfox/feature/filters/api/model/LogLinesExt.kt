@@ -1,10 +1,42 @@
 package com.f0x1d.logfox.feature.filters.api.model
 
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
 
 /** Text above this length is only matched on its prefix by user regexes. */
 private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
+
+/** Marks one rendered line may carry before the highlight stops (a pathological pattern). */
+private const val MAX_HIGHLIGHT_SPANS = 64
+
+/**
+ * A zero-copy view of the first [length] characters of [source].
+ *
+ * The regex engine only needs a [CharSequence], so capping the text it sees no longer has to
+ * copy it: `take(8 * 1024)` built a fresh 8 KiB string for every long line on every pass. The
+ * characters searched are exactly the same, so the result is too.
+ */
+private class TruncatedCharSequence(
+    private val source: CharSequence,
+    override val length: Int,
+) : CharSequence {
+    override fun get(index: Int): Char = source[index]
+
+    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence {
+        val end = minOf(endIndex, length)
+
+        return if (startIndex >= end) "" else source.subSequence(startIndex, end)
+    }
+
+    override fun toString(): String = source.subSequence(0, length).toString()
+}
+
+/** [this] cut to at most [limit] characters; the text itself while it is short enough. */
+private fun CharSequence.truncatedTo(limit: Int): CharSequence =
+    if (length <= limit) this else TruncatedCharSequence(this, limit)
 
 /**
  * The quick-search query, compiled once.
@@ -33,6 +65,9 @@ class CompiledLogQuery private constructor(
     val expensiveFallback: Boolean,
 ) {
 
+    /** True when there is something to search for; without it every line matches. */
+    val hasQuery: Boolean get() = !query.isNullOrEmpty()
+
     /** True when [logLine] passes the query (already accounting for the inverted mode). */
     fun matches(logLine: LogLine): Boolean {
         val pattern = query ?: return true
@@ -40,8 +75,8 @@ class CompiledLogQuery private constructor(
         val matched = if (mode == LogSearchMode.REGEX && regex != null) {
             // Bound the text handed to the engine: a single merged dump line can be tens of
             // KB, and backtracking cost grows with the input length
-            regex.containsMatchIn(logLine.tag.take(MAX_REGEX_TEXT_CHARS)) ||
-                regex.containsMatchIn(logLine.content.take(MAX_REGEX_TEXT_CHARS))
+            regex.containsMatchIn(logLine.tag.truncatedTo(MAX_REGEX_TEXT_CHARS)) ||
+                regex.containsMatchIn(logLine.content.truncatedTo(MAX_REGEX_TEXT_CHARS))
         } else {
             val ignoreCase = !caseSensitive
             logLine.tag.contains(pattern, ignoreCase = ignoreCase) ||
@@ -49,6 +84,58 @@ class CompiledLogQuery private constructor(
         }
 
         return if (mode == LogSearchMode.INVERT) !matched else matched
+    }
+
+    /**
+     * [displayText] with every occurrence of the query marked with a background span of
+     * [color], or [displayText] itself when there is nothing to mark.
+     *
+     * The occurrences are searched in [tag] and [content] - the very strings [matches] looks at,
+     * with the same normal/regex rule and the same [MAX_REGEX_TEXT_CHARS] cap - and are then
+     * projected onto the rendered line through [tagStart] / [contentStart] (their offset inside
+     * [displayText], or -1 when that part is not rendered). A row is therefore marked exactly
+     * where it matched: "highlighted" always means "matched", and a row that passed because of
+     * its tag is marked in the tag.
+     *
+     * Nothing is marked in the inverted mode (a hit means the query is *not* there) and at most
+     * [limit] spans are added to one line.
+     */
+    fun highlight(
+        displayText: CharSequence,
+        tag: String,
+        tagStart: Int,
+        content: String,
+        contentStart: Int,
+        color: Int,
+        limit: Int = MAX_HIGHLIGHT_SPANS,
+    ): CharSequence {
+        val pattern = query ?: return displayText
+
+        // An empty pattern matches everywhere and an inverted hit means "not there": neither has
+        // anything to mark
+        if (pattern.isEmpty() || mode == LogSearchMode.INVERT) return displayText
+
+        // Never re-span: spans handed in again would stack a second layer on the same text
+        if (displayText is Spanned) return displayText
+
+        val marks = HighlightMarks(
+            target = displayText,
+            pattern = pattern,
+            regex = regex,
+            caseSensitive = caseSensitive,
+            color = color,
+            limit = limit,
+        )
+
+        if (contentStart >= 0 && content.isNotEmpty()) {
+            marks.add(content, contentStart)
+        }
+
+        if (tagStart >= 0 && tag.isNotEmpty()) {
+            marks.add(tag, tagStart)
+        }
+
+        return marks.result()
     }
 
     companion object {
@@ -89,6 +176,99 @@ class CompiledLogQuery private constructor(
 fun LogLine.suits(filters: List<UserFilter>) = listOf(this)
     .filterAndSearch(filters)
     .isNotEmpty()
+
+/**
+ * Collects the search highlight of one rendered line.
+ *
+ * The [SpannableString] is built on the first mark only, so a line without a visible match
+ * (or a query that marks nothing) costs nothing but the scan [CompiledLogQuery.matches] already
+ * paid for. Every match is searched with the same rule the hit test uses: the regex over the
+ * zero-copy [MAX_REGEX_TEXT_CHARS] view, otherwise a literal search that honours
+ * [caseSensitive].
+ */
+private class HighlightMarks(
+    private val target: CharSequence,
+    private val pattern: String,
+    private val regex: Regex?,
+    private val caseSensitive: Boolean,
+    private val color: Int,
+    private val limit: Int,
+) {
+    private var marked: SpannableString? = null
+
+    private var count = 0
+
+    /** Marks every occurrence of the query inside [source], which starts at [offset] in [target]. */
+    fun add(source: String, offset: Int) {
+        if (count >= limit) return
+
+        if (regex != null) {
+            addRegexMatches(source, offset)
+        } else {
+            addLiteralMatches(source, offset)
+        }
+    }
+
+    fun result(): CharSequence = marked ?: target
+
+    private fun addRegexMatches(source: String, offset: Int) {
+        val engine = regex ?: return
+        // Same text the hit test hands to the engine, through the same zero-copy view
+        val text = source.truncatedTo(MAX_REGEX_TEXT_CHARS)
+        var from = 0
+
+        while (count < limit && from <= text.length) {
+            val found = engine.find(text, from) ?: return
+            val start = found.range.first
+            val end = found.range.last + 1
+
+            // An empty match (e.g. `a*`) has nothing to paint, but it must still advance
+            if (end > start) {
+                mark(offset + start, offset + end)
+                from = end
+            } else {
+                from = start + 1
+            }
+        }
+    }
+
+    private fun addLiteralMatches(source: String, offset: Int) {
+        var from = 0
+
+        while (count < limit) {
+            val start = source.indexOf(pattern, from, ignoreCase = !caseSensitive)
+
+            if (start < 0) return
+
+            val end = start + pattern.length
+
+            mark(offset + start, offset + end)
+
+            from = end
+        }
+    }
+
+    private fun mark(start: Int, end: Int) {
+        if (end <= start || count >= limit) return
+
+        // Clamp to the target: an offset that does not fit means the projection was wrong, and a
+        // wrong highlight is worse than none
+        if (start < 0 || end > target.length) return
+
+        val spans = marked ?: SpannableString(target)
+
+        marked = spans
+
+        spans.setSpan(
+            BackgroundColorSpan(color),
+            start,
+            end,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+
+        count++
+    }
+}
 
 /**
  * A filter set compiled once and reused for every log line.

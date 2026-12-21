@@ -16,6 +16,22 @@ private const val MAX_REPEAT = 64
  */
 private const val MAX_STATES = 10_000
 
+/**
+ * Work one `containsMatchIn` call may do before the pattern is called too expensive.
+ *
+ * Linear means `O(length x states)` - but a 10 character pattern such as `(a{64}){64}` compiles
+ * to ~4160 states, so a single 4000 character log line is 16 million state visits, and the tools
+ * run the pattern over every buffered line. Without a budget the "linear" engine was linear in
+ * the same way a very slow queue is fast: it never stopped.
+ */
+private const val MAX_WORK_PER_MATCH = 4_000_000
+
+/** Steps between two budget checks (a power of two, it is used as a mask). */
+private const val WORK_CHECK_EVERY = 64
+
+/** Thrown when a run hits [MAX_WORK_PER_MATCH]; the tools report it as "pattern too expensive". */
+internal class RegexBudgetExceededException(message: String) : RuntimeException(message)
+
 private fun unsupported(reason: String) =
     RegexUnsupportedException("Linear regex engine cannot handle $reason")
 
@@ -125,9 +141,17 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
         private var current = StateSet()
         private var next = StateSet()
 
+        /**
+         * State visits of this run. Reset per call, so it is a per-match budget: a scan that
+         * cannot finish one line is refused instead of burning a core for minutes.
+         */
+        private var work = 0
+
         fun execute(text: String): Boolean {
             current.clear()
             next.clear()
+
+            work = 0
 
             val length = text.length
             var position = 0
@@ -153,6 +177,15 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
                 val char = text[position]
 
                 var outCount = 0
+
+                work += current.count
+
+                if ((position and (WORK_CHECK_EVERY - 1)) == 0 && work > MAX_WORK_PER_MATCH) {
+                    throw RegexBudgetExceededException(
+                        "the pattern is too expensive for this line " +
+                            "($work state visits, limit $MAX_WORK_PER_MATCH): simplify it",
+                    )
+                }
 
                 for (index in 0 until current.count) {
                     val state = current.states[index]

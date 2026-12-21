@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
+import java.util.Locale
 
 /**
  * `read_logs` tool: reads Android logcat logs.
@@ -177,7 +178,17 @@ class ReadLogsTool(
     override val isLongPolling: Boolean = true
 
     override suspend fun call(params: JsonObject): ToolResult = try {
-        val mode = params.stringOrNull("mode") ?: MODE_SNAPSHOT
+        // An unknown mode used to fall into the snapshot branch silently: a client that asked
+        // for "stream" got one snapshot and no hint that its argument was ignored
+        val modeText = params.stringOrNull("mode")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val mode = when (modeText) {
+            null -> MODE_SNAPSHOT
+            MODE_SNAPSHOT, MODE_LIVE, MODE_DUMP -> modeText
+            else -> return ToolResult.Error(
+                "Unknown mode '$modeText'. Use $MODE_SNAPSHOT, $MODE_LIVE or $MODE_DUMP.",
+                badRequest = true,
+            )
+        }
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val spec = params.toLogQuerySpec()

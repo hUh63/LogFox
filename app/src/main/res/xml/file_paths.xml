@@ -5,4 +5,8 @@
     <files-path name="crashes" path="crashes" />
     <files-path name="recordings" path="recordings" />
     <files-path name="dumps" path="dumps" />
+    <!-- "Share as file": the log text is written to cache/share/logfox-<yyyyMMdd-HHmmss>.txt and
+         handed to the receiving app as a content URI. Only that one cache directory is
+         addressable (and the files in it are pruned by the writer, see LogsEffectHandler) -->
+    <cache-path name="share" path="share" />
 </paths>

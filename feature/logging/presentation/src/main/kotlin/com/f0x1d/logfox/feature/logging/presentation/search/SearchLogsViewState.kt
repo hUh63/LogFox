@@ -12,4 +12,11 @@ internal data class SearchLogsViewState(
      * that case, so the field says so instead of silently ignoring the mode.
      */
     val queryError: Boolean = false,
+    /**
+     * History chips to show, newest first: already narrowed down to the prefix typed in the
+     * field (all of them while the field is empty).
+     */
+    val history: List<SearchHistoryEntry> = emptyList(),
+    /** True while there is any history at all - the history row is hidden otherwise. */
+    val historyEnabled: Boolean = false,
 )

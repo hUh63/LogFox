@@ -11,6 +11,7 @@ import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.feature.notes.model.NoteSummary
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
@@ -52,7 +53,8 @@ class NotesTool(
             "action=list_lines for the notes a human attached to specific log lines (the best " +
             "starting point for an investigation). list/list_lines return one page of previews " +
             "plus the real body length; call get (or get_line) for the full text. Note ids are " +
-            "usable with update/delete."
+            "usable with update/delete. list and search also take since_ms/until_ms to restrict " +
+            "the result to notes updated in a time window."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -128,6 +130,29 @@ class NotesTool(
                         addProperty("description", "Body for create/update (optional on update: keeps the current one)")
                     },
                 )
+                add(
+                    "since_ms",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "list/search: only notes whose last update is at or after this " +
+                                "epoch-millisecond time. The window is applied while paging, " +
+                                "over at most the newest $MAX_SCAN_ROWS notes",
+                        )
+                    },
+                )
+                add(
+                    "until_ms",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "list/search: only notes whose last update is at or before this " +
+                                "epoch-millisecond time",
+                        )
+                    },
+                )
             },
         )
 
@@ -160,6 +185,34 @@ class NotesTool(
         val offset = offset(params)
         val preview = previewLength(params)
 
+        val since = params.longOrNull("since_ms")
+        val until = params.longOrNull("until_ms")
+
+        if (since != null && until != null && since > until) {
+            return ToolResult.Error("since_ms must not be after until_ms.", badRequest = true)
+        }
+
+        if (since != null || until != null) {
+            val page = filteredPage(count, offset, preview, since, until) { limit, pageOffset ->
+                getNoteSummariesUseCase(limit, pageOffset, preview)
+            }
+
+            Timber.d("MCP notes/list: ${page.notes.size} (offset=$offset, scanned=${page.scanned})")
+
+            return notePageResult(
+                action = ACTION_LIST,
+                notes = page.notes,
+                offset = offset,
+                pageSize = count,
+                emptyText = if (offset > 0) {
+                    "No more notes match the time window (offset=$offset)."
+                } else {
+                    "No note matches the time window."
+                },
+                scan = page,
+            )
+        }
+
         val notes = withContext(Dispatchers.IO) {
             getNoteSummariesUseCase(count, offset, preview)
         }
@@ -176,6 +229,74 @@ class NotesTool(
     }
 
     /**
+     * A page of notes with a time window applied.
+     *
+     * The paged use cases truncate and page inside SQLite but know nothing about time, and this
+     * module cannot change them: the window is applied while walking pages, and the walk is
+     * bounded to [MAX_SCAN_ROWS] rows so a window that matches nothing still answers quickly
+     * instead of reading the whole table. [NoteScan.truncated] tells the caller when that bound
+     * was reached, so "no results" is never a lie.
+     */
+    private suspend fun filteredPage(
+        count: Int,
+        offset: Int,
+        preview: Int,
+        sinceMs: Long?,
+        untilMs: Long?,
+        fetch: suspend (limit: Int, offset: Int) -> List<NoteSummary>,
+    ): NoteScan {
+        val matched = ArrayList<NoteSummary>(count)
+        var skip = offset
+        var scanned = 0
+        var pageOffset = 0
+
+        while (matched.size < count) {
+            val page = withContext(Dispatchers.IO) { fetch(SCAN_PAGE, pageOffset) }
+
+            if (page.isEmpty()) break
+
+            for (note in page) {
+                if (!inWindow(note, sinceMs, untilMs)) continue
+
+                if (skip > 0) {
+                    skip--
+                    continue
+                }
+
+                matched.add(note)
+
+                if (matched.size >= count) break
+            }
+
+            scanned += page.size
+            pageOffset += page.size
+
+            if (page.size < SCAN_PAGE) break
+
+            if (scanned >= MAX_SCAN_ROWS) return NoteScan(matched, scanned, truncated = true)
+        }
+
+        return NoteScan(matched, scanned, truncated = false)
+    }
+
+    /** The note's last update is what both listings are ordered by, so it is what is filtered. */
+    private fun inWindow(note: NoteSummary, sinceMs: Long?, untilMs: Long?): Boolean {
+        if (sinceMs != null && note.updatedAt < sinceMs) return false
+        if (untilMs != null && note.updatedAt > untilMs) return false
+
+        return true
+    }
+
+    /** A `long` argument: absent/null → null, present but not a number → null as well (callers validate). */
+    private fun JsonObject.longOrNull(key: String): Long? {
+        val element = get(key) ?: return null
+
+        if (element.isJsonNull || !element.isJsonPrimitive) return null
+
+        return runCatching { element.asLong }.getOrNull()
+    }
+
+    /**
      * Full-text search, executed by SQLite.
      *
      * A separate action (rather than a query parameter on `list`) keeps "give me the newest notes"
@@ -184,13 +305,40 @@ class NotesTool(
      */
     private suspend fun search(params: JsonObject): ToolResult {
         val query = params.stringOrNull("query")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return ToolResult.Error("'query' is required for action=search.")
+            ?: return ToolResult.Error("'query' is required for action=search.", badRequest = true)
 
         val count = count(params)
         val offset = offset(params)
+        val preview = previewLength(params)
+
+        val since = params.longOrNull("since_ms")
+        val until = params.longOrNull("until_ms")
+
+        if (since != null && until != null && since > until) {
+            return ToolResult.Error("since_ms must not be after until_ms.", badRequest = true)
+        }
+
+        if (since != null || until != null) {
+            val page = filteredPage(count, offset, preview, since, until) { limit, pageOffset ->
+                searchNoteSummariesUseCase(query, limit, pageOffset, preview)
+            }
+
+            Timber.d("MCP notes/search: ${page.notes.size} (offset=$offset, scanned=${page.scanned})")
+
+            return notePageResult(
+                action = ACTION_SEARCH,
+                notes = page.notes,
+                offset = offset,
+                pageSize = count,
+                emptyText = "No note matches \"$query\" in that time window${
+                    if (offset > 0) " (offset=$offset)" else ""
+                }.",
+                scan = page,
+            )
+        }
 
         val notes = withContext(Dispatchers.IO) {
-            searchNoteSummariesUseCase(query, count, offset, previewLength(params))
+            searchNoteSummariesUseCase(query, count, offset, preview)
         }
 
         Timber.d("MCP notes/search: ${notes.size} (offset=$offset)")
@@ -209,10 +357,11 @@ class NotesTool(
     /** One rendering path for both listings: same shape, same paging hint. */
     private fun notePageResult(
         action: String,
-        notes: List<com.f0x1d.logfox.feature.notes.model.NoteSummary>,
+        notes: List<NoteSummary>,
         offset: Int,
         pageSize: Int,
         emptyText: String,
+        scan: NoteScan? = null,
     ): ToolResult {
         val array = JsonArray().apply {
             notes.forEach { note ->
@@ -252,6 +401,12 @@ class NotesTool(
                         .append(offset + notes.size)
                         .append(')')
                 }
+
+                if (scan != null && scan.truncated) {
+                    append("\n(the time window was only scanned over the newest ")
+                        .append(scan.scanned)
+                        .append(" notes: more matches may exist)")
+                }
             }
         }
 
@@ -262,9 +417,20 @@ class NotesTool(
                 addProperty("count", notes.size)
                 addProperty("offset", offset)
                 add("notes", array)
+
+                // Only present when a time window made this a scan instead of one query, so a
+                // caller can tell "nothing matched" from "nothing was looked at"
+                scan?.let { page ->
+                    addProperty("scanned", page.scanned)
+
+                    if (page.truncated) addProperty("scan_truncated", true)
+                }
             },
         )
     }
+
+    /** One scanned page: the matches, how many rows were looked at, and whether the scan stopped early. */
+    private class NoteScan(val notes: List<NoteSummary>, val scanned: Int, val truncated: Boolean)
 
     private suspend fun listLogNotes(params: JsonObject): ToolResult {
         val count = count(params)
@@ -503,6 +669,12 @@ class NotesTool(
 
         private const val DEFAULT_COUNT = 50
         private const val MAX_COUNT = 500
+
+        /** Rows per SQLite page while a time window is applied. */
+        private const val SCAN_PAGE = 100
+
+        /** Upper bound of rows a filtered listing may look at (8 pages of 100). */
+        private const val MAX_SCAN_ROWS = 800
     }
 }
 

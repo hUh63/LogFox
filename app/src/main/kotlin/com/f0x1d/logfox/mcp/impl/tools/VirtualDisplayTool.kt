@@ -612,6 +612,13 @@ class VirtualDisplayTool(
 
             "stop" -> {
                 val recording = runCatching { logRecorder.stop() }.getOrNull()
+                // The recorder returns null both for "nothing matched" and for "the file could not
+                // be written": an agent that only reads the recording loses the difference
+                val writeError = logRecorder.lastWriteError
+
+                if (recording == null && writeError != null) {
+                    return ToolResult.Error("the log recording stopped: $writeError")
+                }
 
                 if (recording != null) {
                     ToolResult.text(
@@ -641,15 +648,18 @@ class VirtualDisplayTool(
 
             else -> {
                 val state = logRecorder.state.value
+                val writeError = logRecorder.lastWriteError
 
                 ToolResult.text(
-                    "log recording state: ${state.name.lowercase(Locale.ROOT)}",
+                    "log recording state: ${state.name.lowercase(Locale.ROOT)}" +
+                        (writeError?.let { " (last session ended with: $it)" } ?: ""),
                     JsonObject().apply {
                         addProperty("action", "log_record")
                         addProperty("ok", true)
                         addProperty("command", "status")
                         addProperty("state", state.name.lowercase(Locale.ROOT))
                         addProperty("independent", true)
+                        writeError?.let { addProperty("last_write_error", it) }
                     },
                 )
             }
@@ -730,8 +740,12 @@ class VirtualDisplayTool(
         virtualDisplayUseCase.stop()
 
         val saved = logRecorder.lastStoppedRecording
+        // Reported so an agent does not read "no matching lines" for a session that actually
+        // failed to write its file
+        val writeError = logRecorder.lastWriteError
         val suffix = when {
             saved != null -> ", log recording saved: ${saved.title} (${saved.lines} lines)"
+            writeError != null -> ", log recording failed: $writeError"
             wasRecording -> ", log recording had no matching lines (nothing saved)"
             else -> ""
         }

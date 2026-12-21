@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Overflow menu group that holds the two share entries (plain text and a .txt file in cache/share) -->
+    <string name="share_menu">Share</string>
+    <!-- Share the selected / visible log lines as plain text (ACTION_SEND + EXTRA_TEXT) -->
+    <string name="share_as_text">Share as text</string>
+    <!-- Share the selected / visible log lines as a text file written to cache/share (ACTION_SEND + EXTRA_STREAM) -->
+    <string name="share_as_file">Share as file</string>
+    <!-- Long press menu entry on a single log line -->
+    <string name="share_this_line">Share this line</string>
+    <!-- Intent.EXTRA_SUBJECT of the text share (what a mail/note app shows as the title) -->
+    <string name="share_subject">LogFox logs</string>
+    <!-- No shareable text could be produced (no lines, file could not be written) -->
+    <string name="share_failed">Nothing to share</string>
+    <!-- Appended to the shared text when the list was cut at the text-share line cap. %1$d = lines left out -->
+    <string name="share_text_truncated">… (%1$d more lines - share as a file to keep them all)</string>
+</resources>

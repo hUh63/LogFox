@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 凭据 / 算法嗅探面板 -->
+    <string name="sensitive_title">凭据与算法嗅探</string>
+    <string name="sensitive_stats">已捕获 %1$d 条命中（显示 %2$d 条）</string>
+    <string name="sensitive_clear">清空</string>
+    <string name="sensitive_empty">还没有命中：日志里出现 JWT、密钥、摘要或加密算法名时会显示在这里</string>
+    <string name="sensitive_filter_all">全部</string>
+    <string name="sensitive_filter_jwt">JWT</string>
+    <string name="sensitive_filter_secret">密钥</string>
+    <string name="sensitive_filter_hash">哈希</string>
+    <string name="sensitive_filter_algorithm">算法</string>
+
+    <string name="sensitive_kind_jwt">JWT</string>
+    <string name="sensitive_kind_labeled_secret">凭据字段</string>
+    <string name="sensitive_kind_base64">Base64 串</string>
+    <string name="sensitive_kind_hex_md5">MD5 摘要</string>
+    <string name="sensitive_kind_hex_sha1">SHA-1 摘要</string>
+    <string name="sensitive_kind_hex_sha224">SHA-224 摘要</string>
+    <string name="sensitive_kind_hex_sha256">SHA-256 摘要</string>
+    <string name="sensitive_kind_hex_sha384">SHA-384 摘要</string>
+    <string name="sensitive_kind_hex_sha512">SHA-512 摘要</string>
+    <string name="sensitive_kind_hex_other">十六进制串</string>
+    <string name="sensitive_kind_uuid">UUID</string>
+    <string name="sensitive_kind_algorithm">算法名</string>
+
+    <string name="sensitive_detail_value">值</string>
+    <string name="sensitive_detail_desc">说明</string>
+    <string name="sensitive_detail_source">来源</string>
+    <string name="sensitive_detail_line">原文</string>
+    <string name="sensitive_truncated">（已截断，上限 4096 字符）</string>
+    <string name="sensitive_copy_value">复制值</string>
+    <string name="sensitive_copy_line">复制原文</string>
+    <string name="sensitive_copied">已复制</string>
+</resources>

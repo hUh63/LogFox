@@ -228,6 +228,73 @@ internal class LogRows private constructor(
         change = null,
     )
 
+    /**
+     * Rewrites the rows [transform] returns a new item for, reusing everything else.
+     *
+     * Selection and expansion are per-row flags, so toggling one of them used to invalidate
+     * every reused row and fall back to a complete mapping pass - re-running the whole filter
+     * chain (the user filters and the query regex) over the entire buffer for one checkbox tap.
+     *
+     * Only the blocks that actually contain a changed row are copied; every other block (and
+     * therefore almost every row) is shared with this instance. [transform] returns `null` for
+     * "unchanged", which allocates nothing at all.
+     *
+     * The result reports no [RowsChange] on purpose: rows whose *content* changed cannot be
+     * expressed as head/tail movement, so readers compare keys (which are unchanged) and rebind
+     * the rows whose instance differs.
+     */
+    fun mapChanged(transform: (LogLineItem) -> LogLineItem?): LogRows {
+        if (size == 0) return this
+
+        var newBlocks: ArrayList<List<LogLineItem>>? = null
+        var openBlockIndex = -1
+        var openBlock: ArrayList<LogLineItem>? = null
+
+        for (index in 0 until size) {
+            val position = headSkip + index
+            val blockIndex = position / BLOCK
+
+            if (blockIndex != openBlockIndex) {
+                // The previous block is finished: publish its copy when it has one
+                val finished = openBlock
+
+                if (finished != null) newBlocks!![openBlockIndex] = finished
+
+                openBlockIndex = blockIndex
+                openBlock = null
+            }
+
+            val offset = position - blockIndex * BLOCK
+            val updated = transform(blocks[blockIndex][offset]) ?: continue
+
+            // First change in this block: copy the block (and the block array, once)
+            var copy = openBlock
+
+            if (copy == null) {
+                copy = ArrayList(blocks[blockIndex])
+
+                if (newBlocks == null) newBlocks = ArrayList(blocks)
+
+                openBlock = copy
+            }
+
+            copy[offset] = updated
+        }
+
+        val lastBlock = openBlock
+
+        if (lastBlock != null) newBlocks!![openBlockIndex] = lastBlock
+
+        val changedBlocks = newBlocks ?: return this
+
+        return next(
+            blocks = changedBlocks,
+            headSkip = headSkip,
+            size = size,
+            change = null,
+        )
+    }
+
     override fun changeSince(fromRevision: Long): RowsChange? {
         if (fromRevision == revision) return EMPTY_CHANGE
 

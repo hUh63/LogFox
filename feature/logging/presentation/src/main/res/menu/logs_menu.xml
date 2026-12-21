@@ -66,6 +66,25 @@
         </menu>
     </item>
 
+    <!-- Sharing, next to the export entry above: the range is the same one "copy selected" and
+         "export selected" use (the selection while selecting, the visible rows otherwise), so it
+         is a top level group that stays on screen in both modes -->
+    <item
+        android:id="@+id/share_menu_item"
+        android:title="@string/share_menu"
+        app:showAsAction="never">
+        <menu>
+            <item
+                android:id="@+id/share_as_text_item"
+                android:title="@string/share_as_text"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/share_as_file_item"
+                android:title="@string/share_as_file"
+                app:showAsAction="never" />
+        </menu>
+    </item>
+
     <!-- Notes and tools used to be a flat run of nine entries; grouping them cuts the
          overflow menu down to the entries that act on the list itself -->
     <item
@@ -112,6 +131,26 @@
             <item
                 android:id="@+id/ui_inspect_item"
                 android:title="@string/ui_inspect_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/activity_chain_item"
+                android:title="@string/activity_chain_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/pcap_import_item"
+                android:title="@string/pcap_import_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/sensitive_item"
+                android:title="@string/sensitive_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/adb_selfcheck_item"
+                android:title="@string/adb_startup_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/crash_selfcheck_item"
+                android:title="@string/crash_selfcheck_title"
                 app:showAsAction="never" />
             <!-- No icon: a bare text row in the overflow menu, the icon is what made this
                  entry look different from the rest of the group for no reason -->

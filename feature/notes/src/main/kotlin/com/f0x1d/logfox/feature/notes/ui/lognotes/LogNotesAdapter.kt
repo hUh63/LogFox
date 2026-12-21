@@ -32,7 +32,6 @@ internal class LogNotesAdapter(
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val note = getItem(position)
         val binding = holder.binding
-        val context = binding.root.context
 
         binding.level.text = note.level.letter
         binding.level.setTextColor(levelColor(note.level))
@@ -44,7 +43,10 @@ internal class LogNotesAdapter(
         }
 
         binding.noteText.text = note.note
-        binding.time.text = formatRelativeTime(context, note.createdAt)
+
+        // The reference time is read inside formatRelativeTime (see NotesTime): this list is
+        // bounded by the notes of the log session, so the per-bind call stays cheap
+        binding.time.text = formatRelativeTime(note.createdAt)
 
         // A tap copies the whole thing: the note alone is useless without its log line
         binding.card.setOnClickListener { onClick(note) }

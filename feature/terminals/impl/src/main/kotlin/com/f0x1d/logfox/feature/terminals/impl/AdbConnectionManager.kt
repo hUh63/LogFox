@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import com.f0x1d.logfox.core.di.IODispatcher
+import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.terminals.api.adb.AdbConnectionController
 import com.f0x1d.logfox.feature.terminals.api.adb.AdbStatus
 import com.f0x1d.logfox.feature.terminals.api.model.TerminalProcess
@@ -24,6 +26,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okio.Path.Companion.toPath
 import timber.log.Timber
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -67,6 +70,9 @@ internal class AdbConnectionManager @Inject constructor(
 
         const val NOT_CONFIGURED = "Wireless ADB is not configured: pair or connect first"
         const val EXIT_CODE_FAILURE = 1
+
+        /** JNI library the `org.conscrypt` provider loads on API < 29. */
+        const val CONSCRYPT_LIBRARY = "conscrypt_jni"
     }
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -92,6 +98,12 @@ internal class AdbConnectionManager @Inject constructor(
         // and every restart needed the "Allow USB debugging?" dialog again. Keeping the PEM
         // under filesDir makes the authorization survive a restart.
         runCatching {
+            // A missing key file means a new host key and another authorization dialog on the
+            // phone: put the backup back before kadb looks at the path (see AdbCertPersistence)
+            if (AdbCertPersistence.restoreIfMissing(context, keyStoreFile())) {
+                Timber.i("Restored the ADB host key from its backup")
+            }
+
             KadbCert.configure(store = OkioFilePrivateKeyStore(keyStorePath()))
         }.onFailure { Timber.w(it, "Unable to use the persistent ADB key store") }
 
@@ -104,12 +116,18 @@ internal class AdbConnectionManager @Inject constructor(
 
     private fun keyStorePath() = (context.filesDir.absolutePath + "/" + KEY_STORE_DIR + "/" + KEY_STORE_FILE).toPath()
 
+    /** The same path as a plain file, for the backup/restore in [AdbCertPersistence]. */
+    private fun keyStoreFile() = File(File(context.filesDir, KEY_STORE_DIR), KEY_STORE_FILE)
+
     private fun persist(host: String, port: Int) {
         prefs.edit()
             .putString(KEY_HOST, host)
             .putInt(KEY_PORT, port)
             .putBoolean(KEY_PAIRED, true)
             .apply()
+
+        // Only takes a copy of the pem; it is a no-op while kadb has not written the key yet
+        AdbCertPersistence.backup(context, keyStoreFile())
     }
 
     fun savedHost(): String = prefs.getString(KEY_HOST, "").orEmpty().trim()
@@ -122,23 +140,57 @@ internal class AdbConnectionManager @Inject constructor(
      */
     fun isSupported(): Boolean = savedHost().isNotEmpty() && savedPort() > 0 && isNetworkAvailable()
 
-    private fun isNetworkAvailable(): Boolean = try {
-        val manager = context.getSystemService(ConnectivityManager::class.java)
-        val network = manager?.activeNetwork
-        val capabilities = network?.let { manager?.getNetworkCapabilities(it) }
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val manager = context.getSystemService(ConnectivityManager::class.java) ?: return true
 
-        capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: (network != null)
-    } catch (throwable: Throwable) {
-        // ACCESS_NETWORK_STATE is not part of the manifest, so the query can be refused. An
-        // unknown network state must not hide a backend the user configured on purpose: the
-        // real answer comes from the connect attempt.
-        Timber.d(throwable, "Network state is not readable")
-        true
+            // No active network at all: Wi-Fi is off and there is no mobile data. Anything else
+            // (a network that is up but has no upstream) is left to the connect attempt, so a
+            // working setup is never hidden by a capability the OEM reports differently
+            val network = manager.activeNetwork ?: return false
+
+            val capabilities = manager.getNetworkCapabilities(network)
+
+            capabilities == null || capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (throwable: Throwable) {
+            // ACCESS_NETWORK_STATE is declared in the manifest (AndroidManifest.xml), but a
+            // managed profile or a restricted device can still refuse the query. An unknown
+            // network state must not hide a backend the user configured on purpose: the real
+            // answer comes from the connect attempt.
+            Timber.d(throwable, "Network state is not readable")
+
+            true
+        }
+    }
+
+    /**
+     * Refuses to start a connection on a device that cannot possibly run it.
+     *
+     * kadb looks `org.conscrypt.OpenSSLProvider` up reflectively to get TLSv1.3 on API < 29, and
+     * the APK ships `libconscrypt_jni.so` for the arm ABIs only (see `app/build.gradle.kts`): on
+     * an x86 device that old the library is simply not there and the first TLS call dies with an
+     * UnsatisfiedLinkError from deep inside kadb, which tells the user nothing. Checked here so
+     * the failure is a readable message instead.
+     */
+    private fun throwIfConscryptMissing() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return
+
+        // Only x86-only devices: a 64-bit arm device is served by the arm libraries even when
+        // its ABI list mentions x86 as well
+        val abis = Build.SUPPORTED_ABIS
+
+        if (abis.isEmpty() || !abis.all { abi -> abi.startsWith("x86") }) return
+
+        // The ABI alone is not proof (an emulator image may ship the library): ask the loader
+        val loadable = runCatching { System.loadLibrary(CONSCRYPT_LIBRARY) }.isSuccess
+
+        if (loadable) return
+
+        throw IllegalStateException(context.getString(Strings.adb_conscrypt_unsupported))
     }
 
     /** True when a command can run: a live link, or a successful (re)connect to the saved address. */
-    suspend fun ensureConnected(): Boolean {
-        if (kadb?.connectionCheck() == true) return true
+    suspend fun ensureConnected(): Boolean {        if (kadb?.connectionCheck() == true) return true
 
         val host = savedHost()
         val port = savedPort()
@@ -188,6 +240,8 @@ internal class AdbConnectionManager @Inject constructor(
     }
 
     private fun connectLocked(host: String, port: Int) {
+        throwIfConscryptMissing()
+
         synchronized(linkLock) {
             closeLocked()
 
@@ -261,6 +315,8 @@ internal class AdbConnectionManager @Inject constructor(
 
             connectMutex.withLock {
                 runCatching {
+                    throwIfConscryptMissing()
+
                     // kadb creates the pairing socket without a timeout, so an unreachable
                     // address would hang until the OS gives up. A bounded TCP probe answers
                     // that in 3 s.
@@ -272,6 +328,11 @@ internal class AdbConnectionManager @Inject constructor(
                 }.fold(
                     onSuccess = {
                         prefs.edit().putBoolean(KEY_PAIRED, true).apply()
+
+                        // Pairing is the moment kadb has definitely produced a host key: keep a
+                        // copy so a later loss of the primary file does not need a new pairing
+                        AdbCertPersistence.backup(context, keyStoreFile())
+
                         _status.value = _status.value.copy(
                             host = trimmedHost,
                             paired = true,

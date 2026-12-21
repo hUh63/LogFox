@@ -29,8 +29,9 @@ internal class LogsExtendedCopyEffectHandler @Inject constructor(
                         // display settings; the single-line overload read ~8 preferences per
                         // line, i.e. tens of thousands of reads per update on a large selection,
                         // and the selection flow emits several times a second while the buffer
-                        // is full.
-                        formatLogLineUseCase(lines).joinToString("\n")
+                        // is full. The text is streamed into one pre-sized buffer: building a
+                        // list of every formatted line first doubled the memory of the result.
+                        formatLogLineUseCase.formatText(lines)
                     }
                     // The same selection re-emitted (a tick that evicted an unrelated line)
                     // must not push a multi-megabyte string through the UI again.

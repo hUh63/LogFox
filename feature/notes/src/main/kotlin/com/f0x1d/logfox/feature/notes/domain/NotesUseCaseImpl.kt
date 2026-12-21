@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.database.api.entity.NoteEntity
 import com.f0x1d.logfox.feature.notes.data.toModel
 import com.f0x1d.logfox.feature.notes.model.Note
 import com.f0x1d.logfox.feature.notes.model.NoteSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
@@ -67,18 +68,41 @@ internal class SaveNoteUseCaseImpl @Inject constructor(
         return if (existing == null) {
             // A stale editor (the note was deleted elsewhere) must not lose its text; reusing
             // the id keeps every reference to it valid instead of forking a second note
-            dataSource.insert(
-                NoteEntity(
-                    id = id ?: 0,
-                    title = title,
-                    body = body,
-                    createdAt = now,
-                    updatedAt = now,
-                ),
-            )
+            insertKeepingText(id = id, title = title, body = body, now = now)
         } else {
             dataSource.update(existing.copy(title = title, body = body, updatedAt = now))
             existing.id
+        }
+    }
+
+    /**
+     * Stores the note under [id] when that id is free, and as a new note when it is not.
+     *
+     * `id` was read as "the row does not exist", but the table is also written by the other
+     * editors, by the MCP tools and by a retry after a failed attempt - `@Insert` uses the
+     * default ABORT strategy, so an id that is taken makes the insert throw and the user's text
+     * would be lost. The caller compares the returned id with the one it asked for to know which
+     * of the two happened.
+     */
+    private suspend fun insertKeepingText(id: Long?, title: String, body: String, now: Long): Long {
+        val entity = { entityId: Long ->
+            NoteEntity(
+                id = entityId,
+                title = title,
+                body = body,
+                createdAt = now,
+                updatedAt = now,
+            )
+        }
+
+        if (id == null || id <= 0L) return dataSource.insert(entity(0L))
+
+        return runCatching { dataSource.insert(entity(id)) }.getOrElse { throwable ->
+            // A cancellation is not a failed insert: nothing was written and the caller has to
+            // see the cancellation instead of a second write
+            if (throwable is CancellationException) throw throwable
+
+            dataSource.insert(entity(0L))
         }
     }
 }

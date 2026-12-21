@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Notes: saving an edited note -->
+    <string name="note_save_failed">Could not save the note</string>
+    <string name="note_saved_as_new">The note was gone, the text is saved as a new note</string>
+
+    <!-- Wireless ADB on x86 devices without the conscrypt JNI library -->
+    <string name="adb_conscrypt_unsupported">Wireless ADB cannot run here: this device is x86 and older than Android 10, and the conscrypt library is not packed for that</string>
+</resources>

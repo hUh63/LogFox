@@ -95,6 +95,12 @@ internal class LogSnapshotScan private constructor(
     }
 
     companion object {
+        /** Lines between two deadline checks (a mask: 2048). */
+        const val SCAN_CHECK_MASK = 2047
+
+        /** A scan that takes longer than this is aborted - it holds a request permit. */
+        const val MAX_SCAN_NANOS = 20_000_000_000L
+
         /** How many of the most recent error/fatal lines a scan keeps (the largest `errors`). */
         private const val MAX_ERROR_LINES = 100
 
@@ -245,7 +251,20 @@ internal class LogSnapshotScan private constructor(
             var scanned = 0
             var matched = 0
 
+            val startedAtNs = System.nanoTime()
+
             for (position in start until lines.size) {
+                // Last-resort bound. This scan runs on a plain FutureTask, so it cannot look at
+                // the caller's coroutine: without a deadline of its own a pathological regex over
+                // a 60 000 line buffer kept a thread busy long after the call was cancelled
+                if ((position and SCAN_CHECK_MASK) == 0 &&
+                    System.nanoTime() - startedAtNs > MAX_SCAN_NANOS
+                ) {
+                    throw IllegalStateException(
+                        "the log scan took longer than ${MAX_SCAN_NANOS / 1_000_000_000} s",
+                    )
+                }
+
                 val line = lines[position]
 
                 if (floorTime != null && line.dateAndTime < floorTime) continue

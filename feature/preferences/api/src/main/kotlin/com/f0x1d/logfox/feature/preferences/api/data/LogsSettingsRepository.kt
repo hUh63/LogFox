@@ -8,6 +8,17 @@ interface LogsSettingsRepository {
         const val LOGS_UPDATE_INTERVAL_DEFAULT = 300L
         const val LOGS_TEXT_SIZE_DEFAULT = 14
 
+        /**
+         * Off by default: keeping the screen on while the log list is open is the user's
+         * decision, not something a fresh install does. The settings XML carries the same
+         * `android:defaultValue="false"` - a literal, because a resource cannot reference a
+         * Kotlin constant (see the report).
+         */
+        const val KEEP_SCREEN_ON_DEFAULT = false
+
+        /** Off by default: the credentials-only filter hides most of the stream. */
+        const val SECRETS_ONLY_DEFAULT = false
+
         /** Empty string: no level filter (every level is shown). */
         const val LOGS_LEVEL_FILTERS_DEFAULT = ""
 

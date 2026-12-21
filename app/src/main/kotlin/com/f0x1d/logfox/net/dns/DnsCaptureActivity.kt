@@ -16,6 +16,10 @@ import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.databinding.ActivityDnsCaptureBinding
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import timber.log.Timber
 import javax.inject.Inject
@@ -38,9 +42,8 @@ class DnsCaptureActivity : AppCompatActivity() {
 
     private val adapter = DnsEventAdapter()
 
-    private var selectedCategory: DnsCategory? = null
-
-    private var lastEvents: List<DnsEvent> = emptyList()
+    /** What the chip group selects; combined with the store below, off the UI thread. */
+    private val category = MutableStateFlow<DnsCategory?>(null)
 
     private val vpnConsentLauncher: ActivityResultLauncher<Intent> =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -69,24 +72,31 @@ class DnsCaptureActivity : AppCompatActivity() {
         binding.filterGroup.setOnCheckedStateChangeListener { _, checkedIds ->
             val checked = checkedIds.firstOrNull()
 
-            selectedCategory = when (checked) {
+            category.value = when (checked) {
                 binding.chipAd.id -> DnsCategory.AD
                 binding.chipTracker.id -> DnsCategory.TRACKER
                 binding.chipVideo.id -> DnsCategory.VIDEO
                 else -> null
             }
-
-            render()
         }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    eventStore.events.collect { events ->
-                        lastEvents = events
-
-                        render()
-                    }
+                    // The filter, the reversal and the three counts over up to 5000 events used
+                    // to run on the main thread on every 250 ms tick (and once more per chip
+                    // change). The store now publishes newest first, so there is nothing to
+                    // reverse, and the rest happens on a Default dispatcher
+                    combine(eventStore.events, category) { events, selected ->
+                        Rows(
+                            events = if (selected == null) {
+                                events
+                            } else {
+                                events.filter { event -> event.category == selected }
+                            },
+                            stats = eventStore.stats(),
+                        )
+                    }.flowOn(Dispatchers.Default).collect { rows -> render(rows) }
                 }
 
                 launch {
@@ -119,22 +129,22 @@ class DnsCaptureActivity : AppCompatActivity() {
             }
     }
 
-    private fun render() {
-        val category = selectedCategory
-        val shown = if (category == null) lastEvents else lastEvents.filter { it.category == category }
+    private fun render(rows: Rows) {
+        adapter.submitList(rows.events)
 
-        adapter.submitList(shown.asReversed().toList())
-
-        binding.emptyText.isVisible = shown.isEmpty()
+        binding.emptyText.isVisible = rows.events.isEmpty()
 
         binding.statsText.text = getString(
             Strings.dns_capture_stats,
-            lastEvents.size,
-            lastEvents.count { it.category == DnsCategory.AD },
-            lastEvents.count { it.category == DnsCategory.TRACKER },
-            lastEvents.count { it.category == DnsCategory.VIDEO },
+            rows.stats.total,
+            rows.stats.ad,
+            rows.stats.tracker,
+            rows.stats.video,
         )
     }
+
+    /** What the list shows: the (optionally filtered) events and the counters of the store. */
+    private class Rows(val events: List<DnsEvent>, val stats: DnsEventStore.Stats)
 
     private fun renderRunning(running: Boolean) {
         binding.startButton.isEnabled = !running

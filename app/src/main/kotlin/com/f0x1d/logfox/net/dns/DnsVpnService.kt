@@ -27,6 +27,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * DNS-only VPN: the tunnel is routed for exactly one address (the virtual resolver), so business
@@ -77,6 +78,9 @@ class DnsVpnService : VpnService() {
             .isSuccess
 
         if (intent?.action == ACTION_STOP) {
+            // A stop that arrived while the tunnel was still being set up has to end it here
+            starting.set(false)
+
             stopCapture()
             stopSelf()
 
@@ -92,6 +96,10 @@ class DnsVpnService : VpnService() {
         }
 
         if (!capturing) startCapture()
+
+        // The start is synchronous: from here on `running` reflects the real state, the
+        // "starting" window `stop()` had to bridge is over
+        starting.set(false)
 
         return START_NOT_STICKY
     }
@@ -374,6 +382,15 @@ class DnsVpnService : VpnService() {
             InetAddress.getByAddress(VIRTUAL_DNS_BYTES)
         }.getOrNull()
 
+        /**
+         * True between `startForegroundService` and the moment `onStartCommand` handled it.
+         *
+         * `stop()` used to return early whenever [running] was still false, which is exactly the
+         * window in which the tunnel is being built: tapping stop during it did nothing and the
+         * capture came up anyway.
+         */
+        private val starting = AtomicBoolean(false)
+
         private val runningFlow = MutableStateFlow(false)
 
         /** True while a capture is actually running (the tunnel is up and the reader is alive). */
@@ -381,13 +398,24 @@ class DnsVpnService : VpnService() {
 
         /** Called after `VpnService.prepare()` returned null, i.e. consent is already granted. */
         fun start(context: Context) {
-            ContextCompat.startForegroundService(context, Intent(context, DnsVpnService::class.java))
+            starting.set(true)
+
+            runCatching {
+                ContextCompat.startForegroundService(context, Intent(context, DnsVpnService::class.java))
+            }.onFailure {
+                starting.set(false)
+
+                throw it
+            }
         }
 
         fun stop(context: Context) {
             // Nothing to stop: starting the service just to tell it to stop would flash the
-            // notification for a capture that is not running
-            if (!runningFlow.value) return
+            // notification for a capture that is not running. A capture that is still starting
+            // counts as running - see [starting]
+            if (!runningFlow.value && !starting.get()) return
+
+            starting.set(false)
 
             runCatching {
                 context.startService(Intent(context, DnsVpnService::class.java).setAction(ACTION_STOP))

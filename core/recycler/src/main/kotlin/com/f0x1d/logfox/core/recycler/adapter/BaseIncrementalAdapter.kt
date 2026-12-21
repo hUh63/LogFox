@@ -104,6 +104,10 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
                 // through to the full rebuild below, which is always correct
                 android.util.Log.w("LogFoxRows", "incremental row update failed", throwable)
                 lastRevision = -1L
+                // The rows may have been half applied, so the list last submitted successfully
+                // is no longer what this adapter holds: forget it instead of letting the
+                // identity fast path below skip the rebuild
+                lastSubmitted = null
             }
         }
 
@@ -123,6 +127,7 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
             // A failed incremental step must never leave the adapter desynced from its rows:
             // fall back to a plain reset, which is always correct
             android.util.Log.w("LogFoxRows", "incremental row update failed, resetting", throwable)
+            lastSubmitted = null
             reset(newItems)
         }
 
@@ -139,15 +144,20 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
      * the caller rebuilds from scratch.
      */
     private fun applyIncremental(rows: IncrementalRows<T>, source: List<T>): Boolean {
+        // -1 means "this adapter does not know which revision it is holding" (first submit, a
+        // plain list, or a step that failed): without a starting revision the change is unknown
         val change = if (lastRevision < 0) null else rows.changeSince(lastRevision)
 
         if (change == null) return false
 
         // The caller's window must match what the change describes - otherwise the rows are from
-        // a different source (a rebuilt view, a filter change) and a rebuild is required
+        // a different source (a rebuilt view, a filter change) and a rebuild is required.
+        // `rows.size == source.size` used to be checked here as well: `source` *is* the rows, so
+        // that comparison could never fail (and the rows interface and the list both answer with
+        // the same size for the log window).
         val expected = items.size - change.removedHead - change.removedTail + change.insertedTail
 
-        if (expected != rows.size || rows.size != source.size) return false
+        if (expected != rows.size) return false
 
         if (change.isEmpty) {
             lastSubmitted = source

@@ -23,7 +23,10 @@ import com.f0x1d.logfox.feature.notes.domain.SaveNoteUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
+import com.f0x1d.logfox.activitychain.ActivityChainStore
+import com.f0x1d.logfox.pcap.PcapStore
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
+import com.f0x1d.logfox.mcp.impl.tools.ActivityChainTool
 import com.f0x1d.logfox.mcp.impl.tools.ApkScanTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.CrashesTool
@@ -33,10 +36,12 @@ import com.f0x1d.logfox.mcp.impl.tools.HttpTransactionsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.LogTimelineTool
 import com.f0x1d.logfox.mcp.impl.tools.NotesTool
+import com.f0x1d.logfox.mcp.impl.tools.PcapTool
 import com.f0x1d.logfox.mcp.impl.tools.ProcessInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.QueryTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchAndStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.SearchLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.ServerDiagnosticsTool
 import com.f0x1d.logfox.mcp.impl.tools.ServerInfoTool
 import com.f0x1d.logfox.mcp.impl.tools.ReadLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.StoredLogsTool
@@ -88,6 +93,8 @@ class McpServerManagerImpl @Inject constructor(
     private val deleteNoteByIdUseCase: DeleteNoteByIdUseCase,
     private val dnsEventStore: DnsEventStore,
     private val httpTransactionStore: HttpTransactionStore,
+    private val activityChainStore: ActivityChainStore,
+    private val pcapStore: PcapStore,
     private val getSelectedTerminalUseCase: GetSelectedTerminalUseCase,
     private val gson: Gson,
     @ApplicationContext private val context: Context,
@@ -400,6 +407,9 @@ class McpServerManagerImpl @Inject constructor(
                 context = context,
                 getSelectedTerminalUseCase = getSelectedTerminalUseCase,
             ),
+            ActivityChainTool(store = activityChainStore),
+            PcapTool(store = pcapStore),
+            ServerDiagnosticsTool(),
         ).forEach { tool ->
             result[tool.name] = tool
 

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        Semantic colours of a captured HTTP transaction (2xx / 3xx / 4xx / 5xx / no status).
+        The Material scheme has no slot for "status class", and hardcoded ARGB values in the
+        adapter did not adapt to the dark theme at all.
+    -->
+    <color name="net148_status_ok">#FF2E7D32</color>
+    <color name="net148_status_redirect">#FF1565C0</color>
+    <color name="net148_status_client_error">#FFEF6C00</color>
+    <color name="net148_status_error">#FFC62828</color>
+    <color name="net148_status_neutral">#FF757575</color>
+</resources>

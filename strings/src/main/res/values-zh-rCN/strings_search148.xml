@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 搜索底部面板中「最近搜索」chips 行的标签 -->
+    <string name="search_history">最近搜索</string>
+    <!-- 清空全部搜索历史的按钮（没有历史时隐藏） -->
+    <string name="search_history_clear">清空历史</string>
+</resources>

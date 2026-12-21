@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 日志列表上自绘快速滚动条的无障碍描述 -->
+    <string name="fast_scroll_bar">快速滚动</string>
+</resources>

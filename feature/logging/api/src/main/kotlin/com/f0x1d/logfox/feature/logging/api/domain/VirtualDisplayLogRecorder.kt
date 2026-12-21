@@ -48,4 +48,13 @@ interface VirtualDisplayLogRecorder {
 
     /** Result of the last [stop] that actually saved a recording (null when nothing was saved). */
     val lastStoppedRecording: VirtualDisplayLogRecording? get() = null
+
+    /**
+     * Why the last session ended because its file could not be written, or null when it did not.
+     *
+     * A write failure used to be a `Log.w` nobody read: the session kept saying REC while the
+     * file stopped growing, and [stop] then reported "nothing was recorded" - indistinguishable
+     * from a session whose filter matched no line. Reset by the next [start].
+     */
+    val lastWriteError: String? get() = null
 }

@@ -43,12 +43,13 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
-import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.GZIPOutputStream
 import java.io.OutputStreamWriter
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -136,6 +137,9 @@ internal class McpHttpServer(
     /** Streams aborted because the client stopped reading (a write made no progress). */
     private val streamStalls = java.util.concurrent.atomic.AtomicLong()
 
+    /** Requests answered with 500 by [routeGuarded] (an unexpected failure inside a handler). */
+    private val errorResponses = java.util.concurrent.atomic.AtomicLong()
+
     // start() switches to an IO thread to bind. If the service is destroyed inside that
     // window, stop() sees serverSocket == null, so the freshly bound socket used to stay
     // open with nobody owning it while the manager reported "not running" - every later
@@ -198,6 +202,12 @@ internal class McpHttpServer(
         serverSocket = socket
         running.set(true)
 
+        // The `server_diagnostics` tool lives in the tool map, which is built before this
+        // instance exists: it reaches the live counters through this binding instead of
+        // needing a second snapshot implementation. Bound on start, cleared on stop, so a
+        // stopped server is never kept alive by the tool.
+        McpRuntimeStats.bind(this) { metricsJson() }
+
         scope.launch { acceptLoop(socket) }
 
         Timber.d("[MCP] Server started successfully on port $port")
@@ -206,6 +216,8 @@ internal class McpHttpServer(
     fun stop() {
         stopped.set(true)
         running.set(false)
+
+        McpRuntimeStats.unbind(this)
 
         runCatching { serverSocket?.close() }
         serverSocket = null
@@ -286,7 +298,10 @@ internal class McpHttpServer(
             // forever (slowloris); the socket read timeout closes it
             client.soTimeout = SOCKET_TIMEOUT_MS
 
-            val input = BufferedInputStream(client.getInputStream())
+            // Our own buffer (HttpInput) replaced a BufferedInputStream wrapper: the line
+            // reader needs to keep the bytes that follow a newline available for the next line
+            // and for the body, which a plain chunked read could not do - see HttpInput.
+            val input = HttpInput(client.getInputStream())
             val output = ConnectionOutput(client.getOutputStream())
 
             var served = 0
@@ -310,6 +325,12 @@ internal class McpHttpServer(
 
                 val streaming = isStreamingPath(request)
                 val startedAt = System.nanoTime()
+
+                // gzip is negotiated per request, not per connection: a keep-alive socket can
+                // carry a curl call without Accept-Encoding followed by one that asks for it.
+                // Streams (SSE) are never compressed - they are already incremental and a
+                // compressor in the middle would delay every event by its buffer.
+                output.gzipAllowed = !streaming && acceptsGzip(request.headers["accept-encoding"])
 
                 // HEAD must get the headers of the GET response but no body (RFC 9110). Writing
                 // the body left those bytes in the keep-alive socket, where the client parsed
@@ -404,6 +425,11 @@ internal class McpHttpServer(
                 // socket; a client that asked to close does not expect a second request either
                 if (!request.keepAlive || streaming) break
 
+                // A handler announced `Connection: close` on its own (an export download, an
+                // error answer): the client will close the socket, so waiting for another
+                // request on it only burned an idle timeout
+                if (output.closing) break
+
                 // Drop the connection after a bounded number of requests: a client that keeps
                 // polling gets a new socket, while a single connection can never pin a slot forever
                 if (++served >= MAX_REQUESTS_PER_CONNECTION) break
@@ -466,6 +492,8 @@ internal class McpHttpServer(
         throw cancellation
     } catch (throwable: Throwable) {
         Timber.e(throwable, "[MCP] ${request.method} ${request.path} failed")
+
+        errorResponses.incrementAndGet()
 
         runCatching {
             writeJson(
@@ -609,13 +637,122 @@ internal class McpHttpServer(
                 return true
             }
 
-            return runCatching {
-                val address = java.net.InetAddress.getByName(host)
-                address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress
-            }.getOrDefault(false)
+            // Only a literal is turned into an address. `InetAddress.getByName` on anything
+            // that is not one falls through to a name service lookup, on the request thread and
+            // with a timeout nobody controls: a `Host: [zz::1]` header was enough to make the
+            // server query a resolver before it answered 403. The bytes are parsed here and
+            // passed to getByAddress, which never touches the network.
+            val address = ipv6Literal(host) ?: return false
+
+            return address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress
         }
 
         return LAN_HOST.matches(host)
+    }
+
+
+    /**
+     * An IPv6 literal as an [InetAddress], `null` when [text] is not one.
+     *
+     * Parsed by hand on purpose - see [isAllowedOrigin] - and only hex digits, `:` and `.` can
+     * get through, so a host name (the only thing a DNS lookup would be good for) is impossible.
+     */
+    private fun ipv6Literal(text: String): InetAddress? {
+        val bytes = ipv6Bytes(text) ?: return null
+
+        return runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
+    }
+
+    private fun ipv6Bytes(text: String): ByteArray? {
+        if (text.isEmpty() || text.length > 45) return null
+
+        val doubleColon = text.indexOf("::")
+
+        // `::` compresses once; a second one (also inside `:::`) is not an address
+        if (doubleColon >= 0 && text.indexOf("::", doubleColon + 2) >= 0) return null
+
+        val head = if (doubleColon >= 0) text.substring(0, doubleColon) else text
+        val tail = if (doubleColon >= 0) text.substring(doubleColon + 2) else ""
+
+        val headGroups = ipv6Groups(head) ?: return null
+        val tailGroups = if (doubleColon >= 0) ipv6Groups(tail) ?: return null else emptyList()
+
+        if (doubleColon < 0) {
+            if (headGroups.size != 8) return null
+        } else if (headGroups.size + tailGroups.size > 7) {
+            return null
+        }
+
+        val values = IntArray(8)
+        var index = 0
+
+        for (value in headGroups) values[index++] = value
+
+        // The compressed zero run sits between the two halves
+        index = 8 - tailGroups.size
+
+        for (value in tailGroups) values[index++] = value
+
+        val bytes = ByteArray(16)
+
+        for (group in values.indices) {
+            bytes[group * 2] = ((values[group] shr 8) and 0xFF).toByte()
+            bytes[group * 2 + 1] = (values[group] and 0xFF).toByte()
+        }
+
+        return bytes
+    }
+
+    /** One half of an IPv6 literal, `null` when it is not made of hex groups (a trailing
+     *  dotted quad counts as two groups). */
+    private fun ipv6Groups(half: String): List<Int>? {
+        if (half.isEmpty()) return emptyList()
+
+        val parts = half.split(':')
+        val values = ArrayList<Int>(parts.size + 1)
+
+        for (index in parts.indices) {
+            val part = parts[index]
+
+            if (part.isEmpty()) return null
+
+            if (index == parts.lastIndex && part.contains('.')) {
+                val address = ipv4Bytes(part) ?: return null
+
+                values.add(((address[0].toInt() and 0xFF) shl 8) or (address[1].toInt() and 0xFF))
+                values.add(((address[2].toInt() and 0xFF) shl 8) or (address[3].toInt() and 0xFF))
+                continue
+            }
+
+            if (part.length > 4) return null
+            if (!part.all { char -> char in '0'..'9' || char in 'a'..'f' || char in 'A'..'F' }) return null
+
+            values.add(part.toInt(16))
+        }
+
+        return values
+    }
+
+    private fun ipv4Bytes(text: String): ByteArray? {
+        val parts = text.split('.')
+
+        if (parts.size != 4) return null
+
+        val address = ByteArray(4)
+
+        for (index in parts.indices) {
+            val part = parts[index]
+
+            if (part.isEmpty() || part.length > 3) return null
+            if (!part.all { char -> char in '0'..'9' }) return null
+
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+
+            address[index] = value.toByte()
+        }
+
+        return address
     }
 
     private suspend fun route(request: HttpRequest, output: OutputStream, client: Socket) {
@@ -679,44 +816,25 @@ internal class McpHttpServer(
         when {
             request.method == METHOD_OPTIONS -> writeResponse(output, "204 No Content", CONTENT_TYPE_TEXT, ByteArray(0))
 
-            path == "/help" || path == "/" -> writeJson(output, helpDoc())
+            // Both discovery documents are immutable for this server instance: the body, its
+            // ETag and its gzip form are built once, so a poll costs one compare + one write.
+            path == "/help" || path == "/" -> writeRawJson(
+                output,
+                cachedHelpDocBytes,
+                etag = cachedHelpDocEtag,
+                ifNoneMatch = request.headers[IF_NONE_MATCH_HEADER],
+                gzipped = cachedHelpDocGzipBytes,
+            )
 
             path == "/health" -> writeJson(
                 output,
-                JsonObject().apply {
-                    addProperty("status", "ok")
-                    addProperty("server", SERVER_NAME)
-                    addProperty("port", port)
-                    addProperty("tools", tools.size)
-
-                    // Lets a client (or the user) tell whether the server is actually being
-                    // exercised, and whether responses are getting slow
-                    val served = requestsServed.get()
-                    addProperty("requests", served)
-                    addProperty("connections", connectionsServed.get())
-                    val timed = timedResponses.get()
-                    addProperty(
-                        "avg_response_ms",
-                        if (timed == 0L) 0L else responseNanos.get() / timed / 1_000_000,
-                    )
-                    // Time spent waiting for an execution slot: the difference between
-                    // "queued" and "busy scanning"
-                    val waits = queueWaits.get()
-                    addProperty("avg_queue_ms", if (waits == 0L) 0L else queueNanos.get() / waits / 1_000_000)
-                    addProperty("active_requests", activeRequests.get())
-                    addProperty("long_polls_active", MAX_CONCURRENT_LONG_POLLS - longPollSemaphore.availablePermits)
-                    // One look at /health is enough to tell "queued" from "busy scanning"
-                    addProperty("active_streams", activeStreams.get())
-                    addProperty("free_request_slots", requestSemaphore.availablePermits)
-                    addProperty("free_client_slots", clientSemaphore.availablePermits)
-                    addProperty("sessions", sessions.size)
-                    addProperty("write_timeouts", writeTimeouts.get())
-                    addProperty("stream_stalls", streamStalls.get())
-                    addProperty("rejected_busy", rejectedBusy.get())
-                    addProperty("rejected_streams", rejectedStreams.get())
-                    addProperty("uptime_s", (SystemClock.elapsedRealtime() - startedAtMs) / 1_000)
-                    addProperty("buffer_lines", bufferedLineCount())
-                },
+                metricsJson(),
+                // Conditional GET: the ETag is a hash of exactly the bytes this response was
+                // built from, so a 304 can never describe an older payload. It only matches when
+                // two polls see byte-identical counters - /health carries `requests`/`uptime_s`,
+                // so in practice that means a client polling while nothing else happens. /tools
+                // and /help, which are immutable, hit their 304 every time after the first call.
+                ifNoneMatch = request.headers[IF_NONE_MATCH_HEADER],
             )
 
             // A HEAD probe on an SSE endpoint must not open a stream: it only wants the headers
@@ -785,10 +903,29 @@ internal class McpHttpServer(
                 val levelText = request.query["level"]?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
                 val level = parseLogLevel(levelText)
 
+                // Reconnect support. Every event of this stream now carries `id: <log line id>`,
+                // so a browser EventSource (or any SSE client that follows the spec) sends
+                // `Last-Event-ID` when it reconnects, and `?since_id=` is the explicit form for
+                // clients that cannot set a header on a stream (curl, fetch).
+                val sinceIdText = request.query["since_id"]?.trim()?.takeIf { it.isNotEmpty() }
+                val lastEventId = request.headers[LAST_EVENT_ID_HEADER]?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
+                val sinceId = if (sinceIdText != null) sinceIdText.toLongOrNull()?.takeIf { it >= 0 } else lastEventId
+
                 if (levelText != null && level == null) {
                     writeJson(
                         output,
                         JsonObject().apply { addProperty("error", "Unknown level: $levelText (V/D/I/W/E/F/S)") },
+                        status = "400 Bad Request",
+                    )
+                } else if (sinceIdText != null && sinceId == null) {
+                    // An explicit argument that cannot be honoured is refused, not ignored: a
+                    // client that asked for "only what I missed" must never silently get "from
+                    // now on" instead
+                    writeJson(
+                        output,
+                        JsonObject().apply {
+                            addProperty("error", "Invalid since_id: $sinceIdText (expected a log line id)")
+                        },
                         status = "400 Bad Request",
                     )
                 } else {
@@ -797,6 +934,7 @@ internal class McpHttpServer(
                         client = client,
                         level = level,
                         tagFilter = request.query["tag"]?.trim()?.takeIf { it.isNotEmpty() },
+                        sinceId = sinceId,
                     )
                 }
             }
@@ -818,7 +956,13 @@ internal class McpHttpServer(
             // the endpoint (its `data.filters` field is the old response)
             path == "/filters" -> handleToolByName("server_info", "", output)
 
-            path == "/tools" -> writeRawJson(output, toolsListBytes())
+            path == "/tools" -> writeRawJson(
+                output,
+                toolsListBytes(),
+                etag = cachedToolsListEtag,
+                ifNoneMatch = request.headers[IF_NONE_MATCH_HEADER],
+                gzipped = cachedToolsListGzipBytes,
+            )
 
             path.startsWith("/tools/") && path.endsWith("/call") && request.method == "POST" ->
                 handleToolByName(
@@ -1603,6 +1747,80 @@ internal class McpHttpServer(
             getLogsFlowUseCase().firstOrNull()?.size
         } ?: -1
 
+    /**
+     * The one /health payload: also served as `structuredContent` by the `server_diagnostics`
+     * tool (through [McpRuntimeStats]), so there is a single definition of "what the server is
+     * doing".
+     *
+     * Every field is either an atomic counter or a JVM counter: no PSS/procfs read, no GC
+     * trigger, no allocation beyond the JSON itself. /health is polled at 1 Hz by several
+     * clients, and a "cheap metrics endpoint" that costs 5 ms of file I/O per poll is not cheap.
+     */
+    private suspend fun metricsJson(): JsonObject = JsonObject().apply {
+        addProperty("status", if (running.get()) "ok" else "stopped")
+        addProperty("server", SERVER_NAME)
+        addProperty("version", SERVER_VERSION)
+        addProperty("port", port)
+        addProperty("tools", tools.size)
+        addProperty("protocol_version", PROTOCOL_VERSION)
+
+        // Lets a client (or the user) tell whether the server is actually being
+        // exercised, and whether responses are getting slow
+        addProperty("requests", requestsServed.get())
+        addProperty("connections", connectionsServed.get())
+        addProperty("active_connections", activeClients.size)
+
+        val timed = timedResponses.get()
+        addProperty(
+            "avg_response_ms",
+            if (timed == 0L) 0L else responseNanos.get() / timed / 1_000_000,
+        )
+        // Time spent waiting for an execution slot: the difference between
+        // "queued" and "busy scanning"
+        val waits = queueWaits.get()
+        addProperty("avg_queue_ms", if (waits == 0L) 0L else queueNanos.get() / waits / 1_000_000)
+        addProperty("active_requests", activeRequests.get())
+        addProperty("long_polls_active", MAX_CONCURRENT_LONG_POLLS - longPollSemaphore.availablePermits)
+        // One look at /health is enough to tell "queued" from "busy scanning"
+        addProperty("active_streams", activeStreams.get())
+        addProperty("free_request_slots", requestSemaphore.availablePermits)
+        addProperty("free_client_slots", clientSemaphore.availablePermits)
+
+        // How much of the server's own IO budget is in use: the accept loop, every connection
+        // and every tool run on this dispatcher, so its parallelism is the real ceiling
+        addProperty("io_parallelism", IO_PARALLELISM)
+        addProperty("threads", Thread.activeCount())
+
+        addProperty("sessions", sessions.size)
+        addProperty("sse_sessions", sessions.size)
+
+        // Failures, so "is the server healthy" is answerable without reading logcat
+        addProperty("errors", errorResponses.get())
+        addProperty("write_timeouts", writeTimeouts.get())
+        addProperty("stream_stalls", streamStalls.get())
+        addProperty("rejected_busy", rejectedBusy.get())
+        addProperty("rejected_streams", rejectedStreams.get())
+
+        // Transport capabilities a client can rely on without probing for them
+        addProperty("gzip", true)
+        addProperty("gzip_min_bytes", GZIP_MIN_BYTES)
+        addProperty("sse_last_event_id", true)
+
+        addProperty("uptime_s", (SystemClock.elapsedRealtime() - startedAtMs) / 1_000)
+        addProperty("buffer_lines", bufferedLineCount())
+
+        // JVM heap, not RSS: total/free/max are three field reads, while an RSS number needs a
+        // /proc/self/statm read (and Debug.MemoryInfo collects a full PSS sample)
+        val runtime = Runtime.getRuntime()
+        val totalBytes = runtime.totalMemory()
+        val freeBytes = runtime.freeMemory()
+        val maxBytes = runtime.maxMemory()
+
+        addProperty("heap_used_kb", (totalBytes - freeBytes) / 1024)
+        addProperty("heap_total_kb", totalBytes / 1024)
+        addProperty("heap_max_kb", maxBytes / 1024)
+    }
+
     @Volatile
     private var notesResourceCache: Pair<Long, JsonElement?>? = null
 
@@ -1826,6 +2044,7 @@ internal class McpHttpServer(
         client: Socket,
         level: LogLevel? = null,
         tagFilter: String? = null,
+        sinceId: Long? = null,
     ) {
         // A raw socket stream made every write() a syscall, and one log line is three writes.
         // A 16 KB buffer turns a burst of lines into a handful of syscalls.
@@ -1852,7 +2071,11 @@ internal class McpHttpServer(
             // Ids are assigned monotonically, so "newer than the last id we sent" is both
             // correct and cheap - the previous implementation rebuilt a Set of every id in
             // the buffer (up to 10k) on every tick, for every connected client.
-            var lastSeenId: Long? = null
+            //
+            // A reconnect seeds the anchor with the id the client already processed, so the
+            // buffer window it missed is replayed from the snapshot the collector emits first -
+            // no second replay path, and the window is whatever the buffer still holds.
+            var lastSeenId: Long? = sinceId
 
             try {
                 getLogsFlowUseCase().collect { batch ->
@@ -1941,7 +2164,13 @@ internal class McpHttpServer(
                     eventBuilder.setLength(0)
                     McpLogLine.appendJson(eventBuilder, line)
 
-                    writer.write(EVENT_MESSAGE_PREFIX_TEXT)
+                    // `id: <log line id>` makes a reconnect resumable: an SSE client that
+                    // follows the spec answers a new connection with Last-Event-ID: <that id>
+                    // and only gets what it has not seen yet. The id is the log line id, so it
+                    // is meaningful across reconnects and needs no separate sequence counter.
+                    writer.write(EVENT_MESSAGE_ID_PREFIX_TEXT)
+                    writer.write(line.id.toString())
+                    writer.write(EVENT_DATA_PREFIX_TEXT)
                     writer.append(eventBuilder)
                     writer.write(SSE_END_TEXT)
 
@@ -2015,19 +2244,46 @@ internal class McpHttpServer(
             mapOf("Connection" to "close", "Cache-Control" to "no-store"),
         )
 
+        // The head promised `Connection: close` and `size` bytes, so the keep-alive loop has to
+        // stop after this response: it used to read the next request on a socket the client was
+        // already closing, which cost every download an idle socket and a timeout
+        markClosing(output)
+
         file.inputStream().use { input ->
             val buffer = ByteArray(EXPORT_COPY_BUFFER_BYTES)
+            var remaining = size.toLong()
 
-            while (true) {
-                val count = input.read(buffer)
+            // Exactly `size` bytes: the file can be appended to while it is being sent (the
+            // export tool writes it), and bytes past the announced Content-Length would be
+            // parsed as the head of the next response by a keep-alive client
+            while (remaining > 0) {
+                val wanted = minOf(buffer.size.toLong(), remaining).toInt()
+                val count = input.read(buffer, 0, wanted)
 
                 if (count <= 0) break
 
                 output.write(buffer, 0, count)
+                remaining -= count
+            }
+
+            if (remaining > 0) {
+                Timber.w("[MCP] export %s ended %d bytes before its announced size", name, remaining)
             }
         }
 
         output.flush()
+    }
+
+    /**
+     * Tells [writeHead] (and the keep-alive loop) that this connection ends with this response.
+     * Works for the HEAD variant of the same response as well.
+     */
+    private fun markClosing(output: OutputStream) {
+        when (output) {
+            is ConnectionOutput -> output.closing = true
+            is HeadOnlyOutputStream -> output.closing = true
+            else -> Unit
+        }
     }
 
     /** Letters, digits and `. _ -` only, `.log` suffix, no path separator and no `..`. */
@@ -2158,11 +2414,27 @@ internal class McpHttpServer(
         gson.toJson(cachedToolsList).toByteArray(Charsets.UTF_8)
     }
 
-    private val cachedHelpDoc: JsonObject by lazy { buildHelpDoc() }
+    // The tool list is immutable for the lifetime of a server instance, so both the validator
+    // and the compressed body are computed once: clients poll `tools/list` (and hit /tools) and
+    // re-compressing the same 40 KB of schemas per request is pure CPU.
+    private val cachedToolsListEtag: String by lazy { etagOf(cachedToolsListBytes) }
+
+    private val cachedToolsListGzipBytes: ByteArray? by lazy { gzipBytes(cachedToolsListBytes) }
+
+    /** `/help`: same payload as the JSON-RPC help document, serialised and compressed once. */
+    private val cachedHelpDocBytes: ByteArray by lazy {
+        gson.toJson(cachedHelpDoc).toByteArray(Charsets.UTF_8)
+    }
+
+    private val cachedHelpDocEtag: String by lazy { etagOf(cachedHelpDocBytes) }
+
+    private val cachedHelpDocGzipBytes: ByteArray? by lazy { gzipBytes(cachedHelpDocBytes) }
 
     private fun toolsListBytes(): ByteArray = cachedToolsListBytes
 
-    private fun helpDoc(): JsonObject = cachedHelpDoc
+    private val cachedHelpDoc: JsonObject by lazy { buildHelpDoc() }
+
+    private fun toolsListBytes(): ByteArray = cachedToolsListBytes
 
     /**
      * Answers with the client's revision when we speak it, otherwise with our newest one -
@@ -2270,7 +2542,7 @@ internal class McpHttpServer(
 
     private class WriteDeadlineException : Exception()
 
-    private fun readRequest(input: BufferedInputStream, socket: Socket): HttpRequest? = try {
+    private fun readRequest(input: HttpInput, socket: Socket): HttpRequest? = try {
         readRequestInner(input, socket)
     } catch (tooLong: LineTooLongException) {
         // A header line over the limit used to end the header block mid-way: the rest of the
@@ -2286,10 +2558,10 @@ internal class McpHttpServer(
         null
     }
 
-    private fun readRequestInner(input: BufferedInputStream, socket: Socket): HttpRequest? {
+    private fun readRequestInner(input: HttpInput, socket: Socket): HttpRequest? {
         val headerDeadline = SystemClock.elapsedRealtime() + HEADER_PHASE_TIMEOUT_MS
 
-        val requestLine = readLine(input, headerDeadline, socket) ?: return null
+        val requestLine = input.readLine(headerDeadline, socket) ?: return null
         val parts = requestLine.split(' ')
 
         if (parts.size < 2) {
@@ -2305,7 +2577,7 @@ internal class McpHttpServer(
         var headerBytes = requestLine.length + 2
 
         while (true) {
-            val line = readLine(input, headerDeadline, socket) ?: break
+            val line = input.readLine(headerDeadline, socket) ?: break
 
             if (line.isEmpty()) {
                 break
@@ -2420,8 +2692,7 @@ internal class McpHttpServer(
         }
 
         return checked.copy(
-            body = readBody(
-                input,
+            body = input.readBody(
                 contentLength,
                 SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS,
                 socket,
@@ -2429,102 +2700,127 @@ internal class McpHttpServer(
         )
     }
 
-    private fun readBody(input: BufferedInputStream, length: Int, deadlineAt: Long, socket: Socket): String {
-        if (length <= 0) {
-            return ""
-        }
-
-        val buffer = ByteArray(length)
-        var read = 0
-        var checks = 0
-
-        while (read < length) {
-            // Every blocking read is bounded by what is left of the body budget, so the whole
-            // body can never take longer than BODY_PHASE_TIMEOUT_MS - a trickling client used to
-            // stay under the idle socket timeout and stretch this phase for minutes
-            armReadDeadline(socket, deadlineAt)
-
-            val count = input.read(buffer, read, length - read)
-
-            if (count < 0) {
-                break
-            }
-
-            read += count
-
-            // Four bytes per seconds trickles used to bypass the idle socket timeout
-            if ((++checks and 0x1F) == 0 && SystemClock.elapsedRealtime() > deadlineAt) {
-                throw BodyTimeoutException()
-            }
-        }
-
-        return String(buffer, 0, read, Charsets.UTF_8)
-    }
-
     /**
-     * Bounds the *next* blocking read by what is left of [deadlineAt].
+     * The socket reader: a byte window that survives from one line to the next.
      *
-     * A socket read timeout only fires between reads, so a client that sent one byte every 14 s
-     * (just under [SOCKET_TIMEOUT_MS]) kept a connection slot alive for minutes: the deadline was
-     * only checked every 32 bytes *after* they had already arrived. Arming `soTimeout` with the
-     * remaining budget makes the next read itself fail when the budget runs out, so a trickle can
-     * no longer stretch a phase beyond its deadline.
-     */
-    private fun armReadDeadline(socket: Socket, deadlineAt: Long) {
-        val remaining = deadlineAt - SystemClock.elapsedRealtime()
-
-        runCatching {
-            socket.soTimeout = remaining.coerceIn(1L, SOCKET_TIMEOUT_MS.toLong()).toInt()
-        }
-    }
-
-    /**
-     * Reads one CRLF/LF terminated line.
+     * The header parser used to read through a `BufferedInputStream` in 512-byte chunks and
+     * return as soon as it saw `\n`, dropping everything after the newline that the chunk also
+     * contained. A request head that arrives in a single TCP segment (the normal case: request
+     * line + headers + body in one segment) therefore lost the rest of its own headers, and the
+     * next `readLine` resumed in the middle of a header. The window lives here instead, so bytes
+     * read but not consumed stay available for the next line and then for the body.
      *
-     * Reads whole chunks from the buffered stream instead of one byte at a time: the header
-     * parser used to make one `read()` call per character (an HTTP request head is a few hundred
-     * of them). Bytes after the newline stay in [input]'s own buffer for the next call.
+     * One buffer, no per-line allocation of a chunk array, and the body is copied straight out of
+     * the window instead of going through a second stream.
      */
-    private fun readLine(
-        input: BufferedInputStream,
-        deadlineAt: Long = Long.MAX_VALUE,
-        socket: Socket? = null,
-    ): String? {
-        val buffer = ByteArrayOutputStream(128)
-        val chunk = ByteArray(LINE_READ_CHUNK_BYTES)
-        var checked = 0
+    private class HttpInput(private val source: java.io.InputStream) {
 
-        while (true) {
+        private val window = ByteArray(HTTP_INPUT_BUFFER_BYTES)
+
+        private var position = 0
+        private var limit = 0
+
+        /**
+         * Fills the window. [socket] is armed with what is left of [deadlineAt] before every
+         * blocking read: a socket read timeout only fires between reads, so a client that sent
+         * one byte every 14 s (just under [SOCKET_TIMEOUT_MS]) kept a connection slot alive for
+         * minutes, and checking the deadline only every 32 bytes *after* they arrived did not
+         * stop it either.
+         *
+         * @return the number of bytes now in the window, or -1 at end of stream
+         */
+        private fun fill(deadlineAt: Long, socket: Socket?): Int {
             if (socket != null) armReadDeadline(socket, deadlineAt)
 
-            val count = input.read(chunk)
+            val read = source.read(window, 0, window.size)
 
-            if (count < 0) {
-                return if (buffer.size() == 0) null else buffer.toString("UTF-8")
-            }
+            if (read <= 0) return -1
 
-            for (index in 0 until count) {
-                val byte = chunk[index].toInt() and 0xFF
+            position = 0
+            limit = read
+
+            return read
+        }
+
+        /**
+         * Reads one CRLF/LF terminated line, or `null` at end of stream.
+         *
+         * Throws [LineTooLongException] for a line over [MAX_LINE_BYTES] (a header without a
+         * newline used to grow the buffer until the process ran out of memory) and
+         * [HeaderTimeoutException] when the header deadline expires.
+         */
+        fun readLine(deadlineAt: Long, socket: Socket?): String? {
+            var line: ByteArrayOutputStream? = null
+            var checked = 0
+
+            while (true) {
+                if (position >= limit && fill(deadlineAt, socket) < 0) {
+                    val partial = line ?: return null
+
+                    return if (partial.size() == 0) null else partial.toString("UTF-8")
+                }
+
+                val byte = window[position++].toInt() and 0xFF
 
                 // Checked every 32 bytes: reading the clock for every byte of a header would
-                // cost more than the parse itself (the armed socket deadline above is what
-                // really bounds a trickling client)
+                // cost more than the parse itself (the armed socket deadline is what really
+                // bounds a trickling client)
                 if ((++checked and 0x1F) == 0 && SystemClock.elapsedRealtime() > deadlineAt) {
                     throw HeaderTimeoutException()
                 }
 
                 if (byte == '\n'.code) {
-                    return buffer.toString("UTF-8")
+                    return line?.toString("UTF-8") ?: ""
                 }
 
                 if (byte != '\r'.code) {
-                    // A request line / header without a newline used to grow this buffer until
-                    // the process ran out of memory. Refuse the connection instead.
+                    val buffer = line ?: ByteArrayOutputStream(LINE_INITIAL_BYTES).also { line = it }
+
                     if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
 
                     buffer.write(byte)
                 }
             }
+        }
+
+        /**
+         * Reads one request body of [length] bytes (fewer only at end of stream).
+         *
+         * Bytes left in the window by [readLine] are consumed first - the body of a request
+         * whose head and body arrived in the same segment starts there.
+         *
+         * Throws [BodyTimeoutException] when the body deadline expires mid-transfer.
+         */
+        fun readBody(length: Int, deadlineAt: Long, socket: Socket): String {
+            if (length <= 0) return ""
+
+            val target = ByteArray(length)
+            var read = 0
+            var checks = 0
+
+            while (read < length) {
+                val buffered = limit - position
+
+                if (buffered > 0) {
+                    val take = minOf(buffered, length - read)
+
+                    System.arraycopy(window, position, target, read, take)
+
+                    position += take
+                    read += take
+
+                    // Four bytes per second trickles used to bypass the idle socket timeout
+                    if ((++checks and 0x1F) == 0 && SystemClock.elapsedRealtime() > deadlineAt) {
+                        throw BodyTimeoutException()
+                    }
+
+                    continue
+                }
+
+                if (fill(deadlineAt, socket) < 0) break
+            }
+
+            return String(target, 0, read, Charsets.UTF_8)
         }
     }
 
@@ -2548,10 +2844,29 @@ internal class McpHttpServer(
     ) {
         val noBody = status.startsWith("204") || status.startsWith("304")
 
-        writeHead(output, status, contentType, if (noBody) 0 else body.size, extraHeaders)
+        if (noBody) {
+            writeHead(output, status, contentType, 0, extraHeaders)
+            output.flush()
+            return
+        }
 
-        // RFC 9110: 1xx/204/304 responses have no body (and a 204 must not carry Content-Length)
-        if (!noBody) output.write(body)
+        // Small, fixed bodies (202/204/4xx): compression is decided once for the whole server,
+        // and everything below the threshold travels as-is
+        val compressed = gzipIfWorthIt(output, body)
+
+        if (compressed != null) {
+            writeHead(
+                output,
+                status,
+                contentType,
+                compressed.size,
+                extraHeaders + GZIP_HEADERS,
+            )
+            output.write(compressed)
+        } else {
+            writeHead(output, status, contentType, body.size, extraHeaders + varyHeader(output))
+            output.write(body)
+        }
 
         output.flush()
     }
@@ -2607,6 +2922,7 @@ internal class McpHttpServer(
         value: JsonElement,
         status: String = "200 OK",
         extraHeaders: Map<String, String> = emptyMap(),
+        ifNoneMatch: String? = null,
     ) {
         // gson.toJson(value) builds the whole response as a String and .toByteArray() then
         // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
@@ -2619,8 +2935,35 @@ internal class McpHttpServer(
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
-        writeHead(output, status, CONTENT_TYPE_JSON, buffer.size(), extraHeaders)
-        buffer.writeTo(output)
+        // Conditional GET. The ETag is a hash of exactly these bytes: it is computed here, not
+        // cached, so it can never describe an older payload. The copy it needs is one pass
+        // over the response and only happens when the client actually sent If-None-Match.
+        val etag = ifNoneMatch?.let { etagOf(buffer) }
+
+        if (etag != null && etagMatches(ifNoneMatch.orEmpty(), etag)) {
+            writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(etag, extraHeaders))
+            output.flush()
+            return
+        }
+
+        val headers = if (etag == null) extraHeaders else extraHeaders + ("ETag" to etag)
+
+        // Compression: a log dump is ~10-20x smaller gzipped, and the client parses it anyway.
+        // Only above GZIP_MIN_BYTES - below that the header+trailer cost more than the saving.
+        val compressed = if (gzipAllowed(output) && buffer.size() >= GZIP_MIN_BYTES) {
+            gzipStream(buffer, buffer.size())
+        } else {
+            null
+        }
+
+        if (compressed != null) {
+            writeHead(output, status, CONTENT_TYPE_JSON, compressed.size, headers + GZIP_HEADERS)
+            output.write(compressed)
+        } else {
+            writeHead(output, status, CONTENT_TYPE_JSON, buffer.size(), headers + varyHeader(output))
+            buffer.writeTo(output)
+        }
+
         output.flush()
     }
 
@@ -2661,12 +3004,175 @@ internal class McpHttpServer(
         body: ByteArray,
         status: String = "200 OK",
         extraHeaders: Map<String, String> = emptyMap(),
+        etag: String? = null,
+        ifNoneMatch: String? = null,
+        gzipped: ByteArray? = null,
     ) {
-        writeHead(output, status, CONTENT_TYPE_JSON, body.size, extraHeaders)
+        if (etag != null && ifNoneMatch != null && etagMatches(ifNoneMatch, etag)) {
+            writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(etag, extraHeaders))
+            output.flush()
+            return
+        }
 
-        output.write(body)
+        val headers = if (etag == null) extraHeaders else extraHeaders + ("ETag" to etag)
+
+        // `gzipped` is the pre-computed compressed form of an immutable body (the tool list is
+        // built once per server instance and polled by every client): compressing it again on
+        // every request would burn CPU on bytes that never change.
+        val compressed = when {
+            !gzipAllowed(output) -> null
+            gzipped != null -> gzipped
+            else -> gzipIfWorthIt(output, body)
+        }
+
+        if (compressed != null) {
+            writeHead(output, status, CONTENT_TYPE_JSON, compressed.size, headers + GZIP_HEADERS)
+            output.write(compressed)
+        } else {
+            writeHead(output, status, CONTENT_TYPE_JSON, body.size, headers + varyHeader(output))
+            output.write(body)
+        }
+
         output.flush()
     }
+
+    // region response compression & conditional requests
+
+    /** Whether the request being answered advertised gzip in `Accept-Encoding`. */
+    private fun gzipAllowed(output: OutputStream): Boolean = when (output) {
+        is ConnectionOutput -> output.gzipAllowed
+        is HeadOnlyOutputStream -> output.gzipAllowed
+        else -> false
+    }
+
+    /** `Vary: Accept-Encoding` whenever the response *could* have been compressed. */
+    private fun varyHeader(output: OutputStream): Map<String, String> =
+        if (gzipAllowed(output)) VARY_ACCEPT_ENCODING else emptyMap()
+
+    private fun notModifiedHeaders(
+        etag: String,
+        extraHeaders: Map<String, String>,
+    ): Map<String, String> = extraHeaders + ("ETag" to etag) + VARY_ACCEPT_ENCODING
+
+    /**
+     * `Accept-Encoding: gzip` (also `x-gzip` and `*`), honouring `q=0`.
+     *
+     * Hand-rolled because the header is a comma-separated list with parameters and the usual
+     * `contains("gzip")` shortcut accepts `gzip;q=0` - a client asking *not* to be compressed.
+     */
+    private fun acceptsGzip(header: String?): Boolean {
+        if (header.isNullOrEmpty()) return false
+
+        var wildcard = false
+
+        for (raw in header.split(',')) {
+            val token = raw.trim().lowercase(Locale.ROOT)
+
+            if (token.isEmpty()) continue
+
+            val name = token.substringBefore(';').trim()
+            val quality = token.substringAfter("q=", "1").substringBefore(';').trim().toFloatOrNull() ?: 1f
+            val accepted = quality > 0f
+
+            when (name) {
+                "gzip", "x-gzip" -> return accepted
+                "*" -> wildcard = accepted
+            }
+        }
+
+        return wildcard
+    }
+
+    private fun etagMatches(ifNoneMatch: String, etag: String): Boolean {
+        for (candidate in ifNoneMatch.split(',')) {
+            val value = candidate.trim()
+
+            if (value.isEmpty()) continue
+            if (value == "*") return true
+
+            // Weak comparison (RFC 9110 8.8.3.2): If-None-Match uses it, so a proxy that
+            // weakened our tag still gets its 304
+            if (value.removePrefix("W/") == etag.removePrefix("W/")) return true
+        }
+
+        return false
+    }
+
+    private fun etagOf(body: ByteArray): String = "\"${fnv1a(body)}\""
+
+    private fun etagOf(buffer: ByteArrayOutputStream): String = etagOf(buffer.toByteArray())
+
+    /** 64-bit FNV-1a: no allocation, one pass, and enough spread for a change to be seen. */
+    private fun fnv1a(body: ByteArray): String {
+        var hash = FNV_OFFSET_BASIS
+
+        for (byte in body) {
+            hash = hash xor (byte.toLong() and 0xFF)
+            hash *= FNV_PRIME
+        }
+
+        return java.lang.Long.toHexString(hash) + "-" + body.size.toString(16)
+    }
+
+    /**
+     * The compressed form of [body], or `null` when compressing is not wanted or does not pay
+     * off (a base64 image is random data: gzip makes it slightly larger, so the client would
+     * pay for the bytes *and* the decompression).
+     */
+    private fun gzipIfWorthIt(output: OutputStream, body: ByteArray): ByteArray? {
+        if (!gzipAllowed(output) || body.size < GZIP_MIN_BYTES) return null
+
+        return gzipBytes(body)
+    }
+
+    private fun gzipBytes(body: ByteArray): ByteArray? {
+        val sink = beginGzip()
+
+        try {
+            GZIPOutputStream(sink, GZIP_BUFFER_BYTES).use { stream -> stream.write(body) }
+
+            if (sink.size() >= body.size) return null
+
+            return sink.toByteArray()
+        } finally {
+            releaseGzipBuffer(sink)
+        }
+    }
+
+    /** Compresses a buffer that already holds the whole response, without copying it first. */
+    private fun gzipStream(source: ByteArrayOutputStream, size: Int): ByteArray? {
+        val sink = beginGzip()
+
+        try {
+            GZIPOutputStream(sink, GZIP_BUFFER_BYTES).use { stream -> source.writeTo(stream) }
+
+            if (sink.size() >= size) return null
+
+            return sink.toByteArray()
+        } finally {
+            releaseGzipBuffer(sink)
+        }
+    }
+
+    /**
+     * The staging buffer is per thread, not per request: a 512 KB response would otherwise
+     * allocate a second 512 KB array (plus its doubling copies) on every call, and the server
+     * answers from a fixed set of IO threads, so one buffer each is enough.
+     */
+    private fun beginGzip(): ByteArrayOutputStream {
+        val sink = gzipBuffer.get()
+
+        sink.reset()
+
+        return sink
+    }
+
+    /** Keeps a huge response from parking its buffer on an IO thread for the process lifetime. */
+    private fun releaseGzipBuffer(sink: ByteArrayOutputStream) {
+        if (sink.size() > GZIP_MAX_RETAINED_BYTES) gzipBuffer.remove()
+    }
+
+    // endregion
 
     private fun writeSseHeaders(output: OutputStream) {
         val header = buildString {
@@ -2808,7 +3314,14 @@ internal class McpHttpServer(
         /** Last 4 bytes written, packed; avoids copying the whole head buffer on every write. */
         private var tail = 0
 
-        val closing: Boolean get() = delegate.closing
+        var closing: Boolean
+            get() = delegate.closing
+            set(value) {
+                delegate.closing = value
+            }
+
+        /** Same negotiation as the GET response whose head this one repeats. */
+        val gzipAllowed: Boolean get() = delegate.gzipAllowed
 
         override fun write(b: Int) {
             if (headerDone) return
@@ -2868,6 +3381,15 @@ internal class McpHttpServer(
     private class ConnectionOutput(private val delegate: OutputStream) : OutputStream() {
         @Volatile
         var closing = false
+
+        /**
+         * Whether the response currently being written may be gzip-compressed.
+         *
+         * Set from the request's `Accept-Encoding` for every request on this (possibly
+         * keep-alive) connection, and never for a stream.
+         */
+        @Volatile
+        var gzipAllowed = false
 
         override fun write(b: Int) = delegate.write(b)
 
@@ -2999,6 +3521,9 @@ internal class McpHttpServer(
             "dns_events",
             "http_transactions",
             "ui_dump",
+            "activity_chain",
+            "pcap",
+            "server_diagnostics",
         )
 
         /** Tools that can drop data: clients should ask the user first (destructiveHint). */
@@ -3009,6 +3534,42 @@ internal class McpHttpServer(
 
         private const val CONTENT_TYPE_TEXT = "text/plain; charset=utf-8"
         private const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
+
+        private const val STATUS_NOT_MODIFIED = "304 Not Modified"
+        private const val IF_NONE_MATCH_HEADER = "if-none-match"
+
+        /**
+         * Below this the gzip header (10 B) + trailer (8 B) plus the client's inflate cost more
+         * than the saving: /health, initialize and every error answer travel as-is.
+         */
+        private const val GZIP_MIN_BYTES = 4 * 1024
+
+        private const val GZIP_BUFFER_BYTES = 8 * 1024
+
+        /** A bigger staging buffer is not kept on the thread that happened to serve a big reply. */
+        private const val GZIP_MAX_RETAINED_BYTES = 128 * 1024
+
+        private val GZIP_HEADERS = mapOf(
+            "Content-Encoding" to "gzip",
+            "Vary" to "Accept-Encoding",
+        )
+
+        /** Says "this answer depends on Accept-Encoding" so a cache never mixes variants. */
+        private val VARY_ACCEPT_ENCODING = mapOf("Vary" to "Accept-Encoding")
+
+        /**
+         * Gzip staging buffer, shared by every server instance (the IO pool is process-wide).
+         *
+         * The value is cleared again when a response was big enough to grow it past
+         * [GZIP_MAX_RETAINED_BYTES], so a single huge tool result does not pin a megabyte on an
+         * IO thread forever.
+         */
+        private val gzipBuffer: ThreadLocal<ByteArrayOutputStream> =
+            ThreadLocal.withInitial<ByteArrayOutputStream> { ByteArrayOutputStream(GZIP_BUFFER_BYTES) }
+
+        /** 64-bit FNV-1a: offset basis, written as a signed long to avoid unsigned literals. */
+        private const val FNV_OFFSET_BASIS = -3750763034362895579L
+        private const val FNV_PRIME = 1099511628211L
 
         private const val SSE_KEEPALIVE_MS = 15_000L
 
@@ -3026,9 +3587,16 @@ internal class McpHttpServer(
         private val MESSAGE_PREFIX_BYTES = "event: message\ndata: ".toByteArray()
         private val SSE_END_BYTES = "\n\n".toByteArray()
 
-        /** Char forms used by the /logs writer, which encodes straight into the buffer. */
-        private const val EVENT_MESSAGE_PREFIX_TEXT = "event: message\ndata: "
+        /**
+         * Char forms used by the /logs writer, which encodes straight into the buffer.
+         *
+         * `event: message\nid: <log line id>\ndata: <json>\n\n`: the id is what an SSE client
+         * sends back as Last-Event-ID after a reconnect (see handleLogsSse).
+         */
+        private const val EVENT_MESSAGE_ID_PREFIX_TEXT = "event: message\nid: "
+        private const val EVENT_DATA_PREFIX_TEXT = "\ndata: "
         private const val SSE_END_TEXT = "\n\n"
+        private const val LAST_EVENT_ID_HEADER = "last-event-id"
         private const val SSE_KEEPALIVE_TEXT = ": keepalive  \n\n"
         private val SSE_KEEPALIVE_BYTES = SSE_KEEPALIVE_TEXT.toByteArray(Charsets.UTF_8)
         const val MAX_CONCURRENT_STREAMS = 8
@@ -3087,8 +3655,26 @@ internal class McpHttpServer(
         /** How often a stream checks whether its writes are still making progress. */
         private const val WRITE_STALL_TICK_MS = 5_000L
 
-        /** Chunk size of the header line reader (it used to read one byte per call). */
-        private const val LINE_READ_CHUNK_BYTES = 512
+        /** Socket read window of one connection ([HttpInput]). */
+        private const val HTTP_INPUT_BUFFER_BYTES = 8 * 1024
+
+        /** Up-front size of the byte buffer behind one header line. An HTTP head line is short. */
+        private const val LINE_INITIAL_BYTES = 128
+
+        /**
+         * Bounds the *next* blocking read by what is left of `deadlineAt`.
+         *
+         * A socket read timeout only fires between reads: arming `soTimeout` with the remaining
+         * budget of the phase makes the read itself fail when the budget runs out, so a trickle
+         * can no longer stretch a header/body phase beyond its deadline.
+         */
+        private fun armReadDeadline(socket: Socket, deadlineAt: Long) {
+            val remaining = deadlineAt - SystemClock.elapsedRealtime()
+
+            runCatching {
+                socket.soTimeout = remaining.coerceIn(1L, SOCKET_TIMEOUT_MS.toLong()).toInt()
+            }
+        }
 
         /** Bounded wait for the buffered line count reported by /health. */
         private const val HEALTH_BUFFER_LOOKUP_MS = 250L

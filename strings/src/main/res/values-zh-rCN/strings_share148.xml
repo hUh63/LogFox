@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 溢出菜单中放两个分享入口（纯文本 / cache/share 下的 .txt 文件）的分组 -->
+    <string name="share_menu">分享</string>
+    <!-- 把所选 / 当前可见日志按纯文本分享（ACTION_SEND + EXTRA_TEXT） -->
+    <string name="share_as_text">分享为文本</string>
+    <!-- 把所选 / 当前可见日志写入 cache/share 下的文本文件后分享（ACTION_SEND + EXTRA_STREAM） -->
+    <string name="share_as_file">分享为文件</string>
+    <!-- 单行日志长按菜单中的入口 -->
+    <string name="share_this_line">分享此行</string>
+    <!-- 文本分享的 Intent.EXTRA_SUBJECT（邮件/笔记类应用显示的标题） -->
+    <string name="share_subject">LogFox 日志</string>
+    <!-- 没有可分享的内容（没有日志行、文件写入失败） -->
+    <string name="share_failed">没有可分享的内容</string>
+    <!-- 文本分享超出上限时追加在末尾。%1$d = 被省略的行数 -->
+    <string name="share_text_truncated">…（另有 %1$d 行，分享为文件可保留全部）</string>
+</resources>

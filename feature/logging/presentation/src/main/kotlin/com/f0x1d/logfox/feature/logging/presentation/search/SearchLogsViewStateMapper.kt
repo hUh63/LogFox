@@ -17,11 +17,24 @@ internal class SearchLogsViewStateMapper @Inject constructor() : ViewStateMapper
             query.isNotEmpty() &&
             (runCatching { Regex(query) }.isFailure || isExpensiveRegex(query))
 
+        // The chips follow the field: while something is typed only the searches that start with
+        // it are offered, so typing "And" leaves "Android" (and not the whole history) one tap
+        // away. Prefix, not substring: a chip that matched "droid" in the middle of nothing the
+        // user typed would be noise
+        val historyFilter = state.historyFilter?.trim().orEmpty()
+        val history = if (historyFilter.isEmpty()) {
+            state.history
+        } else {
+            state.history.filter { entry -> entry.query.startsWith(historyFilter, ignoreCase = true) }
+        }
+
         return SearchLogsViewState(
             query = query,
             caseSensitive = state.caseSensitive,
             searchMode = state.searchMode,
             queryError = queryError,
+            history = history,
+            historyEnabled = state.history.isNotEmpty(),
         )
     }
 }

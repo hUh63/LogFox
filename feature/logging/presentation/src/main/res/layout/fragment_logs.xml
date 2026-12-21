@@ -178,10 +178,23 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:clipToPadding="false"
-        android:fadeScrollbars="false"
-        android:scrollbars="vertical"
+        android:scrollbars="none"
         app:layout_behavior="@string/appbar_scrolling_view_behavior"
         tools:listitem="@layout/item_log" />
+
+    <!-- Fast-scroll thumb. It is a sibling of the list (drawn over it) instead of something the
+         list draws itself: the list can hold hundreds of thousands of rows, where the platform
+         scrollbar is a few pixels wide and cannot be grabbed. The same appbar scrolling behavior
+         as the list keeps the two exactly on top of each other; the bar itself ignores every
+         touch outside its own strip, leaves the thumb hidden while the list is short and fades
+         out 1.2 s after the last scroll/drag (see FastScrollBar). It sits before the FAB, the
+         unread chip and the selection bar so those stay on top of it and keep their touches. -->
+    <com.f0x1d.logfox.feature.logging.presentation.view.fastscroll.FastScrollBar
+        android:id="@+id/fast_scroll_bar"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@string/fast_scroll_bar"
+        app:layout_behavior="@string/appbar_scrolling_view_behavior" />
 
     <include
         android:id="@+id/placeholder_layout"

@@ -62,6 +62,18 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
             formatTime = dateTimeFormatter::formatTime,
         )
 
+    override fun formatOriginalSequence(lines: Sequence<LogLine>): Sequence<String> {
+        val values = getShowLogValues()
+
+        return lines.map { line ->
+            line.formatOriginal(
+                values = values,
+                formatDate = dateTimeFormatter::formatDate,
+                formatTime = dateTimeFormatter::formatTime,
+            )
+        }
+    }
+
     override fun formatOriginal(lines: List<LogLine>): List<String> {
         val values = getShowLogValues()
 

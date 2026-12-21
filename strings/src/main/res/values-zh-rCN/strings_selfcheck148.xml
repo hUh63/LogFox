@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 崩溃自检页面 -->
+    <string name="crash_selfcheck_title">崩溃自检</string>
+    <string name="crash_selfcheck_intro">用来确认崩溃采集链路是否正常：写入一条测试崩溃或 ANR 日志行，看 LogFox 是否把它入库；也可以读取 Android 自己保存在 dropbox 里、LogFox 未采集期间的崩溃。</string>
+    <string name="crash_selfcheck_java">触发一次真实 Java 崩溃</string>
+    <string name="crash_selfcheck_java_confirm_title">现在触发崩溃？</string>
+    <string name="crash_selfcheck_java_confirm_message">LogFox 会在主线程抛出未捕获异常并退出。这是端到端验证崩溃采集的唯一方式，产生的崩溃是真实的。</string>
+    <string name="crash_selfcheck_java_confirm_ok">触发</string>
+    <string name="crash_selfcheck_crash_line">写入测试崩溃日志行</string>
+    <string name="crash_selfcheck_anr_line">写入测试 ANR 日志行</string>
+    <string name="crash_selfcheck_dropbox">读取系统 dropbox 崩溃</string>
+    <string name="crash_selfcheck_idle">尚未执行</string>
+    <string name="crash_selfcheck_checking">日志行已写入，正在检查是否入库…</string>
+    <string name="crash_selfcheck_emitted">测试日志行已写入 logcat</string>
+    <string name="crash_selfcheck_count">数据库中的崩溃：写入前 %1$d 条，写入后 %2$d 条</string>
+    <string name="crash_selfcheck_stored">已入库：新增 %1$d 条崩溃</string>
+    <string name="crash_selfcheck_not_stored">未确认入库：需要日志采集处于运行状态，LogFox 才能看到自己的进程</string>
+    <string name="crash_selfcheck_dropbox_reading">正在通过当前终端执行 dumpsys dropbox…</string>
+    <string name="crash_selfcheck_dropbox_empty">没有读到 dropbox 崩溃条目</string>
+    <string name="crash_selfcheck_dropbox_found">读取到 %1$d 条 dropbox 条目</string>
+    <string name="crash_selfcheck_dropbox_failed">读取 dropbox 失败：%1$s</string>
+    <string name="crash_selfcheck_dropbox_truncated">输出已按 512 KB 截断</string>
+    <string name="crash_selfcheck_dropbox_failed_tags">部分 tag 读取失败：%1$s</string>
+</resources>

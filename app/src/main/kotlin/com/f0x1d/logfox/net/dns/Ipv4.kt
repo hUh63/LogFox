@@ -107,9 +107,15 @@ object Ipv4 {
         return packet
     }
 
-    /** Dotted quad of the 4 bytes starting at [offset]. */
-    fun format(packet: ByteArray, offset: Int = 0): String {
-        if (offset < 0 || offset + 4 > packet.size) return ""
+    /**
+     * Dotted quad of the 4 bytes starting at [offset].
+     *
+     * Bounded by [length] (the length of the message that was read), not by `packet.size`: a
+     * recycled buffer is longer than the datagram in it, so reading past [length] returned four
+     * bytes of whatever was left over from an earlier packet.
+     */
+    fun format(packet: ByteArray, offset: Int = 0, length: Int = packet.size): String {
+        if (offset < 0 || offset + 4 > length) return ""
 
         return "${packet[offset].toInt() and 0xFF}." +
             "${packet[offset + 1].toInt() and 0xFF}." +

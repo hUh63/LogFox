@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.logging.presentation.list
 
+import android.content.Context
 import com.f0x1d.logfox.core.tea.ViewStateMapper
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.filters.api.model.CompiledLogQuery
@@ -9,9 +10,11 @@ import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
+import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.list.model.LogLineItem
 import com.f0x1d.logfox.feature.logging.presentation.list.model.LogRows
 import com.f0x1d.logfox.feature.logging.presentation.list.model.toPresentationModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
@@ -37,15 +40,31 @@ import javax.inject.Inject
  * 3. The rendered rows are a [LogRows] - a chunked immutable list that appends and evicts
  *    without copying the rows that stay, and that reports the change it applied so the adapter
  *    moves only the delta instead of copying the whole window.
+ * 4. Selection and expansion are per-row flags, not a property of the pass: when only they
+ *    change (a checkbox tap, an expand/collapse) the filter chain does not run again at all -
+ *    [LogRows.mapChanged] reuses every row and copies only the flags of the rows that changed.
+ *    Before, ticking one checkbox re-filtered the whole buffer (every user filter plus the
+ *    query regex) just to set one flag.
  *
  * The incremental path is deliberately conservative: anything that could make a reused row wrong
- * (a different query/filter/level/format/selection, a cleared or reordered buffer) falls back to
+ * (a different query/filter/level/format, a cleared or reordered buffer) falls back to
  * a full mapping. Its only fast path is the one the shape of the buffer guarantees, so a wrong
  * reuse cannot slip through - the worst case is doing exactly the work of the old full pass.
  */
 internal class LogsViewStateMapper @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
+    @ApplicationContext context: Context,
 ) : ViewStateMapper<LogsState, LogsViewState> {
+
+    /**
+     * Resolved once: formatting a line asked for both formatters through a method reference,
+     * i.e. two small allocations per line on the mapping thread.
+     */
+    private val formatDate: (Long) -> String = dateTimeFormatter::formatDate
+    private val formatTime: (Long) -> String = dateTimeFormatter::formatTime
+
+    /** Background of a search hit inside a log row (theme independent, see colors.xml). */
+    private val highlightColor: Int = context.getColor(R.color.log_search_highlight)
 
     private class CacheEntry(val signature: Int, val item: LogLineItem)
 
@@ -117,6 +136,83 @@ internal class LogsViewStateMapper @Inject constructor(
             return compiledQuery.matches(logLine)
         }
 
+        /**
+         * The rendered line with this visibility's query highlighted, or [displayText] itself
+         * when there is nothing to mark.
+         *
+         * The offsets come from the layout [LogLine.formatOriginal] produces - the prefix parts
+         * first, then the tag, then `": "` and the content - and are verified against the text
+         * before anything is marked, so a change to that layout can only lose the highlight,
+         * never put it on the wrong characters.
+         */
+        fun highlight(
+            displayText: String,
+            logLine: LogLine,
+            values: ShowLogValues,
+            color: Int,
+        ): CharSequence {
+            // Nothing to mark without a query, and an inverted hit means the query is *not*
+            // there: both used to walk the line for nothing
+            if (searchMode == LogSearchMode.INVERT || !compiledQuery.hasQuery) return displayText
+
+            // displayText = prefix + tag + ": " + content, built by LogLine.formatOriginal
+            val contentLength = if (values.content) logLine.content.length else 0
+            val separatorLength =
+                if (values.tag && values.content) TAG_CONTENT_SEPARATOR_LENGTH else 0
+            val tagLength = if (values.tag) logLine.tag.length else 0
+
+            val contentStart = if (values.content) {
+                val start = displayText.length - contentLength
+
+                if (start >= 0 &&
+                    displayText.regionMatches(start, logLine.content, 0, contentLength)
+                ) {
+                    start
+                } else {
+                    -1
+                }
+            } else {
+                -1
+            }
+
+            val tagStart = if (tagLength > 0) {
+                val start = displayText.length - contentLength - separatorLength - tagLength
+
+                if (start >= 0 && displayText.regionMatches(start, logLine.tag, 0, tagLength)) {
+                    start
+                } else {
+                    -1
+                }
+            } else {
+                -1
+            }
+
+            return compiledQuery.highlight(
+                displayText = displayText,
+                tag = logLine.tag,
+                tagStart = tagStart,
+                content = logLine.content,
+                contentStart = contentStart,
+                color = color,
+            )
+        }
+
+        /**
+         * Hash of the inputs that decide where a highlight goes.
+         *
+         * The item cache is keyed by line id and survives the pass, so a new query has to
+         * produce a different item signature - otherwise the rows already cached would keep the
+         * marks of the previous query (or none at all).
+         */
+        fun highlightSignature(): Int {
+            val pattern = query ?: return 0
+
+            if (pattern.isEmpty() || searchMode == LogSearchMode.INVERT) return 0
+
+            return (pattern.hashCode() * 31 + if (caseSensitive) 1 else 0) * 31 +
+                searchMode.hashCode()
+        }
+
         companion object {
             fun create(state: LogsState) = Visibility(
                 filters = state.filters,
@@ -179,26 +275,43 @@ internal class LogsViewStateMapper @Inject constructor(
         val input = state.logs
         val prev = last
         val currentVisibility = visibilityFor(state)
+        val formatSignature = signatureOf(state, currentVisibility)
 
-        // Selection and expansion live per row, so a change to them invalidates every reused item
-        // even though the buffers are unchanged. They are user-driven and rare; a full pass is
-        // both correct and cheap in that case.
-        val reusable = if (prev != null &&
+        // Everything that decides which rows are shown and how they are rendered. Selection and
+        // expansion are per-row flags and are *not* part of this: a change to them is applied by
+        // the cheap per-row pass below (LogRows.mapChanged) instead of re-running the whole
+        // filter chain (every user filter plus the query regex) over the buffer for one tap.
+        val base = if (prev != null &&
             prev.visibility === currentVisibility &&
-            prev.sameFormat(state) &&
-            prev.selectedIds === state.selectedIds &&
-            prev.selectAllRange == state.selectAllRange &&
-            prev.expandedOverrides === state.expandedOverrides
+            prev.sameFormat(state)
         ) {
             prev
         } else {
             null
         }
 
+        val sameSelection = base != null &&
+            base.selectedIds === state.selectedIds &&
+            base.selectAllRange == state.selectAllRange &&
+            base.expandedOverrides === state.expandedOverrides
+
         // The buffer hands out the very same snapshot instance when nothing was appended, so
         // this is the common idle tick: no work at all, and the adapter gets the same rows.
-        if (reusable != null && reusable.input === input) {
-            return viewState(state, rows, reusable.selectedCount)
+        if (base != null && sameSelection && base.input === input) {
+            return viewState(state, rows, base.selectedCount)
+        }
+
+        // Idle buffer and only the selection/expansion changed: nothing has to be filtered or
+        // re-formatted, every row is reused and only the flags of the affected rows are rewritten.
+        // This is what a checkbox tap or a row expand/collapse is.
+        if (base != null && base.input === input) {
+            rows = rows.mapChanged(selectionTransform(state))
+
+            val count = rows.selectedCount()
+
+            last = snapshot(state, input, currentVisibility, count)
+
+            return viewState(state, rows, count)
         }
 
         var incremental = false
@@ -207,8 +320,14 @@ internal class LogsViewStateMapper @Inject constructor(
         var replacedTailRow = false
         var selectedCount = 0
 
-        if (reusable != null && reusable.input.isNotEmpty() && input.isNotEmpty() && rows.size > 0) {
-            val previousInput = reusable.input
+        // A filter that matches nothing leaves `rows` empty, and requiring a non-empty window here
+        // is what made every tick of that state fall back to a full pass: mapping the whole buffer
+        // again just to find out that all of it is still hidden. Nothing below needs rows to be
+        // non-empty (an empty [LogRows] answers firstIndexAtLeastId with 0, lastLineId with -1 and
+        // its removeHead/removeTail/append with a no-op or a plain append), so the incremental
+        // path covers that state as well.
+        if (base != null && base.input.isNotEmpty() && input.isNotEmpty()) {
+            val previousInput = base.input
             val previousLast = previousInput.last()
 
             // Ids increase with time, so the previous tail can be located by binary search.
@@ -252,12 +371,13 @@ internal class LogsViewStateMapper @Inject constructor(
                     evictedRows = rows.firstIndexAtLeastId(input[0].id)
                     var removedSelected = rows.selectedCountBefore(evictedRows)
 
-                    if (tailReplaced && rows.lastLineId() == previousLast.id) {
+                    // An empty window has no tail row to replace (lastLineId() is -1 there)
+                    if (tailReplaced && rows.size > 0 && rows.lastLineId() == previousLast.id) {
                         replacedTailRow = true
                         if (rows[rows.size - 1].selected) removedSelected++
                     }
 
-                    selectedCount = reusable.selectedCount - removedSelected
+                    selectedCount = base.selectedCount - removedSelected
                     appendedFrom = if (tailReplaced) endIndex else endIndex + 1
                     incremental = true
                 }
@@ -271,13 +391,11 @@ internal class LogsViewStateMapper @Inject constructor(
         }
 
         val mapped = ArrayList<LogLineItem>(lines.size)
-        // One hash for the whole pass: it was recomputed per line inside the cache signature
-        val formatSignature = state.showLogValues.hashCode() * 31 + state.textSize
 
         for (line in lines) {
             if (!currentVisibility.matches(line)) continue
 
-            val item = mapLine(line, state, formatSignature)
+            val item = mapLine(line, state, currentVisibility, formatSignature)
 
             mapped.add(item)
 
@@ -294,42 +412,98 @@ internal class LogsViewStateMapper @Inject constructor(
             rows.replace(mapped)
         }
 
+        // The rows kept from the previous pass still carry the selection/expansion of the state
+        // they were mapped with, so when that changed while lines were arriving the flags of the
+        // affected rows are rewritten here - without touching the text or the filter chain.
+        if (incremental && !sameSelection) {
+            rows = rows.mapChanged(selectionTransform(state))
+            selectedCount = rows.selectedCount()
+        }
+
         // Once lines get evicted from the buffer their entries would stay behind forever (a
-        // new line every few ms). Sweeping only when the cache has clearly outgrown the rows
-        // keeps the hot path free of per-tick bookkeeping. Ids only increase inside a session,
-        // so dropping everything below the first visible id is enough - and it allocates
-        // nothing, unlike the old build-a-set-then-retainAll sweep that walked the whole cache.
-        if (itemCache.size > rows.size + 1_024) {
+        // new line every few ms). Sweeping only when the cache has clearly outgrown the *buffer*
+        // keeps the hot path free of per-tick bookkeeping. It has to be the buffer size, not the
+        // number of rendered rows: with a query that hides almost everything the rows stay at a
+        // handful while the cache fills up with an entry per buffered line, and comparing against
+        // the rows cleared the whole cache on every tick.
+        //
+        // Ids only increase inside a session, so dropping everything below the first visible id is
+        // enough - and it allocates nothing, unlike the old build-a-set-then-retainAll sweep that
+        // walked the whole cache.
+        val cacheLimit = input.size + CACHE_SLACK
+
+        if (itemCache.size > cacheLimit) {
             val oldestVisible = rows.firstLineId()
 
             if (oldestVisible < 0) {
-                // Every line was cleared; nothing in the cache can be reused by the next session
-                // anyway (ids restart from 0, and the signature includes the timestamp)
+                // Nothing is rendered, so nothing can be reused by the next pass either; ids
+                // restart from 0 after a clear, and the signature includes the timestamp
                 itemCache.clear()
             } else {
                 itemCache.keys.removeAll { it < oldestVisible }
                 // Ids restart from 0 after a clear, leaving entries above the new head behind
-                if (itemCache.size > rows.size + 1_024) itemCache.clear()
+                if (itemCache.size > cacheLimit) itemCache.clear()
             }
         }
 
-        last = Snapshot(
-            input = input,
-            visibility = currentVisibility,
-            showLogValues = state.showLogValues,
-            textSize = state.textSize,
-            logsExpanded = state.logsExpanded,
-            selectedIds = state.selectedIds,
-            selectAllRange = state.selectAllRange,
-            expandedOverrides = state.expandedOverrides,
-            selectedCount = selectedCount,
-        )
+        last = snapshot(state, input, currentVisibility, selectedCount)
 
         return viewState(state, rows, selectedCount)
     }
 
+    /** The state the next pass compares itself against. */
+    private fun snapshot(
+        state: LogsState,
+        input: List<LogLine>,
+        visibility: Visibility,
+        selectedCount: Int,
+    ) = Snapshot(
+        input = input,
+        visibility = visibility,
+        showLogValues = state.showLogValues,
+        textSize = state.textSize,
+        logsExpanded = state.logsExpanded,
+        selectedIds = state.selectedIds,
+        selectAllRange = state.selectAllRange,
+        expandedOverrides = state.expandedOverrides,
+        selectedCount = selectedCount,
+    )
+
+    /**
+     * The per-row pass a selection/expansion change is: every row is reused, only the flags of
+     * the rows the user touched are rewritten. No filtering, no formatting, no regex.
+     */
+    private fun selectionTransform(state: LogsState): (LogLineItem) -> LogLineItem? = { item ->
+        val selected = state.isSelected(item.logLineId)
+        val expanded = state.expandedOverrides.getOrElse(item.logLineId) { state.logsExpanded }
+
+        if (item.selected == selected && item.expanded == expanded) {
+            null
+        } else {
+            item.copy(selected = selected, expanded = expanded)
+        }
+    }
+
+    /**
+     * One hash for the whole pass: it was recomputed per line inside the cache signature.
+     *
+     * The visibility's highlight signature is part of it because a cached item carries the
+     * highlight of the query it was mapped with (see [mapLine]).
+     */
+    private fun signatureOf(state: LogsState, visibility: Visibility): Int {
+        val values = state.showLogValues.hashCode() * 31 + state.textSize
+        val highlight = visibility.highlightSignature()
+
+        return if (highlight == 0) values else values * 31 + highlight
+    }
+
     /** Formats one line, reusing the cached item when nothing it depends on changed. */
-    private fun mapLine(line: LogLine, state: LogsState, formatSignature: Int): LogLineItem {
+    private fun mapLine(
+        line: LogLine,
+        state: LogsState,
+        visibility: Visibility,
+        formatSignature: Int,
+    ): LogLineItem {
         val expanded = state.expandedOverrides.getOrElse(line.id) { state.logsExpanded }
         val selected = state.isSelected(line.id)
 
@@ -352,12 +526,18 @@ internal class LogsViewStateMapper @Inject constructor(
             return if (item.selected == selected) item else item.copy(selected = selected)
         }
 
+        val values = state.showLogValues
+        val formatted = line.formatOriginal(
+            values = values,
+            formatDate = formatDate,
+            formatTime = formatTime,
+        )
+
         return line.toPresentationModel(
-            displayText = line.formatOriginal(
-                values = state.showLogValues,
-                formatDate = dateTimeFormatter::formatDate,
-                formatTime = dateTimeFormatter::formatTime,
-            ),
+            // The current query is marked in the rendered text, with the very same matcher that
+            // decided the row is a hit (see CompiledLogQuery.highlight). Without a query this is
+            // the plain string and no Spannable is created at all.
+            displayText = visibility.highlight(formatted, line, values, highlightColor),
             expanded = expanded,
             selected = selected,
             // Guards against a 0 saved by an older build: 0 sp renders invisible rows
@@ -380,7 +560,6 @@ internal class LogsViewStateMapper @Inject constructor(
         selectedCount: Int,
     ) = LogsViewState(
         logs = logs,
-        logsChanged = state.logsChanged,
         paused = state.paused,
         query = state.query,
         searchMode = state.searchMode,
@@ -389,13 +568,20 @@ internal class LogsViewStateMapper @Inject constructor(
         secretsOnly = state.secretsOnly,
         keepScreenOn = state.keepScreenOn,
         filters = state.filters,
+        // Selection mode follows the *state*, not the number of visible selected rows: a
+        // selection that the active query/level filter hides completely still exists, and
+        // reporting "not selecting" hid the bar (and dropped the back-press callback that
+        // clears it) while "copy selected" and the next row tap still acted on it
+        selecting = state.hasSelection(),
         // Count only selected lines that survived the current query/filters/levels. The toolbar
         // used to claim "N selected" while far fewer rows were highlighted, and copy/export
         // included lines the user could not see
-        selecting = selectedCount > 0,
         selectedCount = selectedCount,
         resumeLoggingWithBottomTouch = state.resumeLoggingWithBottomTouch,
-        listRevision = state.listRevision,
+        // Part of the mapped state on purpose: with every appended line filtered out the rows do
+        // not change at all, so without it `stateIn` considered the view state unchanged and the
+        // "N new lines" chip was never updated again
+        appendedTotal = state.appendedTotal,
     )
 
     /** Lines are stored in time order, so their ids strictly increase inside one buffer. */
@@ -431,3 +617,12 @@ internal class LogsViewStateMapper @Inject constructor(
         return low
     }
 }
+
+/**
+ * The `": "` [LogLine.formatOriginal] puts between the tag and the content of a rendered line.
+ * Needed to project a match inside the tag onto the rendered text (see `Visibility.highlight`).
+ */
+private const val TAG_CONTENT_SEPARATOR_LENGTH = 2
+
+/** Entries the item cache may hold on top of the buffered lines before it is swept. */
+private const val CACHE_SLACK = 1_024

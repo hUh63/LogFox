@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Crash self-test screen -->
+    <string name="crash_selfcheck_title">Crash self-test</string>
+    <string name="crash_selfcheck_intro">Checks that the crash pipeline still works: write a test crash or ANR log line and see whether LogFox stores it, or read the crashes Android kept in its own dropbox while LogFox was not collecting.</string>
+    <string name="crash_selfcheck_java">Throw a real Java crash</string>
+    <string name="crash_selfcheck_java_confirm_title">Throw a crash now?</string>
+    <string name="crash_selfcheck_java_confirm_message">LogFox will throw an uncaught exception on the main thread and close. This is the only way to check the crash collector end to end, and the crash it produces is real.</string>
+    <string name="crash_selfcheck_java_confirm_ok">Throw it</string>
+    <string name="crash_selfcheck_crash_line">Write a test crash log line</string>
+    <string name="crash_selfcheck_anr_line">Write a test ANR log line</string>
+    <string name="crash_selfcheck_dropbox">Read the system dropbox crashes</string>
+    <string name="crash_selfcheck_idle">Nothing run yet</string>
+    <string name="crash_selfcheck_checking">Lines written, checking whether the crash was stored…</string>
+    <string name="crash_selfcheck_emitted">Test lines written to logcat</string>
+    <string name="crash_selfcheck_count">Crashes in the database: %1$d before, %2$d after</string>
+    <string name="crash_selfcheck_stored">Stored: %1$d new crash(es)</string>
+    <string name="crash_selfcheck_not_stored">Not confirmed: log collection has to be running for LogFox to see its own process</string>
+    <string name="crash_selfcheck_dropbox_reading">Running dumpsys dropbox through the selected terminal…</string>
+    <string name="crash_selfcheck_dropbox_empty">No dropbox crash entries found</string>
+    <string name="crash_selfcheck_dropbox_found">Read %1$d dropbox entry(ies)</string>
+    <string name="crash_selfcheck_dropbox_failed">Could not read the dropbox: %1$s</string>
+    <string name="crash_selfcheck_dropbox_truncated">The output was capped at 512 KB</string>
+    <string name="crash_selfcheck_dropbox_failed_tags">Some tags failed: %1$s</string>
+</resources>

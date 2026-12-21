@@ -4,6 +4,7 @@ import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashLogAnalyzer
 import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashReportFormatter
 import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
+import com.f0x1d.logfox.feature.crashes.api.model.CrashType
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
@@ -43,7 +44,9 @@ class CrashesTool(
 
     override val description: String =
         "Stored crash records and crash diagnosis. action=list (default) returns the newest " +
-            "crashes (id, package, type, time); action=get or action=diagnose with id returns " +
+            "crashes (id, package, type, time), filterable by package (substring), type " +
+            "(JAVA/JNI/ANR), since_ms/until_ms and order (newest or oldest); action=get or " +
+            "action=diagnose with id returns " +
             "the parsed exception, per-frame translation and a structured diagnosis (title, " +
             "severity, confidence, root cause, module, evidence, fix steps). Pass report=true " +
             "for the full Markdown report. action=context with id returns the crash plus the " +
@@ -99,6 +102,54 @@ class CrashesTool(
                     },
                 )
                 add(
+                    "package",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "action=list: only crashes whose package contains this text")
+                    },
+                )
+                add(
+                    "type",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "action=list: only this crash type")
+                        add(
+                            "enum",
+                            JsonArray().apply {
+                                CrashType.entries.forEach { add(it.name) }
+                            },
+                        )
+                    },
+                )
+                add(
+                    "since_ms",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "action=list: only crashes at or after this epoch-millisecond time")
+                    },
+                )
+                add(
+                    "until_ms",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty("description", "action=list: only crashes at or before this epoch-millisecond time")
+                    },
+                )
+                add(
+                    "order",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty("description", "action=list: newest (default) or oldest first")
+                        add(
+                            "enum",
+                            JsonArray().apply {
+                                add(ORDER_NEWEST)
+                                add(ORDER_OLDEST)
+                            },
+                        )
+                    },
+                )
+                add(
                     "report",
                     JsonObject().apply {
                         addProperty("type", "boolean")
@@ -125,6 +176,7 @@ class CrashesTool(
         "headline_text" to prop("string"),
         "summary" to prop("string"),
         "crashes" to arraySchema("object"),
+        "stored" to prop("integer"),
         "diagnosis" to prop("object"),
         "frames" to arraySchema("object"),
         "causes" to arraySchema("object"),
@@ -161,11 +213,67 @@ class CrashesTool(
     private suspend fun list(params: JsonObject): ToolResult {
         val limit = (params.intOrNull("limit") ?: DEFAULT_LIMIT).coerceIn(1, MAX_LIMIT)
 
-        val all = withContext(Dispatchers.IO) {
-            getAllCrashesFlowUseCase().first()
-        }.sortedByDescending { it.dateAndTime }
+        val packageFilter = params.stringOrNull("package")?.trim()?.takeIf { it.isNotEmpty() }
 
-        val selected = all.take(limit)
+        val typeText = params.stringOrNull("type")?.trim()?.takeIf { it.isNotEmpty() }
+        val type = when (typeText) {
+            null -> null
+            else -> CrashType.entries.firstOrNull { entry ->
+                entry.name.equals(typeText, ignoreCase = true) ||
+                    entry.readableName.equals(typeText, ignoreCase = true)
+            } ?: return ToolResult.Error(
+                "Unknown crash type '$typeText'. Use ${CrashType.entries.joinToString(", ") { it.name }}.",
+                badRequest = true,
+            )
+        }
+
+        // A malformed bound is refused instead of being dropped: a filter that silently does
+        // nothing returns the whole history and looks like the filter matched everything
+        val sinceElement = params.get("since_ms")
+        val sinceMs = if (sinceElement == null || sinceElement.isJsonNull) {
+            null
+        } else {
+            runCatching { sinceElement.asLong }.getOrNull()
+                ?: return ToolResult.Error("since_ms must be an epoch-millisecond number.", badRequest = true)
+        }
+
+        val untilElement = params.get("until_ms")
+        val untilMs = if (untilElement == null || untilElement.isJsonNull) {
+            null
+        } else {
+            runCatching { untilElement.asLong }.getOrNull()
+                ?: return ToolResult.Error("until_ms must be an epoch-millisecond number.", badRequest = true)
+        }
+
+        if (sinceMs != null && untilMs != null && sinceMs > untilMs) {
+            return ToolResult.Error("since_ms must not be after until_ms.", badRequest = true)
+        }
+
+        val orderText = params.stringOrNull("order")?.trim()?.lowercase(Locale.ROOT)
+        val oldestFirst = when (orderText) {
+            null, "", ORDER_NEWEST -> false
+            ORDER_OLDEST -> true
+            else -> return ToolResult.Error(
+                "Unknown order '$orderText'. Use $ORDER_NEWEST or $ORDER_OLDEST.",
+                badRequest = true,
+            )
+        }
+
+        val stored = withContext(Dispatchers.IO) {
+            getAllCrashesFlowUseCase().first()
+        }
+
+        // Sorted ascending once, then reversed for "newest first": `sortedByDescending` on the
+        // filtered list would re-sort what the flow already scanned
+        val matched = stored.filter { crash ->
+            (packageFilter == null || crash.packageName.contains(packageFilter, ignoreCase = true)) &&
+                (type == null || crash.crashType == type) &&
+                (sinceMs == null || crash.dateAndTime >= sinceMs) &&
+                (untilMs == null || crash.dateAndTime <= untilMs)
+        }.sortedBy { it.dateAndTime }
+
+        val ordered = if (oldestFirst) matched else matched.asReversed()
+        val selected = ordered.take(limit)
 
         val array = JsonArray().apply {
             selected.forEach { crash ->
@@ -184,7 +292,11 @@ class CrashesTool(
         }
 
         val text = buildString {
-            append("Crashes: ").append(selected.size).append(" of ").append(all.size).append('\n')
+            append("Crashes: ").append(selected.size).append(" of ").append(matched.size)
+
+            if (matched.size != stored.size) append(" matching (").append(stored.size).append(" stored)")
+
+            append('\n')
 
             if (selected.isEmpty()) {
                 append("No stored crashes.")
@@ -202,7 +314,10 @@ class CrashesTool(
         val structured = JsonObject().apply {
             addProperty("action", ACTION_LIST)
             addProperty("count", selected.size)
-            addProperty("total", all.size)
+            // `total` is what the filters matched; `stored` is everything the device has, so a
+            // filtered list can still say "3 of 12" instead of looking like the whole history
+            addProperty("total", matched.size)
+            addProperty("stored", stored.size)
             add("crashes", array)
         }
 
@@ -462,5 +577,8 @@ class CrashesTool(
         const val MAX_CONTEXT_SPAN_MS = 60_000
         const val MAX_SAMPLE_LINES = 60
         const val TOP_TAGS = 8
+
+        const val ORDER_NEWEST = "newest"
+        const val ORDER_OLDEST = "oldest"
     }
 }

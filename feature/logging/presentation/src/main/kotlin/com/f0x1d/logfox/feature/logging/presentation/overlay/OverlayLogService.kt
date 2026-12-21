@@ -111,6 +111,15 @@ class OverlayLogService : LifecycleService() {
     private var lastRenderedLines: List<LogLine>? = null
 
     /**
+     * Text last handed to the panel TextView.
+     *
+     * A new snapshot with the same visible tail (a tick that only appended rows the panel does
+     * not show, a re-anchor after resuming) rebuilt and re-assigned an identical string, and
+     * `setText` then ran a full text layout for a frame that did not change.
+     */
+    private var appliedText: String? = null
+
+    /**
      * True while the newest line should stay in view. Every tick used to force the scroll to
      * the bottom, so scrolling up to read an earlier line was undone 120 ms later.
      */
@@ -245,6 +254,9 @@ class OverlayLogService : LifecycleService() {
         panelScroll = view.findViewById(R.id.panelScroll)
         pauseButton = view.findViewById(R.id.pauseButton)
 
+        // A fresh TextView is empty: whatever the previous panel showed must be painted again
+        appliedText = null
+
         followTail = true
 
         panelScroll?.let { scroll ->
@@ -316,6 +328,7 @@ class OverlayLogService : LifecycleService() {
         panelScroll = null
         pauseButton = null
         panelParams = null
+        appliedText = null
 
         runCatching { windowManager.removeView(view) }
             .onFailure { throwable -> Timber.w(throwable, "Failed to remove the floating panel") }
@@ -649,7 +662,14 @@ class OverlayLogService : LifecycleService() {
             builder.append('\n')
         }
 
-        text.text = builder.toString()
+        val rendered = builder.toString()
+
+        // Only touch the TextView when the panel would actually show something else: assigning
+        // the same text still runs the whole text layout, and this runs every 120 ms
+        if (rendered != appliedText) {
+            appliedText = rendered
+            text.text = rendered
+        }
 
         if (followTail) {
             panelScroll?.post {

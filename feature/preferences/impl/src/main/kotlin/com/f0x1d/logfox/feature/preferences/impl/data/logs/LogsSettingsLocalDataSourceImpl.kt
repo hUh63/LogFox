@@ -14,9 +14,11 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
 ) : BasePreferences(context),
     LogsSettingsLocalDataSource {
 
-    init {
-        migrateLegacyDisplayLimit()
-    }
+    /** Guards [migrateLegacyDisplayLimit] against two threads running it at the same time. */
+    private val migrationLock = Any()
+
+    @Volatile
+    private var migrationDone = false
 
     /**
      * Moves the old numeric defaults to "unlimited" - once.
@@ -29,28 +31,43 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
      * 50_000 or 3_000_000) is left alone.
      *
      * The boolean marker makes this a one-shot migration: a user who deliberately picks 60_000
-     * after the update must not have it reset again on the next start.
+     * after the update must not have it reset again on the next start. It is committed, not
+     * applied: the marker has to be on disk before anything else happens, otherwise a crash in
+     * the same session would run the migration a second time.
+     *
+     * Called from the first read of the display limit instead of the constructor: this is a
+     * `@Singleton` created during Hilt's application injection, which happens on the main
+     * thread of a cold start, and loading the default SharedPreferences file is a synchronous
+     * read of every setting.
      */
     private fun migrateLegacyDisplayLimit() {
-        val prefs = sharedPreferences
+        if (migrationDone) return
 
-        if (prefs.getBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, false)) return
+        synchronized(migrationLock) {
+            if (migrationDone) return
 
-        val stored = prefs.getInt(
-            KEY_LOGS_DISPLAY_LIMIT,
-            LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
-        )
+            val prefs = sharedPreferences
 
-        val editor = prefs.edit()
+            if (!prefs.getBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, false)) {
+                val stored = prefs.getInt(
+                    KEY_LOGS_DISPLAY_LIMIT,
+                    LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
+                )
 
-        if (stored in LEGACY_DISPLAY_LIMITS) {
-            editor.putInt(
-                KEY_LOGS_DISPLAY_LIMIT,
-                LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
-            )
+                val editor = prefs.edit()
+
+                if (stored in LEGACY_DISPLAY_LIMITS) {
+                    editor.putInt(
+                        KEY_LOGS_DISPLAY_LIMIT,
+                        LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
+                    )
+                }
+
+                editor.putBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, true).commit()
+            }
+
+            migrationDone = true
         }
-
-        editor.putBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, true).apply()
     }
 
     override fun logsUpdateInterval(): Preference<Long> = longPreference(
@@ -63,10 +80,17 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
         defaultValue = LogsSettingsRepository.LOGS_TEXT_SIZE_DEFAULT,
     )
 
-    override fun logsDisplayLimit(): Preference<Int> = intPreference(
-        key = KEY_LOGS_DISPLAY_LIMIT,
-        defaultValue = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT,
-    )
+    override fun logsDisplayLimit(): Preference<Int> {
+        // The migration has to run before this value is ever read, and this is the only way the
+        // old value reaches anybody. Doing it here keeps the constructor free of disk IO
+        // (see migrateLegacyDisplayLimit)
+        migrateLegacyDisplayLimit()
+
+        return intPreference(
+            key = KEY_LOGS_DISPLAY_LIMIT,
+            defaultValue = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT,
+        )
+    }
 
     override fun logsLevelFilters(): Preference<String> = stringPreference(
         key = KEY_LOGS_LEVEL_FILTERS,
@@ -85,12 +109,12 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
 
     override fun keepScreenOn(): Preference<Boolean> = booleanPreference(
         key = KEY_KEEP_SCREEN_ON,
-        defaultValue = false,
+        defaultValue = LogsSettingsRepository.KEEP_SCREEN_ON_DEFAULT,
     )
 
     override fun secretsOnly(): Preference<Boolean> = booleanPreference(
         key = KEY_SECRETS_ONLY,
-        defaultValue = false,
+        defaultValue = LogsSettingsRepository.SECRETS_ONLY_DEFAULT,
     )
 
     override fun resumeLoggingWithBottomTouch(): Preference<Boolean> = booleanPreference(

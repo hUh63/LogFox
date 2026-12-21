@@ -12,6 +12,7 @@ class LogViewHolder(
     private val onClick: (LogLineItem) -> Unit,
     private val onSelectClick: (LogLineItem) -> Unit,
     private val onCopyClick: (LogLineItem) -> Unit,
+    private val onShareClick: (LogLineItem) -> Unit,
     private val onCreateFilterClick: (LogLineItem) -> Unit,
     private val onAddNoteClick: (LogLineItem) -> Unit,
     private val onOnlyTagClick: (LogLineItem) -> Unit,
@@ -46,6 +47,13 @@ class LogViewHolder(
 
                 R.id.copy_item -> {
                     onCopyClick(item)
+                    true
+                }
+
+                // The text-only share of one row: the whole-range entries live in the overflow
+                // menu, this is the same thing for the line under the finger
+                R.id.share_line_item -> {
+                    onShareClick(item)
                     true
                 }
 
@@ -103,6 +111,20 @@ class LogViewHolder(
      */
     private var appliedTextSize: Float = -1f
 
+    /**
+     * Rendered text last applied, compared by identity.
+     *
+     * Every tick evicts the same number of rows as it appends once the buffer is full, so a
+     * rebind of a row that did not change anything is the rule, not the exception - and
+     * `setText` with the same (Spannable) text re-runs the whole text layout. The mapper reuses
+     * the very same item instance for unchanged rows and `copy()` keeps the same text instance
+     * for a selection change, so identity is the comparison that answers "did the text change".
+     */
+    private var appliedText: CharSequence? = null
+
+    /** Expansion last applied (`maxLines` is re-applied because `setText` resets nothing else). */
+    private var appliedExpanded: Boolean? = null
+
     override fun ItemLogBinding.bindTo(data: LogLineItem) {
         if (appliedTextSize != data.textSize) {
             appliedTextSize = data.textSize
@@ -111,12 +133,24 @@ class LogViewHolder(
             levelView.textSize = data.textSize
         }
 
-        logText.text = data.displayText
+        if (appliedText !== data.displayText) {
+            appliedText = data.displayText
 
+            logText.text = data.displayText
+        }
+
+        // The level view is idempotent internally (it compares the level it painted)
         levelView.logLevel = data.level
 
-        logText.maxLines = if (data.expanded) Int.MAX_VALUE else 1
-        container.isSelected = data.selected
+        if (appliedExpanded != data.expanded) {
+            appliedExpanded = data.expanded
+
+            logText.maxLines = if (data.expanded) Int.MAX_VALUE else 1
+        }
+
+        if (container.isSelected != data.selected) {
+            container.isSelected = data.selected
+        }
     }
 
     override fun ItemLogBinding.detach() {

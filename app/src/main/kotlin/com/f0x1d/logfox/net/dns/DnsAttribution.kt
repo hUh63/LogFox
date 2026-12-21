@@ -32,27 +32,44 @@ class DnsAttribution(
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     }.getOrNull()
 
-    private val cache = ConcurrentHashMap<String, Entry>()
+    /**
+     * Bounded LRU, guarded by itself.
+     *
+     * The old `ConcurrentHashMap` cleared *everything* as soon as it held 512 entries - and it
+     * was looked up with a plain `cache[key]`, which the compiler turns into a `get` on a
+     * ConcurrentHashMap: the eviction threw away the hot entries (the sockets one app keeps
+     * reusing) and every one of them went back to a binder round trip.
+     */
+    private val cache: LinkedHashMap<String, Entry> =
+        object : LinkedHashMap<String, Entry>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
+                size > MAX_CACHE_ENTRIES
+        }
+
+    /** uid -> package name. A uid maps to one package, so this never has to expire. */
+    private val packageNames = ConcurrentHashMap<Int, String>()
 
     fun ownerOf(clientAddress: InetAddress, clientPort: Int): Owner? {
         val key = "${clientAddress.hostAddress ?: clientAddress}:$clientPort"
         val nowMs = System.nanoTime() / NANOS_PER_MS
 
-        val cached = cache[key]
-        if (cached != null && cached.expiresAtMs > nowMs) return cached.owner
+        synchronized(cache) {
+            val cached = cache[key]
+
+            if (cached != null && cached.expiresAtMs > nowMs) return cached.owner
+        }
 
         val owner = lookup(clientAddress, clientPort)
 
-        if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
-
         val ttlMs = if (owner != null) CACHE_TTL_MS else NEGATIVE_CACHE_TTL_MS
-        cache[key] = Entry(owner, nowMs + ttlMs)
+
+        synchronized(cache) { cache[key] = Entry(owner, nowMs + ttlMs) }
 
         return owner
     }
 
     fun clear() {
-        cache.clear()
+        synchronized(cache) { cache.clear() }
     }
 
     private fun lookup(clientAddress: InetAddress, clientPort: Int): Owner? {
@@ -71,9 +88,12 @@ class DnsAttribution(
         // Process.INVALID_UID: the socket is not (or no longer) associated with an app
         if (uid < 0) return null
 
-        val packageName = runCatching {
+        // getPackagesForUid is a binder call as well: cached per uid, it only runs once per app
+        val packageName = packageNames[uid] ?: runCatching {
             appContext.packageManager.getPackagesForUid(uid)?.firstOrNull()
-        }.getOrNull()
+        }.getOrNull()?.also { name ->
+            if (packageNames.size < MAX_PACKAGE_NAMES) packageNames[uid] = name
+        }
 
         return Owner(uid, packageName)
     }
@@ -86,5 +106,7 @@ class DnsAttribution(
         const val CACHE_TTL_MS = 3_000L
         const val NEGATIVE_CACHE_TTL_MS = 1_000L
         const val MAX_CACHE_ENTRIES = 512
+
+        const val MAX_PACKAGE_NAMES = 256
     }
 }

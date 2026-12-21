@@ -49,6 +49,9 @@ class AdbSetupActivity : AppCompatActivity() {
     @Inject
     lateinit var adbConnectionController: AdbConnectionController
 
+    @Inject
+    lateinit var adbStartupCheck: AdbStartupCheck
+
     private lateinit var binding: ActivityAdbSetupBinding
 
     /** One network action at a time: a second tap must not start a second handshake. */
@@ -81,6 +84,8 @@ class AdbSetupActivity : AppCompatActivity() {
         binding.adbSetupConnect.setOnClickListener { connect() }
         binding.adbSetupTest.setOnClickListener { test() }
         binding.adbSetupScan.setOnClickListener { scan() }
+
+        autoCheck()
     }
 
     override fun onDestroy() {
@@ -150,6 +155,84 @@ class AdbSetupActivity : AppCompatActivity() {
                     setStatus(getString(Strings.adb_setup_status_failed, throwable.readableMessage()))
                 },
             )
+        }
+    }
+
+    /**
+     * Start-up check (see [AdbStartupCheck]): the address saved last session is probed and, when
+     * wireless debugging is advertising a *different* port now, that port is connected and
+     * written back. Without it the screen - and the ADB terminal behind it - kept using the port
+     * of a session that ended when «Wireless debugging» was toggled or the phone rebooted.
+     *
+     * Only runs when an address is already stored: on a fresh install the fields are prefilled
+     * with this phone's own Wi-Fi address and there is nothing to check yet.
+     */
+    private fun autoCheck() {
+        val status = adbConnectionController.status.value
+
+        if (status.host.isBlank() || status.port <= 0) {
+            setStatus(getString(Strings.adb_startup_no_address))
+            return
+        }
+
+        runAction(Strings.adb_startup_checking) {
+            handleStartupResult(adbStartupCheck.run())
+        }
+    }
+
+    private fun handleStartupResult(result: AdbStartupResult) {
+        when (result) {
+            is AdbStartupResult.Ready -> {
+                binding.adbSetupHost.setText(result.host)
+                binding.adbSetupConnectPort.setText(result.port.toString())
+
+                setStatus(getString(Strings.adb_setup_status_connected, result.host, result.port))
+            }
+
+            is AdbStartupResult.PortUpdated -> {
+                binding.adbSetupHost.setText(result.host)
+                binding.adbSetupConnectPort.setText(result.newPort.toString())
+
+                setStatus(
+                    getString(
+                        Strings.adb_startup_port_updated,
+                        result.host,
+                        result.newPort,
+                        result.oldPort,
+                    ),
+                )
+            }
+
+            AdbStartupResult.NeedPairing -> setStatus(getString(Strings.adb_startup_need_pairing))
+
+            AdbStartupResult.DebugOff -> setStatus(getString(Strings.adb_startup_debug_off))
+
+            is AdbStartupResult.NotReachable -> setStatus(startupFailureText(result))
+        }
+    }
+
+    private fun startupFailureText(result: AdbStartupResult.NotReachable): String {
+        val head = when (result.reason) {
+            AdbStartupReason.NOT_CONFIGURED -> getString(Strings.adb_startup_no_address)
+            AdbStartupReason.NO_NETWORK -> getString(Strings.adb_startup_no_network)
+            AdbStartupReason.WIRELESS_DEBUGGING_OFF -> getString(Strings.adb_startup_debug_off)
+            AdbStartupReason.NO_PAIRED_DEVICE -> getString(Strings.adb_startup_need_pairing)
+            AdbStartupReason.SCAN_TIMEOUT -> getString(Strings.adb_startup_scan_timeout)
+            AdbStartupReason.SCAN_FAILED -> getString(Strings.adb_startup_scan_failed, result.detail.orEmpty())
+            AdbStartupReason.CONNECT_FAILED ->
+                getString(Strings.adb_startup_connect_failed, result.detail.orEmpty())
+        }
+
+        val detail = result.detail
+
+        // SCAN_FAILED / CONNECT_FAILED already carry the detail inside the sentence
+        return if (detail.isNullOrBlank() ||
+            result.reason == AdbStartupReason.SCAN_FAILED ||
+            result.reason == AdbStartupReason.CONNECT_FAILED
+        ) {
+            head
+        } else {
+            head + "\n" + getString(Strings.adb_startup_detail, detail)
         }
     }
 

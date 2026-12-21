@@ -2,6 +2,7 @@ package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.f0x1d.logfox.net.dns.DnsCategory
@@ -40,9 +41,15 @@ class DnsEventsTool(
             "(uid + package, resolved by the kernel - absent when it could not be resolved). " +
             "Optional filters: limit (default $DEFAULT_LIMIT, max $MAX_LIMIT), category " +
             "(ad, tracker, video, normal - a local suffix database), package (substring of the " +
-            "package name), contains (substring of the queried name), since_ms (only queries " +
-            "newer than this epoch millisecond). The capture has to be running: an empty result " +
-            "with 'buffered': 0 means nothing was captured, not that nothing happened."
+            "package name), contains/domain (substring of the queried name), type (A, AAAA, " +
+            "CNAME, MX, HTTPS, ... or the numeric record type), rcode (NOERROR, NXDOMAIN, " +
+            "SERVFAIL, REFUSED, ... or the number), min_duration_ms (only slower answers), " +
+            "since_ms (only queries newer than this epoch millisecond), order (newest - the " +
+            "default - or oldest). summary=true aggregates the matches per domain (query count, " +
+            "failures, slowest answer, record types, apps) instead of listing every event - the " +
+            "cheap way to answer 'what is this device talking to'. The capture has to be running: " +
+            "an empty result with 'buffered': 0 means nothing was captured, not that nothing " +
+            "happened."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -91,6 +98,48 @@ class DnsEventsTool(
                     },
                 )
                 add(
+                    "domain",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "Same filter as contains, named for what it selects: a substring of the queried domain",
+                        )
+                    },
+                )
+                add(
+                    "type",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "Only this record type: A, AAAA, CNAME, MX, TXT, NS, PTR, SOA, SRV, " +
+                                "NAPTR, HTTPS - or the numeric type code",
+                        )
+                    },
+                )
+                add(
+                    "rcode",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "Only this response code: NOERROR, FORMERR, SERVFAIL, NXDOMAIN, " +
+                                "NOTIMP, REFUSED - or the number. Use 3 (NXDOMAIN) to see failed lookups",
+                        )
+                    },
+                )
+                add(
+                    "min_duration_ms",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "Only answers that took at least this many milliseconds",
+                        )
+                    },
+                )
+                add(
                     "since_ms",
                     JsonObject().apply {
                         addProperty("type", "integer")
@@ -98,6 +147,35 @@ class DnsEventsTool(
                             "description",
                             "Only events captured at or after this epoch-millisecond timestamp",
                         )
+                    },
+                )
+                add(
+                    "order",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "newest (default: the last N matches) or oldest (the first N matches)",
+                        )
+                        add(
+                            "enum",
+                            JsonArray().apply {
+                                add(ORDER_NEWEST)
+                                add(ORDER_OLDEST)
+                            },
+                        )
+                    },
+                )
+                add(
+                    "summary",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "Aggregate the matches per domain instead of listing every event " +
+                                "(default false)",
+                        )
+                        addProperty("default", false)
                     },
                 )
             },
@@ -108,6 +186,8 @@ class DnsEventsTool(
         "total" to prop("integer"),
         "buffered" to prop("integer"),
         "events" to arraySchema(),
+        "domains" to arraySchema("object"),
+        "summary" to prop("boolean"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -135,10 +215,60 @@ class DnsEventsTool(
             ?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotEmpty() }
 
-        val contains = params.stringOrNull("contains")
+        // `domain` and `contains` select the same thing; both keys are accepted because a model
+        // asking for "the queries for this host" reaches for either name
+        val contains = (params.stringOrNull("domain") ?: params.stringOrNull("contains"))
             ?.trim()
             ?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotEmpty() }
+
+        val typeText = params.stringOrNull("type")?.trim()?.takeIf { it.isNotEmpty() }
+        val qtype = when (typeText) {
+            null -> null
+            else -> {
+                val code = typeText.toIntOrNull() ?: QTYPE_BY_NAME[typeText.uppercase(Locale.ROOT)]
+
+                code ?: return ToolResult.Error(
+                    "Unknown record type '$typeText'. Use ${QTYPE_BY_NAME.keys.joinToString(", ")} " +
+                        "or the numeric type code.",
+                    badRequest = true,
+                )
+            }
+        }
+
+        val rcodeText = params.stringOrNull("rcode")?.trim()?.takeIf { it.isNotEmpty() }
+        val rcode = when (rcodeText) {
+            null -> null
+            else -> {
+                val code = rcodeText.toIntOrNull() ?: RCODE_BY_NAME[rcodeText.uppercase(Locale.ROOT)]
+
+                code ?: return ToolResult.Error(
+                    "Unknown response code '$rcodeText'. Use ${RCODE_BY_NAME.keys.joinToString(", ")} " +
+                        "or the number.",
+                    badRequest = true,
+                )
+            }
+        }
+
+        // A negative duration can never match anything: saying so is more useful than
+        // returning an empty list that looks like "no traffic"
+        val minDurationMs = params.intOrNull("min_duration_ms")
+
+        if (minDurationMs != null && minDurationMs < 0) {
+            return ToolResult.Error("min_duration_ms must be 0 or more.", badRequest = true)
+        }
+
+        val orderText = params.stringOrNull("order")?.trim()?.lowercase(Locale.ROOT)
+        val oldestFirst = when (orderText) {
+            null, "", ORDER_NEWEST -> false
+            ORDER_OLDEST -> true
+            else -> return ToolResult.Error(
+                "Unknown order '$orderText'. Use $ORDER_NEWEST or $ORDER_OLDEST.",
+                badRequest = true,
+            )
+        }
+
+        val summary = params.booleanOrNull("summary", false)
 
         val sinceMs = params.get("since_ms")
             ?.let { element -> runCatching { element.asLong }.getOrNull() }
@@ -153,11 +283,18 @@ class DnsEventsTool(
                         event.packageName?.lowercase(Locale.ROOT)?.contains(packageFilter) == true
                     ) &&
                 (contains == null || event.qname.lowercase(Locale.ROOT).contains(contains)) &&
+                (qtype == null || event.qtype == qtype) &&
+                (rcode == null || event.rcode == rcode) &&
+                (minDurationMs == null || event.elapsedMs >= minDurationMs) &&
                 (sinceMs == null || event.timestamp >= sinceMs)
         }
 
-        // The buffer is in arrival order, so the newest events are its tail
-        val selected = matched.takeLast(limit)
+        if (summary) {
+            return summarizeDomains(matched, buffered.size, limit)
+        }
+
+        // The buffer is in arrival order: the newest events are its tail, the oldest its head
+        val selected = if (oldestFirst) matched.take(limit) else matched.takeLast(limit)
 
         val events = JsonArray().apply {
             selected.forEach { event -> add(event.toJson()) }
@@ -176,6 +313,59 @@ class DnsEventsTool(
         Timber.e(e, "MCP dns_events failed")
 
         ToolResult.Error("Failed to read the DNS capture: ${e.message}")
+    }
+
+    /**
+     * Per-domain aggregation of the matched events.
+     *
+     * "Which host does this device keep contacting, and does it fail" is the question the raw
+     * event list is worst at: 200 queries for one domain are 200 near-identical rows in the
+     * answer, and the model has to count them itself - in tokens it pays for twice.
+     */
+    private fun summarizeDomains(
+        matched: List<DnsEvent>,
+        buffered: Int,
+        limit: Int,
+    ): ToolResult {
+        val counts = HashMap<String, DomainCount>()
+
+        for (event in matched) {
+            val entry = counts.getOrPut(event.qname) { DomainCount(event.qname) }
+
+            entry.queries++
+            entry.totalMs += event.elapsedMs
+
+            if (event.elapsedMs > entry.maxMs) entry.maxMs = event.elapsedMs
+            if (event.rcode != DnsCodec.RCODE_NOERROR) entry.failures++
+            if (event.timestamp > entry.lastSeen) entry.lastSeen = event.timestamp
+
+            // "blocked" means the local suffix database classified it - the only signal this
+            // tool has about intent, so it is carried through
+            if (event.category != DnsCategory.NORMAL) entry.categories += event.category.name.lowercase(Locale.ROOT)
+
+            entry.types += DnsCodec.typeName(event.qtype)
+            event.packageName?.let { if (entry.apps.size < MAX_APPS_PER_DOMAIN) entry.apps.add(it) }
+        }
+
+        val ordered = counts.values.sortedWith(
+            compareByDescending<DomainCount> { it.queries }.thenBy { it.domain },
+        )
+        val shown = ordered.take(limit)
+
+        val domains = JsonArray().apply {
+            shown.forEach { entry -> add(entry.toJson()) }
+        }
+
+        val json = JsonObject().apply {
+            addProperty("summary", true)
+            addProperty("total", matched.size)
+            addProperty("domains_total", counts.size)
+            addProperty("returned", shown.size)
+            addProperty("buffered", buffered)
+            add("domains", domains)
+        }
+
+        ToolResult.text(describeSummary(matched.size, counts.size, shown), json)
     }
 
     private fun describe(matched: Int, buffered: Int, selected: List<DnsEvent>): String {
@@ -214,6 +404,31 @@ class DnsEventsTool(
         }.trimEnd()
     }
 
+    private fun describeSummary(matched: Int, domainsTotal: Int, shown: List<DomainCount>): String = buildString {
+        append("DNS summary: ").append(matched).append(" matched queries on ")
+        append(domainsTotal).append(" domains, ").append(shown.size).append(" shown (most queries first)\n")
+
+        if (shown.isEmpty()) {
+            append("Nothing to show: the tunnel captures DNS only and stores nothing when it is " +
+                "not running.")
+        }
+
+        shown.forEach { entry ->
+            append(entry.queries).append(" queries ").append(entry.domain)
+            append(" [").append(entry.types.joinToString(",")).append(']')
+
+            if (entry.failures > 0) append(" failed=").append(entry.failures)
+
+            append(" max=").append(entry.maxMs).append("ms")
+            append(" avg=").append(entry.totalMs / entry.queries.coerceAtLeast(1)).append("ms")
+
+            if (entry.categories.isNotEmpty()) append(" category=").append(entry.categories.joinToString(","))
+            if (entry.apps.isNotEmpty()) append(" apps=").append(entry.apps.joinToString(","))
+
+            append('\n')
+        }
+    }.trimEnd()
+
     private fun DnsEvent.toJson(): JsonObject = JsonObject().apply {
         addProperty("ts", timestamp)
         addProperty("qname", qname)
@@ -236,8 +451,61 @@ class DnsEventsTool(
         add(key, if (value == null) JsonNull.INSTANCE else JsonPrimitive(value))
     }
 
+    /** Mutable per-domain accumulator: one object per distinct name, not one per event. */
+    private class DomainCount(val domain: String) {
+        var queries = 0
+        var failures = 0
+        var maxMs = 0L
+        var totalMs = 0L
+        var lastSeen = 0L
+        val types = LinkedHashSet<String>(4)
+        val categories = LinkedHashSet<String>(2)
+        val apps = LinkedHashSet<String>(2)
+
+        fun toJson(): JsonObject = JsonObject().apply {
+            addProperty("domain", domain)
+            addProperty("queries", queries)
+            addProperty("failures", failures)
+            addProperty("last_ts", lastSeen)
+            addProperty("max_ms", maxMs)
+            addProperty("avg_ms", totalMs / queries.coerceAtLeast(1))
+            add("types", JsonArray().apply { types.forEach { add(it) } })
+            add("categories", JsonArray().apply { categories.forEach { add(it) } })
+            add("apps", JsonArray().apply { apps.forEach { add(it) } })
+        }
+    }
+
     private companion object {
         const val DEFAULT_LIMIT = 100
         const val MAX_LIMIT = 1000
+        const val MAX_APPS_PER_DOMAIN = 3
+
+        const val ORDER_NEWEST = "newest"
+        const val ORDER_OLDEST = "oldest"
+
+        /** Record type names the capture can produce (see [DnsCodec.typeName]). */
+        val QTYPE_BY_NAME: Map<String, Int> = mapOf(
+            "A" to DnsCodec.TYPE_A,
+            "NS" to DnsCodec.TYPE_NS,
+            "CNAME" to DnsCodec.TYPE_CNAME,
+            "SOA" to DnsCodec.TYPE_SOA,
+            "PTR" to DnsCodec.TYPE_PTR,
+            "MX" to DnsCodec.TYPE_MX,
+            "TXT" to DnsCodec.TYPE_TXT,
+            "AAAA" to DnsCodec.TYPE_AAAA,
+            "SRV" to DnsCodec.TYPE_SRV,
+            "NAPTR" to DnsCodec.TYPE_NAPTR,
+            "HTTPS" to DnsCodec.TYPE_HTTPS,
+        )
+
+        /** Response codes an agent asks about by name. */
+        val RCODE_BY_NAME: Map<String, Int> = mapOf(
+            "NOERROR" to 0,
+            "FORMERR" to 1,
+            "SERVFAIL" to 2,
+            "NXDOMAIN" to 3,
+            "NOTIMP" to 4,
+            "REFUSED" to 5,
+        )
     }
 }

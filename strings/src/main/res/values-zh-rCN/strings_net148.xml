@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HTTP 代理抓包：列表行取值，以及手动修复遗留的系统代理 -->
+    <string name="http_proxy_row_error">错误</string>
+    <string name="http_proxy_row_none">-</string>
+    <string name="http_proxy_size_bytes">%d B</string>
+    <string name="http_proxy_size_kb">%.1f KB</string>
+    <string name="http_proxy_size_mb">%.1f MB</string>
+    <string name="http_proxy_size_gb">%.2f GB</string>
+    <string name="http_proxy_duration_ms">%d ms</string>
+    <string name="http_proxy_duration_seconds">%.2f 秒</string>
+    <string name="http_proxy_duration_minutes">%.1f 分钟</string>
+    <string name="http_proxy_repair">恢复系统代理</string>
+    <string name="http_proxy_repair_done">已恢复系统代理</string>
+    <string name="http_proxy_repair_failed">无法恢复系统代理</string>
+
+    <!-- 布局检查：转储中没有类名的节点 -->
+    <string name="ui_inspect_unknown_node">（未知）</string>
+</resources>

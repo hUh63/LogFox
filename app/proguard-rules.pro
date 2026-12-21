@@ -39,3 +39,11 @@
 -dontwarn com.flyfishxu.kadb.**
 # javax.security.auth.Destroyable is not on every Android release
 -dontwarn javax.security.auth.**
+
+# Release builds only plant a Warn/Error Timber tree, so verbose/debug calls do nothing.
+# Letting R8 drop them also drops the string concatenation that built their arguments, which
+# matters on the logcat hot path of a log viewer.
+-assumenosideeffects class timber.log.Timber {
+    public static void v(...);
+    public static void d(...);
+}

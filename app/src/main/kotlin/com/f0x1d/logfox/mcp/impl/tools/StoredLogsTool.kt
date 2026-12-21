@@ -29,7 +29,9 @@ class StoredLogsTool(
     override val description: String =
         "Inspect LogFox stored logs (crash dumps, recordings and exports under files/crashes, " +
             "files/recordings and files/exports). Call with list_only=true to get the file " +
-            "inventory, then call again with path=<file> to read one file. Without arguments " +
+            "inventory, then call again with path=<file> to read one file. With path, " +
+            "start_line (0-based) and line_count read just that slice of a big file instead of " +
+            "the whole thing; the answer carries next_start_line for paging. Without arguments " +
             "it returns everything (capped), which is rarely what you want."
 
     override val inputSchema: JsonObject = JsonObject().apply {
@@ -57,6 +59,29 @@ class StoredLogsTool(
                     },
                 )
                 add(
+                    "start_line",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "First line to return, 0-based (default 0). Only for path reads: a " +
+                                "big log is read a slice at a time instead of in one answer",
+                        )
+                        addProperty("default", 0)
+                    },
+                )
+                add(
+                    "line_count",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "How many lines to return from start_line (default 0 = to the end)",
+                        )
+                        addProperty("default", 0)
+                    },
+                )
+                add(
                     "max_chars",
                     JsonObject().apply {
                         addProperty("type", "integer")
@@ -73,14 +98,30 @@ class StoredLogsTool(
         "path" to prop("string"),
         "size" to prop("integer"),
         "truncated" to prop("boolean"),
+        "start_line" to prop("integer"),
+        "lines" to prop("integer"),
+        "next_start_line" to prop("integer"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
         val maxChars = (params.intOrNull("max_chars") ?: DEFAULT_MAX_CHARS).coerceIn(1_000, MAX_TOTAL_CHARS)
         val requestedPath = params.stringOrNull("path")?.takeIf { it.isNotBlank() }
 
+        val startLine = params.intOrNull("start_line") ?: 0
+        val lineCount = params.intOrNull("line_count") ?: 0
+
+        // A negative range can never be honoured: answer with what it should have been instead
+        // of silently reading from the top, which would look like the range worked
+        if (startLine < 0) {
+            return ToolResult.Error("start_line must be 0 or more.", badRequest = true)
+        }
+
+        if (lineCount < 0) {
+            return ToolResult.Error("line_count must be 0 or more (0 = to the end of the file).", badRequest = true)
+        }
+
         when {
-            requestedPath != null -> readOne(requestedPath, maxChars)
+            requestedPath != null -> readOne(requestedPath, maxChars, startLine, lineCount)
             params.booleanOrNull("list_only") -> listFiles()
             else -> readAll(maxChars)
         }
@@ -153,14 +194,35 @@ class StoredLogsTool(
         )
     }
 
-    private fun readOne(path: String, maxChars: Int): ToolResult {
+    private fun readOne(path: String, maxChars: Int, startLine: Int, lineCount: Int): ToolResult {
         val file = resolve(path)
             ?: return ToolResult.Error(
                 "No such file: $path. Call with list_only=true to see the available files.",
                 badRequest = true,
             )
 
-        val text = readLimited(file, maxChars)
+        // No range asked for: the whole-file path stays exactly as it was
+        if (startLine == 0 && lineCount == 0) {
+            val text = readLimited(file, maxChars)
+
+            return ToolResult.text(
+                text,
+                JsonObject().apply {
+                    addProperty("path", file.relativeTo(context.filesDir).path)
+                    addProperty("size", file.length())
+                    addProperty("modified", file.lastModified())
+                    addProperty("truncated", text.length >= maxChars)
+                },
+            )
+        }
+
+        val range = readLineRange(file, startLine, lineCount, maxChars)
+
+        val text = if (range.text.isEmpty()) {
+            "No lines in that range: the file has no line $startLine."
+        } else {
+            range.text
+        }
 
         return ToolResult.text(
             text,
@@ -168,10 +230,98 @@ class StoredLogsTool(
                 addProperty("path", file.relativeTo(context.filesDir).path)
                 addProperty("size", file.length())
                 addProperty("modified", file.lastModified())
-                addProperty("truncated", text.length >= maxChars)
+                addProperty("start_line", startLine)
+                addProperty("lines", range.lines)
+                addProperty("truncated", range.truncated)
+
+                // Paging hint: absent on the last slice, so a caller knows it is done
+                if (range.nextStartLine >= 0) addProperty("next_start_line", range.nextStartLine)
             },
         )
     }
+
+    /**
+     * Reads one line window of a file.
+     *
+     * A stored log can be tens of MB (a long recording) and a request that reads all of it only
+     * to cut it at `max_chars` wasted the read and the memory. The window skips the lines before
+     * [startLine] without accumulating them and stops at [lineCount] lines / [maxChars] chars /
+     * [MAX_READ_BYTES] bytes of input, whichever comes first.
+     */
+    private fun readLineRange(file: File, startLine: Int, lineCount: Int, maxChars: Int): LineRange {
+        val capacity = minOf(maxChars.toLong(), file.length().coerceAtLeast(1L)).toInt().coerceAtLeast(1_024)
+        val builder = StringBuilder(capacity)
+
+        var index = 0
+        var taken = 0
+        var chars = 0
+        var bytes = 0L
+        var truncated = false
+        var more = false
+
+        try {
+            file.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+
+                    bytes += line.length + 1
+
+                    if (index < startLine) {
+                        index++
+
+                        if (bytes > MAX_READ_BYTES) {
+                            truncated = true
+                            break
+                        }
+
+                        continue
+                    }
+
+                    if (lineCount > 0 && taken >= lineCount) {
+                        more = true
+                        break
+                    }
+
+                    if (chars + line.length + 1 > maxChars) {
+                        truncated = true
+                        more = true
+                        break
+                    }
+
+                    if (taken > 0) builder.append('\n')
+
+                    builder.append(line)
+
+                    chars += line.length + 1
+                    taken++
+                    index++
+
+                    if (bytes > MAX_READ_BYTES) {
+                        truncated = true
+                        more = true
+                        break
+                    }
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A file that vanished or cannot be decoded: return what was read so far, the same
+            // way the whole-file path reports a read error inside the text
+            builder.append("\n[read error] ").append(e.message)
+            truncated = true
+        }
+
+        return LineRange(
+            text = builder.toString(),
+            lines = taken,
+            nextStartLine = if (more) startLine + taken else -1,
+            truncated = truncated,
+        )
+    }
+
+    /** One line window: the text, how many lines it holds, and where the next one starts. */
+    private class LineRange(val text: String, val lines: Int, val nextStartLine: Int, val truncated: Boolean)
 
     private fun readAll(maxChars: Int): ToolResult {
         val builder = StringBuilder()
@@ -282,5 +432,8 @@ class StoredLogsTool(
         const val MAX_TOTAL_CHARS = 400_000
         const val DEFAULT_MAX_CHARS = 200_000
         const val MAX_LISTED_FILES = 500
+
+        /** Hard cap on the input bytes one line-window read may touch (skip included). */
+        const val MAX_READ_BYTES = 4L * 1024 * 1024
     }
 }

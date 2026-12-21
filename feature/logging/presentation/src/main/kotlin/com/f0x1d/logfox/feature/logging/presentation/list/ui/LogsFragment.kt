@@ -28,6 +28,7 @@ import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
+import com.f0x1d.logfox.core.context.shareUriIntent
 import com.f0x1d.logfox.core.copy.copyText
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
 import com.f0x1d.logfox.core.ui.icons.Icons
@@ -63,8 +64,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.f0x1d.logfox.feature.logging.presentation.list.LogSearchMode
 import java.util.Locale
@@ -231,6 +234,9 @@ internal class LogsFragment :
             },
             onCopyClick = { item ->
                 send(LogsCommand.CopyLog(item.logLineId))
+            },
+            onShareClick = { item ->
+                send(LogsCommand.ShareLog(item.logLineId))
             },
             onCreateFilterClick = { item ->
                 send(LogsCommand.CreateFilterFromLog(item.logLineId))
@@ -437,6 +443,16 @@ internal class LogsFragment :
             setClickListenerOn(R.id.export_selected_item) {
                 send(LogsCommand.ExportSelectedClicked)
             }
+            // Grouped entries live in a sub menu: Menu.findItem() only looks at the top level,
+            // so they are resolved through the parent's subMenu (same as notes/tools below)
+            findItem(R.id.share_menu_item)?.subMenu?.apply {
+                setClickListenerOn(R.id.share_as_text_item) {
+                    send(LogsCommand.ShareLogsAsText)
+                }
+                setClickListenerOn(R.id.share_as_file_item) {
+                    send(LogsCommand.ShareLogsAsFile)
+                }
+            }
             // Menu.findItem() only looks at the top level, so grouped entries have to be
             // resolved through their parent's sub menu - a plain findItem().setOnMenuItem
             // ClickListener() silently did nothing for them
@@ -467,6 +483,21 @@ internal class LogsFragment :
                 setClickListenerOn(R.id.ui_inspect_item) {
                     openToolScreen("com.f0x1d.logfox.uiinspect.UiInspectActivity")
                 }
+                setClickListenerOn(R.id.activity_chain_item) {
+                    openToolScreen("com.f0x1d.logfox.activitychain.ActivityChainActivity")
+                }
+                setClickListenerOn(R.id.pcap_import_item) {
+                    openToolScreen("com.f0x1d.logfox.pcap.PcapImportActivity")
+                }
+                setClickListenerOn(R.id.sensitive_item) {
+                    openToolScreen("com.f0x1d.logfox.sensitive.SensitiveActivity")
+                }
+                setClickListenerOn(R.id.adb_selfcheck_item) {
+                    openToolScreen("com.f0x1d.logfox.adb.AdbSelfCheckActivity")
+                }
+                setClickListenerOn(R.id.crash_selfcheck_item) {
+                    openToolScreen("com.f0x1d.logfox.crashselfcheck.CrashSelfTestActivity")
+                }
                 setClickListenerOn(R.id.save_current_log_item) {
                     send(LogsCommand.SaveCurrentLogsClicked)
                 }
@@ -489,7 +520,15 @@ internal class LogsFragment :
         logsRecycler.layoutManager = LinearLayoutManager(requireContext())
         logsRecycler.itemAnimator = null
         logsRecycler.recycledViewPool.setMaxRecycledViews(0, 50)
+        // The list always fills its parent and its rows never change the size of the list, so
+        // the layout pass can skip the "measure the adapters' data" request on every notify
+        logsRecycler.setHasFixedSize(true)
         logsRecycler.adapter = adapter
+
+        // The fast-scroll thumb is a view of this list: a re-created view is a new thumb and has
+        // to be given the (same) recycler again
+        fastScrollBar.attach(logsRecycler)
+        fastScrollBar.onDragStateChanged = { dragging -> onFastScrollDragChanged(dragging) }
 
         // Whether the list was following the tail is part of the screen state, not of the
         // view: a rotation must not pull a user who was reading history back to the newest
@@ -534,6 +573,12 @@ internal class LogsFragment :
                 }
 
                 override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    // While the fast-scroll thumb is held the position belongs to the finger, not
+                    // to the tail: flipping the flag here would make the next arriving row scroll
+                    // the list back to the end under the finger. The thumb reports the end of the
+                    // drag instead (see onFastScrollDragChanged)
+                    if (fastScrollBar.isDragging) return
+
                     // Back at the tail means everything on screen has been read: drop the
                     // "N new lines" counter and re-anchor the follow position
                     followTail = !recyclerView.canScrollVertically(1)
@@ -590,6 +635,7 @@ internal class LogsFragment :
         runCatching { statsDialog?.dismiss() }
         statsDialog = null
         statsTextView = null
+        lastStatsLogs = null
 
         super.onDestroyView()
     }
@@ -607,11 +653,20 @@ internal class LogsFragment :
         runCatching {
             val domain = viewModel.domainState.value
             val lastLineTime = domain.logs.lastOrNull()?.dateAndTime ?: 0L
-            val silentFor = System.currentTimeMillis() - lastLineTime
+            // A wall clock that was moved backwards makes the difference negative: clamping it
+            // keeps "silent for" an age, not a random number
+            val silentFor = (System.currentTimeMillis() - lastLineTime).coerceAtLeast(0L)
 
             // "Paused" only means "do not follow the tail" now - it is not a request to stop
-            // collecting, so a silently wedged pipeline is healed regardless of it
-            if (lastLineTime > 0L && silentFor > STALE_RESTART_MS) {
+            // collecting, so a silently wedged pipeline is healed regardless of it.
+            //
+            // An age of more than a day is a clock jump (the line was collected "yesterday" while
+            // the device was off, or the user changed the date), not a pipeline that just went
+            // silent - restarting logcat there would throw away a buffer that is perfectly fine.
+            if (lastLineTime > 0L &&
+                silentFor > STALE_RESTART_MS &&
+                silentFor <= CLOCK_JUMP_IGNORE_MS
+            ) {
                 Log.w(LOGS_LOG_TAG, "log pipeline silent for ${silentFor}ms, restarting collection")
                 loggingServiceDelegate.restartLogging()
             } else {
@@ -714,6 +769,32 @@ internal class LogsFragment :
     private fun resumeIfPaused() {
         if (viewModel.domainState.value.paused) {
             send(LogsCommand.Resume)
+        }
+    }
+
+    /**
+     * The fast-scroll thumb was grabbed ([dragging] = true) or released.
+     *
+     * The thumb scrolls the list with `scrollToPositionWithOffset`, i.e. the rows keep their
+     * reading position and no follow logic runs; releasing it at the bottom is the same "I am at
+     * the tail" state as scrolling there by hand, so the tail-follow (and the unread chip
+     * bookkeeping that goes with it) resumes exactly as it does after a normal scroll.
+     */
+    private fun onFastScrollDragChanged(dragging: Boolean) {
+        if (dragging) {
+            // An arriving row must not pull the list back to the end under the finger
+            followTail = false
+            return
+        }
+
+        followTail = !binding.logsRecycler.canScrollVertically(1)
+
+        if (followTail) {
+            binding.newLogsChip.isVisible = false
+            lastNewLogsCount = 0L
+            // Read from the store: the mapped state lags behind and the anchor must not be a
+            // stale counter
+            followedAppendedTotal = viewModel.domainState.value.appendedTotal
         }
     }
 
@@ -882,6 +963,9 @@ internal class LogsFragment :
     private var statsTextView: TextView? = null
     private var statsJob: Job? = null
 
+    /** Row list the statistics were last computed for; see refreshStatsDialog. */
+    private var lastStatsLogs: List<LogLineItem>? = null
+
     /** Pending deferred number-only summary refresh (see processQueryAndFilters). */
     private var summaryRefreshJob: Job? = null
     private var pendingSummaryLevels: Set<LogLevel>? = null
@@ -919,6 +1003,7 @@ internal class LogsFragment :
                 statsJob = null
                 statsTextView = null
                 statsDialog = null
+                lastStatsLogs = null
             }
             .show()
 
@@ -938,6 +1023,12 @@ internal class LogsFragment :
         val context = context ?: return
         val logs = lastVisibleLogs
 
+        // render() runs several times a second; without this guard every tick restarted the
+        // statistics of a list that had not changed at all
+        if (logs === lastStatsLogs) return
+
+        lastStatsLogs = logs
+
         statsJob?.cancel()
         statsJob = viewLifecycleOwner.lifecycleScope.launch {
             val text = withContext(Dispatchers.Default) {
@@ -950,7 +1041,15 @@ internal class LogsFragment :
         }
     }
 
-    private fun formatLogsStats(context: android.content.Context, logs: List<LogLineItem>): String {
+    /**
+     * Counts the rows on screen.
+     *
+     * A suspend function that checks for cancellation every few thousand rows: the dialog is
+     * recomputed on every tick and cancels the previous computation, which for a 40k-row list
+     * kept running to the end (the loop never yielded) - so a busy buffer had as many statistics
+     * passes running as it had ticks, all of them on the default dispatcher.
+     */
+    private suspend fun formatLogsStats(context: android.content.Context, logs: List<LogLineItem>): String {
         val total = logs.size
         if (total == 0) return context.getString(Strings.all_logs_were_filtered_out)
 
@@ -958,7 +1057,11 @@ internal class LogsFragment :
         val tags = HashMap<String, Int>()
         val packages = HashMap<String, Int>()
 
+        var processed = 0
+
         for (item in logs) {
+            if (processed++ % STATS_CANCELLATION_STRIDE == 0) coroutineContext.ensureActive()
+
             levels[item.level.ordinal]++
             tags.merge(item.tag, 1, Int::plus)
             item.packageName?.let { packages.merge(it, 1, Int::plus) }
@@ -1095,7 +1198,10 @@ internal class LogsFragment :
                 items = items,
                 paused = domain.paused,
                 levelsChanged = levelsChanged,
-                appendedTotal = domain.appendedTotal,
+                // The counter from the mapped state this render is for: it is part of the view
+                // state, so a tick whose rows all got filtered out still reaches this render and
+                // the "N new lines" chip keeps counting
+                appendedTotal = state.appendedTotal,
             )
         }
         step("query_and_filters") {
@@ -1240,6 +1346,22 @@ internal class LogsFragment :
 
             is LogsSideEffect.LaunchExportPicker -> {
                 exportLogsLauncher.launch(sideEffect.filename)
+            }
+
+            is LogsSideEffect.LaunchShareText -> {
+                // Built here rather than through the shared Context.shareIntent() helper: the
+                // text share carries the subject the receiving app shows as its title
+                shareText(sideEffect.text)
+            }
+
+            is LogsSideEffect.LaunchShareFile -> {
+                // core/context adds EXTRA_STREAM + FLAG_GRANT_READ_URI_PERMISSION and opens the
+                // chooser; without the flag the receiver gets a SecurityException
+                requireContext().shareUriIntent(sideEffect.uri, "text/plain")
+            }
+
+            is LogsSideEffect.ShowShareFailed -> {
+                snackbar(Strings.share_failed)
             }
 
             is LogsSideEffect.LaunchSaveCurrentPicker -> {
@@ -1493,6 +1615,8 @@ internal class LogsFragment :
         visibleOnlyInDefault(R.id.notes_menu_item)
         visibleOnlyInDefault(R.id.tools_menu_item)
         visibleOnlyInDefault(R.id.exit_item)
+        // The share group is deliberately in neither list: it acts on the selection while
+        // selecting and on the visible rows otherwise, so it has to stay on screen in both
 
         title = when {
             selecting -> resources.getQuantityString(Plurals.selected_count, count, count)
@@ -1647,6 +1771,34 @@ internal class LogsFragment :
         }
     }
 
+    /**
+     * Opens the system share sheet with [text] as plain text.
+     *
+     * The intent is built here instead of going through `Context.shareIntent()`: this one also
+     * carries EXTRA_SUBJECT, which mail and note apps show as the title of the shared item.
+     */
+    private fun shareText(text: String) {
+        // The effect is delivered only while the view is there, but a chooser started from a
+        // detached fragment would throw inside the failure handler below as well
+        if (view == null) return
+
+        runCatching {
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+                putExtra(Intent.EXTRA_SUBJECT, getString(Strings.share_subject))
+            }
+
+            startActivity(Intent.createChooser(share, getString(Strings.share)))
+        }.onFailure { throwable ->
+            // A payload the chooser cannot carry (or no app able to receive it) must not take
+            // the screen down: the share entry would look like it crashed the app
+            if (throwable is CancellationException) throw throwable
+            Log.w(LOGS_LOG_TAG, "sharing text failed", throwable)
+            snackbar(Strings.share_failed)
+        }
+    }
+
     private fun snackbar(messageRes: Int) {
         Snackbar.make(binding.root, messageRes, Snackbar.LENGTH_SHORT).show()
     }
@@ -1674,8 +1826,21 @@ private const val KEY_FOLLOWED_APPENDED_TOTAL = "logfox_followed_appended_total"
  */
 private const val STALE_RESTART_MS = 45_000L
 
+/**
+ * Ages beyond this are a clock jump, not a silent pipeline: the newest line cannot honestly be
+ * a day old while the user is looking at the screen. Skips the restart in that case.
+ */
+private const val CLOCK_JUMP_IGNORE_MS = 24 * 60 * 60 * 1000L
+
 /** Count-only summary updates are throttled to this interval; a level change applies at once. */
 private const val SUMMARY_MIN_INTERVAL_MS = 500L
+
+/**
+ * How many rows the statistics pass counts before it checks whether it was cancelled: the
+ * dialog recomputes on every tick and cancels the previous pass, which only stops if the loop
+ * looks at its coroutine state.
+ */
+private const val STATS_CANCELLATION_STRIDE = 4096
 
 /** De-bounce for mirroring the filter: one `am start` per settled change, not per frame. */
 private const val MIRROR_FILTER_DEBOUNCE_MS = 400L

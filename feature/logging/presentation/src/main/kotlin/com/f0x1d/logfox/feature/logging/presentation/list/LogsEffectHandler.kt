@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.logging.presentation.list
 
+import android.content.Context
+import com.f0x1d.logfox.core.context.asUri
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
@@ -25,6 +27,8 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetSecretsOnlyFlowUs
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.SetLogsLevelFiltersUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetLogFileExtensionUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.CreateRecordingFromLinesUseCase
+import com.f0x1d.logfox.feature.strings.Strings
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import timber.log.Timber
 import kotlinx.coroutines.CoroutineDispatcher
@@ -33,6 +37,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.inject.Inject
 
 internal class LogsEffectHandler @Inject constructor(
@@ -57,6 +65,7 @@ internal class LogsEffectHandler @Inject constructor(
     private val getLogFileExtensionUseCase: GetLogFileExtensionUseCase,
     private val dateTimeFormatter: DateTimeFormatter,
     private val setLogsLevelFiltersUseCase: SetLogsLevelFiltersUseCase,
+    @ApplicationContext private val context: Context,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : EffectHandler<LogsSideEffect, LogsCommand> {
 
@@ -203,11 +212,63 @@ internal class LogsEffectHandler @Inject constructor(
 
             is LogsSideEffect.FormatAndCopyLogs -> {
                 // Same as export: formatting thousands of lines belongs on the IO thread, and
-                // one settings snapshot beats 8 preference reads per line
+                // one settings snapshot beats 8 preference reads per line. The joined text is
+                // streamed into a single pre-sized buffer instead of building a list of every
+                // formatted line first (that was twice the memory of the clipboard payload).
                 val formattedText = withContext(ioDispatcher) {
-                    formatLogLineUseCase(effect.lines).joinToString("\n")
+                    formatLogLineUseCase.formatText(effect.lines)
                 }
                 onCommand(LogsCommand.CopyFormattedText(formattedText))
+            }
+
+            is LogsSideEffect.FormatAndShareLog -> {
+                // A single line: the same formatter the copy entry uses, so "copy" and "share"
+                // of one row can never produce different text
+                val formattedText = formatLogLineUseCase(logLine = effect.logLine)
+                onCommand(LogsCommand.ShareFormattedText(formattedText))
+            }
+
+            is LogsSideEffect.FormatAndShareLogs -> {
+                // Formatting belongs on the IO thread (see the copy path). The line cap is what
+                // "share as text" needs and the clipboard does not: the text travels through a
+                // binder transaction, and a payload of a few hundred thousand lines simply does
+                // not fit into it - the share sheet then throws and nothing is shared at all.
+                runCatching {
+                    val lines = effect.lines
+                    val truncated = lines.size > SHARE_TEXT_MAX_LINES
+
+                    val formattedText = withContext(ioDispatcher) {
+                        val text = formatLogLineUseCase.formatText(lines.take(SHARE_TEXT_MAX_LINES))
+
+                        if (truncated) {
+                            text + "\n" + context.getString(
+                                Strings.share_text_truncated,
+                                lines.size - SHARE_TEXT_MAX_LINES,
+                            )
+                        } else {
+                            text
+                        }
+                    }
+
+                    onCommand(LogsCommand.ShareFormattedText(formattedText))
+                }.onFailure { throwable ->
+                    if (throwable is CancellationException) throw throwable
+                    Timber.w(throwable, "Logs effect failed")
+                    onCommand(LogsCommand.ShareFailed)
+                }
+            }
+
+            is LogsSideEffect.WriteLogsForShare -> {
+                runCatching {
+                    val uri = withContext(ioDispatcher) {
+                        writeShareFile(effect.lines).asUri(context)
+                    }
+                    onCommand(LogsCommand.ShareFileReady(uri))
+                }.onFailure { throwable ->
+                    if (throwable is CancellationException) throw throwable
+                    Timber.w(throwable, "Logs effect failed")
+                    onCommand(LogsCommand.ShareFailed)
+                }
             }
 
             is LogsSideEffect.ClearLogs -> {
@@ -227,9 +288,69 @@ internal class LogsEffectHandler @Inject constructor(
         }
     }
 
+    /**
+     * Writes [lines] into `cacheDir/share/logfox-<yyyyMMdd-HHmmss>.txt`.
+     *
+     * Callers run this on the IO dispatcher. The file is what "share as file" hands to the
+     * receiving app through the app's FileProvider (`${applicationId}.provider`, see
+     * `res/xml/file_paths.xml`), so it has to live in a directory the provider exposes.
+     */
+    private fun writeShareFile(lines: List<LogLine>): File {
+        val directory = File(context.cacheDir, SHARE_DIRECTORY_NAME)
+        directory.mkdirs()
+
+        // The cache is a hand-over area, not storage: without pruning, every share of a long
+        // list stayed behind (tens of megabytes each) until the system reclaimed the cache
+        pruneShareFiles(directory)
+
+        val timestamp = SimpleDateFormat(SHARE_FILE_TIME_PATTERN, Locale.US).format(Date())
+        val file = File(directory, "$SHARE_FILE_PREFIX-$timestamp.txt")
+
+        file.bufferedWriter().use { writer ->
+            var first = true
+
+            // One formatted line at a time: the list variant kept every string of the whole
+            // selection alive while the file was being written
+            formatLogLineUseCase.formatSequence(lines.asSequence()).forEach { line ->
+                if (!first) writer.write("\n")
+
+                writer.write(line)
+                first = false
+            }
+        }
+
+        return file
+    }
+
+    /** Keeps only the newest [SHARE_KEEP_FILES] files of the share directory. */
+    private fun pruneShareFiles(directory: File) {
+        val files = directory.listFiles() ?: return
+
+        if (files.size <= SHARE_KEEP_FILES) return
+
+        files.sortedByDescending { it.lastModified() }
+            .drop(SHARE_KEEP_FILES)
+            .forEach { file -> runCatching { file.delete() } }
+    }
+
     private companion object {
         /** Delay before re-subscribing a combine whose upstream completed exceptionally. */
         const val LOGS_RELOAD_RETRY_MS = 1_000L
+
+        /** Sub directory of `cacheDir` the "share as file" text is written to. */
+        const val SHARE_DIRECTORY_NAME = "share"
+
+        const val SHARE_FILE_PREFIX = "logfox"
+        const val SHARE_FILE_TIME_PATTERN = "yyyyMMdd-HHmmss"
+
+        /** Share files kept in the cache directory; older ones are deleted before a new share. */
+        const val SHARE_KEEP_FILES = 5
+
+        /**
+         * Line cap of "share as text". The text has to fit into the binder transaction of the
+         * share sheet (~1 MB); 2000 formatted lines stay well below that.
+         */
+        const val SHARE_TEXT_MAX_LINES = 2_000
     }
 
     /** The query inputs, bundled so `combine` stays within its five-flow limit. */

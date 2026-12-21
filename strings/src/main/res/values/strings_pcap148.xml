@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pcap_import_title">PCAP analysis</string>
+    <string name="pcap_import_choose">Choose file</string>
+    <string name="pcap_import_cancel">Cancel</string>
+    <string name="pcap_import_clear">Clear</string>
+    <string name="pcap_import_hint">Pick a .pcap or .pcapng file (for example one exported by PCAPdroid). The file is parsed offline on this device: no capture is started and nothing leaves the phone.</string>
+    <string name="pcap_import_empty">No capture imported yet</string>
+    <string name="pcap_import_filter_all">All</string>
+    <string name="pcap_import_filter_dns">DNS</string>
+    <string name="pcap_import_filter_http">HTTP</string>
+    <string name="pcap_import_filter_tcp">TCP</string>
+    <string name="pcap_import_progress">Reading %1$s · %2$d packets…</string>
+    <string name="pcap_import_progress_unknown">Reading · %1$d packets…</string>
+    <string name="pcap_import_stats">%1$d packets · %2$d IPs · %3$d DNS · %4$d HTTP · %5$d TCP streams</string>
+    <string name="pcap_import_stats_range">%1$s – %2$s</string>
+    <string name="pcap_import_failed">The import failed: %1$s</string>
+    <string name="pcap_import_no_picker">No file picker is available on this device</string>
+    <string name="pcap_detail_title">Details</string>
+    <string name="pcap_detail_close">Close</string>
+    <string name="pcap_kind_dns">DNS</string>
+    <string name="pcap_kind_http">HTTP</string>
+    <string name="pcap_kind_tcp">TCP</string>
+    <string name="pcap_row_dns_query">query</string>
+    <string name="pcap_row_dns_answer">answer</string>
+    <string name="pcap_row_dns_no_answer">no answer</string>
+    <string name="pcap_row_dns_rcode">rcode %1$d</string>
+    <string name="pcap_row_stream">%1$d packets · %2$s</string>
+</resources>

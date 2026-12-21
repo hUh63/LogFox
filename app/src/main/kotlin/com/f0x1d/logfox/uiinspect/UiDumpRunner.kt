@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
+import java.util.UUID
 
 /**
  * Dumps the current screen through the terminal the user already picked (Root / Shizuku / ADB)
@@ -70,9 +71,16 @@ class UiDumpRunner(
 
         const val EXIT_FAILED: Int = -1
 
-        const val DUMP_PATH: String = "/data/local/tmp/logfox_ui.xml"
+        /**
+         * One dump at a time per process: `uiautomator` can only run one instance, and the
+         * mutex used to live on the instance - `UiInspectActivity` and the `ui_dump` MCP tool
+         * each built their own runner, so the two could dump at the same time and one of them
+         * failed with "could not get idle state" (or read the other one's file).
+         */
+        val DUMP_LOCK: Mutex = Mutex()
 
-        const val LOG_PATH: String = "/data/local/tmp/logfox_ui.log"
+        /** `/data/local/tmp` is written by the shell uid and readable by everyone: keep it short. */
+        const val TMP_PREFIX: String = "/data/local/tmp/logfox_ui_"
 
         const val MAX_MESSAGE_CHARS: Int = 400
 
@@ -94,14 +102,20 @@ class UiDumpRunner(
          *   binder transaction (Shizuku), whose ~1 MB cap would kill the user service and turn a
          *   too-big screen into "the terminal returned nothing".
          */
-        const val SCRIPT: String =
-            "F=$DUMP_PATH; L=$LOG_PATH; rm -f \$F \$L; uiautomator dump \$F >\$L 2>&1; " +
+        fun script(suffix: String): String =
+            "F=${TMP_PREFIX}$suffix.xml; L=${TMP_PREFIX}$suffix.log; " +
+                "rm -f \$F \$L; uiautomator dump \$F >\$L 2>&1; " +
                 "cat \$L 2>/dev/null; echo; S=\$(cat \$F 2>/dev/null | wc -c); " +
                 "if [ \"\${S:-0}\" -gt $MAX_XML_BYTES ]; then echo \"$TOO_LARGE_MARK \$S\"; " +
                 "else cat \$F 2>/dev/null; fi; rm -f \$F \$L"
-    }
 
-    private val lock = Mutex()
+        /**
+         * A fresh, unguessable file name per attempt. The fixed `logfox_ui.xml` was predictable:
+         * another app (the directory is world writable) could leave a symlink there and the dump
+         * - which runs as the shell uid - would have written the hierarchy into it.
+         */
+        fun dumpSuffix(): String = UUID.randomUUID().toString().replace("-", "").take(12)
+    }
 
     private val WHITESPACE: Regex = Regex("\\s+")
 
@@ -109,7 +123,7 @@ class UiDumpRunner(
      * @return the parsed dump, or a [Result.Error] describing why there is none. Never throws:
      *   a broken terminal / a dying binder comes back as a readable message.
      */
-    suspend fun dump(): Result = lock.withLock { dumpLocked() }
+    suspend fun dump(): Result = DUMP_LOCK.withLock { dumpLocked() }
 
     private suspend fun dumpLocked(): Result {
         val terminal: Terminal = runCatching { getSelectedTerminalUseCase.invoke() }.getOrNull()
@@ -148,7 +162,7 @@ class UiDumpRunner(
     private suspend fun attempt(terminal: Terminal): Attempt {
         val executed: TerminalResult? = withTimeoutOrNull(TIMEOUT_MS) {
             try {
-                terminal.executeNow("sh", "-c", SCRIPT)
+                terminal.executeNow("sh", "-c", script(dumpSuffix()))
             } catch (cancellation: CancellationException) {
                 // A cancelled caller must stay cancelled - swallowing it here would keep the
                 // activity's coroutine alive after it was cancelled

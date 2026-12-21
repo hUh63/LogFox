@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="activity_chain_title">Activity chain</string>
+    <string name="activity_chain_search_hint">Filter package</string>
+    <string name="activity_chain_clear_all">Clear all</string>
+    <string name="activity_chain_clear_package">Clear package</string>
+    <string name="activity_chain_stats">%1$d packages · %2$d hops</string>
+    <string name="activity_chain_stats_package">%1$s · %2$d steps</string>
+    <string name="activity_chain_hint">Built from the log lines LogFox already collects: ActivityTaskManager START / Displayed lines and the kfzzs=activityName= breadcrumb some apps print. No second logcat is started.</string>
+    <string name="activity_chain_empty">No activity launches recognised yet</string>
+    <string name="activity_chain_hops_empty">No launch recorded for this package</string>
+    <string name="activity_chain_package_steps">%1$d steps</string>
+    <string name="activity_chain_package_last">%1$s · last %2$s</string>
+    <string name="activity_chain_hop_from">from %1$s</string>
+    <string name="activity_chain_hop_uid">uid %1$d</string>
+    <string name="activity_chain_hop_other_package">other package</string>
+</resources>

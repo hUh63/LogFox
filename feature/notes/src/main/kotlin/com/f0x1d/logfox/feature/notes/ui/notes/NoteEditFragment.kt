@@ -15,6 +15,7 @@ import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.notes.R
 import com.f0x1d.logfox.feature.notes.databinding.FragmentNoteEditBinding
 import com.f0x1d.logfox.feature.strings.Strings
+import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 
@@ -76,11 +77,27 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                // Collected from the live view: the saved event may arrive after a rotation,
+                // Collected from the live view: the save event may arrive after a rotation,
                 // when the fragment that started the save is gone
                 launch {
-                    viewModel.saved.collect {
-                        findNavController().popBackStack()
+                    viewModel.noteEvents.collect { event ->
+                        when (event) {
+                            NoteEditEvent.Saved -> findNavController().popBackStack()
+
+                            // The row this editor was opened for is gone: the text was stored as
+                            // a new note, and the user has to be told instead of silently
+                            // closing the editor. A toast, not a snackbar: the view that would
+                            // host the snackbar is destroyed by the navigation right after it
+                            NoteEditEvent.SavedAsNewNote -> {
+                                requireContext().toast(Strings.note_saved_as_new)
+
+                                findNavController().popBackStack()
+                            }
+
+                            // Nothing was written: the editor stays open with the text the user
+                            // typed, so the attempt can be repeated
+                            is NoteEditEvent.SaveFailed -> showMessage(event.messageRes)
+                        }
                     }
                 }
 
@@ -94,6 +111,13 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
                 }
             }
         }
+    }
+
+    /** A snackbar instead of a toast: it can be read slowly and does not block the editor. */
+    private fun showMessage(messageRes: Int) {
+        val root = _binding?.root ?: return
+
+        Snackbar.make(root, messageRes, Snackbar.LENGTH_LONG).show()
     }
 
     override fun onDestroyView() {

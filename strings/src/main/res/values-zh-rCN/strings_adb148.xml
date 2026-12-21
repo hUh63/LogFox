@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 无线 ADB 自检（启动自检、端口回写） -->
+    <string name="adb_startup_title">ADB 自检</string>
+    <string name="adb_startup_checking">正在检测无线 ADB 连接…</string>
+    <string name="adb_startup_ready">已连接到 %1$s:%2$d</string>
+    <string name="adb_startup_port_updated">端口已变化：%1$s:%2$d（原为 %3$d），新地址已保存</string>
+    <string name="adb_startup_need_pairing">没有已配对设备：请在「开发者选项 → 无线调试」里重新配对</string>
+    <string name="adb_startup_debug_off">无线调试未开启：请在开发者选项里打开「无线调试」</string>
+    <string name="adb_startup_no_network">当前没有可用网络：请先连接 Wi-Fi</string>
+    <string name="adb_startup_no_address">尚未保存地址：请在下方配对或连接</string>
+    <string name="adb_startup_scan_timeout">扫描超时：没有设备在广播无线调试服务</string>
+    <string name="adb_startup_scan_failed">发现失败：%1$s</string>
+    <string name="adb_startup_connect_failed">发现了设备但连接失败：%1$s</string>
+    <string name="adb_startup_detail">详情：%1$s</string>
+    <string name="adb_startup_saved_address">已保存地址：%1$s:%2$d</string>
+    <string name="adb_startup_saved_address_empty">尚未保存地址</string>
+    <string name="adb_startup_rescan">重新扫描</string>
+    <string name="adb_startup_scanning">正在扫描设备…</string>
+    <string name="adb_startup_found_devices">发现 %1$d 台设备：</string>
+    <string name="adb_startup_found_device">%1$s — %2$s:%3$d</string>
+    <string name="adb_startup_open_setup">配对 / 连接</string>
+    <string name="adb_startup_diag_network">网络：%1$s</string>
+    <string name="adb_startup_diag_network_yes">可用</string>
+    <string name="adb_startup_diag_network_no">不可用</string>
+    <string name="adb_startup_diag_wireless">无线调试：%1$s</string>
+    <string name="adb_startup_diag_wireless_on">已开启</string>
+    <string name="adb_startup_diag_wireless_off">未开启（或未知）</string>
+    <string name="adb_startup_diag_paired">配对状态：%1$s</string>
+    <string name="adb_startup_diag_paired_yes">已配对</string>
+    <string name="adb_startup_diag_paired_no">未配对</string>
+</resources>

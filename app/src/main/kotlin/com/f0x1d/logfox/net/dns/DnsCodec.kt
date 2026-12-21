@@ -41,6 +41,12 @@ object DnsCodec {
     private const val MAX_LABELS = 64
     private const val MAX_NAME_LENGTH = 255
 
+    /**
+     * Addresses kept from one response. A resolver answer is small; a hostile one can declare
+     * thousands of A records and the UI / MCP output would grow with it.
+     */
+    private const val MAX_ADDRESSES = 8
+
     data class Question(
         val qname: String,
         val qtype: Int,
@@ -151,10 +157,10 @@ object DnsCodec {
 
             when {
                 type == TYPE_A && klass == CLASS_IN && dataLength == 4 ->
-                    addresses.add(Ipv4.format(packet, dataStart))
+                    if (addresses.size < MAX_ADDRESSES) addresses.add(Ipv4.format(packet, dataStart, length))
 
                 type == TYPE_AAAA && klass == CLASS_IN && dataLength == 16 ->
-                    addresses.add(formatIpv6(packet, dataStart))
+                    if (addresses.size < MAX_ADDRESSES) addresses.add(formatIpv6(packet, dataStart, length))
 
                 type == TYPE_CNAME && dataLength > 0 -> {
                     val target = readName(packet, dataStart, length)
@@ -281,7 +287,7 @@ object DnsCodec {
             if (++labels > MAX_LABELS) return null
 
             if (builder.isNotEmpty()) builder.append('.')
-            builder.append(String(packet, position + 1, size, Charsets.ISO_8859_1))
+            builder.append(sanitizeLabel(packet, position + 1, size))
 
             if (builder.length > MAX_NAME_LENGTH) return null
 
@@ -291,8 +297,27 @@ object DnsCodec {
         return Name(builder.toString(), endOffset)
     }
 
-    private fun formatIpv6(packet: ByteArray, offset: Int): String {
-        if (offset + 16 > packet.size) return ""
+    /**
+     * A label as text, with every control character (and DEL) replaced by `?`.
+     *
+     * The bytes come from the network: a name full of 0x01 / 0x1B ended up as the qname of a row
+     * in the list, in the MCP output and in the log - a terminal escape sequence in there is a
+     * real problem for whoever reads the log.
+     */
+    private fun sanitizeLabel(packet: ByteArray, offset: Int, size: Int): String {
+        val label = String(packet, offset, size, Charsets.ISO_8859_1)
+
+        if (label.none { char -> isControl(char) }) return label
+
+        return buildString(label.length) {
+            label.forEach { char -> append(if (isControl(char)) '?' else char) }
+        }
+    }
+
+    private fun isControl(char: Char): Boolean = char.code < 0x20 || char.code == 0x7F
+
+    private fun formatIpv6(packet: ByteArray, offset: Int, length: Int): String {
+        if (offset < 0 || offset + 16 > length) return ""
 
         val groups = IntArray(8) {
             ((packet[offset + it * 2].toInt() and 0xFF) shl 8) or (packet[offset + it * 2 + 1].toInt() and 0xFF)

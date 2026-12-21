@@ -6,19 +6,33 @@ import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
 import com.f0x1d.logfox.feature.notes.domain.GetNoteSummariesFlowUseCase
 import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesFlowUseCase
 import com.f0x1d.logfox.feature.notes.model.NoteSummary
+import com.f0x1d.logfox.feature.notes.ui.formatRelativeTime
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 internal enum class NotesSort { UPDATED, CREATED, TITLE }
+
+/**
+ * One row of the list: the note and its already formatted time.
+ *
+ * The adapter used to call `DateUtils.getRelativeTimeSpanString` from `onBindViewHolder`, once
+ * per bind and per attachment of the row, while reading `System.currentTimeMillis()` right there
+ * - expensive, and the readable time stayed frozen at the moment the row had been bound. The
+ * time is now computed here, from a reference time that only changes once a minute.
+ */
+internal data class NoteRow(val note: NoteSummary, val timeText: String)
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 @HiltViewModel
@@ -49,13 +63,29 @@ internal class NotesViewModel @Inject constructor(
             }
         }
 
-    val notes = combine(searchedNotes, sort) { notes, order ->
-        when (order) {
+    val notes = combine(searchedNotes, sort, minuteTicker()) { notes, order, now ->
+        val sorted = when (order) {
             NotesSort.UPDATED -> notes.sortedByDescending { it.updatedAt }
             NotesSort.CREATED -> notes.sortedByDescending { it.createdAt }
             NotesSort.TITLE -> notes.sortedBy { it.title.lowercase() }
         }
+
+        sorted.map { note -> NoteRow(note, formatRelativeTime(note.updatedAt, now)) }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /**
+     * The reference time for the relative timestamps: wakes up at every minute boundary, which
+     * is the granularity [formatRelativeTime] formats with.
+     */
+    private fun minuteTicker(): Flow<Long> = flow {
+        while (true) {
+            val now = System.currentTimeMillis()
+
+            emit(now)
+
+            delay(MINUTE_MS - now % MINUTE_MS)
+        }
+    }
 
     fun setQuery(text: String) {
         query.value = text
@@ -74,6 +104,9 @@ internal class NotesViewModel @Inject constructor(
 
         /** Characters of the body shown per row. */
         const val PREVIEW_LENGTH = 200
+
+        /** Granularity of the relative timestamps in the list. */
+        const val MINUTE_MS = 60_000L
     }
 
     fun delete(noteId: Long) = viewModelScope.launch {

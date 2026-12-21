@@ -15,6 +15,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.Charset
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -65,6 +66,15 @@ class HttpProxyServer(
 
         /** A single header line longer than this is dropped instead of being buffered. */
         private const val MAX_LINE_BYTES = 8 * 1024
+
+        /**
+         * Chunked trailers forwarded before the body is rejected: a trailer section is a header
+         * block an attacker controls, so it needs the same bounds as the head itself.
+         */
+        private const val MAX_TRAILER_LINES = 32
+
+        /** Total size of the trailer section of one chunked body. */
+        private const val MAX_TRAILER_BYTES = 8 * 1024
 
         /** Bytes of a textual body kept as the preview. */
         private const val MAX_PREVIEW_BYTES = 64 * 1024
@@ -240,6 +250,14 @@ class HttpProxyServer(
         val (method, target, version) = requestLine
         val headers = parseHeaders(head)
 
+        if (headers == null) {
+            // A header line carrying a control character. Forwarding it verbatim is how a
+            // second request gets smuggled into this one upstream
+            writeSimpleResponse(clientOutput, 400, "Bad Request")
+
+            return
+        }
+
         if (method.equals("CONNECT", ignoreCase = true)) {
             handleConnect(client, clientInput, clientOutput, target, headers)
         } else {
@@ -267,6 +285,14 @@ class HttpProxyServer(
 
         val host = authority.first
         val upstreamPort = authority.second
+
+        if (isSelfTarget(host, upstreamPort)) {
+            // Loopback + our own port is this proxy: tunnelling to ourselves would spawn a
+            // connection per connection until the pool is exhausted
+            writeSimpleResponse(clientOutput, 403, "Forbidden")
+
+            return
+        }
 
         val upstream = Socket()
 
@@ -392,9 +418,37 @@ class HttpProxyServer(
             return
         }
 
+        // Framing is decided once, before a single byte is forwarded: the body has to be
+        // consumed exactly the way the upstream will read it, otherwise the leftovers become a
+        // second, attacker chosen request (CL.TE / TE.CL smuggling)
+        val reqFraming = requestFraming(headers)
+
+        if (reqFraming is Framing.Invalid) {
+            writeSimpleResponse(clientOutput, 400, "Bad Request")
+
+            return
+        }
+
+        if (reqFraming is Framing.None && mayCarryBody(method)) {
+            // "No Content-Length and no chunked" does not mean "no body": the client usually
+            // still sent one, and forwarding it as empty silently dropped it upstream
+            writeSimpleResponse(clientOutput, 411, "Length Required")
+
+            return
+        }
+
+        if (isSelfTarget(parsed.host, parsed.port)) {
+            writeSimpleResponse(clientOutput, 403, "Forbidden")
+
+            return
+        }
+
         val upstream = Socket()
 
         var error: String? = null
+
+        // What the client is answered when the exchange failed before a response started
+        var errorStatus = 502
         var statusCode: Int? = null
         var respHeaders: List<Pair<String, String>> = emptyList()
         var contentType: String? = null
@@ -414,14 +468,17 @@ class HttpProxyServer(
 
             val upstreamOutput = BufferedOutputStream(upstream.getOutputStream(), COPY_BUFFER)
 
-            upstreamOutput.write(forwardHead(method, parsed, version, headers).toByteArray(Charsets.ISO_8859_1))
+            upstreamOutput.write(
+                forwardHead(method, parsed, version, headers, reqFraming).toByteArray(Charsets.ISO_8859_1),
+            )
             upstreamOutput.flush()
 
             reqBytes = forwardBody(
                 input = clientInput,
                 output = upstreamOutput,
-                framing = requestFraming(headers),
+                framing = reqFraming,
                 preview = null,
+                errorStatus = 400,
             )
 
             upstreamOutput.flush()
@@ -435,12 +492,15 @@ class HttpProxyServer(
 
                 is HeadRead.Ok -> {
                     val code = parseStatusCode(responseHead.text)
+                    val parsedResponseHeaders = parseHeaders(responseHead.text)
 
                     if (code == null) {
                         error = "malformed status line from the upstream"
+                    } else if (parsedResponseHeaders == null) {
+                        error = "malformed headers from the upstream"
                     } else {
                         statusCode = code
-                        respHeaders = parseHeaders(responseHead.text)
+                        respHeaders = parsedResponseHeaders
                         contentType = headerValue(respHeaders, "Content-Type")
                         contentEncoding = headerValue(respHeaders, "Content-Encoding")
 
@@ -450,29 +510,42 @@ class HttpProxyServer(
 
                         val preview = if (previewAllowed) PreviewBuffer(MAX_PREVIEW_BYTES) else null
 
-                        clientOutput.write(
-                            clientResponseHead(code, responseHead.text)
-                                .toByteArray(Charsets.ISO_8859_1),
-                        )
-                        clientOutput.flush()
-                        responseStarted = true
+                        // Same rule as the request: contradictory framing from the upstream is
+                        // refused instead of rewriting the response (a chunked answer that also
+                        // carries Content-Length is a desync between us and the client)
+                        val resFraming = responseFraming(respHeaders, code, method)
 
-                        respBytes = forwardBody(
-                            input = upstreamInput,
-                            output = clientOutput,
-                            framing = responseFraming(respHeaders, code, method),
-                            preview = preview,
-                        )
+                        if (resFraming is Framing.Invalid) {
+                            error = resFraming.reason
+                        } else {
+                            clientOutput.write(
+                                clientResponseHead(code, responseHead.text, resFraming)
+                                    .toByteArray(Charsets.ISO_8859_1),
+                            )
+                            clientOutput.flush()
+                            responseStarted = true
 
-                        clientOutput.flush()
+                            respBytes = forwardBody(
+                                input = upstreamInput,
+                                output = clientOutput,
+                                framing = resFraming,
+                                preview = preview,
+                                errorStatus = 502,
+                            )
 
-                        if (preview != null) {
-                            bodyPreview = preview.text(charset)
-                            bodyTruncated = preview.truncated
+                            clientOutput.flush()
+
+                            if (preview != null) {
+                                bodyPreview = preview.text(charset)
+                                bodyTruncated = preview.truncated
+                            }
                         }
                     }
                 }
             }
+        } catch (e: FramingException) {
+            error = e.message?.takeIf { it.isNotBlank() } ?: "invalid message framing"
+            errorStatus = e.status
         } catch (e: SocketTimeoutException) {
             error = "timed out: ${describeError(e)}"
         } catch (e: Exception) {
@@ -483,14 +556,14 @@ class HttpProxyServer(
         }
 
         if (error != null && !responseStarted) {
-            runCatching { writeSimpleResponse(clientOutput, 502, "Bad Gateway") }
+            runCatching { writeSimpleResponse(clientOutput, errorStatus, reasonOf(errorStatus)) }
         }
 
         store.add(
             HttpTransaction(
                 timestamp = startedAt,
                 kind = HttpTransaction.Kind.HTTP,
-                method = method.uppercase(),
+                method = method.uppercase(Locale.ROOT),
                 scheme = parsed.scheme,
                 host = parsed.host,
                 port = parsed.port,
@@ -514,12 +587,17 @@ class HttpProxyServer(
      * The request head sent to the upstream: the same headers the client sent, minus the ones
      * that only describe the client's connection to us, with the request line rewritten to
      * origin form (`GET /path?query HTTP/1.1`) and `Connection: close` appended.
+     *
+     * The framing headers are written from [framing] instead of being copied: a client that
+     * repeats `Content-Length` or mixes it with `Transfer-Encoding` must not get a head with two
+     * of them forwarded (that is exactly the desync a smuggling attempt looks for).
      */
     private fun forwardHead(
         method: String,
         target: Target,
         version: String,
         headers: List<Pair<String, String>>,
+        framing: Framing,
     ): String = buildString {
         append(method).append(' ').append(target.pathAndQuery).append(' ').append(version).append("\r\n")
 
@@ -532,6 +610,10 @@ class HttpProxyServer(
                 name.equals("Connection", ignoreCase = true) -> Unit
                 name.equals("Keep-Alive", ignoreCase = true) -> Unit
 
+                // rewritten from the validated framing, never copied
+                name.equals("Content-Length", ignoreCase = true) -> Unit
+                name.equals("Transfer-Encoding", ignoreCase = true) -> Unit
+
                 else -> {
                     if (name.equals("Host", ignoreCase = true)) hasHost = true
 
@@ -542,8 +624,19 @@ class HttpProxyServer(
 
         if (!hasHost) append("Host: ").append(target.host).append("\r\n")
 
+        appendFramingHeader(framing)
+
         append("Connection: close\r\n")
         append("\r\n")
+    }
+
+    /** The one canonical framing header of a message, if it carries one at all. */
+    private fun StringBuilder.appendFramingHeader(framing: Framing) {
+        when (framing) {
+            is Framing.Length -> append("Content-Length: ").append(framing.bytes).append("\r\n")
+            is Framing.Chunked -> append("Transfer-Encoding: chunked\r\n")
+            else -> Unit
+        }
     }
 
     /**
@@ -552,9 +645,14 @@ class HttpProxyServer(
      * its original framing, so `Transfer-Encoding: chunked` and `Content-Length` stay as they
      * were.
      */
-    private fun clientResponseHead(statusCode: Int, upstreamHead: String): String {
+    private fun clientResponseHead(statusCode: Int, upstreamHead: String, framing: Framing): String {
         val statusLine = upstreamHead.substringBefore("\r\n")
-        val headers = parseHeaders(upstreamHead)
+        val headers = parseHeaders(upstreamHead).orEmpty()
+
+        // A message we delimit ourselves (chunked / length / until close) gets its framing
+        // rewritten from the validated [framing]. A body-less answer (HEAD, 204, 304, 1xx) keeps
+        // the headers as they were: their Content-Length describes the representation, not a body
+        val rewriteFraming = framing !is Framing.None
 
         return buildString {
             append(statusLine).append("\r\n")
@@ -565,9 +663,14 @@ class HttpProxyServer(
                     name.equals("Keep-Alive", ignoreCase = true) -> Unit
                     name.equals("Proxy-Connection", ignoreCase = true) -> Unit
 
+                    rewriteFraming && name.equals("Content-Length", ignoreCase = true) -> Unit
+                    rewriteFraming && name.equals("Transfer-Encoding", ignoreCase = true) -> Unit
+
                     else -> append(name).append(": ").append(value).append("\r\n")
                 }
             }
+
+            appendFramingHeader(framing)
 
             append("Connection: close\r\n")
             append("\r\n")
@@ -581,22 +684,96 @@ class HttpProxyServer(
         class Length(val bytes: Long) : Framing
         object Chunked : Framing
         object UntilClose : Framing
+
+        /**
+         * Contradictory or unreadable framing. Never forwarded: the caller answers 400 (request)
+         * or 502 (response) instead, because picking which of two conflicting headers to believe
+         * is exactly what a smuggling attempt relies on.
+         */
+        class Invalid(val reason: String) : Framing
     }
 
-    private fun requestFraming(headers: List<Pair<String, String>>): Framing {
-        val transferEncoding = headerValue(headers, "Transfer-Encoding")
+    /** Thrown when a body does not follow its own framing; carries the status the client gets. */
+    private class FramingException(val status: Int, message: String) : IOException(message)
 
-        if (transferEncoding != null && transferEncoding.contains("chunked", ignoreCase = true)) {
+    private fun requestFraming(headers: List<Pair<String, String>>): Framing {
+        val transferEncoding = transferEncodingStatus(headers)
+
+        if (transferEncoding is Framing.Invalid) return transferEncoding
+
+        if (transferEncoding is Framing.Chunked) {
+            if (headerValues(headers, "Content-Length").isNotEmpty()) {
+                return Framing.Invalid("both Content-Length and Transfer-Encoding")
+            }
+
             return Framing.Chunked
         }
 
-        val length = headerValue(headers, "Content-Length")?.trim()?.toLongOrNull()
+        val contentLengths = headerValues(headers, "Content-Length")
 
-        if (length != null && length >= 0) return Framing.Length(length)
+        if (contentLengths.isEmpty()) {
+            // A request without a length is treated as having no body: reading until EOF would
+            // deadlock, the client is waiting for a response while we wait for its end of stream
+            return Framing.None
+        }
 
-        // A request without a length is treated as having no body: reading until EOF would
-        // deadlock, the client is waiting for a response while we wait for its end of stream
-        return Framing.None
+        val length = parseContentLength(contentLengths)
+            ?: return Framing.Invalid("invalid Content-Length")
+
+        return Framing.Length(length)
+    }
+
+    /**
+     * `Transfer-Encoding` as a whole: [Framing.Chunked] when the only coding is chunked (the one
+     * that can be streamed through without decoding), [Framing.Invalid] when it is something
+     * else, [Framing.None] when the message carries none.
+     */
+    private fun transferEncodingStatus(headers: List<Pair<String, String>>): Framing {
+        val values = headerValues(headers, "Transfer-Encoding")
+
+        if (values.isEmpty()) return Framing.None
+
+        val codings = values
+            .flatMap { value -> value.split(',') }
+            .map { coding -> coding.trim() }
+            .filter { coding -> coding.isNotEmpty() }
+
+        // `chunked` may only be applied once and only as the last coding; a second coding
+        // (gzip beside chunked) would have to be decoded to re-frame the body, so it is refused
+        if (codings.size != 1 || !codings[0].equals("chunked", ignoreCase = true)) {
+            return Framing.Invalid("unsupported Transfer-Encoding: ${values.joinToString(" ")}")
+        }
+
+        return Framing.Chunked
+    }
+
+    /**
+     * The single length of a head. RFC 9112 allows a repeated `Content-Length` only while every
+     * value is the same number, so two different lengths, a non-number and a negative one are
+     * all rejected instead of "the first one wins".
+     */
+    private fun parseContentLength(values: List<String>): Long? {
+        var resolved: Long? = null
+
+        values.forEach { value ->
+            value.split(',').forEach { part ->
+                val parsed = parseLengthToken(part.trim()) ?: return null
+
+                if (resolved != null && resolved != parsed) return null
+
+                resolved = parsed
+            }
+        }
+
+        return resolved
+    }
+
+    /** Digits only: `+5`, `-1`, `0x10` and an empty value are all rejected. */
+    private fun parseLengthToken(token: String): Long? {
+        if (token.isEmpty() || token.length > 18) return null
+        if (!token.all { char -> char in '0'..'9' }) return null
+
+        return token.toLongOrNull()?.takeIf { length -> length >= 0 }
     }
 
     private fun responseFraming(
@@ -608,28 +785,56 @@ class HttpProxyServer(
 
         if (method.equals("HEAD", ignoreCase = true)) return Framing.None
 
-        val transferEncoding = headerValue(headers, "Transfer-Encoding")
+        val transferEncoding = transferEncodingStatus(headers)
 
-        if (transferEncoding != null && transferEncoding.contains("chunked", ignoreCase = true)) {
+        if (transferEncoding is Framing.Invalid) return transferEncoding
+
+        if (transferEncoding is Framing.Chunked) {
+            if (headerValues(headers, "Content-Length").isNotEmpty()) {
+                return Framing.Invalid("both Content-Length and Transfer-Encoding from the upstream")
+            }
+
             return Framing.Chunked
         }
 
-        val length = headerValue(headers, "Content-Length")?.trim()?.toLongOrNull()
+        val contentLengths = headerValues(headers, "Content-Length")
 
-        if (length != null && length >= 0) return Framing.Length(length)
+        if (contentLengths.isEmpty()) return Framing.UntilClose
 
-        return Framing.UntilClose
+        val length = parseContentLength(contentLengths)
+            ?: return Framing.Invalid("invalid Content-Length from the upstream")
+
+        return Framing.Length(length)
+    }
+
+    /**
+     * Size of one chunk: 1..15 hex digits (a longer token cannot fit a `Long`), an optional
+     * `;extension` is ignored. `-1`, `+1`, `0x10` and an empty line are protocol errors - the
+     * old `toLongOrNull(16)` read `-1` as a valid size and silently stopped on anything else,
+     * which desynchronised the framing.
+     */
+    private fun parseChunkSize(line: String): Long? {
+        val token = line.substringBefore(';').trim()
+
+        if (token.isEmpty() || token.length > 15) return null
+        if (!token.all { char -> char in '0'..'9' || char in 'a'..'f' || char in 'A'..'F' }) return null
+
+        return token.toLongOrNull(16)
     }
 
     /**
      * Streams a body in [COPY_BUFFER] sized chunks, counting the payload bytes and feeding the
      * [preview] (payload only - chunked framing is not part of it).
+     *
+     * [errorStatus] is the status the client is answered when the body does not follow its own
+     * framing (400 for a request we could not read, 502 for an upstream that lied).
      */
     private fun forwardBody(
         input: InputStream,
         output: OutputStream,
         framing: Framing,
         preview: PreviewBuffer?,
+        errorStatus: Int,
     ): Long {
         val buffer = ByteArray(COPY_BUFFER)
 
@@ -644,7 +849,11 @@ class HttpProxyServer(
                     val wanted = minOf(buffer.size.toLong(), remaining).toInt()
                     val read = input.read(buffer, 0, wanted)
 
-                    if (read == -1) break
+                    // A body that stops short of its Content-Length is a truncated message:
+                    // forwarding the next bytes as if they were part of it would be a desync
+                    if (read == -1) {
+                        throw FramingException(errorStatus, "the body is shorter than its Content-Length")
+                    }
 
                     if (read > 0) {
                         output.write(buffer, 0, read)
@@ -662,16 +871,29 @@ class HttpProxyServer(
                 var total = 0L
 
                 while (true) {
-                    val sizeLine = readLine(input) ?: break
+                    val sizeLine = readLine(input, errorStatus)
+                        ?: throw FramingException(errorStatus, "the chunked body ended without its last chunk")
 
-                    val size = sizeLine.substringBefore(';').trim().toLongOrNull(16) ?: break
+                    val size = parseChunkSize(sizeLine)
+                        ?: throw FramingException(errorStatus, "malformed chunk size")
 
                     output.write("$sizeLine\r\n".toByteArray(Charsets.ISO_8859_1))
 
                     if (size == 0L) {
-                        // Trailer section ends with an empty line
+                        // Trailer section ends with an empty line. It is a header block an
+                        // attacker controls, so both its line count and its size are bounded
+                        var trailerLines = 0
+                        var trailerBytes = 0
+
                         while (true) {
-                            val trailer = readLine(input) ?: break
+                            val trailer = readLine(input, errorStatus)
+                                ?: throw FramingException(errorStatus, "the chunked body ended inside its trailer")
+
+                            trailerBytes += trailer.length
+
+                            if (++trailerLines > MAX_TRAILER_LINES || trailerBytes > MAX_TRAILER_BYTES) {
+                                throw FramingException(errorStatus, "the chunked trailer is too large")
+                            }
 
                             output.write("$trailer\r\n".toByteArray(Charsets.ISO_8859_1))
 
@@ -689,7 +911,9 @@ class HttpProxyServer(
                         val wanted = minOf(buffer.size.toLong(), remaining).toInt()
                         val read = input.read(buffer, 0, wanted)
 
-                        if (read == -1) break
+                        if (read == -1) {
+                            throw FramingException(errorStatus, "the chunked body is shorter than announced")
+                        }
 
                         if (read > 0) {
                             output.write(buffer, 0, read)
@@ -702,7 +926,8 @@ class HttpProxyServer(
                     output.flush()
 
                     // The CRLF that terminates the chunk data
-                    readLine(input)
+                    readLine(input, errorStatus)
+                        ?: throw FramingException(errorStatus, "the chunked body ended after a chunk")
 
                     output.write("\r\n".toByteArray(Charsets.ISO_8859_1))
                 }
@@ -728,6 +953,10 @@ class HttpProxyServer(
 
                 total
             }
+
+            // Never reached: a message with invalid framing is refused before its head is
+            // forwarded, so there is nothing to stream here
+            is Framing.Invalid -> throw FramingException(errorStatus, framing.reason)
         }
     }
 
@@ -784,16 +1013,20 @@ class HttpProxyServer(
         }
     }
 
-    /** Reads one CRLF (or LF) terminated line, `null` on EOF before any byte. */
-    private fun readLine(input: InputStream): String? {
+    /**
+     * Reads one CRLF (or LF) terminated line.
+     *
+     * Returns `null` when the stream ends before a complete line - a partial line is not a line:
+     * handing it back handed a truncated chunk size to the parser and desynchronised the framing.
+     * A line longer than [MAX_LINE_BYTES] is a protocol error instead of being cut off.
+     */
+    private fun readLine(input: InputStream, errorStatus: Int): String? {
         val line = ByteArrayOutputStream(64)
 
         while (true) {
             val byte = input.read()
 
-            if (byte == -1) {
-                return if (line.size() == 0) null else String(line.toByteArray(), Charsets.ISO_8859_1)
-            }
+            if (byte == -1) return null
 
             if (byte == '\n'.code) {
                 return String(line.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
@@ -802,7 +1035,7 @@ class HttpProxyServer(
             line.write(byte)
 
             if (line.size() > MAX_LINE_BYTES) {
-                return String(line.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
+                throw FramingException(errorStatus, "a line of the body is longer than $MAX_LINE_BYTES bytes")
             }
         }
     }
@@ -821,6 +1054,10 @@ class HttpProxyServer(
         val target = parts[1].trim()
         val version = parts[2].trim()
 
+        // The line is forwarded verbatim: a control character in it (a bare LF inside the
+        // target, for instance) starts a new header line upstream
+        if (parts.any { part -> hasControlChars(part) }) return null
+
         if (method.isEmpty() || target.isEmpty() || !version.startsWith("HTTP/")) return null
 
         return Triple(method, target, version)
@@ -834,7 +1071,12 @@ class HttpProxyServer(
         return parts[1].toIntOrNull()?.takeIf { it in 100..599 }
     }
 
-    private fun parseHeaders(head: String): List<Pair<String, String>> {
+    /**
+     * `null` when a line carries a control character: the head is then refused as a whole
+     * instead of being forwarded, because a bare CR/LF in a name or a value is a header
+     * injection (or a second request) once it reaches the upstream.
+     */
+    private fun parseHeaders(head: String): List<Pair<String, String>>? {
         val lines = head.split("\r\n")
 
         if (lines.size <= 1) return emptyList()
@@ -852,11 +1094,29 @@ class HttpProxyServer(
 
             if (colon <= 0) continue
 
-            headers.add(line.substring(0, colon).trim() to line.substring(colon + 1).trim())
+            val name = line.substring(0, colon).trim()
+            val value = line.substring(colon + 1).trim()
+
+            if (hasControlChars(name) || hasControlChars(value)) return null
+
+            headers.add(name to value)
         }
 
         return headers
     }
+
+    /**
+     * Tab is legitimate whitespace inside a header value; every other character below 0x20 (and
+     * DEL) does not belong in a header name, a value or a request line.
+     */
+    private fun hasControlChars(value: String): Boolean = value.any { char ->
+        (char.code < 0x20 && char != '\t') || char.code == 0x7F
+    }
+
+    /** Every value of [name], in the order the head carried them. */
+    private fun headerValues(headers: List<Pair<String, String>>, name: String): List<String> =
+        headers.filter { (headerName, _) -> headerName.equals(name, ignoreCase = true) }
+            .map { (_, value) -> value }
 
     private fun headerValue(headers: List<Pair<String, String>>, name: String): String? =
         headers.firstOrNull { (headerName, _) -> headerName.equals(name, ignoreCase = true) }?.second
@@ -899,7 +1159,7 @@ class HttpProxyServer(
         }
 
         val url = runCatching { URL(target) }.getOrNull() ?: return null
-        val scheme = url.protocol?.lowercase() ?: return null
+        val scheme = url.protocol?.lowercase(Locale.ROOT) ?: return null
 
         if (scheme != "http") return null
 
@@ -961,6 +1221,43 @@ class HttpProxyServer(
         if (port !in 1..65535) return null
 
         return host to port
+    }
+
+    /**
+     * The reason phrase of the statuses the proxy answers with itself. Kept together so the
+     * status code and the reason can never drift apart.
+     */
+    private fun reasonOf(code: Int): String = when (code) {
+        400 -> "Bad Request"
+        403 -> "Forbidden"
+        411 -> "Length Required"
+        431 -> "Request Header Fields Too Large"
+        else -> "Bad Gateway"
+    }
+
+    /**
+     * Whether [method] normally carries a body. A request with one of these methods and neither
+     * `Content-Length` nor `Transfer-Encoding` is answered with 411 instead of being forwarded as
+     * an empty body: the client usually still sent one, and dropping it silently is worse than
+     * telling it what is missing.
+     */
+    private fun mayCarryBody(method: String): Boolean = when (method.uppercase(Locale.ROOT)) {
+        "POST", "PUT", "PATCH" -> true
+        else -> false
+    }
+
+    /**
+     * True when the target is this very proxy: `127.0.0.1:<our port>`. Forwarding to ourselves
+     * would open a connection per connection until the (bounded) pools are exhausted.
+     */
+    private fun isSelfTarget(host: String, targetPort: Int): Boolean {
+        val ownPort = port
+        if (ownPort <= 0 || targetPort != ownPort) return false
+
+        return when (host.trim().lowercase(Locale.ROOT).trim('[', ']')) {
+            "127.0.0.1", "localhost", "::1", "0.0.0.0", "::", "localhost.localdomain" -> true
+            else -> false
+        }
     }
 
     private fun writeSimpleResponse(output: OutputStream, code: Int, reason: String) {

@@ -2,6 +2,8 @@ package com.f0x1d.logfox.feature.logging.impl.vdisplay
 
 import android.content.Context
 import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecording
@@ -9,7 +11,9 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONArray
 import org.json.JSONObject
 import timber.log.Timber
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -238,6 +242,11 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     private fun read(): List<VirtualDisplayRecording> = runCatching {
         val source = file
 
+        // A `.tmp` left behind by a write that was interrupted (process killed mid-write) is
+        // never read and used to stay in the app's files forever: drop it here, under the same
+        // [ioLock] the writes take so it can never be the temporary of a write in progress
+        runCatching { File(source.parentFile, "${source.name}.tmp").takeIf { it.exists() }?.delete() }
+
         if (!source.isFile) return emptyList()
 
         val root = JSONObject(source.readText())
@@ -352,24 +361,28 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         val target = file
         target.parentFile?.mkdirs()
 
-        val json = JSONObject().apply {
+        val text = JSONObject().apply {
             put(
                 KEY_RECORDINGS,
                 JSONArray().apply { recordings.forEach { recording -> put(encodeRecording(recording)) } },
             )
-        }
+        }.toString()
 
         val temporary = File(target.parentFile, "${target.name}.tmp")
         try {
-            temporary.writeText(json.toString())
+            writeDurably(temporary, text)
 
-            // renameTo() refuses to replace an existing file on some file systems; fall back to
-            // removing the target first instead of silently keeping the old contents while the
-            // in-memory cache claims the new list
+            // renameTo() refuses to replace an existing file on some file systems. The old
+            // fallback deleted the target first and then renamed: a rename that failed after the
+            // delete left recordings.json gone entirely. Writing the same bytes straight over
+            // the target keeps the previous contents when that write fails instead.
             if (!temporary.renameTo(target)) {
-                if (target.exists() && !target.delete()) error("could not replace ${target.name}")
-                if (!temporary.renameTo(target)) error("could not move ${temporary.name}")
+                writeDurably(target, text)
+                runCatching { temporary.delete() }
             }
+
+            // The rename is only durable once the directory entry is on the disk too
+            syncDirectory(target.parentFile)
         } catch (throwable: Throwable) {
             // A failed write used to leave recordings.json.tmp behind, once per attempt
             runCatching { temporary.delete() }
@@ -382,6 +395,43 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }.onFailure { throwable ->
         Timber.w(throwable, "Writing virtual display recordings failed")
     }.getOrDefault(false)
+
+    /**
+     * Writes [text] to [target] and fsyncs it.
+     *
+     * The file is written through a buffer (one `write` syscall, not one per 8 KB chunk) and the
+     * descriptor is synced before returning: without the fsync the rename below could publish
+     * the name while the data blocks were still only in the page cache, and a power cut left an
+     * empty `recordings.json` - every step recording gone.
+     */
+    private fun writeDurably(target: File, text: String) {
+        FileOutputStream(target).use { stream ->
+            val buffered = BufferedOutputStream(stream, WRITE_BUFFER_BYTES)
+
+            buffered.write(text.toByteArray(Charsets.UTF_8))
+            buffered.flush()
+
+            stream.fd.sync()
+        }
+    }
+
+    /** fsync of the containing directory, so a rename/creation survives a power cut. */
+    private fun syncDirectory(directory: File?) {
+        if (directory == null) return
+
+        runCatching {
+            val fd = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
+
+            try {
+                Os.fsync(fd)
+            } finally {
+                Os.close(fd)
+            }
+        }.onFailure { throwable ->
+            // Not fatal (some file systems refuse to open a directory) and not worth a crash
+            Timber.w(throwable, "Syncing %s failed", directory.absolutePath)
+        }
+    }
 
     private companion object {
         const val DIR_NAME = "virtual_display"
@@ -408,5 +458,12 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         const val MAX_GAP_MS = 30_000L
 
         const val NAME_FORMAT_PATTERN = "MM-dd HH:mm:ss"
+
+        /**
+         * Buffer of the write in [writeDurably]. The list is rewritten as a whole on every stop
+         * and drag recordings reach a few dozen KB: one buffered write instead of one syscall
+         * per 8 KB chunk.
+         */
+        const val WRITE_BUFFER_BYTES = 32 * 1024
     }
 }

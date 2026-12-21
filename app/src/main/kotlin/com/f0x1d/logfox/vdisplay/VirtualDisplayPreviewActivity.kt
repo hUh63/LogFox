@@ -1310,12 +1310,20 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         lifecycleScope.launch {
             if (logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING) {
                 val recording = safely { logRecorder.stop() }.getOrNull()
+                // A session that died because its file could not be written returns null as well:
+                // reporting "no active log recording" there hid a storage error behind a message
+                // that sounds like the user simply had nothing to record
+                val writeError = logRecorder.lastWriteError
 
                 toast(
-                    if (recording != null) {
-                        getString(Strings.virtual_display_log_record_saved, recording.title)
-                    } else {
-                        getString(Strings.virtual_display_log_record_empty)
+                    when {
+                        recording != null ->
+                            getString(Strings.virtual_display_log_record_saved, recording.title)
+
+                        writeError != null ->
+                            getString(Strings.virtual_display_log_record_write_failed)
+
+                        else -> getString(Strings.virtual_display_log_record_empty)
                     },
                 )
             } else {

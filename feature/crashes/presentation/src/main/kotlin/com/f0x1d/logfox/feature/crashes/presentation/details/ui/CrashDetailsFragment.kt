@@ -55,9 +55,11 @@ import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.google.android.material.snackbar.Snackbar
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import timber.log.Timber
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -655,7 +657,28 @@ internal class CrashDetailsFragment :
                 val host = dialogContext.currentFragment<CrashDetailsFragment>()
 
                 host?.viewLifecycleOwner?.lifecycleScope?.launch {
-                    saveNoteUseCase(id = null, title = finalTitle, body = log)
+                    // The write is a suspend call into Room without anything protecting this
+                    // coroutine: a failing insert (no space left, a locked database) used to take
+                    // the whole app down instead of showing that the note was not saved
+                    val saved = try {
+                        saveNoteUseCase(id = null, title = finalTitle, body = log)
+
+                        true
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        Timber.w(throwable, "failed to save the crash as a note")
+
+                        false
+                    }
+
+                    if (!saved) {
+                        if (host.isAdded && host.view != null) {
+                            snackbar(Strings.note_save_failed)
+                        }
+
+                        return@launch
+                    }
 
                     if (host.isAdded && host.view != null) {
                         // Jumping straight to the new note saves a trip through the menu:

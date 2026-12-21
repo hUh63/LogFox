@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.vdisplay
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.database.api.data.LogRecordingDataSource
@@ -27,6 +28,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.firstOrNull
@@ -35,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
@@ -76,6 +79,35 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         const val TAG = "VirtualDisplayLogRec"
         const val FILE_SUFFIX = "-vd"
         const val MAX_RECORDING_NAME_ATTEMPTS = 200
+
+        /**
+         * Bytes accumulated before a write. Writing one batch per log emission made the
+         * recorder do a `write()` system call per line (and a pointless `flush()` on top, a
+         * no-op on a FileOutputStream): with a chatty log that is hundreds of calls a second on
+         * the IO thread.
+         */
+        const val BUFFER_FLUSH_BYTES = 64 * 1024
+
+        /**
+         * Longest a byte may sit in the buffer. A single line logged while the buffer is nearly
+         * empty would otherwise only reach the file when the next burst arrives or when the
+         * session ends.
+         */
+        const val FLUSH_INTERVAL_MS = 200L
+
+        /**
+         * fsync cadence during a session. Without it a crash/power cut could lose everything
+         * written since the file was opened (the data only lives in the page cache) even though
+         * the file was reported as growing.
+         */
+        const val SYNC_INTERVAL_MS = 2_000L
+
+        /** Attempts for one flush before the session is aborted as unwritable. */
+        const val FLUSH_ATTEMPTS = 3
+        const val FLUSH_RETRY_STEP_MS = 50L
+
+        /** Reported through [VirtualDisplayLogRecorder.lastWriteError]. */
+        const val WRITE_FAILED_MESSAGE = "could not write the virtual display log recording"
     }
 
     private val stateValue = MutableStateFlow(VirtualDisplayLogRecordingState.IDLE)
@@ -98,6 +130,25 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     private var writtenLines = 0
     private var writtenBytes = 0L
     private var recordingJob: Job? = null
+
+    /**
+     * Guards [pending], [writtenBytes] and [writer] against the three places that touch them:
+     * the collector (a full buffer), the flush ticker and [stop]/[finalizeAfterFailureLocked].
+     * A plain monitor on purpose: every section it protects is a short local operation on a
+     * stream that is already open, so it never waits on another coroutine's lock.
+     */
+    private val writeLock = Any()
+
+    /** Bytes accepted by [appendChunk] but not yet handed to the file. */
+    private val pending = ByteArrayOutputStream(BUFFER_FLUSH_BYTES + 8 * 1024)
+
+    /** When [syncLocked] last ran (elapsedRealtime). */
+    private var lastSyncAt = 0L
+
+    /** Why the last session stopped on a write failure; reset by [start]. */
+    @Volatile
+    override var lastWriteError: String? = null
+        private set
 
     /**
      * Set when the collector died on an unexpected error and the session still has to be
@@ -128,8 +179,14 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     ?: error("could not create a virtual display recording file")
                 recordingFile = file
                 // One stream per session instead of open/append/close per log batch; no
-                // user-space buffering, so a failed write cannot leave half a batch behind
+                // user-space buffering here - the buffer is ours ([pending]) so a failed write
+                // can be cut back to the last complete flush instead of leaving a half batch
                 writer = FileOutputStream(file, true)
+                synchronized(writeLock) {
+                    pending.reset()
+                    lastSyncAt = SystemClock.elapsedRealtime()
+                }
+                lastWriteError = null
                 recordingTitle = "${context.getString(Strings.virtual_display_log_record_title)} " +
                     "${formatTimestamp(recordingTime)}"
 
@@ -144,33 +201,27 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 writtenBytes = 0L
                 stateValue.value = VirtualDisplayLogRecordingState.RECORDING
                 recordingJob = scope.launch {
+                    var failure: Throwable? = null
+
                     try {
                         runRecording(filter, baselineId)
                     } catch (cancellation: CancellationException) {
-                        throw cancellation
+                        // stop() cancels this coroutine while it holds sessionMutex and finalizes
+                        // the session itself. A write failure cancels it too though, and that one
+                        // still has to be finished here - rethrowing it left the state at
+                        // RECORDING with the stream open.
+                        val writeError = lastWriteError
+
+                        if (writeError == null) throw cancellation
+
+                        failure = IllegalStateException(writeError)
                     } catch (throwable: Throwable) {
                         // An uncaught throwable on this supervisor scope would hit the default
                         // uncaught handler and kill the process; keep the session stoppable
-                        Log.w(TAG, "virtual display log recording stopped unexpectedly", throwable)
-                        needsFinalize = true
-
-                        // Only finalize here when this coroutine was not cancelled. A cancel
-                        // comes from stop(), which holds sessionMutex while joining this job -
-                        // waiting for that lock here would deadlock; stop() does the cleanup.
-                        if (isActive) {
-                            try {
-                                sessionMutex.withLock {
-                                    if (needsFinalize) {
-                                        needsFinalize = false
-                                        finalizeAfterFailureLocked()
-                                    }
-                                }
-                            } catch (cancellation: CancellationException) {
-                                // stop() took the lock first; it will clean up
-                                throw cancellation
-                            }
-                        }
+                        failure = throwable
                     }
+
+                    if (failure != null) finishFailedSession(failure)
                 }
                 true
             }
@@ -180,7 +231,10 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         } catch (throwable: Throwable) {
             Log.w(TAG, "could not start virtual display log recording", throwable)
             runCatching { writer?.close() }
-            writer = null
+            synchronized(writeLock) {
+                writer = null
+                pending.reset()
+            }
             // uniqueRecordingFile() created the file before the baseline read: drop it so an
             // empty .log is not left behind in recordings/
             runCatching { recordingFile?.delete() }
@@ -211,8 +265,10 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             // inserted: the row must not point at a file that is still being written
             runCatching { job?.cancelAndJoin() }
 
-            runCatching { withContext(ioDispatcher) { writer?.close() } }
-            writer = null
+            // Buffered bytes reach the file here, and the file descriptor is fsynced before the
+            // row below points at it: a crash right after stop() used to leave a recording the
+            // database listed but with its tail (or all of it) still in the page cache
+            if (!flushAndClose()) lastWriteError = WRITE_FAILED_MESSAGE
 
         try {
             withContext(ioDispatcher) {
@@ -221,10 +277,9 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 val lines = writtenLines
                 val time = recordingTime
 
-                // A session that captured nothing (strict filter, logging paused) is not a
-                // recording: step recordings already refuse to save empty ones, and an empty
-                // row used to show up in the Recordings list with a 0-byte file
-                if (lines <= 0) {
+                // Nothing reached the file (no matching line, or every flush failed): a row
+                // pointing at it used to show up in the Recordings list with a 0-byte file
+                if (lines <= 0 || writtenBytes <= 0L) {
                     runCatching { target.delete() }
 
                     return@withContext null
@@ -246,8 +301,13 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 ).also { lastStoppedRecording = it }
             }
         } finally {
+            // flushAndClose() above already flushed, fsynced and closed the stream; this is the
+            // safety net for a path that threw before it (writer is null then, so it is a no-op)
             runCatching { withContext(ioDispatcher) { writer?.close() } }
-            writer = null
+            synchronized(writeLock) {
+                writer = null
+                pending.reset()
+            }
             recordingFile = null
             recordingTitle = ""
             recordingTime = 0L
@@ -268,18 +328,31 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
      * Closes the session after the collector died unexpectedly. Without this the state stayed
      * RECORDING forever: the REC indicator kept lying, the stream leaked and start() refused
      * every new session.
+     *
+     * NonCancellable: this runs from a coroutine that is already cancelled (the collector or the
+     * flush ticker failed and cancelled the scope), where a plain `withContext` would throw
+     * before the session was closed - leaving the state at RECORDING for good.
      */
-    private suspend fun finalizeAfterFailureLocked() = withContext(ioDispatcher) {
-        runCatching { writer?.close() }
-        writer = null
+    private suspend fun finalizeAfterFailureLocked() = withContext(NonCancellable + ioDispatcher) {
+        // A session killed by a write failure may still have bytes in the buffer: one last
+        // flush + fsync keeps what is already accepted instead of dropping it with the stream
+        runCatching { flushPendingWithRetry() }
+
+        synchronized(writeLock) {
+            syncLocked()
+            runCatching { writer?.close() }
+            writer = null
+            pending.reset()
+        }
 
         val target = recordingFile
         val lines = writtenLines
         val title = recordingTitle
         val time = recordingTime
+        val bytesOnDisk = writtenBytes
 
         if (target != null) {
-            if (lines > 0) {
+            if (lines > 0 && bytesOnDisk > 0L) {
                 val entity = LogRecordingEntity(
                     title = title,
                     dateAndTime = time,
@@ -301,6 +374,31 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         recordingJob = null
         needsFinalize = false
         stateValue.value = VirtualDisplayLogRecordingState.IDLE
+    }
+
+    /**
+     * Finishes a session whose collector or flush ticker died on its own.
+     *
+     * Runs in a [NonCancellable] context because the coroutine it is called from is already
+     * cancelled. The session mutex is taken with `tryLock` on purpose: [stop] cancels this
+     * coroutine while it holds that mutex and closes the session itself, so waiting for the lock
+     * here would deadlock. The old `if (isActive)` guard skipped this cleanup whenever a child
+     * failed - and a failed child cancels its parent, so the very case this exists for never ran.
+     */
+    private suspend fun finishFailedSession(throwable: Throwable) = withContext(NonCancellable) {
+        Log.w(TAG, "virtual display log recording stopped unexpectedly", throwable)
+        needsFinalize = true
+
+        if (!sessionMutex.tryLock()) return@withContext
+
+        try {
+            if (needsFinalize) {
+                needsFinalize = false
+                finalizeAfterFailureLocked()
+            }
+        } finally {
+            sessionMutex.unlock()
+        }
     }
 
     private suspend fun runRecording(filter: VirtualDisplayFilter, baselineId: Long) = coroutineScope {
@@ -330,6 +428,34 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 
         var lastId = baselineId
 
+        // Timed flush: a log that emits a line every few seconds never fills the buffer, so
+        // without this the file would only grow when the next burst arrives or when the session
+        // ends. It also fsyncs every [SYNC_INTERVAL_MS], which bounds what a crash loses.
+        val flushJob = launch {
+            while (isActive) {
+                delay(FLUSH_INTERVAL_MS)
+
+                if (!flushPendingWithRetry()) {
+                    // Reported, not swallowed: the session is ended instead of pretending to
+                    // record into a file the storage refuses to take
+                    val reason = WRITE_FAILED_MESSAGE
+
+                    lastWriteError = reason
+
+                    throw IllegalStateException(reason)
+                }
+
+                synchronized(writeLock) {
+                    val now = SystemClock.elapsedRealtime()
+
+                    if (now - lastSyncAt >= SYNC_INTERVAL_MS) {
+                        lastSyncAt = now
+                        syncLocked()
+                    }
+                }
+            }
+        }
+
         try {
             getLogsFlowUseCase().collect { lines ->
                 val (filters, matcher) = filtersHolder.get()
@@ -358,8 +484,10 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     // One settings snapshot per batch instead of 8 preference reads per line
                     val chunk = logLineFormatterRepository.formatForExport(selected).joinToString("\n")
 
-                    // Only advance lastId when the batch really hit the file: advancing before
-                    // the write dropped the whole batch silently when all retries failed
+                    // Buffering makes the batch accepted before it is on the disk: a batch that
+                    // could not be buffered (no stream) is the only case that still has to be
+                    // dropped here. A later write failure aborts the whole session visibly
+                    // instead of losing lines silently
                     if (appendChunk(chunk + "\n")) {
                         writtenLines += count
                         lastId = chunkLastId
@@ -371,6 +499,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             }
         } finally {
             filtersJob.cancel()
+            flushJob.cancel()
         }
     }
 
@@ -402,42 +531,125 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             line.content.contains(query, ignoreCase = ignoreCase)
     }
 
-    private suspend fun appendChunk(text: String): Boolean {
-        val out = writer ?: return false
-        val bytes = text.toByteArray(Charsets.UTF_8)
+    /**
+     * Buffers one complete batch and only touches the file when the buffer is full.
+     *
+     * Every batch used to be a `write()`/`flush()` pair: a system call per log line, plus a
+     * `flush()` that does nothing on a FileOutputStream. The bytes now accumulate in [pending]
+     * (bounded by [BUFFER_FLUSH_BYTES]) and are written by the size check here and by the ticker
+     * of [runRecording], which also fsyncs them.
+     */
+    private fun appendChunk(text: String): Boolean = synchronized(writeLock) {
+        if (writer == null) {
+            false
+        } else {
+            pending.write(text.toByteArray(Charsets.UTF_8))
 
-        var attempt = 0
-        while (attempt < 3) {
-            val written = runCatching {
-                out.write(bytes)
-                out.flush()
-            }.isSuccess
+            // A failed flush is not answered here: the bytes are still in the buffer and the
+            // retry loop of [flushPendingWithRetry] (ticker, then stop) owns the decision to
+            // give up on the session
+            if (pending.size() >= BUFFER_FLUSH_BYTES) flushLocked()
 
-            if (written) {
-                writtenBytes += bytes.size
-                return true
-            }
-
-            // A write that failed half way (ENOSPC and friends) left a prefix of this batch in
-            // the file; retrying on top of it duplicated the prefix. Cut the file back to the
-            // last complete batch first.
-            rollbackToWritten()
-
-            attempt++
-            if (attempt < 3) {
-                kotlinx.coroutines.delay(50L * attempt)
-            }
+            true
         }
-
-        Log.w(TAG, "could not append ${text.length} chars to ${recordingFile?.absolutePath}")
-
-        return false
     }
 
-    /** Truncates the recording file back to the last fully written batch after a failed write. */
-    private fun rollbackToWritten() {
+    /** Writes [pending] to the file. Caller must hold [writeLock]. */
+    private fun flushLocked(): Boolean {
+        val out = writer as? FileOutputStream ?: return false
+
+        if (pending.size() == 0) return true
+
+        val bytes = pending.toByteArray()
+
+        pending.reset()
+
+        return try {
+            out.write(bytes)
+            // FileOutputStream has no user-space buffer; flush() documents the intent and is a
+            // no-op that costs nothing
+            out.flush()
+
+            writtenBytes += bytes.size
+
+            true
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "could not write ${bytes.size} bytes to ${recordingFile?.absolutePath}", throwable)
+
+            // A write that failed half way (ENOSPC and friends) left a prefix of the batch in the
+            // file: retrying on top of it would duplicate that prefix. Cut the file back to the
+            // last complete flush and keep the bytes buffered for the next attempt instead of
+            // dropping them
+            rollbackToWrittenLocked(out)
+            pending.write(bytes)
+
+            false
+        }
+    }
+
+    /**
+     * Flushes the buffer, retrying a few times.
+     *
+     * Deliberately not called from inside [writeLock] while it suspends: the retry delay happens
+     * outside the monitor so the collector is never blocked behind a slow storage.
+     */
+    private suspend fun flushPendingWithRetry(): Boolean {
+        var attempt = 0
+
+        while (true) {
+            if (synchronized(writeLock) { flushLocked() }) return true
+
+            attempt++
+
+            if (attempt >= FLUSH_ATTEMPTS) {
+                Log.w(TAG, "could not flush the virtual display recording after $attempt attempts")
+
+                return false
+            }
+
+            delay(FLUSH_RETRY_STEP_MS * attempt)
+        }
+    }
+
+    /**
+     * fsync of the recording file, so the data is on the storage and not only in the page cache.
+     *
+     * Called on every critical point (stop, a failed session, and every [SYNC_INTERVAL_MS] while
+     * recording): a recording that says it captured N lines but is empty after a power cut is
+     * worse than no recording at all.
+     */
+    private fun syncLocked() {
         val out = writer as? FileOutputStream ?: return
 
+        runCatching { out.fd.sync() }.onFailure {
+            Log.w(TAG, "could not sync ${recordingFile?.absolutePath}", it)
+        }
+    }
+
+    /**
+     * Flushes, fsyncs and closes the stream. Flushes first (this is the last chance a buffered
+     * batch has to reach the file) and reports whether it succeeded.
+     */
+    private suspend fun flushAndClose(): Boolean = withContext(ioDispatcher) {
+        val flushed = flushPendingWithRetry()
+
+        synchronized(writeLock) {
+            syncLocked()
+            runCatching { writer?.close() }.onFailure {
+                Log.w(TAG, "could not close the virtual display recording", it)
+            }
+            writer = null
+            pending.reset()
+        }
+
+        flushed
+    }
+
+    /**
+     * Truncates the recording file back to the last fully written flush after a failed write.
+     * Caller must hold [writeLock].
+     */
+    private fun rollbackToWrittenLocked(out: FileOutputStream) {
         runCatching {
             out.channel.truncate(writtenBytes)
             out.channel.position(writtenBytes)

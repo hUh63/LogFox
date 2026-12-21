@@ -7,8 +7,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <application
@@ -146,6 +146,51 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.LogFox"
             android:windowSoftInputMode="adjustResize" />
+
+        <!-- Activity launch chain built from the collected log lines. -->
+        <activity
+            android:name=".activitychain.ActivityChainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/activity_chain_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox" />
+
+        <!-- PCAP import screen (system file picker). -->
+        <activity
+            android:name=".pcap.PcapImportActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/pcap_import_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox" />
+
+        <!-- Wireless ADB self-check screen (probe saved address, mDNS re-discover). -->
+        <activity
+            android:name=".adb.AdbSelfCheckActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/adb_startup_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox" />
+
+        <!-- Credentials & algorithms found in the collected logs. -->
+        <activity
+            android:name=".sensitive.SensitiveActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/sensitive_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox" />
+
+        <!-- Crash pipeline self-test (throws a test crash, checks it was recorded). -->
+        <activity
+            android:name=".crashselfcheck.CrashSelfTestActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/crash_selfcheck_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox" />
 
         <receiver android:name=".receiver.BootReceiver" android:exported="true">
             <intent-filter>

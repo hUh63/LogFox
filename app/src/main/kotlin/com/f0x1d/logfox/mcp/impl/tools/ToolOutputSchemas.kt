@@ -104,3 +104,47 @@ internal val serverInfoOutputSchema: JsonObject = objectSchema(
     "filters" to arraySchema(),
     "limits" to prop("object"),
 )
+
+/**
+ * `server_diagnostics`: the transport counters of `/health` in structured form.
+ *
+ * Field names are the same as the REST payload on purpose - a client that learns one can read
+ * the other, and `Monitor`-style dashboards keep working when the endpoint moves.
+ */
+internal val serverDiagnosticsOutputSchema: JsonObject = objectSchema(
+    "running" to prop("boolean"),
+    "bound" to prop("boolean"),
+    "status" to prop("string"),
+    "server" to prop("string"),
+    "version" to prop("string"),
+    "port" to prop("integer"),
+    "tools" to prop("integer"),
+    "protocol_version" to prop("string"),
+    "requests" to prop("integer"),
+    "connections" to prop("integer"),
+    "active_connections" to prop("integer"),
+    "avg_response_ms" to prop("integer"),
+    "avg_queue_ms" to prop("integer"),
+    "active_requests" to prop("integer"),
+    "long_polls_active" to prop("integer"),
+    "active_streams" to prop("integer"),
+    "free_request_slots" to prop("integer"),
+    "free_client_slots" to prop("integer"),
+    "io_parallelism" to prop("integer"),
+    "threads" to prop("integer"),
+    "sessions" to prop("integer"),
+    "sse_sessions" to prop("integer"),
+    "errors" to prop("integer"),
+    "write_timeouts" to prop("integer"),
+    "stream_stalls" to prop("integer"),
+    "rejected_busy" to prop("integer"),
+    "rejected_streams" to prop("integer"),
+    "gzip" to prop("boolean"),
+    "gzip_min_bytes" to prop("integer"),
+    "sse_last_event_id" to prop("boolean"),
+    "uptime_s" to prop("integer"),
+    "buffer_lines" to prop("integer"),
+    "heap_used_kb" to prop("integer"),
+    "heap_total_kb" to prop("integer"),
+    "heap_max_kb" to prop("integer"),
+)

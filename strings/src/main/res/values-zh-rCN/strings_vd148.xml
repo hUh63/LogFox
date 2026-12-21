@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 虚拟屏日志录制因录制文件写入失败而停止（存储已满、权限等）。 -->
+    <string name="virtual_display_log_record_write_failed">日志录制已停止：录制文件无法写入</string>
+</resources>

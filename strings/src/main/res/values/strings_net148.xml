@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HTTP proxy capture: row values and the manual repair of a leftover system proxy -->
+    <string name="http_proxy_row_error">ERR</string>
+    <string name="http_proxy_row_none">-</string>
+    <string name="http_proxy_size_bytes">%d B</string>
+    <string name="http_proxy_size_kb">%.1f KB</string>
+    <string name="http_proxy_size_mb">%.1f MB</string>
+    <string name="http_proxy_size_gb">%.2f GB</string>
+    <string name="http_proxy_duration_ms">%d ms</string>
+    <string name="http_proxy_duration_seconds">%.2f s</string>
+    <string name="http_proxy_duration_minutes">%.1f min</string>
+    <string name="http_proxy_repair">Restore system proxy</string>
+    <string name="http_proxy_repair_done">System proxy restored</string>
+    <string name="http_proxy_repair_failed">Could not restore the system proxy</string>
+
+    <!-- Layout inspector: a node whose class name the dump did not carry -->
+    <string name="ui_inspect_unknown_node">(unknown)</string>
+</resources>

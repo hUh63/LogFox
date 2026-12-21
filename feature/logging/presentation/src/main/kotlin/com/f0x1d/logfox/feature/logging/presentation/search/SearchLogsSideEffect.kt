@@ -17,6 +17,14 @@ internal sealed interface SearchLogsSideEffect {
 
     data class SaveSearchMode(val mode: LogSearchMode) : SearchLogsSideEffect
 
+    /** Reads the persisted search history (SharedPreferences, on the IO dispatcher). */
+    data object LoadHistory : SearchLogsSideEffect
+
+    /** Appends "the user searched this" to the history. */
+    data class SaveHistoryEntry(val query: String, val mode: LogSearchMode) : SearchLogsSideEffect
+
+    data object ClearHistory : SearchLogsSideEffect
+
     // UI side effects - handled by Fragment
     data object Dismiss : SearchLogsSideEffect, ReliableSideEffect
 }

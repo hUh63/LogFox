@@ -17,6 +17,7 @@ internal class SearchLogsEffectHandler @Inject constructor(
     private val updateCaseSensitiveUseCase: UpdateCaseSensitiveUseCase,
     private val getSearchModeFlowUseCase: GetSearchModeFlowUseCase,
     private val updateSearchModeUseCase: UpdateSearchModeUseCase,
+    private val searchHistoryStore: SearchHistoryStore,
 ) : EffectHandler<SearchLogsSideEffect, SearchLogsCommand> {
 
     override suspend fun handle(
@@ -66,6 +67,25 @@ internal class SearchLogsEffectHandler @Inject constructor(
 
             is SearchLogsSideEffect.SaveSearchMode -> {
                 updateSearchModeUseCase(effect.mode)
+            }
+
+            is SearchLogsSideEffect.LoadHistory -> {
+                // Never on the main thread: the first SharedPreferences read of a process is a
+                // synchronous file read, and the panel is opened from a tap
+                val entries = searchHistoryStore.load()
+                onCommand(SearchLogsCommand.HistoryLoaded(entries))
+            }
+
+            is SearchLogsSideEffect.SaveHistoryEntry -> {
+                // The store answers with the list it just wrote (deduplicated, newest first,
+                // capped), so the chips are always what a re-opened panel would show
+                val entries = searchHistoryStore.add(effect.query, effect.mode)
+                onCommand(SearchLogsCommand.HistoryLoaded(entries))
+            }
+
+            is SearchLogsSideEffect.ClearHistory -> {
+                val entries = searchHistoryStore.clear()
+                onCommand(SearchLogsCommand.HistoryLoaded(entries))
             }
 
             // UI side effects - handled by Fragment

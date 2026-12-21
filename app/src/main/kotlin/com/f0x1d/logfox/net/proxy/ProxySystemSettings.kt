@@ -68,6 +68,13 @@ class ProxySystemSettings @Inject constructor() {
         /** The value that means "no proxy" to the framework. */
         const val NO_PROXY = ":0"
 
+        /**
+         * A proxy this app itself wrote: `<loopback>:<port>`. The proxy only ever listens on
+         * loopback, so such a value is never a real upstream proxy of the user - it is either a
+         * leftover of a capture whose process died, or a dead port left by another tool.
+         */
+        private val OWN_LOOPBACK = Regex("""(127\.0\.0\.1|localhost|\[::1\]|::1):\d{1,5}""")
+
         /** True when [value] means that no proxy is configured. */
         fun isNoProxy(value: String?): Boolean {
             val trimmed = value?.trim().orEmpty()
@@ -75,11 +82,21 @@ class ProxySystemSettings @Inject constructor() {
             return trimmed.isEmpty() || trimmed.equals(UNSET_VALUE, ignoreCase = true) || trimmed == NO_PROXY
         }
 
-        /** What has to be written to `http_proxy` to bring [original] back. */
+        /** True when [value] points at a local port (our own format), never at a real proxy. */
+        fun isOwnLoopback(value: String?): Boolean =
+            OWN_LOOPBACK.matches(value?.trim().orEmpty())
+
+        /**
+         * What has to be written to `http_proxy` to bring [original] back.
+         *
+         * A loopback value is normalised to [NO_PROXY]: restoring it would restore a dead port,
+         * which is exactly the state the restore exists to get out of - the device would have no
+         * network at all.
+         */
         fun restoreValue(original: String?): String {
             val trimmed = original?.trim().orEmpty()
 
-            return if (isNoProxy(trimmed)) NO_PROXY else trimmed
+            return if (isNoProxy(trimmed) || isOwnLoopback(trimmed)) NO_PROXY else trimmed
         }
     }
 }

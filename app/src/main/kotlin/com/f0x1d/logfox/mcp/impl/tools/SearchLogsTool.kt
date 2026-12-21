@@ -13,6 +13,8 @@ import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.util.Locale
@@ -232,6 +234,11 @@ class SearchLogsTool(
             val matchIds: HashSet<Long>? = if (contextLines > 0) HashSet() else null
 
             for (position in start until lines.size) {
+                // A cancelled call must stop burning a core: this is one pass over up to 60 000
+                // lines with a regex per line, and nothing here used to look at the coroutine -
+                // a client that timed out left the scan running to its end
+                if ((position and CANCEL_CHECK_MASK) == 0) currentCoroutineContext().ensureActive()
+
                 val line = lines[position]
 
                 if (level != null && line.level != level) continue
@@ -347,6 +354,9 @@ class SearchLogsTool(
     }
 
     private companion object {
+        /** Lines between two cancellation checks (a mask: 2048). */
+        const val CANCEL_CHECK_MASK = 2047
+
         const val DEFAULT_COUNT = 100
         const val MAX_COUNT = 2_000
         const val MAX_REGEX_LENGTH = 512

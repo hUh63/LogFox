@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark theme: the same five semantic colours, lightened so they stay readable on a dark
+         surface (the light theme values had too little contrast there). -->
+    <color name="net148_status_ok">#FF66BB6A</color>
+    <color name="net148_status_redirect">#FF64B5F6</color>
+    <color name="net148_status_client_error">#FFFFB74D</color>
+    <color name="net148_status_error">#FFEF5350</color>
+    <color name="net148_status_neutral">#FFBDBDBD</color>
+</resources>

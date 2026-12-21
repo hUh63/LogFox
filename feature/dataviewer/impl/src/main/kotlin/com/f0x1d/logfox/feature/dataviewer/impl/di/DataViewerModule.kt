@@ -28,12 +28,17 @@ import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import javax.inject.Singleton
 
 @Module
 @InstallIn(SingletonComponent::class)
 internal interface DataViewerModule {
 
+    // One instance for the whole process: the copy of a database that has already been taken is
+    // cached inside the data source, and an unscoped binding created a new one (with an empty
+    // cache, i.e. one more full copy) for every injection
     @Binds
+    @Singleton
     fun bindDatabaseDataSource(impl: DatabaseDataSourceImpl): DatabaseDataSource
 
     @Binds

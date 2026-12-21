@@ -1,6 +1,8 @@
 package com.f0x1d.logfox.feature.logging.presentation.search.ui
 
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -11,12 +13,14 @@ import com.f0x1d.logfox.core.tea.BaseStoreBottomSheetFragment
 import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.databinding.SheetSearchBinding
+import com.f0x1d.logfox.feature.logging.presentation.search.SearchHistoryEntry
 import com.f0x1d.logfox.feature.logging.presentation.search.SearchLogsCommand
 import com.f0x1d.logfox.feature.logging.presentation.search.SearchLogsSideEffect
 import com.f0x1d.logfox.feature.logging.presentation.search.SearchLogsState
 import com.f0x1d.logfox.feature.logging.presentation.search.SearchLogsViewModel
 import com.f0x1d.logfox.feature.logging.presentation.search.SearchLogsViewState
 import com.f0x1d.logfox.feature.strings.Strings
+import com.google.android.material.chip.Chip
 import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
@@ -44,14 +48,58 @@ internal class SearchLogsBottomSheetFragment :
     /** Suppresses the checked listener while the mode is applied programmatically. */
     private var applyingSearchMode = false
 
+    /**
+     * History chips last rendered.
+     *
+     * Compared by value so a render that changed something else (the mode, the case sensitivity)
+     * does not rebuild the chip row - and reset for every new view, because a re-created view
+     * has an empty chip group and the old marker would keep it empty.
+     */
+    private var lastRenderedHistory: List<SearchHistoryEntry>? = null
+
+    /**
+     * Suppresses the text watcher while the field is filled from the state: the query that is
+     * already applied must not narrow the history chips down to itself before the user typed
+     * anything.
+     */
+    private var applyingQuery = false
+
     override val viewModel by viewModels<SearchLogsViewModel>()
 
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = SheetSearchBinding.inflate(inflater, container, false)
 
     override fun SheetSearchBinding.onViewCreated(view: View, savedInstanceState: Bundle?) {
+        // A re-created view has empty widgets: the "already rendered" markers of the previous
+        // view would skip the first render and leave the field, the mode group and the history
+        // blank. Forgetting them makes the first render after a rotation repopulate all three.
+        lastRenderedQuery = null
+        queryApplied = false
+        lastRenderedSearchMode = null
+        lastRenderedHistory = null
+        applyingQuery = false
+        applyingSearchMode = false
+
         clearSearchButton.setOnClickListener {
             search(null)
         }
+
+        clearHistoryButton.setOnClickListener {
+            send(SearchLogsCommand.ClearHistory)
+        }
+
+        // The chips follow the field: while something is typed only the saved searches that
+        // start with it stay on screen (the filtering itself lives in the view state mapper)
+        queryText.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
+
+            override fun afterTextChanged(text: Editable?) {
+                if (applyingQuery) return
+
+                send(SearchLogsCommand.HistoryFilterChanged(text?.toString()))
+            }
+        })
 
         searchButton.setOnClickListener {
             search(queryText.text?.toString())
@@ -95,8 +143,15 @@ internal class SearchLogsBottomSheetFragment :
             val current = binding.queryText.text?.toString()
 
             if (current != state.query) {
-                binding.queryText.setText(state.query)
-                binding.queryText.setSelection(binding.queryText.text?.length ?: 0)
+                // Guarded: the watcher would otherwise narrow the history chips down to the
+                // query that is only being restored into the field
+                applyingQuery = true
+                try {
+                    binding.queryText.setText(state.query)
+                    binding.queryText.setSelection(binding.queryText.text?.length ?: 0)
+                } finally {
+                    applyingQuery = false
+                }
             }
 
             lastRenderedQuery = state.query
@@ -138,6 +193,58 @@ internal class SearchLogsBottomSheetFragment :
         // like it did nothing at all
         val error = if (state.queryError) getString(Strings.invalid_regex_hint) else null
         if (binding.queryLayout.error != error) binding.queryLayout.error = error
+
+        // Nothing remembered yet (fresh install, cleared history): the whole row - chips and the
+        // clear button - disappears, so the panel stays the one it always was
+        binding.searchHistoryContainer.isVisible = state.historyEnabled
+        renderHistory(state.history)
+    }
+
+    /**
+     * Rebuilds the history chips.
+     *
+     * Only when the list actually changed: render() runs for every state change (a checkbox, a
+     * mode button, ...) and re-adding the chips re-laid out the row each time.
+     */
+    private fun renderHistory(entries: List<SearchHistoryEntry>) {
+        if (entries == lastRenderedHistory) return
+
+        lastRenderedHistory = entries
+
+        binding.searchHistoryGroup.removeAllViews()
+        // A prefix that matches nothing leaves the chips empty but the "clear history" button
+        // reachable (the row as a whole only exists while there is history)
+        binding.searchHistoryScroll.isVisible = entries.isNotEmpty()
+
+        entries.forEach { entry ->
+            val chip = Chip(requireContext())
+
+            chip.text = historyChipText(entry)
+            chip.isCheckable = false
+            chip.isClickable = true
+            // One tap applies it: the panel dismisses itself from the reducer's Dismiss effect,
+            // the same as tapping the search button
+            chip.setOnClickListener {
+                send(SearchLogsCommand.ApplyHistoryEntry(entry))
+            }
+
+            binding.searchHistoryGroup.addView(chip)
+        }
+    }
+
+    /**
+     * A chip shows its mode the way the toolbar subtitle does (`-text` for the inverted search,
+     * `re:text` for a regular expression): tapping it restores that mode as well, and two
+     * entries with the same text in different modes have to be tellable apart.
+     */
+    private fun historyChipText(entry: SearchHistoryEntry): String = buildString {
+        when (entry.mode) {
+            LogSearchMode.INVERT -> append("-")
+            LogSearchMode.REGEX -> append("re:")
+            LogSearchMode.NORMAL -> Unit
+        }
+
+        append(entry.query)
     }
 
     override fun handleSideEffect(sideEffect: SearchLogsSideEffect) {

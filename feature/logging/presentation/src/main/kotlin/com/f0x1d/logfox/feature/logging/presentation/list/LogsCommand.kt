@@ -120,4 +120,24 @@ internal sealed interface LogsCommand {
     data object ClearQuickFilters : LogsCommand
 
     data object ExportFailed : LogsCommand
+
+    /**
+     * "Share as text". Shares the selection when there is one and the rows the query/filters
+     * left on screen otherwise - the same range "copy selected" and "export selected" use.
+     */
+    data object ShareLogsAsText : LogsCommand
+
+    /** "Share as file": the same range as [ShareLogsAsText], written to `cacheDir/share`. */
+    data object ShareLogsAsFile : LogsCommand
+
+    /** "Share this line" from the long press menu of one row. */
+    data class ShareLog(val logLineId: Long) : LogsCommand
+
+    /** The text to hand to the share sheet (formatted off the main thread). */
+    data class ShareFormattedText(val text: String) : LogsCommand
+
+    /** The shareable content URI of the file written for "share as file". */
+    data class ShareFileReady(val uri: Uri) : LogsCommand
+
+    data object ShareFailed : LogsCommand
 }

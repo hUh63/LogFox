@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wireless ADB self-check (start-up check, port write-back) -->
+    <string name="adb_startup_title">ADB self-check</string>
+    <string name="adb_startup_checking">Checking the wireless ADB link…</string>
+    <string name="adb_startup_ready">Connected to %1$s:%2$d</string>
+    <string name="adb_startup_port_updated">Port changed: %1$s:%2$d (was %3$d), the new address is saved</string>
+    <string name="adb_startup_need_pairing">No paired device: pair again in «Developer options → Wireless debugging»</string>
+    <string name="adb_startup_debug_off">Wireless debugging is off: turn on «Wireless debugging» in the developer options</string>
+    <string name="adb_startup_no_network">No network available: connect to Wi-Fi first</string>
+    <string name="adb_startup_no_address">No address saved yet: pair or connect below</string>
+    <string name="adb_startup_scan_timeout">Scan timed out: no device is advertising wireless debugging</string>
+    <string name="adb_startup_scan_failed">Discovery failed: %1$s</string>
+    <string name="adb_startup_connect_failed">Device found but the connection failed: %1$s</string>
+    <string name="adb_startup_detail">Detail: %1$s</string>
+    <string name="adb_startup_saved_address">Saved address: %1$s:%2$d</string>
+    <string name="adb_startup_saved_address_empty">No address saved</string>
+    <string name="adb_startup_rescan">Rescan</string>
+    <string name="adb_startup_scanning">Scanning for devices…</string>
+    <string name="adb_startup_found_devices">Found %1$d device(s):</string>
+    <string name="adb_startup_found_device">%1$s — %2$s:%3$d</string>
+    <string name="adb_startup_open_setup">Pair / connect</string>
+    <string name="adb_startup_diag_network">Network: %1$s</string>
+    <string name="adb_startup_diag_network_yes">available</string>
+    <string name="adb_startup_diag_network_no">unavailable</string>
+    <string name="adb_startup_diag_wireless">Wireless debugging: %1$s</string>
+    <string name="adb_startup_diag_wireless_on">on</string>
+    <string name="adb_startup_diag_wireless_off">off (or unknown)</string>
+    <string name="adb_startup_diag_paired">Pairing: %1$s</string>
+    <string name="adb_startup_diag_paired_yes">paired</string>
+    <string name="adb_startup_diag_paired_no">not paired</string>
+</resources>

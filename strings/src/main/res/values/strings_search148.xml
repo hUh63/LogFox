@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Label of the chip row with the recently applied searches in the search bottom sheet -->
+    <string name="search_history">Recent searches</string>
+    <!-- Button that drops every saved search from the history (hidden while the history is empty) -->
+    <string name="search_history_clear">Clear history</string>
+</resources>

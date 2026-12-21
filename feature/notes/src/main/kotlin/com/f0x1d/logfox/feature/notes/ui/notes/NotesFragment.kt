@@ -78,19 +78,19 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.notes.collect { notes ->
+                viewModel.notes.collect { rows ->
                     // A failing frame (a transient DB error while the list is being replaced)
                     // must not take the screen - and the app - down with it
                     runCatching {
-                        adapter.submitList(notes)
-                        renderEmpty(notes.size)
+                        adapter.submitList(rows)
+                        renderEmpty(rows.size)
 
                         // The count makes the list self-describing (and, while searching,
                         // proves the query actually ran even when the rows look the same)
-                        binding.toolbar.title = "${getString(Strings.notes)} (${notes.size})"
+                        binding.toolbar.title = "${getString(Strings.notes)} (${rows.size})"
 
                         binding.toolbar.subtitle = if (viewModel.searching) {
-                            getString(Strings.notes_found_count, notes.size)
+                            getString(Strings.notes_found_count, rows.size)
                         } else {
                             null
                         }

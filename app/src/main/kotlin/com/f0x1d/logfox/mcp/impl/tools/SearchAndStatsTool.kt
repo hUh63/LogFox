@@ -13,6 +13,8 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.util.Locale
@@ -196,6 +198,10 @@ class SearchAndStatsTool(
             var oldestId: Long? = null
 
             for (position in start until lines.size) {
+                // Cancellation is checked between batches: this scan runs a regex per line over
+                // up to 60 000 lines and used to ignore a cancelled call to the very end
+                if ((position and CANCEL_CHECK_MASK) == 0) currentCoroutineContext().ensureActive()
+
                 val line = lines[position]
 
                 scanned++
@@ -374,6 +380,9 @@ class SearchAndStatsTool(
     }
 
     private companion object {
+        /** Lines between two cancellation checks (a mask: 2048). */
+        const val CANCEL_CHECK_MASK = 2047
+
         const val DEFAULT_SAMPLE = 20
         const val MAX_SAMPLE = 100
         const val DEFAULT_ERRORS = 5

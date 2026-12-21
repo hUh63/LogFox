@@ -1379,6 +1379,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     flushBatch()
                     ranAny = true
 
+                    // The batch before this pause proved the session is gone: sleeping would only
+                    // make the caller wait for a display that no longer exists before the rest of
+                    // the script is reported as dropped
+                    if (sessionLost) {
+                        skip(SESSION_LOST_REASON)
+
+                        return@forEach
+                    }
+
                     // Bounded per step and in total: the wait runs while actionMutex is held, so
                     // a script (or a corrupted recording) asking to sleep for hours pinned every
                     // other input call of the app
@@ -1731,6 +1740,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         sizeProbedFor = null
         logWindowVisible = false
         lastLogWindowProbe = null
+        // The window that was launched on this display is gone with it: leaving its nonce
+        // published meant the exported log window activity still accepted an intent naming a
+        // display session that no longer exists
+        logWindowNonce = ""
         hostCaptureBlockedUntil = 0L
         captureFailures = 0
         hostSuspectDead = false

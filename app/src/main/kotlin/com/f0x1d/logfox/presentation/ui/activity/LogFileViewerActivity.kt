@@ -37,6 +37,19 @@ class LogFileViewerActivity : AppCompatActivity() {
             32 * 1024 * 1024
         }
 
+        // A byte budget is not a memory budget: the bytes end up in a UTF-16 String, which takes
+        // up to twice their size, and they are alive at the same time as the byte array they
+        // were decoded from. MAX_BYTES of text was ~200 MB of heap for a 64 MB file - this
+        // activity is exported and can be handed *any* file by any app, so a "cannot open" toast
+        // is the only acceptable answer to a too large one, not an OutOfMemoryError. The
+        // character budget bounds the String itself (a character never consumes fewer bytes than
+        // it is worth, so stopping at MAX_CHARS bytes stops at no more than MAX_CHARS chars).
+        private val MAX_CHARS: Int =
+            if (Runtime.getRuntime().maxMemory() >= 512L * 1024 * 1024) 8_000_000 else 4_000_000
+
+        /** Whichever of the two limits is smaller: both have to hold. */
+        private val READ_BUDGET_BYTES: Int = minOf(MAX_BYTES, MAX_CHARS)
+
         // TextView layout is O(n) and it was done twice (two views). Rendering multi-megabyte
         // text on the main thread froze the screen, so the preview stays capped - but 500k was
         // frequently hit by real exported logs, so a device with a large heap gets twice that.
@@ -157,21 +170,21 @@ class LogFileViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyContent(content: String, notifyTruncation: Boolean) {
+    private fun applyContent(content: String, notifyTruncation: Boolean, truncatedOnRead: Boolean = false) {
         fileContent = content
         viewModel.loadedUri = intent?.data
         viewModel.content = content
 
-        if (content.length > MAX_RENDER_CHARS) {
-            renderedText = content.take(MAX_RENDER_CHARS)
+        // Either the read stopped at its budget or the render does: in both cases the user is
+        // looking at the beginning of a file that had more in it
+        val tooLarge = truncatedOnRead || content.length > MAX_RENDER_CHARS
 
-            if (notifyTruncation && !truncationNotified) {
-                truncationNotified = true
+        renderedText = if (content.length > MAX_RENDER_CHARS) content.take(MAX_RENDER_CHARS) else content
 
-                toast(Strings.file_too_large_to_render)
-            }
-        } else {
-            renderedText = content
+        if (tooLarge && notifyTruncation && !truncationNotified) {
+            truncationNotified = true
+
+            toast(Strings.file_too_large_to_render)
         }
 
         renderText()
@@ -215,20 +228,20 @@ class LogFileViewerActivity : AppCompatActivity() {
         loadJob?.cancel()
 
         loadJob = lifecycleScope.launch {
-            val content = withContext(Dispatchers.IO) { readContent(uri) }
+            val result = withContext(Dispatchers.IO) { readContent(uri) }
 
             // A newer intent or another activity instance superseded this load: read the
             // activity's current intent, not the `intent` parameter that shadowed it (the
             // check was comparing the parameter to itself and never returned)
             if (this@LogFileViewerActivity.intent?.data != uri) return@launch
 
-            if (content == null) {
+            if (result == null) {
                 toast(Strings.cannot_open_file)
                 finish()
                 return@launch
             }
 
-            applyContent(content, notifyTruncation = true)
+            applyContent(result.content, notifyTruncation = true, truncatedOnRead = result.truncated)
         }
     }
 
@@ -241,24 +254,50 @@ class LogFileViewerActivity : AppCompatActivity() {
             }
     }.getOrNull() ?: uri.lastPathSegment ?: getString(Strings.app_name)
 
-    private fun readContent(uri: Uri): String? = runCatching {
+    /** What the read produced: the text and whether the file had more than the budget. */
+    private class ReadResult(val content: String, val truncated: Boolean)
+
+    private fun readContent(uri: Uri): ReadResult? = runCatching {
+        // A provider that knows the size answers before a single byte is read; the budget below
+        // is what actually bounds the read when it does not
+        val sizeFromProvider = declaredSize(uri)
+
         contentResolver.openInputStream(uri)?.use { inputStream ->
             val buffer = ByteArray(64 * 1024)
             val output = java.io.ByteArrayOutputStream()
+            var reachedEof = false
 
             while (true) {
                 val read = inputStream.read(buffer)
 
-                if (read < 0) break
+                if (read < 0) {
+                    reachedEof = true
+
+                    break
+                }
 
                 output.write(buffer, 0, read)
 
-                if (output.size() >= MAX_BYTES) break
+                // Stops at the budget instead of at the end of the file: the rest is never read
+                // into memory at all
+                if (output.size() >= READ_BUDGET_BYTES) break
             }
 
-            decodeUtf8(output.toByteArray())
+            ReadResult(
+                content = decodeUtf8(output.toByteArray()),
+                truncated = !reachedEof || sizeFromProvider > READ_BUDGET_BYTES,
+            )
         }
     }.getOrNull()
+
+    /** The size the provider declares for [uri], `-1` when it does not know (or refuses). */
+    private fun declaredSize(uri: Uri): Long = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+
+            if (index >= 0 && cursor.moveToFirst() && !cursor.isNull(index)) cursor.getLong(index) else -1L
+        }
+    }.getOrNull() ?: -1L
 
 private fun decodeUtf8(bytes: ByteArray): String {
     // The read cap may land in the middle of a multi-byte character. Walking back over
