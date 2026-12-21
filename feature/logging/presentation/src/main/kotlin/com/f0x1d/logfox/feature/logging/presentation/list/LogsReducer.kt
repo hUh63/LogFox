@@ -327,7 +327,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
         is LogsCommand.CopySelectedLogs -> {
             state.withSideEffects(
-                LogsSifect.FormatAndCopyLogs(lines = state.selectedLines()),
+                LogsSideEffect.FormatAndCopyLogs(lines = state.selectedLines()),
             )
         }
 
