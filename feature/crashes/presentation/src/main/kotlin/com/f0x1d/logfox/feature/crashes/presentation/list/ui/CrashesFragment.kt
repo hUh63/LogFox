@@ -11,6 +11,7 @@ import androidx.core.widget.doAfterTextChanged
 import androidx.hilt.navigation.fragment.hiltNavGraphViewModels
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
 import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
@@ -150,6 +151,10 @@ internal class CrashesFragment :
             )
 
             adapter = this@CrashesFragment.adapter
+
+            // The list is paged: one page is on screen and the next one is only read when the
+            // user reaches the end of what is loaded
+            addOnScrollListener(loadMoreListener { send(CrashesCommand.LoadMoreCrashes) })
         }
 
         searchedCrashesRecycler.apply {
@@ -157,6 +162,8 @@ internal class CrashesFragment :
             setupForWholeListUpdates()
 
             adapter = searchedAdapter
+
+            addOnScrollListener(loadMoreListener { send(CrashesCommand.LoadMoreSearchedCrashes) })
         }
 
         requireActivity().onBackPressedDispatcher.apply {
@@ -260,10 +267,35 @@ internal class CrashesFragment :
         )
     }
 
+    /**
+     * Asks for the next page when the last visible row is within [LOAD_MORE_DISTANCE] rows of
+     * the end of the list.
+     *
+     * A paging library is not a dependency: the list grows by widening its read window, so all
+     * that is needed is a hint. The hint is allowed to be noisy - a fling calls it on every
+     * scroll step - because the state drops a request while one is on its way
+     * (`loadingMore`) or when the database has nothing left (`hasMore`).
+     */
+    private fun loadMoreListener(onEndReached: () -> Unit) = object : RecyclerView.OnScrollListener() {
+        override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+            val layoutManager = recyclerView.layoutManager as? LinearLayoutManager ?: return
+            val items = recyclerView.adapter?.itemCount ?: 0
+
+            if (items == 0) return
+
+            if (layoutManager.findLastVisibleItemPosition() >= items - LOAD_MORE_DISTANCE) {
+                onEndReached()
+            }
+        }
+    }
+
     private companion object {
         // Stable ids: View.generateViewId() on every configure gave new ids after a rotation, so
         // the dialog's saved instance state (keyed by id) never matched and the unconfirmed
         // radio choice was lost despite the restore path
         val SORT_BUTTON_IDS = CrashesSort.entries.associateWith { View.generateViewId() }
+
+        /** Rows still ahead of the viewport that make the list ask for its next page. */
+        const val LOAD_MORE_DISTANCE = 5
     }
 }

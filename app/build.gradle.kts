@@ -18,10 +18,10 @@ android {
             .environmentVariable("VERSION_CODE")
             .orNull
             ?.toIntOrNull()
-            ?: 229
+            ?: 230
         versionName = providers
             .environmentVariable("VERSION_NAME")
-            .getOrElse("2.1.10-hUh63-1.149")
+            .getOrElse("2.1.10-hUh63-1.150")
     }
 
     buildFeatures {
@@ -37,6 +37,10 @@ android {
                 "lib/x86/libconscrypt_jni.so",
                 "lib/x86_64/libconscrypt_jni.so",
             )
+            // Deflate the two remaining bundled libraries in the APK instead of storing them
+            // raw: libconscrypt_jni.so is ~4.6 MB of the download and compresses to about half.
+            // They are extracted at install time (legacy packaging) and load from disk as usual.
+            useLegacyPackaging = true
         }
     }
 }

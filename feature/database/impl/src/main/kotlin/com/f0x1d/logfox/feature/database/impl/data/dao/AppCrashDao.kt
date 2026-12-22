@@ -35,6 +35,111 @@ internal interface AppCrashDao {
     fun getAllAsFlow(deleted: Boolean = false): Flow<List<AppCrashRoomEntity>>
 
     /**
+     * Windowed search over the crash list: package name or app name contains [query],
+     * case-insensitively, at most [limit] rows, newest first.
+     *
+     * `instr(lower(...))` instead of LIKE, so a query containing `%` or `_` is not a wildcard.
+     * The filter and the row cap both run in SQLite: the search panel used to read (and filter)
+     * the whole crash table on every keystroke and every database change.
+     */
+    @Query(
+        """
+        SELECT id, app_name, package_name, crash_type, date_and_time, '' AS log,
+               log_file, log_dump_file, is_deleted, deleted_time
+        FROM AppCrash
+        WHERE is_deleted = :deleted
+          AND (
+              :query = ''
+              OR instr(lower(package_name), lower(:query)) > 0
+              OR instr(lower(IFNULL(app_name, '')), lower(:query)) > 0
+          )
+        ORDER BY date_and_time DESC, id DESC
+        LIMIT :limit
+        """,
+    )
+    fun searchWindowAsFlow(
+        query: String,
+        limit: Int,
+        deleted: Boolean = false,
+    ): Flow<List<AppCrashRoomEntity>>
+
+    /**
+     * One page of the crash list filtered in SQLite, newest first
+     * (`date_and_time DESC, id DESC` - a total order, since `id` is the primary key).
+     *
+     * Every bound is nullable: `null` means "do not filter on it". Rows are metadata only, the
+     * legacy `log` column stays faked as ''.
+     */
+    @Query(
+        """
+        SELECT id, app_name, package_name, crash_type, date_and_time, '' AS log,
+               log_file, log_dump_file, is_deleted, deleted_time
+        FROM AppCrash
+        WHERE is_deleted = 0
+          AND (:packageQuery IS NULL OR instr(lower(package_name), lower(:packageQuery)) > 0)
+          AND (:crashType IS NULL OR crash_type = :crashType)
+          AND (:since IS NULL OR date_and_time >= :since)
+          AND (:until IS NULL OR date_and_time <= :until)
+        ORDER BY date_and_time DESC, id DESC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun getFilteredPageNewest(
+        packageQuery: String?,
+        crashType: Int?,
+        since: Long?,
+        until: Long?,
+        limit: Int,
+        offset: Int,
+    ): List<AppCrashRoomEntity>
+
+    /** [getFilteredPageNewest] with the order flipped, for the oldest-first listing. */
+    @Query(
+        """
+        SELECT id, app_name, package_name, crash_type, date_and_time, '' AS log,
+               log_file, log_dump_file, is_deleted, deleted_time
+        FROM AppCrash
+        WHERE is_deleted = 0
+          AND (:packageQuery IS NULL OR instr(lower(package_name), lower(:packageQuery)) > 0)
+          AND (:crashType IS NULL OR crash_type = :crashType)
+          AND (:since IS NULL OR date_and_time >= :since)
+          AND (:until IS NULL OR date_and_time <= :until)
+        ORDER BY date_and_time ASC, id ASC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun getFilteredPageOldest(
+        packageQuery: String?,
+        crashType: Int?,
+        since: Long?,
+        until: Long?,
+        limit: Int,
+        offset: Int,
+    ): List<AppCrashRoomEntity>
+
+    /**
+     * How many crashes the filters of [getFilteredPageNewest] match. `COUNT(*)` instead of
+     * reading the matching rows, so reporting "3 of 12 matching" never touches the table.
+     */
+    @Query(
+        """
+        SELECT COUNT(*)
+        FROM AppCrash
+        WHERE is_deleted = 0
+          AND (:packageQuery IS NULL OR instr(lower(package_name), lower(:packageQuery)) > 0)
+          AND (:crashType IS NULL OR crash_type = :crashType)
+          AND (:since IS NULL OR date_and_time >= :since)
+          AND (:until IS NULL OR date_and_time <= :until)
+        """,
+    )
+    suspend fun countFiltered(
+        packageQuery: String?,
+        crashType: Int?,
+        since: Long?,
+        until: Long?,
+    ): Int
+
+    /**
      * Same projection as [getAllAsFlow], narrowed to one package.
      *
      * The per-app screen used to collect the whole table and filter it in memory, so opening
@@ -75,6 +180,29 @@ internal interface AppCrashDao {
         """,
     )
     fun getGroupsAsFlow(deleted: Boolean = false): Flow<List<AppCrashGroupRow>>
+
+    /**
+     * Windowed read of the per-package groups: the same aggregation as [getGroupsAsFlow], capped
+     * to [limit] packages and ordered by the newest crash of each
+     * (`date_and_time DESC, id DESC` - `id` is the primary key, so the order is total and
+     * consecutive windows neither repeat nor skip a package).
+     */
+    @Query(
+        """
+        SELECT c.id, c.app_name, c.package_name, c.crash_type, c.date_and_time, '' AS log,
+               c.log_file, c.log_dump_file, c.is_deleted, c.deleted_time, t.crash_count AS crash_count
+        FROM AppCrash c
+        JOIN (
+            SELECT package_name, MAX(id) AS last_id, COUNT(*) AS crash_count
+            FROM AppCrash
+            WHERE is_deleted = :deleted
+            GROUP BY package_name
+        ) t ON t.last_id = c.id
+        ORDER BY c.date_and_time DESC, c.id DESC
+        LIMIT :limit
+        """,
+    )
+    fun getGroupsWindowAsFlow(limit: Int, deleted: Boolean = false): Flow<List<AppCrashGroupRow>>
 
     @Query("SELECT * FROM AppCrash WHERE is_deleted = :deleted ORDER BY date_and_time DESC")
     suspend fun getAll(deleted: Boolean = false): List<AppCrashRoomEntity>

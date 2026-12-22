@@ -1,10 +1,11 @@
 package com.f0x1d.logfox.feature.crashes.api.diagnosis
 
 /**
- * 结构化诊断器（移植自 CrashLens 1.5.8 的 `Diagnoser`）。
+ * 结构化诊断器（移植自 CrashLens 1.5.8 的 `Diagnoser`，并扩展了症状规则引擎）。
  *
  * 输入一个已解析的崩溃事件，输出标题 / 严重级别 / 置信度 / 根因 / 责任模块 / 关键证据 / 修复步骤。
- * 分类规则、关键词、置信度加减与中文文案全部沿用原实现。
+ * 匹配顺序：Native / ANR 专用分支 → [CrashSymptomRules]（异常类+消息+关键帧的症状规则）→
+ * [CrashKnowledgeBase] 异常类词典 → 基于堆栈的通用推断。
  */
 object CrashDiagnoser {
 
@@ -51,6 +52,7 @@ object CrashDiagnoser {
         var module = ""
         var evidence = ""
         val steps = mutableListOf<String>()
+        var symptomMatched = false
 
         when (event.kind) {
             CrashKind.NATIVE -> {
@@ -122,106 +124,97 @@ object CrashDiagnoser {
             }
 
             else -> {
-                val info = CrashKnowledgeBase.exceptionInfo(headline)
-                title = when {
-                    info != null -> info.cn
-                    headline.isEmpty() -> "未分类崩溃"
-                    else -> headline
-                }
-                root = if (info != null) {
-                    info.meaning
+                val symptom = CrashSymptomRules.match(event)
+                if (symptom != null) {
+                    symptomMatched = true
+                    title = symptom.title
+                    severity = symptom.severity
+                    root = symptom.rootCause
+                    module = symptom.module.ifEmpty { inferModule(topFrame, packageName) }
+                    evidence = symptom.evidence.ifEmpty {
+                        if (topFrame != null) "最可能位置：$topFrame" else ""
+                    }
+                    steps += symptom.steps
+                    confidence += symptom.confidenceBoost
                 } else {
-                    "未在内置知识库中命中该异常，需结合堆栈判断。"
-                }
-                if (info != null) {
-                    steps += info.fixes
-                    confidence += 18
-                }
-
-                module = if (topFrame != null) {
-                    CrashTranslator.toFrame(0, topFrame, packageName).module ?: "未知模块"
-                } else {
-                    "未知模块"
-                }
-                if (topFrame != null) {
-                    evidence = "最顶层应用帧：$topFrame"
-                }
-
-                when {
-                    lowerHeadline.contains("outofmemory") -> {
-                        root = "内存申请失败：堆内存或 native 内存耗尽。多为大图/大集合/泄漏累积导致。"
-                        steps.add(0, "用 Android Studio Memory Profiler / LeakCanary 抓取内存快照")
-                        steps += "图片按目标尺寸采样（inSampleSize / Glide override）并及时释放"
-                        steps += "避免在静态变量中长期持有 Activity / View / Context"
-                        confidence = minOf(95, confidence + 6)
+                    val info = CrashKnowledgeBase.exceptionInfo(headline)
+                    title = when {
+                        info != null -> info.cn
+                        headline.isEmpty() -> "未分类崩溃"
+                        else -> headline
                     }
 
-                    lowerHeadline.contains("stackoverflow") -> {
-                        root = "调用栈溢出：递归没有终止条件，或布局/依赖无限展开。"
-                        steps.add(0, "为递归补充终止条件，改用迭代实现")
-                        steps += "检查布局层级与 ConstraintLayout 循环引用"
-                        confidence = minOf(95, confidence + 6)
+                    if (info != null) {
+                        root = info.meaning
+                        steps += info.fixes
+                        confidence += 18
+                    } else {
+                        root = buildString {
+                            append("内置异常词典未收录 ")
+                            append(headline.ifEmpty { "该异常" })
+                            append("；")
+                            if (topFrame != null) {
+                                append("根据调用栈推断，最可能出错位置见关键证据，建议优先修复其中最内层 Caused by 对应的代码。")
+                            } else {
+                                append("日志中没有可用的堆栈帧，需结合 Caused by 与崩溃前日志判断。")
+                            }
+                        }
                     }
 
-                    lowerHeadline.contains("transactiontoolarge") -> {
-                        root = "Binder 事务超过 1MB 上限：Intent/Bundle 携带了过大数据。"
-                        steps.add(0, "把大对象落盘或放数据库，跨页面只传 id / URI")
-                        confidence = minOf(95, confidence + 8)
+                    module = inferModule(topFrame, packageName)
+                    if (topFrame != null) {
+                        evidence = "最可能位置：$topFrame"
                     }
 
-                    lowerHeadline.contains("networkonmainthread") -> {
-                        root = "在 UI 线程执行了网络请求（Android 3.0+ 直接抛异常）。"
-                        steps.add(0, "把请求放进协程 / 线程池 / Retrofit 异步接口")
-                        confidence = minOf(95, confidence + 8)
+                    when {
+                        lowerHeadline.contains("outofmemory") -> {
+                            root = "内存申请失败：堆内存或 native 内存耗尽。多为大图/大集合/泄漏累积导致。"
+                            steps.add(0, "用 Android Studio Memory Profiler / LeakCanary 抓取内存快照")
+                            steps += "图片按目标尺寸采样（inSampleSize / Glide override）并及时释放"
+                            steps += "避免在静态变量中长期持有 Activity / View / Context"
+                            confidence = minOf(95, confidence + 6)
+                        }
+
+                        lowerHeadline.contains("stackoverflow") -> {
+                            root = "调用栈溢出：递归没有终止条件，或布局/依赖无限展开。"
+                            steps.add(0, "为递归补充终止条件，改用迭代实现")
+                            steps += "检查布局层级与 ConstraintLayout 循环引用"
+                            confidence = minOf(95, confidence + 6)
+                        }
+
+                        lowerHeadline.contains("networkonmainthread") -> {
+                            root = "在 UI 线程执行了网络请求（Android 3.0+ 直接抛异常）。"
+                            steps.add(0, "把请求放进协程 / 线程池 / Retrofit 异步接口")
+                            confidence = minOf(95, confidence + 8)
+                        }
                     }
 
-                    lowerHeadline.contains("fragment") ||
-                        (headline.contains("IllegalStateException") && containsAny(event.frames, "Fragment")) -> {
-                        root = "Fragment 状态不一致：事务在状态已保存（onSaveInstanceState 之后）执行。"
-                        steps.add(0, "commit 前判断 isStateSaved / isAdded，或改用 commitAllowingStateLoss 并评估副作用")
-                        confidence = minOf(95, confidence + 6)
-                    }
-
-                    lowerHeadline.contains("badtoken") || lowerHeadline.contains("windowmanager") -> {
-                        root = "窗口令牌失效：Activity 已销毁或使用了非 Activity Context 弹窗。"
-                        steps.add(0, "弹窗前判断 isFinishing || isDestroyed，使用 Activity Context")
-                        steps += "悬浮窗使用 TYPE_APPLICATION_OVERLAY 并动态检查权限"
-                        confidence = minOf(95, confidence + 6)
-                    }
-
-                    lowerHeadline.contains("classnotfound") || lowerHeadline.contains("noclassdeffound") -> {
-                        root = "类加载失败：依赖缺失或被混淆裁剪。"
-                        steps.add(0, "补全 proguard keep 规则，确认依赖已打包")
-                        steps += "检查反射类名与多 dex 配置"
-                        confidence = minOf(92, confidence + 4)
-                    }
-
-                    lowerHeadline.contains("unsatisfiedlink") -> {
-                        root = "本地库加载失败：ABI 不匹配或 so 缺失。"
-                        steps.add(0, "补齐 arm64-v8a 目录，确认 so 依赖链完整")
-                        confidence = minOf(92, confidence + 6)
-                    }
-                }
-
-                if (topFrame != null) {
-                    val owner = CrashTranslator.toFrame(0, topFrame, packageName).module.orEmpty()
-                    if (owner.contains("系统框架") || owner.contains("ROM")) {
-                        root += " 顶层帧位于系统框架，可能是 ROM 兼容问题或应用传入参数非法。"
-                        confidence = maxOf(50, confidence - 8)
+                    if (topFrame != null) {
+                        val owner = CrashTranslator.toFrame(0, topFrame, packageName).module.orEmpty()
+                        if (owner.contains("系统框架") || owner.contains("ROM")) {
+                            root += " 顶层帧位于系统框架，可能是 ROM 兼容问题或应用传入参数非法。"
+                            confidence = maxOf(50, confidence - 8)
+                        }
                     }
                 }
             }
         }
 
-        if (event.causes.isNotEmpty()) {
-            val deepest = event.causes.last()
-            val info = CrashKnowledgeBase.exceptionInfo(CrashTranslator.classOf(deepest))
+        if (!symptomMatched && event.causes.isNotEmpty()) {
+            // Prefer the deepest cause that actually carries a message: the very last link is
+            // often a bare `Caused by: java.lang.RuntimeException` without any explanation.
+            val deepest = event.rootCause.ifEmpty { event.causes.last() }
+            val deepestClass = CrashTranslator.classOf(deepest)
+            val info = CrashKnowledgeBase.exceptionInfo(deepestClass)
             if (info != null) {
-                root += " 深层真因：" + CrashTranslator.classOf(deepest) + "（" + info.cn + "）"
+                root += " 深层真因：" + deepestClass + "（" + info.cn + "）"
                 steps.add(
                     0,
                     "优先修复深层原因：" + if (info.fixes.isEmpty()) info.cause else info.fixes[0],
                 )
+            }
+            if (evidence.isEmpty() && event.causes.isNotEmpty()) {
+                evidence = "异常链：${CrashTranslator.trimText(deepest, 200)}"
             }
         }
 
@@ -237,12 +230,23 @@ object CrashDiagnoser {
             severity = severity,
             confidence = confidence,
             rootCause = root,
-            module = module,
+            module = module.ifEmpty { "未知模块" },
             evidence = evidence,
             steps = steps.toList(),
         )
     }
 
-    private fun containsAny(haystacks: List<String>, needle: String): Boolean =
-        haystacks.any { it.contains(needle) }
+    /** 责任模块兜底：优先用顶层帧的类名判断，其次按包名，最后给通用文案。 */
+    private fun inferModule(topFrame: String?, packageName: String): String {
+        if (topFrame != null) {
+            val owner = runCatching { CrashTranslator.toFrame(0, topFrame, packageName).module }.getOrNull()
+            if (!owner.isNullOrEmpty()) return owner
+            val classMatch = Regex("""^at\s+([\p{L}\p{N}_$.]+)""").find(topFrame)
+            if (classMatch != null) {
+                val byPrefix = CrashKnowledgeBase.moduleFor(classMatch.groupValues[1])
+                if (!byPrefix.isNullOrEmpty()) return byPrefix
+            }
+        }
+        return if (packageName.isNotEmpty()) "业务代码（${packageName.substringBefore(':')}）" else "未知模块"
+    }
 }

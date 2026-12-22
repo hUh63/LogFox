@@ -1018,9 +1018,10 @@ internal class McpHttpServer(
             // used to answer with a path inside the app's private storage that no client could
             // read: the answer was useless without shell access.
             // HEAD too: a download client (or curl -I) that only wants the size got a 405 while
-            // GET answered 200. The head-only output stream drops the body, so HEAD costs nothing
+            // GET answered 200. The head-only output stream drops the body and this handler
+            // skips the copy for it, so HEAD costs one stat and no file I/O at all
             path.startsWith("/exports/") && (request.method == "GET" || request.method == "HEAD") ->
-                handleExportDownload(path, output)
+                handleExportDownload(path, output, request.headers[IF_NONE_MATCH_HEADER])
 
             path.startsWith("/exports/") -> writeJson(
                 output,
@@ -1840,13 +1841,16 @@ internal class McpHttpServer(
      * server keeps exactly one implementation of "what is the buffer / which filters are on".
      */
     private suspend fun readResource(uri: String): JsonObject? {
-        val data = when (uri) {
-            RESOURCE_STATUS -> cachedServerInfoResource()
-            RESOURCE_BUFFER -> bufferStateJson()
-            RESOURCE_VIRTUAL_DISPLAY -> virtualDisplayJson()
+        // The `text` of a resource is a JSON *document inside a JSON string*, so it has to be
+        // serialised once; the cached resources hand out the document they serialised when
+        // their cache entry was built, instead of re-serialising the same tree on every poll
+        val text = when (uri) {
+            RESOURCE_STATUS -> cachedServerInfoResourceText()
+            RESOURCE_BUFFER -> bufferStateJson()?.let { gson.toJson(it) }
+            RESOURCE_VIRTUAL_DISPLAY -> gson.toJson(virtualDisplayJson())
             // A polled resource used to hit the database on every read; the listing changes
             // only when a tool writes, so a short cache costs nothing visible
-            RESOURCE_NOTES -> cachedNotesResource()
+            RESOURCE_NOTES -> cachedNotesResourceText()
             else -> null
         } ?: return null
 
@@ -1858,7 +1862,7 @@ internal class McpHttpServer(
                         JsonObject().apply {
                             addProperty("uri", uri)
                             addProperty("mimeType", CONTENT_TYPE_JSON_MIME)
-                            addProperty("text", gson.toJson(data))
+                            addProperty("text", text)
                         },
                     )
                 },
@@ -2056,39 +2060,48 @@ internal class McpHttpServer(
         addProperty("heap_max_kb", maxBytes / 1024)
     }
 
+    /**
+     * `(when, serialised document)` of the last notes listing.
+     *
+     * The cache holds the JSON text instead of the tree: `resources/read` embeds that document
+     * as a string, so a cache hit used to re-serialise the whole (multi-hundred KB) notes
+     * payload on every poll just to throw the result away a moment later.
+     */
     @Volatile
-    private var notesResourceCache: Pair<Long, JsonElement?>? = null
+    private var notesResourceCache: Pair<Long, String?>? = null
 
     @Volatile
-    private var serverInfoResourceCache: Pair<Long, JsonElement?>? = null
+    private var serverInfoResourceCache: Pair<Long, String?>? = null
 
     /**
      * `logfox://status` polls the buffer count and the enabled filters (a DB query each); a
      * client polling every second paid for that every read. Same short window as the notes.
      */
-    private suspend fun cachedServerInfoResource(): JsonElement? {
+    private suspend fun cachedServerInfoResourceText(): String {
         val now = SystemClock.elapsedRealtime()
 
-        serverInfoResourceCache?.let { (at, value) ->
-            if (now - at < RESOURCE_CACHE_MS) return value
+        serverInfoResourceCache?.let { (at, text) ->
+            if (now - at < RESOURCE_CACHE_MS) return text
         }
 
         // `server_info` reads the buffer count and every enabled filter from the database and
         // used to have no bound at all: a stuck query hung the resource read (and its request
         // permit) forever. A timed-out read is not cached.
         val value = withTimeoutOrNull(SERVER_INFO_LOOKUP_MS) { toolStructured(TOOL_SERVER_INFO) }
-            ?: return JsonObject().apply { addProperty("error", "server_info timed out") }
+            ?: return gson.toJson(JsonObject().apply { addProperty("error", "server_info timed out") })
 
-        serverInfoResourceCache = now to value
+        val text = gson.toJson(value)
 
-        return value
+        serverInfoResourceCache = now to text
+
+        return text
     }
 
-    private suspend fun cachedNotesResource(): JsonElement? {
+    private suspend fun cachedNotesResourceText(): String? {
         val now = SystemClock.elapsedRealtime()
 
-        notesResourceCache?.let { (at, value) ->
-            if (now - at < RESOURCE_CACHE_MS) return value
+        notesResourceCache?.let { (at, text) ->
+            if (now - at < RESOURCE_CACHE_MS) return text
         }
 
         val value = toolStructured(
@@ -2103,9 +2116,11 @@ internal class McpHttpServer(
             },
         )
 
-        notesResourceCache = now to value
+        val text = value?.let { gson.toJson(it) }
 
-        return value
+        notesResourceCache = now to text
+
+        return text
     }
 
     /**
@@ -2147,8 +2162,12 @@ internal class McpHttpServer(
 
     /** What is left of the machine-readable payload after the response budget was applied. */
     private sealed interface StructuredFit {
-        /** Fits: send it as it is. */
-        class Full(val value: JsonElement) : StructuredFit
+        /**
+         * Fits: send it as it is. [bytes] is its exact serialised size - measured once to reach
+         * this decision and reused as the pre-size of the response buffer instead of being
+         * measured and then serialised again.
+         */
+        class Full(val value: JsonElement, val bytes: Int) : StructuredFit
 
         /** Too big, but the tool declares an outputSchema: send its skeleton. */
         class Skeleton(val value: JsonElement) : StructuredFit
@@ -2167,7 +2186,13 @@ internal class McpHttpServer(
     ): StructuredFit {
         if (structured == null || structured.isJsonNull) return StructuredFit.Drop
 
-        if (remaining > 0 && fitsStructuredBudget(structured, remaining)) return StructuredFit.Full(structured)
+        if (remaining > 0) {
+            // One traversal, two uses: the size decides the fit and then sizes the buffer the
+            // answer is written into (see [writeJson])
+            val bytes = structuredBytes(structured, remaining)
+
+            if (bytes <= remaining) return StructuredFit.Full(structured, bytes)
+        }
 
         if (outputSchema == null) {
             Log.w(TAG, "Dropping structuredContent: no room left in the $MAX_CONTENT_BYTES byte budget")
@@ -2177,7 +2202,7 @@ internal class McpHttpServer(
 
         val skeleton = structuredSkeleton(outputSchema)
 
-        if (!fitsStructuredBudget(skeleton, MAX_STRUCTURED_SKELETON_BYTES)) {
+        if (structuredBytes(skeleton, MAX_STRUCTURED_SKELETON_BYTES) > MAX_STRUCTURED_SKELETON_BYTES) {
             Log.w(TAG, "structuredContent over budget and the skeleton does not fit either")
 
             return StructuredFit.Fail
@@ -2235,19 +2260,44 @@ internal class McpHttpServer(
     }
 
     /**
-     * True when [structured] fits the same budget as the text block.
+     * The serialised size of [structured] in UTF-8 bytes, or `limit + 1` once it is known that
+     * it does not fit [limit].
      *
-     * The text block is the contract: a client that reads it already gets the same JSON, so
-     * dropping an oversized structured payload loses nothing and bounds the response size.
+     * Measuring used to call toString() - a full serialization into a temporary String that
+     * writeJson then repeated. The counting writer measures without building the text, and it
+     * now also stops Gson's traversal the moment the budget is over: an oversized payload (a
+     * whole-buffer dump of several MB) was walked to its very end just to be thrown away and
+     * replaced by its skeleton.
      */
-    private fun fitsStructuredBudget(structured: JsonElement, budget: Int): Boolean {
-        // Measuring used to call toString() - a full serialization into a temporary String that
-        // writeJson then repeated. A counting writer measures without allocating the text, and
-        // the budget is the *remaining* part of the shared response budget, not a second one.
-        val counter = CountingWriter()
-        gson.toJson(structured, counter)
+    private fun structuredBytes(structured: JsonElement, limit: Int): Int {
+        val counter = CountingWriter(limit)
 
-        return counter.bytes <= budget
+        return try {
+            gson.toJson(structured, counter)
+
+            if (counter.bytes > Int.MAX_VALUE) Int.MAX_VALUE else counter.bytes.toInt()
+        } catch (over: BudgetExceededSignal) {
+            // The answer is "does not fit", which is exactly what the caller needs to know
+            limit + 1
+        } catch (e: Exception) {
+            // A serialiser that wraps our early-out in an exception of its own (or fails while
+            // finishing the document): if the payload had already passed the limit the honest
+            // answer is still "does not fit" - anything else must not be swallowed
+            if (counter.bytes > limit) {
+                limit + 1
+            } else {
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Thrown by [CountingWriter] to abandon a traversal that is already over budget.
+     *
+     * No stack trace: it is a control-flow signal raised on a hot path, not a failure.
+     */
+    private class BudgetExceededSignal : RuntimeException() {
+        override fun fillInStackTrace(): Throwable = this
     }
 
     /**
@@ -2256,7 +2306,7 @@ internal class McpHttpServer(
      * Bytes, not chars: the budget is a wire budget, and a payload of Chinese text or emoji is
      * up to 3 bytes per UTF-16 char.
      */
-    private class CountingWriter : java.io.Writer() {
+    private class CountingWriter(private val limit: Int = Int.MAX_VALUE) : java.io.Writer() {
         var bytes: Long = 0L
             private set
 
@@ -2274,6 +2324,9 @@ internal class McpHttpServer(
             }
 
             bytes += added
+
+            // Over budget: nothing that follows can make the payload fit again, so stop now
+            if (bytes > limit) throw BudgetExceededSignal()
         }
 
         override fun flush() = Unit
@@ -2562,11 +2615,17 @@ internal class McpHttpServer(
      *
      * The name comes from the URL, so it is whitelisted and then resolved canonically: a path
      * that escapes `filesDir/exports` (`..`, an absolute path, an encoded separator) is refused
-     * before the file is touched. The body is streamed, but the whole response stays inside the
-     * non-streaming budget (a request permit plus [WRITE_DEADLINE_MS]) and the connection is
-     * closed afterwards, so a slow reader cannot camp on a stream slot.
+     * before the file is touched. The body is streamed in [EXPORT_COPY_BUFFER_BYTES] chunks
+     * (never read into memory), every chunk re-checks cancellation and the transfer keeps its
+     * own wall-clock budget, so a client that reads a byte a second cannot hold the request
+     * permit until the outer write deadline; the connection is closed afterwards, so nothing
+     * follows this response on the socket.
      */
-    private suspend fun handleExportDownload(path: String, output: OutputStream) {
+    private suspend fun handleExportDownload(
+        path: String,
+        output: OutputStream,
+        ifNoneMatch: String? = null,
+    ) {
         val name = path.removePrefix("/exports/")
 
         if (!isSafeExportName(name)) {
@@ -2597,18 +2656,39 @@ internal class McpHttpServer(
 
         val size = file.length().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
-        writeHead(
-            output,
-            "200 OK",
-            CONTENT_TYPE_TEXT,
-            size,
-            mapOf("Connection" to "close", "Cache-Control" to "no-store"),
+        // Validator built from size + mtime: an export name is written once, so this describes
+        // exactly the bytes this response would send without hashing up to 16 MB of file that
+        // the copy below has to read anyway
+        val etag = "\"" + size.toString(16) + "-" + file.lastModified().toString(16) + "\""
+        val headers = mapOf(
+            "Connection" to "close",
+            // Exports are the user's own log data: never cached by a proxy or a browser
+            "Cache-Control" to EXPORT_CACHE_CONTROL,
+            "ETag" to etag,
         )
+
+        if (ifNoneMatch != null && etagMatches(ifNoneMatch, etag)) {
+            writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_TEXT, 0, headers)
+            markClosing(output)
+            output.flush()
+            return
+        }
+
+        writeHead(output, "200 OK", CONTENT_TYPE_TEXT, size, headers)
 
         // The head promised `Connection: close` and `size` bytes, so the keep-alive loop has to
         // stop after this response: it used to read the next request on a socket the client was
         // already closing, which cost every download an idle socket and a timeout
         markClosing(output)
+
+        // HEAD repeats the head of the GET answer and nothing else: copying the file into an
+        // output stream that drops every byte read up to 16 MB of flash for nothing
+        if (output is HeadOnlyOutputStream) {
+            output.flush()
+            return
+        }
+
+        val startedAt = SystemClock.elapsedRealtime()
 
         file.inputStream().use { input ->
             val buffer = ByteArray(EXPORT_COPY_BUFFER_BYTES)
@@ -2618,10 +2698,24 @@ internal class McpHttpServer(
             // export tool writes it), and bytes past the announced Content-Length would be
             // parsed as the head of the next response by a keep-alive client
             while (remaining > 0) {
-                // A multi-megabyte export is copied in 16 KB steps and used to ignore
-                // cancellation until the end: a client that went away kept the copy (and the
-                // request permit) until the whole file had been read and written
+                // A multi-megabyte export is copied in [EXPORT_COPY_BUFFER_BYTES] steps and
+                // used to ignore cancellation until the end: a client that went away kept the
+                // copy (and the request permit) until the whole file had been read and written
                 currentCoroutineContext().ensureActive()
+
+                // Its own wall-clock budget, below the outer write deadline: a reader that
+                // trickles bytes would otherwise keep the permit for the full deadline, and the
+                // connection is closed right after either way
+                if (SystemClock.elapsedRealtime() - startedAt > EXPORT_COPY_DEADLINE_MS) {
+                    Timber.w(
+                        "[MCP] export %s: transfer budget of %d ms used up, %d bytes not sent",
+                        name,
+                        EXPORT_COPY_DEADLINE_MS,
+                        remaining,
+                    )
+
+                    break
+                }
 
                 val wanted = minOf(buffer.size.toLong(), remaining).toInt()
                 val count = input.read(buffer, 0, wanted)
@@ -2652,10 +2746,10 @@ internal class McpHttpServer(
         }
     }
 
-    /** Letters, digits and `. _ -` only, `.log` suffix, no path separator and no `..`. */
+    /** Letters, digits and `. _ -` only, one of the export suffixes, no `..`, no separator. */
     private fun isSafeExportName(name: String): Boolean =
         name.length in 5..MAX_EXPORT_NAME_CHARS &&
-            name.endsWith(EXPORT_SUFFIX) &&
+            EXPORT_SUFFIXES.any { suffix -> name.endsWith(suffix) } &&
             !name.contains("..") &&
             EXPORT_NAME.matches(name)
 
@@ -2731,6 +2825,10 @@ internal class McpHttpServer(
         result: ToolResult,
         outputSchema: JsonObject? = null,
     ) {
+        // Exact size of the payload that has already been measured: handed to writeJson so the
+        // response buffer is allocated at the right size instead of doubling ~10 times
+        var payloadHint = 0
+
         val json = JsonObject().apply {
             when (result) {
                 is ToolResult.Value -> {
@@ -2743,7 +2841,11 @@ internal class McpHttpServer(
                     // machine-readable payload from what is left (it used to be a second,
                     // independent 512 KB)
                     when (val fit = fitStructured(result.structured, MAX_CONTENT_BYTES - blocks.usedBytes, outputSchema)) {
-                        is StructuredFit.Full -> add("data", fit.value)
+                        is StructuredFit.Full -> {
+                            add("data", fit.value)
+                            payloadHint = fit.bytes
+                        }
+
                         is StructuredFit.Skeleton -> add("data", fit.value)
                         StructuredFit.Drop -> Unit
                         // REST has no isError: say so in the payload instead
@@ -2763,6 +2865,7 @@ internal class McpHttpServer(
             output,
             json,
             status = restStatus(result),
+            payloadHint = payloadHint,
         )
     }
 
@@ -3616,7 +3719,18 @@ internal class McpHttpServer(
             append("\r\n")
         }
 
-        output.write(header.toByteArray())
+        // A caller that answers with `Connection: close` has ended this socket, so the
+        // keep-alive loop has to stop instead of blocking in read() until the socket timeout on
+        // a connection the client is closing anyway (every 401/403/405/413/429/503 answer and
+        // the export downloads pass Connection: close). Announcing it in the header and telling
+        // the loop are two halves of the same decision.
+        if (extraHeaders.keys.any { it.equals("connection", ignoreCase = true) }) {
+            markClosing(output)
+        }
+
+        // Explicit charset: the head is ASCII but the platform default charset is not something
+        // a wire format should depend on
+        output.write(header.toByteArray(Charsets.UTF_8))
     }
 
     private fun writeJson(
@@ -3625,6 +3739,7 @@ internal class McpHttpServer(
         status: String = "200 OK",
         extraHeaders: Map<String, String> = emptyMap(),
         ifNoneMatch: String? = null,
+        payloadHint: Int = 0,
     ) {
         // gson.toJson(value) builds the whole response as a String and .toByteArray() then
         // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
@@ -3632,8 +3747,12 @@ internal class McpHttpServer(
         // is then written to the socket as-is (no second copy for Content-Length).
         //
         // The buffer used to start at 1 KB and double ~10 times for a big result, copying
-        // itself on every step; the size hint below avoids that.
-        val buffer = ResponseBuffer(estimateJsonBytes(value))
+        // itself on every step; the size hint below avoids that. [payloadHint] is the exact
+        // size of a part of the answer that was already measured elsewhere (the structured
+        // payload), so its bytes are not measured a second time either.
+        val buffer = ResponseBuffer(
+            (estimateJsonBytes(value) + payloadHint).coerceIn(512, MAX_JSON_PREALLOC_BYTES),
+        )
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
@@ -3683,26 +3802,44 @@ internal class McpHttpServer(
     private fun estimateJsonBytes(value: JsonElement): Int {
         var estimate = 512
 
-        if (value is JsonObject) {
-            val content = value.get("content")
+        // The envelope lives at the top level on the REST surface ({ok, content, data}) and one
+        // level down in JSON-RPC ({jsonrpc, id, result: {content, structuredContent}}). Only
+        // the first shape was recognised, so every tool answer on /mcp - the main path - started
+        // its buffer at 512 bytes and doubled its way up to half a megabyte (~10 copies of the
+        // whole payload).
+        val envelope = (value as? JsonObject)?.let { root ->
+            val result = root.get("result")
 
-            if (content != null && content.isJsonArray) {
-                for (element in content.asJsonArray) {
-                    if (element !is JsonObject) continue
+            if (result != null && result.isJsonObject) result.asJsonObject else root
+        } ?: return estimate
 
-                    val text = element.get("text") ?: continue
+        estimate += payloadBytesOf(envelope)
 
-                    if (!text.isJsonPrimitive) continue
+        return estimate.coerceIn(512, MAX_JSON_PREALLOC_BYTES)
+    }
 
-                    val length = runCatching { text.asString.length }.getOrNull() ?: continue
+    /** Sum of the `content[].text` (and `structuredContent` text) sizes of one response envelope. */
+    private fun payloadBytesOf(envelope: JsonObject): Int {
+        var estimate = 0
 
-                    // +50%: the escapes and a possible structuredContent copy
-                    estimate += length + length / 2
-                }
+        val content = envelope.get("content")
+
+        if (content != null && content.isJsonArray) {
+            for (element in content.asJsonArray) {
+                if (element !is JsonObject) continue
+
+                val text = element.get("text") ?: continue
+
+                if (!text.isJsonPrimitive) continue
+
+                val length = runCatching { text.asString.length }.getOrNull() ?: continue
+
+                // +50%: the escapes and a possible structuredContent copy
+                estimate += length + length / 2
             }
         }
 
-        return estimate.coerceIn(512, MAX_JSON_PREALLOC_BYTES)
+        return estimate
     }
 
     private fun writeRawJson(
@@ -4546,9 +4683,24 @@ internal class McpHttpServer(
         /** Bounded wait for the `server_info` payload behind `logfox://status`. */
         private const val SERVER_INFO_LOOKUP_MS = 2_000L
 
-        private const val EXPORT_SUFFIX = ".log"
+        /**
+         * Suffixes `export_logs` writes and `GET /exports/<name>` serves: `.log` is the txt
+         * export, `.csv` / `.json` the structured ones.
+         */
+        private val EXPORT_SUFFIXES = listOf(".log", ".csv", ".json")
         private const val MAX_EXPORT_NAME_CHARS = 80
-        private const val EXPORT_COPY_BUFFER_BYTES = 16 * 1024
+
+        /** Copy chunk of one export download: 64 KB turns a 16 MB file into 256 writes. */
+        private const val EXPORT_COPY_BUFFER_BYTES = 64 * 1024
+
+        /**
+         * Wall-clock budget of one export download, below [WRITE_DEADLINE_MS] so the transfer
+         * stops by itself (with a log) instead of the socket being closed under it.
+         */
+        private const val EXPORT_COPY_DEADLINE_MS = 30_000L
+
+        /** Exports are the user's own log data: never cached by a proxy or a browser. */
+        private const val EXPORT_CACHE_CONTROL = "no-store"
 
         /** Only these file names may be downloaded from /exports (no separators, no `..`). */
         private val EXPORT_NAME = Regex("[A-Za-z0-9._-]+")

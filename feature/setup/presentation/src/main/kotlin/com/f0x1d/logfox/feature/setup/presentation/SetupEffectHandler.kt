@@ -7,6 +7,7 @@ import com.f0x1d.logfox.feature.setup.api.domain.ExecuteGrantViaRootUseCase
 import com.f0x1d.logfox.feature.setup.api.domain.ExecuteGrantViaShizukuUseCase
 import com.f0x1d.logfox.feature.setup.api.domain.GetAdbCommandUseCase
 import com.f0x1d.logfox.feature.setup.api.domain.SelectTerminalUseCase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -46,7 +47,13 @@ internal class SetupEffectHandler @Inject constructor(
         }
 
         val result = withTimeoutOrNull(GRANT_TIMEOUT_MS) {
-            runCatching { block() }.getOrDefault(false)
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
         } ?: false
 
         watchdog.cancel()

@@ -10,9 +10,21 @@ internal sealed interface CrashesCommand {
         val crashes: List<AppCrashesCount>,
         val sortType: CrashesSort,
         val sortInReversedOrder: Boolean,
+        /** The database answered with rows past the window that was just read. */
+        val hasMore: Boolean,
     ) : CrashesCommand
 
-    data class SearchedCrashesLoaded(val searchedCrashes: List<AppCrashesCount>) : CrashesCommand
+    /** The crash list was scrolled to its end: the next page of the read window is wanted. */
+    data object LoadMoreCrashes : CrashesCommand
+
+    data class SearchedCrashesLoaded(
+        val searchedCrashes: List<AppCrashesCount>,
+        /** The database answered with rows past the window that was just read. */
+        val hasMore: Boolean,
+    ) : CrashesCommand
+
+    /** The search results were scrolled to their end. */
+    data object LoadMoreSearchedCrashes : CrashesCommand
 
     data class UpdateQuery(val query: String) : CrashesCommand
 

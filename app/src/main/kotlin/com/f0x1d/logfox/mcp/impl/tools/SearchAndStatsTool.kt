@@ -150,6 +150,9 @@ class SearchAndStatsTool(
         "sample" to prop("string"),
         "sample_truncated" to prop("boolean"),
         "filter" to prop("string"),
+        // since_id belonged to a buffer that was cleared/restarted: the scan started at the
+        // oldest buffered line. The payload has always carried it, the schema did not say so
+        "reset" to prop("boolean"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {

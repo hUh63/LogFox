@@ -71,6 +71,14 @@
             android:summary="@string/logcat_buffer_size_desc"
             android:key="pref_logcat_buffer_size"
             app:iconSpaceReserved="false" />
+
+        <!-- Summary is replaced on resume with the real whitelist state: the value here is only
+             the initial text before the first refresh -->
+        <Preference
+            android:title="@string/battery_optimization"
+            android:summary="@string/battery_optimization_summary_not_ignored"
+            android:key="pref_battery_optimization"
+            app:iconSpaceReserved="false" />
     </PreferenceCategory>
 
     <PreferenceCategory

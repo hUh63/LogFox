@@ -19,7 +19,7 @@ internal fun AppCrash.toEntity(isDeleted: Boolean = false, deletedTime: Long? = 
     id = id,
     appName = appName,
     packageName = packageName,
-    crashType = crashType.toEntity(),
+    crashType = crashType.toEntityCrashType(),
     dateAndTime = dateAndTime,
     logFile = logFile,
     logDumpFile = logDumpFile,
@@ -33,7 +33,9 @@ private fun EntityCrashType.toDomainModel(): CrashType = when (this) {
     EntityCrashType.ANR -> CrashType.ANR
 }
 
-private fun CrashType.toEntity(): EntityCrashType = when (this) {
+// Visible to the repository as well: the crash list pushes its crash-type filter down to SQLite,
+// which speaks the database enum
+internal fun CrashType.toEntityCrashType(): EntityCrashType = when (this) {
     CrashType.JAVA -> EntityCrashType.JAVA
     CrashType.JNI -> EntityCrashType.JNI
     CrashType.ANR -> EntityCrashType.ANR

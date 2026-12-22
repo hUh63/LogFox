@@ -103,6 +103,7 @@ internal class PreferencesServiceFragment :
 
         setupWirelessAdbPreference()
         setupLogcatBufferPreference()
+        setupBatteryOptimizationPreference()
     }
 
     /**
@@ -130,6 +131,55 @@ internal class PreferencesServiceFragment :
 
             true
         }
+    }
+
+    /**
+     * Battery optimization whitelist entry.
+     *
+     * The text is the state, so the item is only useful if the summary is refreshed whenever the
+     * screen comes back: the user leaves for the system dialog, allows LogFox there, and returns.
+     * `onResume` does that refresh - see [refreshBatteryOptimizationPreference].
+     */
+    private fun setupBatteryOptimizationPreference() {
+        findPreference<Preference>(PREF_BATTERY_OPTIMIZATION)?.setOnPreferenceClickListener {
+            openBatteryOptimizationSettings()
+
+            true
+        }
+    }
+
+    private fun refreshBatteryOptimizationPreference() {
+        val ctx = context ?: return
+
+        val ignored = BatteryOptimization.isIgnoring(ctx)
+
+        findPreference<Preference>(PREF_BATTERY_OPTIMIZATION)?.summary = ctx.getString(
+            if (ignored) {
+                Strings.battery_optimization_summary_ignored
+            } else {
+                Strings.battery_optimization_summary_not_ignored
+            },
+        )
+    }
+
+    /**
+     * Not ignored: ask the system directly ("allow to run in the background?").
+     * Already ignored: the full battery optimization list, where the entry can be removed again.
+     *
+     * Both activities are optional - OEM builds ship without one or the other, and the direct
+     * request also needs REQUEST_IGNORE_BATTERY_OPTIMIZATIONS in the manifest - so a failure falls
+     * back to the settings list, and only when that fails too the user gets a toast instead of a
+     * crash. No exception is swallowed silently here: the toast tells the user nothing happened.
+     */
+    private fun openBatteryOptimizationSettings() {
+        val ctx = context ?: return
+
+        val ignored = BatteryOptimization.isIgnoring(ctx)
+
+        val opened = runCatching { ctx.startActivity(BatteryOptimization.requestIntent(ctx, ignored)) }.isSuccess ||
+            runCatching { ctx.startActivity(BatteryOptimization.settingsIntent()) }.isSuccess
+
+        if (!opened) ctx.toast(Strings.battery_optimization_settings_unavailable)
     }
 
     /**
@@ -641,6 +691,10 @@ internal class PreferencesServiceFragment :
         super.onResume()
 
         runCatching { refreshMcpPreferences() }
+
+        // Coming back from the system battery optimization dialog/window: the whitelist state
+        // lives outside the app, so the summary has to be re-read instead of remembered
+        runCatching { refreshBatteryOptimizationPreference() }
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -773,6 +827,7 @@ internal class PreferencesServiceFragment :
         // Keys from res/xml/settings_service.xml
         private const val PREF_ADB_PAIRING = "pref_adb_pairing"
         private const val PREF_LOGCAT_BUFFER_SIZE = "pref_logcat_buffer_size"
+        private const val PREF_BATTERY_OPTIMIZATION = "pref_battery_optimization"
 
         /** The setup screen lives in the app module; a feature module only sees its name. */
         private const val ADB_SETUP_ACTIVITY = "com.f0x1d.logfox.adb.AdbSetupActivity"

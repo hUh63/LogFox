@@ -34,6 +34,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.toList
@@ -470,6 +471,9 @@ internal class LoggingServiceEffectHandler @Inject constructor(
         logCollectionJob = null
         logUpdatesJob?.cancel()
         logUpdatesJob = null
+        // One-shot launches (e.g. crash flush) run in effectScope; without this they kept
+        // running after the handler was closed and could still write/notify post-stop
+        effectScope.coroutineContext.cancelChildren()
     }
 
     /**

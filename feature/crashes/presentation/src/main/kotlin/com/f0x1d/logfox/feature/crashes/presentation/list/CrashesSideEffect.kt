@@ -8,6 +8,18 @@ internal sealed interface CrashesSideEffect {
     // Business logic side effects
     data object LoadCrashes : CrashesSideEffect
 
+    /** Widen the read window of the crash list by one page (never a full re-read). */
+    data object LoadMoreCrashes : CrashesSideEffect
+
+    /** Widen the read window of the search results by one page. */
+    data object LoadMoreSearchedCrashes : CrashesSideEffect
+
+    /**
+     * Back to the first page: the whole list is being re-read new (the sort changed, or the
+     * crashes were cleared / deleted by package), so the window of the old one is meaningless.
+     */
+    data object ResetCrashesWindow : CrashesSideEffect
+
     data class UpdateSearchQuery(val query: String) : CrashesSideEffect
 
     data class UpdateSortPreferences(val sortType: CrashesSort, val sortInReversedOrder: Boolean) : CrashesSideEffect

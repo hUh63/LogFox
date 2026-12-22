@@ -1,13 +1,22 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import android.content.Context
+import com.f0x1d.logfox.feature.crashes.api.diagnosis.DeviceSnapshot
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
+import com.f0x1d.logfox.feature.logging.api.export.ExportLogsCsv
+import com.f0x1d.logfox.feature.logging.api.export.ExportLogsJson
+import com.f0x1d.logfox.feature.logging.api.export.ExportLogsMeta
+import com.f0x1d.logfox.feature.logging.api.model.ExportLogsFormat
+import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.LogQuerySpec
+import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +24,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.io.BufferedWriter
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -40,7 +50,10 @@ class ExportLogsTool(
             "size and line count. Use this instead of read_logs for large results: the answer " +
             "stays small and the file can be read later with get_stored_logs(path=...). " +
             "Accepts the same filters as log_stats (level, min_level, tag, contains, regex, " +
-            "from_ms/to_ms/span_ms, since_id)."
+            "from_ms/to_ms/span_ms, since_id). format picks the file shape: txt (default, the " +
+            "formatted log lines), csv (one row per line: dateAndTime,uid,pid,tid,level,tag," +
+            "packageName,content) or json (one JSON object per line with a meta header); " +
+            "include_device_info=true adds the permission-free device snapshot to the header."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -129,6 +142,40 @@ class ExportLogsTool(
                         addProperty("description", "Only lines from the last N milliseconds (e.g. 60000 = last minute)")
                     },
                 )
+                add(
+                    "format",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "txt (default, formatted lines in <name>.log) | csv (RFC 4180, one row " +
+                                "per line in <name>.csv) | json (meta + one object per line in " +
+                                "<name>.json)",
+                        )
+                        add(
+                            "enum",
+                            JsonArray().apply {
+                                add("txt")
+                                add("csv")
+                                add("json")
+                            },
+                        )
+                        addProperty("default", "txt")
+                    },
+                )
+                add(
+                    "include_device_info",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty(
+                            "description",
+                            "Add the permission-free device snapshot (Build.*, memory, storage, " +
+                                "battery, ...) to the file header. Ignored by callers that do " +
+                                "not ask for it, so the file is byte-identical to before",
+                        )
+                        addProperty("default", false)
+                    },
+                )
             },
         )
     }
@@ -141,6 +188,8 @@ class ExportLogsTool(
         "last_id" to prop("integer"),
         "since_id" to prop("integer"),
         "truncated" to prop("boolean"),
+        "format" to prop("string"),
+        "device_info" to prop("boolean"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -154,6 +203,18 @@ class ExportLogsTool(
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val requestedName = params.stringOrNull("name")?.trim()?.takeIf { it.isNotEmpty() }
+
+        // The file shape the app itself exports (feature/logging/api writers): a file downloaded
+        // from /exports/<name> then opens in the same tools a user's own export does
+        val format = when (
+            val text = params.stringOrNull("format")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        ) {
+            null, "txt", "text", "log" -> ExportLogsFormat.TXT
+            "csv" -> ExportLogsFormat.CSV
+            "json" -> ExportLogsFormat.JSON
+            else -> return ToolResult.Error("Unknown format '$text' (use txt, csv or json)", badRequest = true)
+        }
+        val includeDeviceInfo = params.booleanOrNull("include_device_info", false)
 
         val result = withContext(Dispatchers.IO) {
             val lines = getLogsSnapshotUseCase()
@@ -171,61 +232,41 @@ class ExportLogsTool(
                 ?.take(60)
                 ?.takeIf { it.isNotEmpty() }
                 ?: "logs-$stamp"
-            val file = uniqueFile(dir, "$base.log")
 
-            val generated = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())
-            val builder = StringBuilder(256)
+            // txt keeps `.log` (the name every existing consumer and the /exports whitelist
+            // knows); csv/json advertise their real content in the extension
+            val extension = if (format == ExportLogsFormat.TXT) "log" else format.extension
+            val file = uniqueFile(dir, "$base.$extension")
 
-            var written = 0
-            var scanned = 0
-            var truncated = false
-            var lastId: Long? = null
+            val generated = ExportLogsMeta.formatGenerated(System.currentTimeMillis())
 
-            file.bufferedWriter(Charsets.UTF_8).use { writer ->
-                writer.write("# LogFox Export\n")
-                writer.write("# generated: $generated\n")
-                writer.write("# filter: ${spec.describe()}\n")
-                writer.write("#\n")
+            // Collected here because DeviceSnapshot reads /proc/version: this block already runs
+            // on the IO dispatcher
+            val deviceInfo = if (includeDeviceInfo) deviceInfoRows() else emptyList()
 
-                for (position in start until lines.size) {
-                    val line = lines[position]
+            val outcome = file.bufferedWriter(Charsets.UTF_8).use { writer ->
+                when (format) {
+                    ExportLogsFormat.TXT ->
+                        writeTxt(writer, file, lines, start, count, spec, generated, includeDeviceInfo, deviceInfo)
 
-                    scanned++
+                    ExportLogsFormat.CSV ->
+                        writeCsv(writer, file, lines, start, count, spec, generated, includeDeviceInfo, deviceInfo)
 
-                    if (!spec.matches(line)) continue
-
-                    if (written >= count) {
-                        truncated = true
-                        break
-                    }
-
-                    builder.setLength(0)
-                    McpLogLine.appendFormatted(builder, line)
-                    writer.write(builder.toString())
-                    writer.newLine()
-
-                    lastId = line.id
-                    written++
-
-                    if ((written and 0xFF) == 0) {
-                        currentCoroutineContext().ensureActive()
-
-                        if (file.length() > MAX_FILE_BYTES) {
-                            truncated = true
-                            break
-                        }
-                    }
+                    ExportLogsFormat.JSON ->
+                        writeJson(writer, file, lines, start, count, spec, generated, includeDeviceInfo, deviceInfo)
                 }
             }
 
             ExportResult(
                 path = "$EXPORT_DIR/${file.name}",
                 size = file.length(),
-                lines = written,
-                scanned = scanned,
-                lastId = lastId,
-                truncated = truncated,
+                lines = outcome.written,
+                scanned = outcome.scanned,
+                lastId = outcome.lastId,
+                truncated = outcome.truncated,
                 reset = reset,
+                format = format,
+                deviceInfo = includeDeviceInfo,
             ).also {
                 // Exports used to accumulate forever (16 MB each): keep the 10 newest, plus the
                 // rest of the last 7 days up to 20 files
@@ -240,6 +281,8 @@ class ExportLogsTool(
             // The file is served by the MCP HTTP server, so a client can download it without
             // shell access to the app's private storage
             addProperty("url", "/exports/${result.path.substringAfterLast('/')}")
+            addProperty("format", result.format.name.lowercase(Locale.ROOT))
+            if (result.deviceInfo) addProperty("device_info", true)
             addProperty("size", result.size)
             addProperty("lines", result.lines)
             addProperty("scanned", result.scanned)
@@ -253,6 +296,7 @@ class ExportLogsTool(
             append("Exported ").append(result.lines).append(" line(s) (")
             append(result.size).append(" bytes) to ").append(result.path)
             append(" [url: /exports/").append(result.path.substringAfterLast('/')).append(']')
+            append(" [format: ").append(result.format.name.lowercase(Locale.ROOT)).append(']')
             if (result.reset) {
                 append(" [since_id was stale: the log buffer was cleared or restarted, so the ")
                 append("current buffer was exported instead]")
@@ -270,6 +314,220 @@ class ExportLogsTool(
         ToolResult.Error("Failed to export logs: ${e.message}")
     }
 
+    /** What one write pass produced: how much was written and how much had to be looked at. */
+    private class WriteOutcome(
+        val written: Int,
+        val scanned: Int,
+        val truncated: Boolean,
+        val lastId: Long?,
+    )
+
+    /**
+     * `.log`: the historical format, byte for byte - the `#` metadata header plus the formatted
+     * lines (`McpLogLine.appendFormatted`). `include_device_info` only adds `# device:` rows to
+     * the header, so a caller that does not ask for them gets exactly the file it always got.
+     */
+    private suspend fun writeTxt(
+        writer: BufferedWriter,
+        file: File,
+        lines: List<LogLine>,
+        start: Int,
+        count: Int,
+        spec: LogQuerySpec,
+        generated: String,
+        includeDeviceInfo: Boolean,
+        deviceInfo: List<Pair<String, String>>,
+    ): WriteOutcome {
+        // Written exactly as before (LF, one write per line): the txt file keeps the byte shape
+        // existing consumers parse
+        writer.write("# LogFox Export\n")
+        writer.write("# generated: $generated\n")
+        writer.write("# filter: ${spec.describe()}\n")
+
+        if (includeDeviceInfo) {
+            deviceInfo.forEach { (key, value) ->
+                writer.write("# device: $key = ${value.replace('\n', ' ')}\n")
+            }
+        }
+
+        writer.write("#\n")
+
+        return writeRecords(writer, file, lines, start, count, spec) { builder, line ->
+            McpLogLine.appendFormatted(builder, line)
+        }
+    }
+
+    /** RFC 4180 CSV with the `#` metadata block the app's own CSV export writes. */
+    private suspend fun writeCsv(
+        writer: BufferedWriter,
+        file: File,
+        lines: List<LogLine>,
+        start: Int,
+        count: Int,
+        spec: LogQuerySpec,
+        generated: String,
+        includeDeviceInfo: Boolean,
+        deviceInfo: List<Pair<String, String>>,
+    ): WriteOutcome {
+        val formatDate = isoDateFormatter()
+
+        // The metadata block announces the number of rows, and this tool filters while it
+        // writes: one counting pass over the in-memory snapshot is cheaper than a file whose
+        // header lies about its own size
+        val expected = countRows(lines, start, count, spec)
+
+        ExportLogsMeta.lines(generated, expected, includeDeviceInfo, deviceInfo).forEach { row ->
+            writer.write(row)
+            writer.newLine()
+        }
+        writer.write(ExportLogsCsv.HEADER)
+        writer.newLine()
+
+        return writeRecords(writer, file, lines, start, count, spec) { builder, line ->
+            builder.append(ExportLogsCsv.line(line, formatDate))
+        }
+    }
+
+    /** The app's JSON export: a `meta` object then one record per line, comma-separated. */
+    private suspend fun writeJson(
+        writer: BufferedWriter,
+        file: File,
+        lines: List<LogLine>,
+        start: Int,
+        count: Int,
+        spec: LogQuerySpec,
+        generated: String,
+        includeDeviceInfo: Boolean,
+        deviceInfo: List<Pair<String, String>>,
+    ): WriteOutcome {
+        val formatDate = isoDateFormatter()
+        val expected = countRows(lines, start, count, spec)
+
+        ExportLogsJson.header(generated, expected, includeDeviceInfo, deviceInfo).forEach { row ->
+            writer.write(row)
+            writer.newLine()
+        }
+
+        // The comma belongs to the *previous* record, so one record is always held back: the
+        // first one writes nothing and the last one is written after the walk (same shape as
+        // ExportLogsToUriUseCaseImpl, no trailing comma inside the array)
+        var pending: String? = null
+
+        val outcome = writeRecords(writer, file, lines, start, count, spec) { builder, line ->
+            pending?.let { builder.append(it).append(',') }
+
+            pending = ExportLogsJson.line(line, formatDate)
+        }
+
+        pending?.let { last ->
+            writer.write(last)
+            writer.newLine()
+        }
+
+        writer.write(ExportLogsJson.LOGS_CLOSE)
+        writer.newLine()
+        writer.write(ExportLogsJson.CLOSE)
+        writer.newLine()
+
+        return outcome
+    }
+
+    /**
+     * The one place that walks the buffer: filter, count, cancel-check and size-check, with the
+     * text of one row produced by [formatLine] (into the shared builder, so no format allocates
+     * twice). A row whose text comes out empty is not written - that is how the JSON writer
+     * holds one record back without emitting a blank line.
+     */
+    private suspend fun writeRecords(
+        writer: BufferedWriter,
+        file: File,
+        lines: List<LogLine>,
+        start: Int,
+        count: Int,
+        spec: LogQuerySpec,
+        formatLine: (StringBuilder, LogLine) -> Unit,
+    ): WriteOutcome {
+        val builder = StringBuilder(256)
+
+        var written = 0
+        var scanned = 0
+        var truncated = false
+        var lastId: Long? = null
+
+        for (position in start until lines.size) {
+            val line = lines[position]
+
+            scanned++
+
+            if (!spec.matches(line)) continue
+
+            if (written >= count) {
+                truncated = true
+                break
+            }
+
+            builder.setLength(0)
+            formatLine(builder, line)
+
+            if (builder.isNotEmpty()) {
+                writer.write(builder.toString())
+                writer.newLine()
+            }
+
+            lastId = line.id
+            written++
+
+            if ((written and 0xFF) == 0) {
+                currentCoroutineContext().ensureActive()
+
+                if (file.length() > MAX_FILE_BYTES) {
+                    truncated = true
+                    break
+                }
+            }
+        }
+
+        return WriteOutcome(written, scanned, truncated, lastId)
+    }
+
+    /** Rows that will be written, counted without formatting: what the metadata header announces. */
+    private fun countRows(lines: List<LogLine>, start: Int, count: Int, spec: LogQuerySpec): Int {
+        var total = 0
+
+        for (position in start until lines.size) {
+            if (!spec.matches(lines[position])) continue
+
+            if (total >= count) break
+
+            total++
+        }
+
+        return total
+    }
+
+    /** ISO-8601 with milliseconds and offset, exactly like the app's CSV/JSON export. */
+    private fun isoDateFormatter(): (Long) -> String {
+        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US)
+
+        return { time -> format.format(Date(time)) }
+    }
+
+    /**
+     * The device snapshot as `key = value` rows, or nothing at all when it cannot be collected:
+     * a device block that is missing must never fail the export of the logs themselves.
+     */
+    @Suppress("DEPRECATION")
+    private fun deviceInfoRows(): List<Pair<String, String>> {
+        val appVersion = runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+
+            "${info.versionName ?: "?"} (${info.versionCode})"
+        }.getOrNull()
+
+        return runCatching { DeviceSnapshot.collect(context, appVersion = appVersion).entriesAscii() }
+            .getOrDefault(emptyList())
+    }
+
     private data class ExportResult(
         val path: String,
         val size: Long,
@@ -278,6 +536,8 @@ class ExportLogsTool(
         val lastId: Long?,
         val truncated: Boolean,
         val reset: Boolean = false,
+        val format: ExportLogsFormat = ExportLogsFormat.TXT,
+        val deviceInfo: Boolean = false,
     )
 
     /**
@@ -286,7 +546,7 @@ class ExportLogsTool(
      */
     private fun pruneExports(dir: File, keep: File) {
         runCatching {
-            val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".log") }
+            val files = dir.listFiles { file -> file.isFile && isExportFile(file) }
                 ?.sortedByDescending { it.lastModified() }
                 ?: return
 
@@ -302,6 +562,13 @@ class ExportLogsTool(
                 if (overCap || beyondNewest) runCatching { file.delete() }
             }
         }
+    }
+
+    /** An exported file this tool owns, in any of the formats it writes. */
+    private fun isExportFile(file: File): Boolean {
+        val name = file.name
+
+        return EXPORT_SUFFIXES.any { suffix -> name.endsWith(suffix) }
     }
 
     private fun uniqueFile(dir: File, name: String): File {
@@ -342,5 +609,8 @@ class ExportLogsTool(
         const val RETAIN_WINDOW_MS = 7L * 24 * 60 * 60 * 1000
 
         val UNSAFE_NAME_CHARS = Regex("[^A-Za-z0-9._-]")
+
+        /** Every extension this tool writes; `GET /exports/<name>` serves these suffixes. */
+        val EXPORT_SUFFIXES = listOf(".log", ".csv", ".json")
     }
 }

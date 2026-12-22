@@ -28,15 +28,7 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
             return lines.map { it.originalContent }
         }
 
-        val values = getShowLogValues()
-
-        return lines.map { line ->
-            line.formatOriginal(
-                values = values,
-                formatDate = dateTimeFormatter::formatDate,
-                formatTime = dateTimeFormatter::formatTime,
-            )
-        }
+        return formatLines(lines)
     }
 
     override fun formatForExportSequence(lines: Sequence<LogLine>): Sequence<String> {
@@ -44,15 +36,7 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
             return lines.map { it.originalContent }
         }
 
-        val values = getShowLogValues()
-
-        return lines.map { line ->
-            line.formatOriginal(
-                values = values,
-                formatDate = dateTimeFormatter::formatDate,
-                formatTime = dateTimeFormatter::formatTime,
-            )
-        }
+        return formatLinesSequence(lines)
     }
 
     override fun formatOriginal(logLine: LogLine): String =
@@ -62,27 +46,35 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
             formatTime = dateTimeFormatter::formatTime,
         )
 
-    override fun formatOriginalSequence(lines: Sequence<LogLine>): Sequence<String> {
+    override fun formatOriginalSequence(lines: Sequence<LogLine>): Sequence<String> =
+        formatLinesSequence(lines)
+
+    override fun formatOriginal(lines: List<LogLine>): List<String> =
+        formatLines(lines)
+
+    /**
+     * One settings snapshot and one pair of method references for the whole list.
+     *
+     * The bound `::formatDate` / `::formatTime` references used to be created inside the map
+     * lambda, i.e. two throw-away objects per line on export paths that can format 100k lines.
+     */
+    private fun formatLines(lines: List<LogLine>): List<String> {
         val values = getShowLogValues()
+        val formatDate = dateTimeFormatter::formatDate
+        val formatTime = dateTimeFormatter::formatTime
 
         return lines.map { line ->
-            line.formatOriginal(
-                values = values,
-                formatDate = dateTimeFormatter::formatDate,
-                formatTime = dateTimeFormatter::formatTime,
-            )
+            line.formatOriginal(values = values, formatDate = formatDate, formatTime = formatTime)
         }
     }
 
-    override fun formatOriginal(lines: List<LogLine>): List<String> {
+    private fun formatLinesSequence(lines: Sequence<LogLine>): Sequence<String> {
         val values = getShowLogValues()
+        val formatDate = dateTimeFormatter::formatDate
+        val formatTime = dateTimeFormatter::formatTime
 
         return lines.map { line ->
-            line.formatOriginal(
-                values = values,
-                formatDate = dateTimeFormatter::formatDate,
-                formatTime = dateTimeFormatter::formatTime,
-            )
+            line.formatOriginal(values = values, formatDate = formatDate, formatTime = formatTime)
         }
     }
 

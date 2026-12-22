@@ -76,8 +76,9 @@ internal class CrashDetailsEffectHandler @Inject constructor(
                     if (value == null) {
                         onCommand(CrashDetailsCommand.CrashNotFound)
                     } else {
-                        val (crash, crashLog) = value
-                        val diagnosisText = diagnoseCached(crashLog)
+                        val crash = value.crash
+                        val crashLog = value.log
+                        val diagnosisText = diagnoseCached(value.rawLog ?: crashLog)
                         onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog, diagnosisText))
                     }
                 }
@@ -89,8 +90,10 @@ internal class CrashDetailsEffectHandler @Inject constructor(
                 // every later DB write re-read + retraced the log once per leaked collector
                 val value = getCrashAndLogByIdFlowUseCase(crashId).firstOrNull()
 
-                value?.let { (crash, crashLog) ->
-                    val diagnosisText = diagnoseCached(crashLog)
+                value?.let { bundle ->
+                    val crash = bundle.crash
+                    val crashLog = bundle.log
+                    val diagnosisText = diagnoseCached(bundle.rawLog ?: crashLog)
                     onCommand(CrashDetailsCommand.CrashLoaded(crash, crashLog, diagnosisText))
                 }
             }

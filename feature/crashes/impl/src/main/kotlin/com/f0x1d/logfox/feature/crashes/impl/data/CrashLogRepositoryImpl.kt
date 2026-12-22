@@ -23,4 +23,9 @@ internal class CrashLogRepositoryImpl @Inject constructor(
 
         return parsed.map { (raw, logLine) -> if (logLine != null) formatted.next() else raw }
     }
+
+    override fun readRawCrashLog(appCrash: AppCrash): String? {
+        val logFile = appCrash.logFile?.takeIf { it.exists() } ?: return null
+        return runCatching { logFile.readText() }.getOrNull()
+    }
 }

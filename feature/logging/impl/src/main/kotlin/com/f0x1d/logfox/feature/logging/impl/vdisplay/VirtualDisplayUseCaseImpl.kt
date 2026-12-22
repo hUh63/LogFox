@@ -1538,6 +1538,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             )
         }
 
+        // Read before the display id: the id comes from a privileged probe that can take a
+        // while, and reading the session generation *after* it meant a stop()+start() that
+        // happened in between was invisible - the batch was built for the previous session and
+        // still injected into the display id it had resolved (the generation check below only
+        // compares what it saw after the probe, so it matched)
+        val epoch = sessionEpoch.get()
+
         // Resolved before the action lock, like the single-step calls: the probe is privileged
         // work that has nothing to do with the steps and must not be paid while holding the lock
         // a replay and a manual tap share
@@ -1550,7 +1557,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // Session this batch belongs to: stop()/start() bump it, so steps that were queued
             // for a display that no longer exists are dropped instead of being injected into
             // whatever owns that display id now
-            val epoch = sessionEpoch.get()
+            if (sessionEpoch.get() != epoch) {
+                return@withLock VirtualDisplayUseCase.PerformResult(
+                    ok = false,
+                    reason = SESSION_LOST_REASON,
+                )
+            }
 
             // Non-wait steps are batched into one shell invocation (twenty steps used to be
             // twenty binder round trips and twenty process spawns), but waits are honoured by

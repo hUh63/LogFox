@@ -450,20 +450,18 @@ class NotesTool(
             notes.forEachIndexed { index, note ->
                 if (index > 0) append('\n')
 
-                buildString {
-                    // #logId is the id of the log line the note was taken from, so it can be
-                    // passed straight to read_logs(id=...) for the surrounding context;
-                    // note #id is what get_line needs for the full text
-                    append('#').append(note.logId).append(' ')
-                    append('[').append(note.level.letter).append("] ")
+                // #logId is the id of the log line the note was taken from, so it can be
+                // passed straight to read_logs(id=...) for the surrounding context;
+                // note #id is what get_line needs for the full text
+                append('#').append(note.logId).append(' ')
+                append('[').append(note.level.letter).append("] ")
 
-                    if (note.tag.isNotEmpty()) append(note.tag).append(": ")
+                if (note.tag.isNotEmpty()) append(note.tag).append(": ")
 
-                    append(note.contentPreview)
-                    appendTruncationMark(note.contentLength, note.contentPreview.length)
-                    append("\n    note #").append(note.id).append(": ").append(note.notePreview)
-                    appendTruncationMark(note.noteLength, note.notePreview.length)
-                }.also { line -> append(line) }
+                append(note.contentPreview)
+                appendTruncationMark(note.contentLength, note.contentPreview.length)
+                append("\n    note #").append(note.id).append(": ").append(note.notePreview)
+                appendTruncationMark(note.noteLength, note.notePreview.length)
             }
 
             if (notes.size == count) {

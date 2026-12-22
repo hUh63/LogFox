@@ -33,7 +33,7 @@ internal interface NoteDao {
     @Query(
         "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
             "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
-            "FROM Note ORDER BY updated_at DESC LIMIT :limit OFFSET :offset",
+            "FROM Note ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset",
     )
     suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<NoteSummaryEntity>
 
@@ -49,7 +49,7 @@ internal interface NoteDao {
             "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
             "FROM Note WHERE instr(lower(title), lower(:query)) > 0 " +
             "OR instr(lower(body), lower(:query)) > 0 " +
-            "ORDER BY updated_at DESC LIMIT :limit OFFSET :offset",
+            "ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset",
     )
     suspend fun searchSummaries(
         query: String,

@@ -280,11 +280,9 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
 
         if (batch.isEmpty()) return@withLock
 
-        val content = batch.joinToString("\n") {
-            logLineFormatterRepository.formatForExport(
-                logLine = it,
-            )
-        }
+        // One settings snapshot for the whole batch: per-line formatForExport allocated 9
+        // Preference wrappers and hit SharedPreferences for every recorded line
+        val content = logLineFormatterRepository.formatForExport(batch).joinToString("\n")
 
         val targetFile = fileMutex.withLock { recordingFile }
 

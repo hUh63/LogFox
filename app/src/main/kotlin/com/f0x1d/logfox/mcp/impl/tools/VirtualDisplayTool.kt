@@ -324,6 +324,43 @@ class VirtualDisplayTool(
         "budget_ms" to prop("integer"),
         "rounds" to prop("integer"),
         "image_omitted" to prop("boolean"),
+        // record_* answers
+        "id" to prop("string"),
+        "name" to prop("string"),
+        "title" to prop("string"),
+        "script" to prop("string"),
+        "preview" to prop("string"),
+        "created_at" to prop("integer"),
+        "count" to prop("integer"),
+        "lines" to prop("integer"),
+        "log_recording_saved" to prop("boolean"),
+        "log_recording_title" to prop("string"),
+        "log_recording_lines" to prop("integer"),
+        "last_write_error" to prop("string"),
+        "recording" to prop("boolean"),
+        "recording_id" to prop("string"),
+        "independent" to prop("boolean"),
+        "state" to prop("string"),
+        "command" to prop("string"),
+        // replay answers: `running`/`finished` are separate on purpose, a stopped replay keeps
+        // its handle so the last state stays readable (see record_play_status)
+        "running" to prop("boolean"),
+        "finished" to prop("boolean"),
+        "success" to prop("boolean"),
+        "cancelled" to prop("boolean"),
+        "background" to prop("boolean"),
+        "task" to prop("string"),
+        "speed" to prop("number"),
+        "repeat" to prop("integer"),
+        "interval_ms" to prop("integer"),
+        // filter / launch answers
+        "levels" to arraySchema("string"),
+        "query" to prop("string"),
+        "case_sensitive" to prop("boolean"),
+        "component" to prop("string"),
+        "package" to prop("string"),
+        "label" to prop("string"),
+        "apps" to arraySchema("object"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -401,12 +438,13 @@ class VirtualDisplayTool(
         // runningDisplaySize() and logWindowOnDisplay() one after another - up to five shell
         // calls (a retried state probe, a size probe, a `dumpsys` for the window) for one line of
         // text, on every poll of a client.
-        val state = runCatching { virtualDisplayUseCase.state() }.getOrNull()
+        val state = runCatchingCancellable { virtualDisplayUseCase.state() }.getOrNull()
             ?: VirtualDisplayUseCase.State()
 
         val displayId = state.displayId
         val size = state.geometry
-        val supported = runCatching { virtualDisplayUseCase.isSupported() }.getOrDefault(false)
+        val supported = runCatchingCancellable { virtualDisplayUseCase.isSupported() }
+            .getOrDefault(false)
 
         val stateText = if (displayId != null) {
             "running (display $displayId${size?.let { ", $it" } ?: ""})"
@@ -495,7 +533,7 @@ class VirtualDisplayTool(
     }
 
     private suspend fun logWindow(params: JsonObject): ToolResult {
-        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val displayId = runCatchingCancellable { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
             ?: return ToolResult.Error("the virtual display is not running")
 
         val show = params.get("show")
@@ -514,7 +552,8 @@ class VirtualDisplayTool(
                 query = params.stringOrNull("query")?.takeIf { it.isNotBlank() },
                 caseSensitive = caseSensitiveParam(params),
             )
-            val ok = runCatching { virtualDisplayUseCase.launchLogWindow(filter) }.getOrDefault(false)
+            val ok = runCatchingCancellable { virtualDisplayUseCase.launchLogWindow(filter) }
+                .getOrDefault(false)
 
             return if (ok) {
                 ToolResult.text(
@@ -531,7 +570,8 @@ class VirtualDisplayTool(
             }
         }
 
-        val ok = runCatching { virtualDisplayUseCase.closeLogWindow() }.getOrDefault(false)
+        val ok = runCatchingCancellable { virtualDisplayUseCase.closeLogWindow() }
+            .getOrDefault(false)
 
         return if (ok) {
             ToolResult.text(
@@ -551,7 +591,7 @@ class VirtualDisplayTool(
     private suspend fun launch(params: JsonObject): ToolResult {
         val component = params.stringOrNull("component")?.trim()?.takeIf { it.isNotEmpty() }
             ?: params.stringOrNull("package")?.trim()?.takeIf { it.isNotEmpty() }?.let { pkg ->
-                runCatching {
+                runCatchingCancellable {
                     virtualDisplayUseCase.launchableApps()
                         .firstOrNull { it.packageName == pkg }
                         ?.component
@@ -567,7 +607,8 @@ class VirtualDisplayTool(
 
     private suspend fun apps(params: JsonObject): ToolResult {
         val query = params.stringOrNull("query")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-        val all = runCatching { virtualDisplayUseCase.launchableApps() }.getOrDefault(emptyList())
+        val all = runCatchingCancellable { virtualDisplayUseCase.launchableApps() }
+            .getOrDefault(emptyList())
         val apps = if (query == null) {
             all
         } else {
@@ -613,7 +654,7 @@ class VirtualDisplayTool(
     private suspend fun ensureLogRecording(filter: VirtualDisplayFilter): Boolean {
         if (logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING) return true
 
-        return runCatching { logRecorder.start(filter) }.getOrDefault(false)
+        return runCatchingCancellable { logRecorder.start(filter) }.getOrDefault(false)
     }
 
     private suspend fun logRecord(params: JsonObject): ToolResult {
@@ -621,7 +662,7 @@ class VirtualDisplayTool(
 
         return when (command) {
             "start" -> {
-                val filter = runCatching { virtualDisplayUseCase.currentFilter() }
+                val filter = runCatchingCancellable { virtualDisplayUseCase.currentFilter() }
                     .getOrDefault(VirtualDisplayFilter.NONE)
                 val ok = ensureLogRecording(filter)
 
@@ -641,7 +682,7 @@ class VirtualDisplayTool(
             }
 
             "stop" -> {
-                val recording = runCatching { logRecorder.stop() }.getOrNull()
+                val recording = runCatchingCancellable { logRecorder.stop() }.getOrNull()
                 // The recorder returns null both for "nothing matched" and for "the file could not
                 // be written": an agent that only reads the recording loses the difference
                 val writeError = logRecorder.lastWriteError
@@ -745,7 +786,7 @@ class VirtualDisplayTool(
             caseSensitive = caseSensitive,
         )
 
-        val update = runCatching { virtualDisplayUseCase.updateFilter(filter) }
+        val update = runCatchingCancellable { virtualDisplayUseCase.updateFilter(filter) }
             .getOrDefault(VirtualDisplayUseCase.FilterUpdate.UNKNOWN)
 
         val ok = update == VirtualDisplayUseCase.FilterUpdate.APPLIED
@@ -895,7 +936,7 @@ class VirtualDisplayTool(
         // width/height are the display geometry a client has to tap in, the frame's own
         // pixels are reported separately so no one taps using the preview's coordinates
         val geometry = parseVirtualDisplayGeometry(
-            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
+            runCatchingCancellable { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
         )
 
         val structured = JsonObject().apply {
@@ -1101,7 +1142,7 @@ class VirtualDisplayTool(
         }
 
         val name = recorder.recordingName().orEmpty()
-        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val displayId = runCatchingCancellable { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
         if (displayId == null) {
             // Stop right away: a recording nobody can replay (no display) would just be noise
@@ -1479,11 +1520,16 @@ class VirtualDisplayTool(
 
     private fun recordPlayStop(): ToolResult {
         var wasRunning = false
+        var kind = "background replay"
 
         synchronized(backgroundLock) {
             val play = backgroundPlay
 
             wasRunning = play?.job?.isActive == true
+            // A blocking replay (background=false) is registered here too, so it can be stopped
+            // from another request - and used to be reported as a "background replay" that the
+            // caller never started
+            kind = if (play?.background == false) "replay" else "background replay"
 
             if (play != null) {
                 // The handle is kept: record_play_status used to answer "no background replay
@@ -1494,12 +1540,14 @@ class VirtualDisplayTool(
                     play.job?.cancel()
                 }
 
+                // A cancelled job never reaches the "finished" line at the end of its body,
+                // so the stop has to mark it here or the status stayed "finished = false"
                 play.finished = true
             }
         }
 
         return ToolResult.text(
-            if (wasRunning) "background replay stopped" else "no background replay is running",
+            if (wasRunning) "$kind stopped" else "no $kind is running",
             JsonObject().apply {
                 addProperty("action", "record_play_stop")
                 addProperty("ok", wasRunning)
@@ -1528,6 +1576,24 @@ class VirtualDisplayTool(
                 addProperty("id", id)
             },
         )
+    }
+
+    /**
+     * [runCatching] for the calls that suspend.
+     *
+     * Plain `runCatching` catches [CancellationException] too, so an MCP request that was
+     * cancelled (the client disconnected, the server shut down) while a privileged probe was in
+     * flight was answered instead of cancelled: `status` reported "not running" and `filter`
+     * reported "could not apply the filter" for a display that was fine, and the cancelled
+     * coroutine kept working on the next call. Cancellation is rethrown here; only a real
+     * failure becomes a [Result].
+     */
+    private suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Result.failure(throwable)
     }
 
     private fun requireInt(params: JsonObject, name: String): Int =

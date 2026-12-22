@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
+import com.f0x1d.logfox.mcp.impl.regex.RegexBudgetExceededException
+import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import android.content.Context
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -33,8 +35,12 @@ class StoredLogsTool(
             "files/recordings and files/exports). Call with list_only=true to get the file " +
             "inventory, then call again with path=<file> to read one file. With path, " +
             "start_line (0-based) and line_count read just that slice of a big file instead of " +
-            "the whole thing; the answer carries next_start_line for paging. Without arguments " +
-            "it returns everything (capped), which is rarely what you want."
+            "the whole thing; the answer carries next_start_line for paging. query filters on " +
+            "the server: only lines that contain the text (case-insensitive by default, or a " +
+            "regular expression with regex=true) are returned, and the answer reports how many " +
+            "lines matched and how many were scanned instead of shipping the whole file for the " +
+            "model to grep. Without arguments it returns everything (capped), which is rarely " +
+            "what you want."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -90,6 +96,46 @@ class StoredLogsTool(
                         addProperty("description", "Character budget for the returned text (default: $DEFAULT_MAX_CHARS)")
                     },
                 )
+                add(
+                    "query",
+                    JsonObject().apply {
+                        addProperty("type", "string")
+                        addProperty(
+                            "description",
+                            "Only return lines that contain this text (server-side filter; " +
+                                "case-insensitive unless case_sensitive=true). Matching keeps " +
+                                "the file-line meaning of start_line/line_count, so paging " +
+                                "works exactly as without a query",
+                        )
+                    },
+                )
+                add(
+                    "case_sensitive",
+                    JsonObject().apply {
+                        addProperty("type", "boolean")
+                        addProperty("description", "Match query case-sensitively (default false, like search_logs)")
+                        addProperty("default", false)
+                    },
+                )
+                add(
+                    "regex",
+                    JsonObject().apply {
+                        // Same shape as search_logs: a boolean flag or the pattern itself
+                        add(
+                            "oneOf",
+                            JsonArray().apply {
+                                add(JsonObject().apply { addProperty("type", "boolean") })
+                                add(JsonObject().apply { addProperty("type", "string") })
+                            },
+                        )
+                        addProperty(
+                            "description",
+                            "Treat query as a regular expression. A string value is used as the " +
+                                "pattern directly (same meaning as in search_logs)",
+                        )
+                        addProperty("default", false)
+                    },
+                )
             },
         )
     }
@@ -103,6 +149,10 @@ class StoredLogsTool(
         "start_line" to prop("integer"),
         "lines" to prop("integer"),
         "next_start_line" to prop("integer"),
+        // query mode: what was filtered on and how much was looked at
+        "query" to prop("string"),
+        "matched" to prop("integer"),
+        "scanned" to prop("integer"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -122,14 +172,59 @@ class StoredLogsTool(
             return ToolResult.Error("line_count must be 0 or more (0 = to the end of the file).", badRequest = true)
         }
 
+        // A server-side filter: the caller asked "which lines mention X", and shipping the whole
+        // file for it to grep cost a multi-megabyte answer (the text budget cut it anyway).
+        // Same argument shapes as search_logs so one habit works in both tools.
+        val query = params.stringOrNull("query")?.takeIf { it.isNotEmpty() }
+        val caseSensitive = params.booleanOrNull("case_sensitive", false)
+        val regexElement = params.get("regex")
+        val regexString = regexElement
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+            ?.let { runCatching { it.asString }.getOrNull() }
+            ?.takeIf { it.isNotEmpty() }
+        val legacyRegexFlag = runCatching { regexElement?.asBoolean }.getOrNull() ?: false
+        val wantRegex = params.booleanOrNull("regex", false) || legacyRegexFlag || regexString != null
+
+        if (regexString != null && query != null) {
+            return ToolResult.Error(
+                "Pass either 'query' (text) or 'regex' (pattern), not both",
+                badRequest = true,
+            )
+        }
+
+        val pattern = regexString ?: query
+
+        if (wantRegex && pattern == null) {
+            return ToolResult.Error("Provide 'query' (or a 'regex' pattern) to filter on.", badRequest = true)
+        }
+
+        val filter: LineFilter? = if (pattern == null) {
+            null
+        } else if (wantRegex) {
+            // A broken or pathological pattern must answer with a readable error instead of
+            // silently returning every line or burning a core
+            if (pattern.length > MAX_PATTERN_CHARS) {
+                return ToolResult.Error("Regex too long (max $MAX_PATTERN_CHARS characters)", badRequest = true)
+            }
+
+            val compiled = runCatching { SafeRegex.compile(pattern, ignoreCase = !caseSensitive) }
+                .getOrElse { error ->
+                    return ToolResult.Error("Invalid regex: ${error.message}", badRequest = true)
+                }
+
+            LineFilter(needle = null, regex = compiled, caseSensitive = caseSensitive, source = pattern)
+        } else {
+            LineFilter(needle = pattern, regex = null, caseSensitive = caseSensitive, source = pattern)
+        }
+
         // Every branch reads files (or walks a directory tree). Doing that on the caller's
         // thread meant a server IO thread spent the whole call in blocking file I/O while it
         // was also responsible for other requests.
         withContext(Dispatchers.IO) {
             when {
-                requestedPath != null -> readOne(requestedPath, maxChars, startLine, lineCount)
+                requestedPath != null -> readOne(requestedPath, maxChars, startLine, lineCount, filter)
                 params.booleanOrNull("list_only") -> listFiles()
-                else -> readAll(maxChars)
+                else -> readAll(maxChars, filter)
             }
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -206,15 +301,21 @@ class StoredLogsTool(
         )
     }
 
-    private fun readOne(path: String, maxChars: Int, startLine: Int, lineCount: Int): ToolResult {
+    private fun readOne(
+        path: String,
+        maxChars: Int,
+        startLine: Int,
+        lineCount: Int,
+        filter: LineFilter? = null,
+    ): ToolResult {
         val file = resolve(path)
             ?: return ToolResult.Error(
                 "No such file: $path. Call with list_only=true to see the available files.",
                 badRequest = true,
             )
 
-        // No range asked for: the whole-file path stays exactly as it was
-        if (startLine == 0 && lineCount == 0) {
+        // No range and no filter: the whole-file path stays exactly as it was
+        if (filter == null && startLine == 0 && lineCount == 0) {
             val text = readLimited(file, maxChars)
 
             return ToolResult.text(
@@ -228,12 +329,13 @@ class StoredLogsTool(
             )
         }
 
-        val range = readLineRange(file, startLine, lineCount, maxChars)
+        val range = readLineRange(file, startLine, lineCount, maxChars, filter)
 
-        val text = if (range.text.isEmpty()) {
-            "No lines in that range: the file has no line $startLine."
-        } else {
-            range.text
+        val text = when {
+            range.text.isNotEmpty() -> range.text
+            filter != null -> "No line matches ${filter.describe()} in " +
+                "${file.relativeTo(context.filesDir).path} (${range.scanned} line(s) scanned)."
+            else -> "No lines in that range: the file has no line $startLine."
         }
 
         return ToolResult.text(
@@ -248,6 +350,13 @@ class StoredLogsTool(
 
                 // Paging hint: absent on the last slice, so a caller knows it is done
                 if (range.nextStartLine >= 0) addProperty("next_start_line", range.nextStartLine)
+
+                // Only present in query mode, so the answer of a plain read is unchanged
+                if (filter != null) {
+                    addProperty("query", filter.describe())
+                    addProperty("matched", range.matched)
+                    addProperty("scanned", range.scanned)
+                }
             },
         )
     }
@@ -259,17 +368,35 @@ class StoredLogsTool(
      * to cut it at `max_chars` wasted the read and the memory. The window skips the lines before
      * [startLine] without accumulating them and stops at [lineCount] lines / [maxChars] chars /
      * [MAX_READ_BYTES] bytes of input, whichever comes first.
+     *
+     * [filter] is the optional server-side `query`: it only decides which lines of the window
+     * are *returned*. `start_line`/`line_count` keep counting file lines, so a caller pages
+     * exactly as it does without a query and no page can be skipped or repeated.
      */
-    private fun readLineRange(file: File, startLine: Int, lineCount: Int, maxChars: Int): LineRange {
+    private fun readLineRange(
+        file: File,
+        startLine: Int,
+        lineCount: Int,
+        maxChars: Int,
+        filter: LineFilter? = null,
+    ): LineRange {
         val capacity = minOf(maxChars.toLong(), file.length().coerceAtLeast(1L)).toInt().coerceAtLeast(1_024)
         val builder = StringBuilder(capacity)
 
         var index = 0
         var taken = 0
+        // File lines inside the window: with a filter not every one of them is returned, so
+        // "how much of the window is used up" cannot be read off `taken` any more
+        var consumed = 0
         var chars = 0
         var bytes = 0L
         var truncated = false
         var more = false
+        var scanned = 0
+
+        // The filter counts what it saw; a dump of several files reuses one filter, so the
+        // per-window count is the difference and not the running total
+        val matchedBefore = filter?.matched ?: 0
 
         // Where the *next* window has to start when the reader had to stop. The skip phase
         // used to break with `more = false`, so a window that never reached its first line
@@ -282,6 +409,7 @@ class StoredLogsTool(
                     val line = reader.readLine() ?: break
 
                     bytes += line.length + 1
+                    scanned++
 
                     if (index < startLine) {
                         index++
@@ -298,23 +426,27 @@ class StoredLogsTool(
                         continue
                     }
 
-                    if (lineCount > 0 && taken >= lineCount) {
+                    if (lineCount > 0 && consumed >= lineCount) {
                         more = true
                         break
                     }
 
-                    if (chars + line.length + 1 > maxChars) {
-                        truncated = true
-                        more = true
-                        break
+                    if (filter == null || filter.matches(line)) {
+                        if (chars + line.length + 1 > maxChars) {
+                            truncated = true
+                            more = true
+                            break
+                        }
+
+                        if (taken > 0) builder.append('\n')
+
+                        builder.append(line)
+
+                        chars += line.length + 1
+                        taken++
                     }
 
-                    if (taken > 0) builder.append('\n')
-
-                    builder.append(line)
-
-                    chars += line.length + 1
-                    taken++
+                    consumed++
                     index++
 
                     if (bytes > MAX_READ_BYTES) {
@@ -325,6 +457,10 @@ class StoredLogsTool(
                 }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: RegexBudgetExceededException) {
+            // A pattern that is too expensive is the caller's problem, not a broken file: let
+            // the tool answer with the reason instead of "[read error]" inside the text
             throw e
         } catch (e: Exception) {
             // A file that vanished or cannot be decoded: return what was read so far, the same
@@ -339,24 +475,81 @@ class StoredLogsTool(
             nextStartLine = when {
                 !more -> -1
                 stoppedAtLine >= 0 -> stoppedAtLine
-                else -> startLine + taken
+                // Every window line increments `index`, whether it was returned or filtered out,
+                // so this is the next *file* line for both modes
+                else -> index
             },
             truncated = truncated,
+            scanned = scanned,
+            matched = if (filter == null) taken else filter.matched - matchedBefore,
         )
     }
 
     /** One line window: the text, how many lines it holds, and where the next one starts. */
-    private class LineRange(val text: String, val lines: Int, val nextStartLine: Int, val truncated: Boolean)
+    private class LineRange(
+        val text: String,
+        val lines: Int,
+        val nextStartLine: Int,
+        val truncated: Boolean,
+        /** File lines read (skip phase included). */
+        val scanned: Int = 0,
+        /** Lines that passed the query filter (`lines` when no filter was set). */
+        val matched: Int = 0,
+    )
 
-    private fun readAll(maxChars: Int): ToolResult {
+    /**
+     * `query` of `get_stored_logs`: a substring or a regular expression over the lines of one
+     * stored log. Matching is case-insensitive unless `case_sensitive` is set, exactly like
+     * `search_logs`, and the counters are what a caller needs to tell "no match" from
+     * "nothing was looked at".
+     */
+    private class LineFilter(
+        private val needle: String?,
+        private val regex: SafeRegex?,
+        private val caseSensitive: Boolean,
+        private val source: String,
+    ) {
+        var matched: Int = 0
+            private set
+
+        var scanned: Int = 0
+            private set
+
+        fun matches(line: String): Boolean {
+            scanned++
+
+            val hit = if (regex != null) {
+                regex.containsMatchIn(line)
+            } else {
+                line.contains(needle.orEmpty(), ignoreCase = !caseSensitive)
+            }
+
+            if (hit) matched++
+
+            return hit
+        }
+
+        fun describe(): String {
+            val mode = if (caseSensitive) "" else " (case-insensitive)"
+
+            return if (regex != null) "regex~/${regex.source}/$mode" else "query~\"$source\"$mode"
+        }
+    }
+
+    private fun readAll(maxChars: Int, filter: LineFilter? = null): ToolResult {
         val builder = StringBuilder()
         val files = JsonArray()
 
-        roots().forEach { root -> appendDir(builder, root, root.name, files, maxChars) }
+        roots().forEach { root -> appendDir(builder, root, root.name, files, maxChars, filter) }
 
         val structured = JsonObject().apply {
             addProperty("count", files.size())
             add("files", files)
+            if (filter != null) {
+                addProperty("query", filter.describe())
+                addProperty("matched", filter.matched)
+                addProperty("scanned", filter.scanned)
+            }
         }
 
         Timber.d("MCP get_stored_logs: ${builder.length} chars, ${files.size()} files")
@@ -370,6 +563,7 @@ class StoredLogsTool(
         title: String,
         files: JsonArray,
         maxChars: Int,
+        filter: LineFilter? = null,
     ) {
         builder.append("\n## ").append(title)
         // Relative path, like every other place that reports a stored file: the absolute one
@@ -400,21 +594,36 @@ class StoredLogsTool(
             }
 
             if (file.isDirectory) {
-                appendDir(builder, file, file.name, files, maxChars)
+                appendDir(builder, file, file.name, files, maxChars, filter)
             } else {
-                files.add(
-                    JsonObject().apply {
-                        addProperty("path", file.relativeTo(context.filesDir).path)
-                        addProperty("size", file.length())
-                        addProperty("modified", file.lastModified())
-                    },
-                )
+                val entry = JsonObject().apply {
+                    addProperty("path", file.relativeTo(context.filesDir).path)
+                    addProperty("size", file.length())
+                    addProperty("modified", file.lastModified())
+                }
+
+                files.add(entry)
 
                 builder.append("\n### FILE ").append(file.name).append(" size=").append(file.length()).append("\n")
                 builder.append("```log\n")
 
                 try {
-                    builder.append(readLimited(file, minOf(MAX_FILE_CHARS, remaining)))
+                    if (filter == null) {
+                        builder.append(readLimited(file, minOf(MAX_FILE_CHARS, remaining)))
+                    } else {
+                        // Same budget as the unfiltered dump: the file's matching lines only
+                        val range = readLineRange(file, 0, 0, minOf(MAX_FILE_CHARS, remaining), filter)
+
+                        entry.addProperty("matched", range.matched)
+
+                        builder.append(
+                            if (range.text.isEmpty()) {
+                                "(no line matches ${filter.describe()})\n"
+                            } else {
+                                range.text
+                            },
+                        )
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -463,5 +672,8 @@ class StoredLogsTool(
 
         /** Cap on the number of filesystem entries one listing walks through. */
         const val MAX_WALK_ENTRIES = 4_000
+
+        /** Same cap as the other log tools: a pattern longer than this is a mistake. */
+        const val MAX_PATTERN_CHARS = 512
     }
 }

@@ -8,8 +8,8 @@ package com.f0x1d.logfox.feature.crashes.api.diagnosis
  */
 object CrashTranslator {
 
-    /** Java 帧：`at com.foo.Bar.baz(Bar.kt:12)` */
-    private val javaFrameRegex = Regex("""^at\s+([\w$.<>]+)\.([\w$<>]+)\((.*?)\)$""")
+    /** Java 帧：`at com.foo.Bar.baz(Bar.kt:12)`（类名/方法名允许 Unicode 与 D8 合成名里的 `-`） */
+    private val javaFrameRegex = Regex("""^at\s+([\p{L}\p{N}_$.\-<>]+)\.([\p{L}\p{N}_$\-<>]+)\((.*?)\)$""")
 
     /** Native 帧：`#01 pc 00000000000123ab  /data/app/.../libfoo.so (Foo::bar+12)` */
     private val nativeFrameRegex = Regex("""^#(\d+)\s+pc\s+([0-9a-fA-F]+)\s+(\S+)(?:\s+\((.*?)\))?.*""")
@@ -134,13 +134,28 @@ object CrashTranslator {
      * 优先返回第一帧命中应用包名的 Java 帧；没有则回落到最顶层帧；堆栈为空时返回 null。
      */
     fun topUserFrame(event: ParsedCrashEvent): String? {
+        var firstBusinessFrame: String? = null
+
         for (frame in event.frames) {
             val match = javaFrameRegex.matchEntire(frame.trim())
-            if (match != null && isUserCode(match.groupValues[1], event.packageName)) {
-                return frame
+
+            if (match != null) {
+                val className = match.groupValues[1]
+                if (isUserCode(className, event.packageName)) return frame
+
+                val system = className.startsWith("java.") ||
+                    className.startsWith("android.") ||
+                    className.startsWith("com.android.") ||
+                    className.startsWith("kotlin.") ||
+                    className.startsWith("kotlinx.") ||
+                    className.startsWith("dalvik.")
+                if (!system && firstBusinessFrame == null) firstBusinessFrame = frame
+            } else if (firstBusinessFrame == null && frame.trim().startsWith("at ")) {
+                firstBusinessFrame = frame
             }
         }
-        return event.frames.firstOrNull()
+
+        return firstBusinessFrame ?: event.frames.firstOrNull()
     }
 
     /** 异常标题的中文名（CrashLens `Translator.headline`）。 */

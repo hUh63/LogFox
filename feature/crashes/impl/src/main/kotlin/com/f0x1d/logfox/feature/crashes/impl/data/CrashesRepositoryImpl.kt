@@ -4,9 +4,15 @@ import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.crashes.api.data.CrashesRepository
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesCount
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesGroupsWindow
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesQuery
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesQueryResult
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesWindow
 import com.f0x1d.logfox.feature.crashes.impl.mapper.toDomainModel
 import com.f0x1d.logfox.feature.crashes.impl.mapper.toEntity
+import com.f0x1d.logfox.feature.crashes.impl.mapper.toEntityCrashType
 import com.f0x1d.logfox.feature.database.api.data.AppCrashDataSource
+import com.f0x1d.logfox.feature.database.api.entity.AppCrashFilterEntity
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -40,6 +46,81 @@ internal class CrashesRepositoryImpl @Inject constructor(
                 }
             }
             .flowOn(ioDispatcher)
+
+    /**
+     * Windowed groups read.
+     *
+     * One row more than asked for is what turns `LIMIT` into "page + has more": when the database
+     * answered with a row past the window there is another page, and the caller never counts the
+     * table (or reads it) to find out.
+     *
+     * No `distinctUntilChanged` here on purpose: an emission is also what clears the list's
+     * "loading more" flag, and equal snapshots are conflated by the state anyway.
+     */
+    override fun getGroupsWindowAsFlow(limit: Int): Flow<AppCrashesGroupsWindow> {
+        val wanted = limit.coerceAtLeast(1)
+
+        return appCrashDataSource.getGroupsWindowAsFlow(limit = wanted + 1)
+            .map { groups ->
+                val hasMore = groups.size > wanted
+
+                AppCrashesGroupsWindow(
+                    // `distinctBy`: one row per package is what the SQL grouping promises, and a
+                    // window snapshot is never merged with an older one, so the list cannot show
+                    // the same package twice. Kept as a guard on that promise
+                    groups = (if (hasMore) groups.take(wanted) else groups)
+                        .distinctBy { group -> group.crash.packageName }
+                        .map { group ->
+                            AppCrashesCount(lastCrash = group.crash.toDomainModel(), count = group.count)
+                        },
+                    hasMore = hasMore,
+                )
+            }
+            .flowOn(ioDispatcher)
+    }
+
+    override fun searchWindowAsFlow(query: String, limit: Int): Flow<AppCrashesWindow> {
+        val wanted = limit.coerceAtLeast(1)
+
+        return appCrashDataSource.searchWindowAsFlow(query = query, limit = wanted + 1)
+            .map { rows ->
+                val hasMore = rows.size > wanted
+
+                AppCrashesWindow(
+                    // Same guarantee as the groups: a page is one query over a primary key, and
+                    // nothing is appended to what was already read
+                    crashes = (if (hasMore) rows.take(wanted) else rows)
+                        .distinctBy { row -> row.id }
+                        .map { it.toDomainModel() },
+                    hasMore = hasMore,
+                )
+            }
+            .flowOn(ioDispatcher)
+    }
+
+    override suspend fun query(query: AppCrashesQuery): AppCrashesQueryResult = withContext(ioDispatcher) {
+        val filter = AppCrashFilterEntity(
+            packageQuery = query.packageQuery,
+            crashType = query.crashType?.toEntityCrashType(),
+            since = query.sinceMs,
+            until = query.untilMs,
+        )
+
+        val page = appCrashDataSource.getFilteredPage(
+            filter = filter,
+            limit = query.limit.coerceAtLeast(1),
+            offset = query.offset.coerceAtLeast(0),
+            oldestFirst = query.oldestFirst,
+        )
+
+        AppCrashesQueryResult(
+            crashes = page.crashes.map { it.toDomainModel() },
+            // Two COUNT(*) in SQLite instead of sizing the result by reading it: reporting
+            // "3 of 12 matching (40 stored)" used to cost a full scan of the crash table
+            matched = appCrashDataSource.countFiltered(filter),
+            stored = appCrashDataSource.countFiltered(AppCrashFilterEntity()),
+        )
+    }
 
     override fun getByIdAsFlow(id: Long): Flow<AppCrash?> = appCrashDataSource.getByIdAsFlow(id)
         .map { it?.toDomainModel() }

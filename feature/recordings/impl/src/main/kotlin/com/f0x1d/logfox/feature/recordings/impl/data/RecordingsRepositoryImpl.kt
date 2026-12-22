@@ -54,26 +54,31 @@ internal class RecordingsRepositoryImpl @Inject constructor(
 
         try {
             FileOutputStream(recordingFile, false).use { out ->
-                val batch = mutableListOf<String>()
+                val batch = mutableListOf<LogLine>()
 
                 loggingRepository
                     .dumpLogs(
                         terminals.getValue(terminalSettingsRepository.selectedTerminalType().value),
                     )
                     .collect { line ->
-                        batch += logLineFormatterRepository.formatForExport(
-                            logLine = line,
-                        )
+                        batch += line
 
                         if (batch.size >= BATCH_SIZE) {
-                            out.write((batch.joinToString("\n") + "\n").encodeToByteArray())
+                            // One settings snapshot per batch instead of 9 preference reads per line
+                            out.write(
+                                (logLineFormatterRepository.formatForExport(batch).joinToString("\n") + "\n")
+                                    .encodeToByteArray(),
+                            )
                             writtenLines += batch.size
                             batch.clear()
                         }
                     }
 
                 if (batch.isNotEmpty()) {
-                    out.write((batch.joinToString("\n") + "\n").encodeToByteArray())
+                    out.write(
+                        (logLineFormatterRepository.formatForExport(batch).joinToString("\n") + "\n")
+                            .encodeToByteArray(),
+                    )
                     writtenLines += batch.size
                 }
             }
@@ -130,13 +135,16 @@ internal class RecordingsRepositoryImpl @Inject constructor(
 
         val recordingFile = uniqueRecordingFile(recordingTime)
 
-        recordingFile.writeText(
-            lines.joinToString("\n") {
-                logLineFormatterRepository.formatForExport(
-                    logLine = it,
-                )
-            },
-        )
+        try {
+            recordingFile.writeText(
+                logLineFormatterRepository.formatForExport(lines).joinToString("\n"),
+            )
+        } catch (e: Throwable) {
+            // uniqueRecordingFile() already created the file on disk; a failed write used to
+            // leave a 0-byte orphan behind (same leak saveAll() already guarded against)
+            runCatching { recordingFile.delete() }
+            throw e
+        }
 
         LogRecording(
             title = "${context.getString(
@@ -155,9 +163,7 @@ internal class RecordingsRepositoryImpl @Inject constructor(
     private fun uniqueRecordingFile(time: Long): File {
         val base = dateTimeFormatter.formatForExport(time)
 
-        var index = 0
-
-        while (true) {
+        for (index in 0 until MAX_NAME_ATTEMPTS) {
             val file = File(
                 recordingsDir,
                 if (index == 0) "$base.log" else "$base-$index.log",
@@ -166,10 +172,18 @@ internal class RecordingsRepositoryImpl @Inject constructor(
             // createNewFile is the atomic claim: an exists() check let the recorder and
             // "save logs" pick the same name inside one formatted tick and overwrite
             // each other's content
-            if (runCatching { file.createNewFile() }.getOrDefault(false)) return file
+            val created = try {
+                file.createNewFile()
+            } catch (e: IOException) {
+                // The directory itself is unusable (ENOSPC, revoked storage, …): retrying
+                // forever used to pin an IO thread and allocate until OOM
+                throw IOException("Cannot create recording file in $recordingsDir", e)
+            }
 
-            index++
+            if (created) return file
         }
+
+        throw IOException("Could not allocate a unique recording file name after $MAX_NAME_ATTEMPTS attempts")
     }
 
     override suspend fun updateTitle(recordingId: Long, newTitle: String) {
@@ -211,5 +225,8 @@ internal class RecordingsRepositoryImpl @Inject constructor(
 
     private companion object {
         const val BATCH_SIZE = 100
+
+        /** Upper bound for `$base-<index>.log` probing (matches RecordingLocalDataSourceImpl). */
+        const val MAX_NAME_ATTEMPTS = 1000
     }
 }

@@ -122,8 +122,10 @@ internal data class LogsState(
             logsExpanded == other.logsExpanded &&
             textSize == other.textSize &&
             resumeLoggingWithBottomTouch == other.resumeLoggingWithBottomTouch &&
-            pendingExportLines == other.pendingExportLines &&
-            pendingSaveCurrentLines == other.pendingSaveCurrentLines &&
+            // Identity, like `logs`: these are frozen snapshots assigned when the picker opens;
+            // comparing/hashing them by content walked up to 10k lines per state write
+            pendingExportLines === other.pendingExportLines &&
+            pendingSaveCurrentLines === other.pendingSaveCurrentLines &&
             appendedTotal == other.appendedTotal
     }
 
@@ -149,8 +151,8 @@ internal data class LogsState(
         result = 31 * result + logsExpanded.hashCode()
         result = 31 * result + textSize
         result = 31 * result + resumeLoggingWithBottomTouch.hashCode()
-        result = 31 * result + (pendingExportLines?.hashCode() ?: 0)
-        result = 31 * result + (pendingSaveCurrentLines?.hashCode() ?: 0)
+        result = 31 * result + System.identityHashCode(pendingExportLines)
+        result = 31 * result + System.identityHashCode(pendingSaveCurrentLines)
         result = 31 * result + appendedTotal.hashCode()
 
         return result

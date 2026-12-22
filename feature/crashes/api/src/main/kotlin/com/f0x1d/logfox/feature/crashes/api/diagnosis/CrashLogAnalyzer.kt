@@ -36,14 +36,17 @@ object CrashLogAnalyzer {
     /** 截取崩溃段时向前多留的上下文。 */
     private const val FOCUS_LOOKBACK_CHARS: Int = 4_096
 
-    private val processRegex = Regex("""Process:\s*([\w.:]+)\s*,\s*PID:\s*(\d+)""")
-    private val anrInRegex = Regex("""ANR in\s+([\w.:]+)""")
+    private val processRegex = Regex("""Process:\s*([^\s,]+)\s*,\s*PID:\s*(\d+)""")
+    private val anrInRegex = Regex("""ANR in\s+([\w.:$]+)""")
     private val pidRegex = Regex("""PID:\s*(\d+)""")
     private val signalRegex = Regex("""Fatal signal (\d+).*?\(([A-Z0-9_]+)\)""")
-    private val logFoxPackageRegex = Regex(""">>>\s*([\w.:]+)\s*<<<""")
+    private val logFoxPackageRegex = Regex(""">>>\s*([\w.:$]+)\s*<<<""")
     private val javaFrameRegex = Regex("""^\s*at\s+.+""")
     private val nativeFrameRegex = Regex("""^\s*#\d+\s+pc\s+.*""")
-    private val exceptionClassRegex = Regex("""^[a-zA-Z0-9_$.]+$""")
+    private val exceptionClassRegex = Regex("""^[\p{L}\p{N}_$.]+$""")
+
+    /** A complete Java stack frame body (`at com.foo.Bar.baz(Bar.kt:12)`)，方法名允许 `-`（D8 合成方法）。 */
+    private val javaFrameBodyRegex = Regex("""^at\s+[\p{L}\p{N}_$.\-<>]+\.[\p{L}\p{N}_$\-<>]+\(.*\)$""")
 
     // ── 行前缀（越具体的排在越前面） ────────────────────────────────────────────
 
@@ -161,6 +164,10 @@ object CrashLogAnalyzer {
         var message = ""
         var exceptionLine = ""
         var deepestCause = ""
+        // The last `Caused by:` that actually carries a message. Crash logs often end with a
+        // bare `Caused by: java.lang.RuntimeException` (no message), and keeping only the very
+        // last link hid the informative cause right above it.
+        var meaningfulCause = ""
 
         val causes = mutableListOf<String>()
         val frames = mutableListOf<String>()
@@ -170,8 +177,10 @@ object CrashLogAnalyzer {
             if (body.isEmpty()) continue
 
             if (body.startsWith("Caused by:")) {
-                deepestCause = body.substring(10).trim()
-                causes += deepestCause
+                val cause = body.substring(10).trim()
+                deepestCause = cause
+                causes += cause
+                if (causeText(cause).isNotEmpty()) meaningfulCause = cause
             }
 
             if (exceptionLine.isEmpty() && looksLikeExceptionLine(body)) {
@@ -192,16 +201,18 @@ object CrashLogAnalyzer {
 
         // ── 4. 异常名 / 消息 ─────────────────────────────────────────────────
         if (exceptionLine.isNotEmpty()) {
-            val colon = exceptionLine.indexOf(": ")
-            headline = if (colon > 0) exceptionLine.substring(0, colon).trim() else exceptionLine
-            message = if (colon > 0) exceptionLine.substring(colon + 2).trim() else ""
+            val (exceptionClass, exceptionMessage) = splitExceptionLine(exceptionLine)
+            if (exceptionClass.isNotEmpty()) headline = exceptionClass
+            message = exceptionMessage
         }
 
         if ((headline.isEmpty() || headline == "Java 未捕获异常") && deepestCause.isNotEmpty()) {
-            val colon = deepestCause.indexOf(": ")
-            headline = if (colon > 0) deepestCause.substring(0, colon) else deepestCause
-            message = if (colon > 0) deepestCause.substring(colon + 2) else ""
+            val (causeClass, causeMessage) = splitExceptionLine(deepestCause)
+            if (causeClass.isNotEmpty()) headline = causeClass
+            message = causeMessage
         }
+
+        val rootCause = meaningfulCause.ifEmpty { deepestCause }
 
         // ── 5. ANR 的 Reason / Native 的 signal ──────────────────────────────
         if (kind == CrashKind.ANR) {
@@ -244,6 +255,7 @@ object CrashLogAnalyzer {
             pid = pid,
             thread = thread,
             causes = causes.toList(),
+            rootCause = rootCause,
             frames = frames.toList(),
             // Truncate once: the two calls allocated two ~256 KB copies of the same text
             raw = truncatedText,
@@ -270,7 +282,65 @@ object CrashLogAnalyzer {
         briefPrefix.matchEntire(cleaned)?.let { return it.groupValues[1] }
         briefPidPrefix.matchEntire(cleaned)?.let { return it.groupValues[1] }
 
-        return genericPrefixedBody(cleaned) ?: cleaned
+        genericPrefixedBody(cleaned)?.let { return it }
+
+        // Crash logs saved by LogFox are formatted according to the user's display settings
+        // (date/time/pid/package/tag/content are each optional). With only tag+content enabled
+        // a line reads `AndroidRuntime: java.lang.RuntimeException: ...`; without this step the
+        // tag itself was taken for the exception class and no frame was recognized. Strip such
+        // a leading `TAG: ` only when what follows really starts a crash body.
+        stripFormattedPrefix(cleaned)?.let { return it }
+
+        return cleaned
+    }
+
+    /**
+     * 去掉格式化日志的前缀（可能是 `TAG: ` 或若干字段 + `TAG: `），只保留崩溃正文。
+     *
+     * 只在剩余部分确实像崩溃正文（异常声明 / `at` 帧 / `Caused by:` / `... N more` 等）时才剥，
+     * 避免把普通日志里的冒号误当成分隔符。
+     */
+    private fun stripFormattedPrefix(line: String): String? {
+        if (line.length < 12) return null
+
+        var searchFrom = 0
+        var attempts = 0
+        while (attempts++ < 4) {
+            val colon = line.indexOf(':', searchFrom)
+            if (colon <= 0) return null
+            if (colon > 96) return null
+            searchFrom = colon + 1
+
+            if (colon + 1 >= line.length || line[colon + 1] != ' ') continue
+
+            val prefix = line.substring(0, colon)
+            if (!looksLikeLogPrefix(prefix)) continue
+
+            val rest = line.substring(colon + 2)
+            if (looksLikeCrashBodyStart(rest)) return rest
+        }
+        return null
+    }
+
+    /** 冒号前的内容是否像日志前缀：最后一段是 tag 样式的标识符，多段时其中含数字字段。 */
+    private fun looksLikeLogPrefix(prefix: String): Boolean {
+        val tokens = prefix.split(' ').filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || tokens.size > 10) return false
+        if (!isTagLike(tokens.last().trimEnd())) return false
+        if (tokens.size == 1) return true
+        return tokens.dropLast(1).any { token -> token.any { it.isDigit() } }
+    }
+
+    /** 剩余文本是否像崩溃正文的起点。 */
+    private fun looksLikeCrashBodyStart(body: String): Boolean {
+        val trimmed = body.trimStart()
+        if (trimmed.isEmpty()) return false
+        if (javaFrameBodyRegex.matches(trimmed)) return true
+        if (trimmed.startsWith("Caused by:") || trimmed.startsWith("Suppressed:")) return true
+        if (trimmed.startsWith("... ") && trimmed.endsWith(" more")) return true
+        if (trimmed.startsWith("#") && trimmed.length > 1 && trimmed[1].isDigit()) return true
+        if (trimmed.startsWith("FATAL EXCEPTION") || trimmed.startsWith("Process: ")) return true
+        return looksLikeExceptionLine(trimmed)
     }
 
     /**
@@ -315,13 +385,37 @@ object CrashLogAnalyzer {
 
     /** 这一行是不是异常声明行（`java.lang.NullPointerException: …`）。 */
     private fun looksLikeExceptionLine(body: String): Boolean {
-        if (!(body.contains("Exception") || body.contains("Error") || body.endsWith("Throwable"))) return false
         if (body.startsWith("at ") || body.startsWith("#") || body.startsWith("--")) return false
-        if (body.startsWith("Caused by:")) return false
+        if (body.startsWith("Caused by:") || body.startsWith("Suppressed:")) return false
 
-        val colon = body.indexOf(": ")
-        val classToken = if (colon > 0) body.substring(0, colon) else body
-        return exceptionClassRegex.matches(classToken)
+        val colon = body.indexOf(':')
+        val classToken = (if (colon > 0) body.substring(0, colon) else body).trim()
+        if (classToken.isEmpty() || classToken.length > 160) return false
+        if (!exceptionClassRegex.matches(classToken)) return false
+
+        // A log tag (`AndroidRuntime`, `ActivityManager`, …) must never be accepted as the
+        // exception class: only names that end like a throwable (or contain one) qualify.
+        val simple = classToken.substringAfterLast('.')
+        return simple.endsWith("Exception") ||
+            simple.endsWith("Error") ||
+            simple.endsWith("Throwable") ||
+            simple.contains("Exception") ||
+            simple.contains("Error")
+    }
+
+    /** 拆分 `java.lang.IllegalStateException: message` 成类名与消息（无冒号时消息为空）。 */
+    private fun splitExceptionLine(line: String): Pair<String, String> {
+        val colon = line.indexOf(':')
+        if (colon <= 0) return line.trim() to ""
+        val className = line.substring(0, colon).trim()
+        val message = line.substring(colon + 1).trimStart(' ', '\t')
+        return className to message
+    }
+
+    /** `Caused by:` 原文里冒号后面的消息部分（没有消息时为空串）。 */
+    private fun causeText(cause: String): String {
+        val colon = cause.indexOf(':')
+        return if (colon <= 0) "" else cause.substring(colon + 1).trim()
     }
 
     /** 超长输入只保留崩溃起点附近的一段（找不到起点则取末尾一段）。 */

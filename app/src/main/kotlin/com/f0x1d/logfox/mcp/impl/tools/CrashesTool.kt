@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashReportFormatter
 import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.SyncDropboxCrashesUseCase
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesQuery
 import com.f0x1d.logfox.feature.crashes.api.model.CrashType
 import com.f0x1d.logfox.feature.crashes.api.model.DropboxSyncResult
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
@@ -282,21 +283,23 @@ class CrashesTool(
             )
         }
 
-        val stored = withContext(Dispatchers.IO) {
-            getAllCrashesFlowUseCase().first()
+        // Filtered and capped in SQLite: the tool used to read every stored crash and filter,
+        // sort and cut the result in memory just to report `limit` of them
+        val result = withContext(Dispatchers.IO) {
+            getAllCrashesFlowUseCase.query(
+                AppCrashesQuery(
+                    packageQuery = packageFilter,
+                    crashType = type,
+                    sinceMs = sinceMs,
+                    untilMs = untilMs,
+                    oldestFirst = oldestFirst,
+                    limit = limit,
+                    offset = 0,
+                ),
+            )
         }
 
-        // Sorted ascending once, then reversed for "newest first": `sortedByDescending` on the
-        // filtered list would re-sort what the flow already scanned
-        val matched = stored.filter { crash ->
-            (packageFilter == null || crash.packageName.contains(packageFilter, ignoreCase = true)) &&
-                (type == null || crash.crashType == type) &&
-                (sinceMs == null || crash.dateAndTime >= sinceMs) &&
-                (untilMs == null || crash.dateAndTime <= untilMs)
-        }.sortedBy { it.dateAndTime }
-
-        val ordered = if (oldestFirst) matched else matched.asReversed()
-        val selected = ordered.take(limit)
+        val selected = result.crashes
 
         val array = JsonArray().apply {
             selected.forEach { crash ->
@@ -315,9 +318,11 @@ class CrashesTool(
         }
 
         val text = buildString {
-            append("Crashes: ").append(selected.size).append(" of ").append(matched.size)
+            append("Crashes: ").append(selected.size).append(" of ").append(result.matched)
 
-            if (matched.size != stored.size) append(" matching (").append(stored.size).append(" stored)")
+            if (result.matched != result.stored) {
+                append(" matching (").append(result.stored).append(" stored)")
+            }
 
             append('\n')
 
@@ -339,8 +344,8 @@ class CrashesTool(
             addProperty("count", selected.size)
             // `total` is what the filters matched; `stored` is everything the device has, so a
             // filtered list can still say "3 of 12" instead of looking like the whole history
-            addProperty("total", matched.size)
-            addProperty("stored", stored.size)
+            addProperty("total", result.matched)
+            addProperty("stored", result.stored)
             add("crashes", array)
         }
 
@@ -351,12 +356,14 @@ class CrashesTool(
         val id = params.intOrNull("id")
             ?: return ToolResult.Error("'id' is required for action=get", badRequest = true)
 
-        val pair = withContext(Dispatchers.IO) {
+        val bundle = withContext(Dispatchers.IO) {
             getCrashAndLogByIdFlowUseCase(id.toLong()).first()
         } ?: return ToolResult.Error("No crash with id $id", badRequest = true)
 
-        val (crash, log) = pair
-        val rawLog = log.orEmpty()
+        val crash = bundle.crash
+        // Diagnose the original log text: the display-formatted log may start every line with
+        // the tag only (`AndroidRuntime: ...`) depending on the user's log display settings.
+        val rawLog = bundle.rawLog ?: bundle.log.orEmpty()
         val analysis = withContext(Dispatchers.Default) { CrashLogAnalyzer.analyze(rawLog) }
         val diagnosis = analysis.diagnosis
 
@@ -453,11 +460,11 @@ class CrashesTool(
         val spanMs = (params.intOrNull("span_ms") ?: DEFAULT_CONTEXT_SPAN_MS)
             .coerceIn(1, MAX_CONTEXT_SPAN_MS)
 
-        val pair = withContext(Dispatchers.IO) {
+        val bundle = withContext(Dispatchers.IO) {
             getCrashAndLogByIdFlowUseCase(id.toLong()).first()
         } ?: return ToolResult.Error("No crash with id $id", badRequest = true)
 
-        val crash = pair.first
+        val crash = bundle.crash
         val fromMs = crash.dateAndTime - spanMs
         val toMs = crash.dateAndTime + spanMs
 

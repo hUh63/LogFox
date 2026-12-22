@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 电池优化：未被忽略时系统可能在后台中断日志采集 -->
+    <string name="battery_optimization">电池优化</string>
+    <string name="battery_optimization_summary_ignored">已忽略电池优化，可在后台持续采集日志</string>
+    <string name="battery_optimization_summary_not_ignored">未忽略电池优化：系统可能杀后台导致日志采集中断，点击设为已忽略</string>
+    <string name="battery_optimization_settings_unavailable">此设备无法打开电池优化设置</string>
+</resources>

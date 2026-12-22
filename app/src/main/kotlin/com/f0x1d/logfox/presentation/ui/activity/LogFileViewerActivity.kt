@@ -310,7 +310,9 @@ private fun decodeUtf8(bytes: ByteArray): String {
 
     while (leadIndex >= 0 && (bytes[leadIndex].toInt() and 0xC0) == 0x80) leadIndex--
 
-    if (leadIndex < 0) return ""
+    // No lead byte at all means the buffer holds malformed/continuation-only data: decoding
+    // everything (with replacement characters) beats returning an empty document.
+    if (leadIndex < 0) return bytes.decodeToString()
 
     val lead = bytes[leadIndex].toInt() and 0xFF
     val sequenceLength = when {
@@ -322,6 +324,9 @@ private fun decodeUtf8(bytes: ByteArray): String {
     }
 
     if (endIndex - leadIndex < sequenceLength) endIndex = leadIndex
+
+    // A truncated single sequence at the very start would otherwise decode to an empty string
+    if (endIndex <= 0) return bytes.decodeToString()
 
     return bytes.decodeToString(endIndex = endIndex)
 }

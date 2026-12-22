@@ -63,7 +63,15 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
                     )
                 }
 
-                editor.putBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, true).commit()
+                // Only mark the migration done when the marker really reached the disk. The
+                // result used to be ignored: on a failed write the process kept the in-memory
+                // "migrated" flag, and the next cold start ran the migration again - resetting
+                // a value the user had deliberately typed afterwards.
+                val committed = runCatching {
+                    editor.putBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, true).commit()
+                }.getOrDefault(false)
+
+                if (!committed) return
             }
 
             migrationDone = true

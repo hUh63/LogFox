@@ -54,6 +54,7 @@ enum class CrashKind {
  * @property pid 进程号（解析不到时为 0）
  * @property thread 出错线程名，默认 `main`
  * @property causes `Caused by:` 异常链，由外到内
+ * @property rootCause 最深层、且带可读消息的 `Caused by:` 原文（没有异常链时为空串）
  * @property frames 堆栈帧原文（已去掉日志前缀，Java 帧上限 120、Native 帧上限 160）
  * @property raw 原始日志文本（已做长度上限保护）
  * @property contextLog 崩溃前后的上下文日志（CrashLens 的 `CrashEvent.contextLog`，ANR 的锁等待 / 主线程 IO 判定用它）
@@ -67,6 +68,7 @@ data class ParsedCrashEvent(
     val pid: Int = 0,
     val thread: String = "main",
     val causes: List<String> = emptyList(),
+    val rootCause: String = "",
     val frames: List<String> = emptyList(),
     val raw: String = "",
     val contextLog: String = "",

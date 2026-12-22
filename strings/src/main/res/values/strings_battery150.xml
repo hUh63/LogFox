@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Battery optimization: the system may stop log capture in the background unless LogFox is ignored -->
+    <string name="battery_optimization">Battery optimization</string>
+    <string name="battery_optimization_summary_ignored">Ignored — LogFox may keep capturing logs in the background</string>
+    <string name="battery_optimization_summary_not_ignored">Not ignored — the system may stop log capture in the background. Tap to allow</string>
+    <string name="battery_optimization_settings_unavailable">Battery optimization settings are unavailable on this device</string>
+</resources>

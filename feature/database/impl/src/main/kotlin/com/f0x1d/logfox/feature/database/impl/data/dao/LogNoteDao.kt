@@ -38,7 +38,7 @@ internal interface LogNoteDao {
             "substr(content, 1, :previewLength) AS contentPreview, length(content) AS contentLength, " +
             "substr(note, 1, :previewLength) AS notePreview, length(note) AS noteLength, " +
             "created_at AS createdAt " +
-            "FROM LogNote ORDER BY created_at DESC LIMIT :limit OFFSET :offset",
+            "FROM LogNote ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset",
     )
     suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<LogNoteSummaryEntity>
 

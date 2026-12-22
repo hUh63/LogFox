@@ -2,6 +2,10 @@ package com.f0x1d.logfox.feature.crashes.api.data
 
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrash
 import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesCount
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesGroupsWindow
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesQuery
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesQueryResult
+import com.f0x1d.logfox.feature.crashes.api.model.AppCrashesWindow
 import kotlinx.coroutines.flow.Flow
 
 interface CrashesRepository {
@@ -16,6 +20,24 @@ interface CrashesRepository {
      * Aggregated in SQL, so the crashes list no longer reads and groups the whole table.
      */
     fun getGroupsAsFlow(): Flow<List<AppCrashesCount>>
+
+    /**
+     * Live window of the per-package groups: at most [limit] packages, newest crash first,
+     * plus whether more packages exist past the window. Aggregated and capped in SQLite.
+     */
+    fun getGroupsWindowAsFlow(limit: Int): Flow<AppCrashesGroupsWindow>
+
+    /**
+     * Live window of the crashes whose package name or app name contains [query], at most
+     * [limit] rows, plus whether more rows exist past the window.
+     */
+    fun searchWindowAsFlow(query: String, limit: Int): Flow<AppCrashesWindow>
+
+    /**
+     * One filtered page of the stored crashes plus the matched and stored totals.
+     * Filtration, ordering, the row cap and both counts all run in SQLite.
+     */
+    suspend fun query(query: AppCrashesQuery): AppCrashesQueryResult
 
     fun getByIdAsFlow(id: Long): Flow<AppCrash?>
 
