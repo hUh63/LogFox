@@ -4478,6 +4478,9 @@ internal class McpHttpServer(
         /** Deepest JSON nesting accepted in a request body (a stack-overflow guard). */
         private const val MAX_JSON_DEPTH = 32
 
+        const val MAX_CLIENTS = 32
+        const val MAX_CONCURRENT_REQUESTS = 16
+
         /**
          * Work threads (tools, resource reads, REST aliases) out of the shared IO pool.
          *
@@ -4486,9 +4489,6 @@ internal class McpHttpServer(
          * keep-alive sockets pinned the whole view (see ioDispatcher).
          */
         private const val IO_PARALLELISM = MAX_CONCURRENT_REQUESTS
-
-        const val MAX_CLIENTS = 32
-        const val MAX_CONCURRENT_REQUESTS = 16
 
         /**
          * Connection threads: the per-connection request loop that sits in a blocking `read()`.
