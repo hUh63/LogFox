@@ -42,6 +42,13 @@ android {
             // They are extracted at install time (legacy packaging) and load from disk as usual.
             useLegacyPackaging = true
         }
+        resources {
+            // BouncyCastle (pulled in by kadb for wireless ADB pairing) ships ~1.2 MB of lookup
+            // tables for the Picnic post-quantum signature scheme. Nothing in the app uses Picnic
+            // (ADB pairing only uses SHA/AES-GCM/HKDF and X.509 certificate building), and the
+            // files are only opened by that engine at runtime.
+            excludes += listOf("org/bouncycastle/pqc/crypto/picnic/*")
+        }
     }
 }
 
