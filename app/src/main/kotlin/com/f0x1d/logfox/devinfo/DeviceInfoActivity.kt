@@ -1,5 +1,8 @@
 package com.f0x1d.logfox.devinfo
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -8,7 +11,6 @@ import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
 import com.f0x1d.logfox.core.context.shareIntent
 import com.f0x1d.logfox.core.context.toast
-import com.f0x1d.logfox.core.copy.copyText
 import com.f0x1d.logfox.databinding.ActivityDeviceInfoBinding
 import com.f0x1d.logfox.feature.crashes.api.diagnosis.DeviceSnapshot
 import com.f0x1d.logfox.feature.strings.Strings
@@ -127,7 +129,12 @@ class DeviceInfoActivity : AppCompatActivity() {
     private fun copyAll() {
         if (snapshotText.isEmpty()) return
 
-        if (copyText(snapshotText)) toast(Strings.devinfo_copied)
+        val copied = runCatching {
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                .setPrimaryClip(ClipData.newPlainText("LogFox", snapshotText))
+        }.isSuccess
+
+        if (copied) toast(Strings.devinfo_copied)
     }
 
     private fun shareAll() {

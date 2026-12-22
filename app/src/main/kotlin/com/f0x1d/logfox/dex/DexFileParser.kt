@@ -1104,7 +1104,7 @@ object DexFileParser {
         )
     }
 
-    /** Basenames of the `lib/**\/*.so` entries of an APK. */
+    /** Basenames of the native `*.so` entries under `lib/` in an APK. */
     fun nativeLibs(apkFile: File): List<String> {
         val libraries = LinkedHashSet<String>()
 

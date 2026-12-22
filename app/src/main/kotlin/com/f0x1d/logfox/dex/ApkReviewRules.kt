@@ -168,7 +168,7 @@ internal object ApkReviewRules {
                 "android.provider.ContactsContract",
                 "android.provider.CalendarContract",
                 "android.provider.MediaStore",
-                "android.provider.Settings$Secure#getString",
+                "android.provider.Settings\$Secure#getString",
                 "android.content.ClipboardManager",
                 "android.location.LocationManager",
                 "android.accounts.AccountManager",

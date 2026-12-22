@@ -88,6 +88,9 @@ internal class McpHttpServer(
     // Where `export_logs` writes its files; served back by `GET /exports/<name>` so a client
     // can download an export without shell access to the app's private storage
     private val exportsDir: File,
+    // Address the listening socket binds to. Default is all interfaces so AI clients on the LAN
+    // can reach it; an explicit host (e.g. 127.0.0.1) restricts it.
+    private val bindHost: String = "0.0.0.0",
 ) {
 
     private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -4484,6 +4487,9 @@ internal class McpHttpServer(
          */
         private const val IO_PARALLELISM = MAX_CONCURRENT_REQUESTS
 
+        const val MAX_CLIENTS = 32
+        const val MAX_CONCURRENT_REQUESTS = 16
+
         /**
          * Connection threads: the per-connection request loop that sits in a blocking `read()`.
          * One thread per accepted connection - a connection never needs two - so [MAX_CLIENTS]
@@ -4587,8 +4593,6 @@ internal class McpHttpServer(
          * still covering the realistic polling bursts an assistant generates.
          */
         private const val MAX_REQUESTS_PER_CONNECTION = 128
-        const val MAX_CLIENTS = 32
-        const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L
 
         /** Upper bound on queued SSE responses per session (the queue is byte-bounded below). */

@@ -226,8 +226,7 @@ class ApkAnalyzer @Inject constructor(
         }
 
         info.providers?.forEach { provider ->
-            val open = provider.permission.isNullOrEmpty() &&
-                provider.readPermission.isNullOrEmpty() &&
+            val open = provider.readPermission.isNullOrEmpty() &&
                 provider.writePermission.isNullOrEmpty()
 
             if (provider.exported && open) exported.add(provider.name)

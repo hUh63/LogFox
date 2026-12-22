@@ -325,7 +325,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         // database listed but with its tail (or all of it) still in the page cache
         if (!flushAndClose()) lastWriteError = WRITE_FAILED_MESSAGE
 
-        try {
+        return try {
             withContext(ioDispatcher) {
                 val target = recordingFile ?: return@withContext null
                 val title = recordingTitle
