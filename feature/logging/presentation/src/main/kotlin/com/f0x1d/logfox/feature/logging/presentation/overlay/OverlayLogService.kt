@@ -648,9 +648,9 @@ class OverlayLogService : LifecycleService() {
     private fun applyTextSize(sizeSp: Int) {
         val clamped = sizeSp.coerceIn(MIN_TEXT_SIZE_SP, MAX_TEXT_SIZE_SP)
 
-        if (clamped == currentTextSizeSp) return
+        if (clamped.toFloat() == currentTextSizeSp) return
 
-        currentTextSizeSp = clamped
+        currentTextSizeSp = clamped.toFloat()
 
         val text = panelText ?: return
 
