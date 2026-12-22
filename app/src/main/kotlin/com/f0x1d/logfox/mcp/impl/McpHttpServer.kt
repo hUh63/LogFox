@@ -2071,7 +2071,7 @@ internal class McpHttpServer(
     private var notesResourceCache: Pair<Long, String?>? = null
 
     @Volatile
-    private var serverInfoResourceCache: Pair<Long, String?>? = null
+    private var serverInfoResourceCache: Pair<Long, String>? = null
 
     /**
      * `logfox://status` polls the buffer count and the enabled filters (a DB query each); a
