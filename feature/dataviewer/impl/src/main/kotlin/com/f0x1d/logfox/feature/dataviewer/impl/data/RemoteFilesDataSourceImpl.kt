@@ -148,7 +148,9 @@ internal class RemoteFilesDataSourceImpl @Inject constructor(
 
         // No `dd` on this shell (an old busybox), an empty file, or a file the shell cannot read:
         // the one-shot command is what is left, and it is also the one that reports the error
-        if (firstBytes == null || firstBytes.isEmpty()) {
+        val startBytes = firstBytes
+
+        if (startBytes == null || startBytes.isEmpty()) {
             fetchWholeThroughStdout(quotedRemotePath, remotePath, target)
 
             return
@@ -157,7 +159,7 @@ internal class RemoteFilesDataSourceImpl @Inject constructor(
         var total = 0L
 
         FileOutputStream(target).use { stream ->
-            var bytes = firstBytes
+            var bytes = startBytes
             var index = 0
 
             while (true) {
