@@ -399,7 +399,7 @@ object CrashSymptomRules {
             return CrashSymptom(
                 title = "本地库（JNI .so）加载或符号缺失",
                 confidenceBoost = 40,
-                rootCause = "System.loadLibrary / JNI 调用失败" + (if (symbol != null) "：$symbol" : "") +
+                rootCause = "System.loadLibrary / JNI 调用失败" + (if (symbol != null) "：$symbol" else "") +
                     "。常见于 APK 缺少对应 ABI 的 so、so 依赖链缺失、架构不匹配（32/64 位）或符号被裁剪。",
                 module = moduleOfFrame(topFrame) ?: "应用 native 库（.so）",
                 evidence = buildEvidence("缺失项", symbol, topFrame),
@@ -417,7 +417,7 @@ object CrashSymptomRules {
             return CrashSymptom(
                 title = "类加载失败（运行时找不到类）",
                 confidenceBoost = 36,
-                rootCause = "运行时找不到类" + (if (missing != null) " $missing" : "") +
+                rootCause = "运行时找不到类" + (if (missing != null) " $missing" else "") +
                     "：依赖未打包、被 R8/ProGuard 裁剪/混淆，或反射使用的类名与 keep 规则不一致。",
                 module = moduleOfFrame(topFrame) ?: "类加载 / 依赖配置",
                 evidence = buildEvidence("缺失类", missing, topFrame),
