@@ -156,10 +156,12 @@ internal class RemoteFilesDataSourceImpl @Inject constructor(
             return
         }
 
+        val initialChunk: ByteArray = startBytes
+
         var total = 0L
 
         FileOutputStream(target).use { stream ->
-            var bytes = startBytes
+            var bytes: ByteArray = initialChunk
             var index = 0
 
             while (true) {
