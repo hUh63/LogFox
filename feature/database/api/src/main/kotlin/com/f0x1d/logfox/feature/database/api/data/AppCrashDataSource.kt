@@ -47,8 +47,6 @@ interface AppCrashDataSource {
 
     suspend fun getAll(deleted: Boolean = false): List<AppCrashEntity>
 
-    suspend fun getAll(deleted: Boolean = false): List<AppCrashEntity>
-
     fun getByIdAsFlow(id: Long): Flow<AppCrashEntity?>
 
     suspend fun getById(id: Long): AppCrashEntity?
