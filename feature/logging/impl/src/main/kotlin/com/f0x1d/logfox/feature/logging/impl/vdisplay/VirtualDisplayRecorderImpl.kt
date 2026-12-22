@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecordStart
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecording
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -91,14 +92,23 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
     override fun recordingName(): String? = synchronized(stateLock) { captured?.let { currentName } }
 
-    override fun start(name: String?): Boolean = synchronized(stateLock) {
-        if (captured != null) return false
+    override fun start(name: String?): VirtualDisplayRecordStart = synchronized(stateLock) {
+        if (captured != null) return VirtualDisplayRecordStart.ALREADY_RECORDING
+
+        // A replay is running and [withoutCapture] disabled capture for it: every step appended
+        // from now on is dropped, so starting "successfully" reported a recording that recorded
+        // nothing at all. Saying why is the difference between "already recording" and "not now"
+        if (captureSuppressed.get() > 0) return VirtualDisplayRecordStart.PLAYBACK_RUNNING
 
         captured = mutableListOf()
         currentName = name?.takeIf { it.isNotBlank() } ?: defaultName()
         lastStepAt = 0L
 
-        true
+        // The flag describes the last save: a failure of a previous recording must not be
+        // reported for this one
+        writeFailed = false
+
+        VirtualDisplayRecordStart.STARTED
     }
 
     override fun cancel() = synchronized(stateLock) {
@@ -108,6 +118,11 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }
 
     override fun stop(): VirtualDisplayRecording? {
+        // Reset before anything can fail: [lastWriteFailed] is read right after this call to
+        // tell "nothing was captured" from "the file could not be written", and the answer of an
+        // earlier session used to be reported for this one
+        writeFailed = false
+
         var buffer: MutableList<VirtualDisplayAction>? = null
         var name = ""
 

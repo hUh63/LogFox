@@ -9,6 +9,7 @@ import androidx.core.view.isVisible
 import androidx.fragment.app.viewModels
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
@@ -64,6 +65,9 @@ internal class AppCrashesFragment :
         crashesRecycler.apply {
             layoutManager = LinearLayoutManager(requireContext())
 
+            // The list is replaced as a whole: no layout pass per submission, no row cross-fade
+            setupForWholeListUpdates()
+
             addItemDecoration(
                 MaterialDividerItemDecoration(
                     requireContext(),
@@ -82,8 +86,11 @@ internal class AppCrashesFragment :
     override fun render(state: AppCrashesViewState) {
         binding.toolbar.title = state.appName ?: state.packageName
 
+        // Before the first snapshot the screen is "loading", not "no crashes"
+        binding.crashesLoading.isVisible = !state.loaded
+
         // Deleting the last crash of an app left a completely blank screen
-        binding.crashesPlaceholder.isVisible = state.crashes.isEmpty()
+        binding.crashesPlaceholder.isVisible = state.loaded && state.crashes.isEmpty()
 
         adapter.submitList(state.crashes)
     }

@@ -3,7 +3,12 @@ package com.f0x1d.logfox.mcp.impl.tools
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * One pass over the buffer, shared by every tool that summarises it.
@@ -14,13 +19,25 @@ import java.util.ArrayDeque
  *
  * The scan keeps its result as flat arrays (time, level, id) plus the histograms, so the second
  * timeline pass is plain arithmetic over longs instead of a second visit to every [LogLine].
- * Only the most recent scan is kept: the buffer snapshot changes several times a second, so a
- * larger cache would only hold stale windows.
+ *
+ * ## Incremental scans
+ *
+ * The cache key is (epoch, first scanned index, filter) - *not* the buffer's last id or size.
+ * While the device keeps logging, the last id changes several times per second, so the old key
+ * missed on every single call and re-scanned the whole window (200k lines, several HashMaps and
+ * boxing per line) for an answer that was 99.9% identical to the previous one.
+ *
+ * A cached scan is now a *prefix*: it remembers up to which buffer index it has looked. A new
+ * call with the same filter continues from there and merges the new tail into the histograms
+ * (levelCounts / tags / packages / errors / times / ids). It is only extended when the buffer
+ * still starts with the same line and the line at the prefix boundary is still the one that was
+ * scanned - a cleared, restarted or head-trimmed buffer invalidates the prefix and is scanned
+ * from scratch. A changed filter is a different key and therefore a different prefix.
  */
 internal class LogSnapshotScan private constructor(
     /** Lines in the buffer. */
     val buffered: Int,
-    /** First position that was scanned (after `since_id`). */
+    /** First position that was scanned (after `since_id` / the time filter). */
     val start: Int,
     /** Positions visited (before the line predicate). */
     val scanned: Int,
@@ -32,19 +49,23 @@ internal class LogSnapshotScan private constructor(
     val tags: Map<String, Int>,
     val packages: Map<String, Int>,
     val errorLines: List<LogLine>,
-    /** Timestamp of each matched line, in buffer order. */
+    /** Timestamp of each matched line, in buffer order (valid up to [matched]). */
     val times: LongArray,
-    /** Level ordinal of each matched line. */
+    /** Level ordinal of each matched line (valid up to [matched]). */
     val levels: ByteArray,
-    /** Id of each matched line. */
+    /** Id of each matched line (valid up to [matched]). */
     val ids: LongArray,
+    /** Ids of the first `sampleLimit` matched lines, for `search_and_stats`. */
+    val sampleIds: LongArray,
+    /**
+     * True when the scan stopped early (its deadline, the maximum number of lines or the
+     * maximum number of matched rows). The numbers above then describe only what was scanned.
+     */
+    val truncated: Boolean,
 ) {
 
     private class Key(
         val epoch: Long,
-        val firstId: Long,
-        val lastId: Long,
-        val size: Int,
         val start: Int,
         val level: LogLevel?,
         val minLevel: LogLevel?,
@@ -54,17 +75,14 @@ internal class LogSnapshotScan private constructor(
         val floorTime: Long?,
         val fromTime: Long?,
         val toTime: Long?,
+        val sampleLimit: Int,
     ) {
-        // Value comparison: an identity check on the snapshot made the key miss on every
-        // single tick while the app was logging (the buffer produces a new list per update),
-        // so stats/timeline rescanned the whole window on each call
+        // Value comparison: an identity check on the snapshot made the key miss on every single
+        // tick while the app was logging (the buffer produces a new list per update)
         override fun equals(other: Any?): Boolean {
             if (other !is Key) return false
 
             return epoch == other.epoch &&
-                firstId == other.firstId &&
-                lastId == other.lastId &&
-                size == other.size &&
                 start == other.start &&
                 floorTime == other.floorTime &&
                 level == other.level &&
@@ -73,14 +91,12 @@ internal class LogSnapshotScan private constructor(
                 contains == other.contains &&
                 regexSource == other.regexSource &&
                 fromTime == other.fromTime &&
-                toTime == other.toTime
+                toTime == other.toTime &&
+                sampleLimit == other.sampleLimit
         }
 
         override fun hashCode(): Int {
             var result = epoch.hashCode()
-            result = 31 * result + firstId.hashCode()
-            result = 31 * result + lastId.hashCode()
-            result = 31 * result + size
             result = 31 * result + start
             result = 31 * result + (floorTime?.hashCode() ?: 0)
             result = 31 * result + (level?.hashCode() ?: 0)
@@ -90,19 +106,75 @@ internal class LogSnapshotScan private constructor(
             result = 31 * result + (regexSource?.hashCode() ?: 0)
             result = 31 * result + (fromTime?.hashCode() ?: 0)
             result = 31 * result + (toTime?.hashCode() ?: 0)
+            result = 31 * result + sampleLimit
             return result
         }
     }
 
+    /**
+     * The running aggregates of one (filter, start) pair, together with how far it got.
+     *
+     * The maps are concurrent because readers (`log_stats`, `log_timeline`) iterate them while a
+     * later call may extend the same prefix.
+     */
+    private class Prefix(
+        /** One past the last buffer index that was visited. */
+        @Volatile var upTo: Int,
+        /** Id of the line at `upTo - 1`, or -1 while nothing was scanned. */
+        @Volatile var lastScannedId: Long,
+        /** Timestamp of the line at `upTo - 1` (a cleared buffer keeps its ids, not its times). */
+        @Volatile var lastScannedTime: Long,
+        /** Id of the first buffered line when this prefix was created. */
+        val firstId: Long,
+        /** Timestamp of the first buffered line when this prefix was created. */
+        val firstTime: Long,
+    ) {
+        @Volatile var scanned: Int = 0
+        @Volatile var matched: Int = 0
+        @Volatile var sampled: Int = 0
+        @Volatile var truncated: Boolean = false
+
+        val levelCounts = IntArray(LogLevel.entries.size)
+        val tags = ConcurrentHashMap<String, Int>()
+        val packages = ConcurrentHashMap<String, Int>()
+        val errors = ArrayDeque<LogLine>(MAX_ERROR_LINES)
+
+        @Volatile var times = LongArray(INITIAL_CAPACITY)
+        @Volatile var levels = ByteArray(INITIAL_CAPACITY)
+        @Volatile var ids = LongArray(INITIAL_CAPACITY)
+        @Volatile var sampleIds = LongArray(0)
+    }
+
+    private class Entry(val key: Key) {
+        /** Serialises the scans of this key only: another filter never waits for this one. */
+        val mutex = Mutex()
+
+        var prefix: Prefix? = null
+    }
+
     companion object {
-        /** Lines between two deadline checks (a mask: 2048). */
+        /** Lines between two deadline/cancellation checks (a mask: 2048). */
         const val SCAN_CHECK_MASK = 2047
 
-        /** A scan that takes longer than this is aborted - it holds a request permit. */
+        /** A scan that takes longer than this stops and returns a truncated result. */
         const val MAX_SCAN_NANOS = 20_000_000_000L
+
+        /**
+         * Hard cap on lines visited by one scan.
+         *
+         * Well above the rolling buffer (~60k lines), so a normal call is never truncated; it is
+         * the last resort for a buffer that somehow grows much larger. `read_logs` caps its
+         * per-wait slice at `MAX_SCAN_PER_WAIT` (20k) because it only needs a page.
+         */
+        const val MAX_SCAN_LINES = 100_000
+
+        /** Hard cap on the flat arrays (time/level/id): 131 072 rows, ~1.2 MB of longs. */
+        private const val MAX_MATCHED_ARRAY = 131_072
 
         /** How many of the most recent error/fatal lines a scan keeps (the largest `errors`). */
         private const val MAX_ERROR_LINES = 100
+
+        private const val INITIAL_CAPACITY = 1024
 
         private val lock = Any()
 
@@ -113,14 +185,10 @@ internal class LogSnapshotScan private constructor(
          */
         private const val CACHE_SIZE = 4
 
-        private val cache = object : LinkedHashMap<Key, LogSnapshotScan>(CACHE_SIZE, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, LogSnapshotScan>?): Boolean =
+        private val entries = object : LinkedHashMap<Key, Entry>(CACHE_SIZE, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Entry>?): Boolean =
                 size > CACHE_SIZE
         }
-
-        // Same-key requests share one build: the second caller waits on the first instead of
-        // serialising behind the global lock or starting a duplicate scan
-        private val inFlight = HashMap<Key, java.util.concurrent.FutureTask<LogSnapshotScan>>()
 
         /**
          * Bumped when the buffer looks like it was cleared (ids restarted from a lower value).
@@ -130,9 +198,6 @@ internal class LogSnapshotScan private constructor(
         private var epoch = 0L
         private var lastFirstId = -1L
 
-        /** Waiter bound: a slow build must not pin a Default thread forever. */
-        private const val SCAN_WAIT_MS = 5_000L
-
         /**
          * Drops the cached scans (and the arrays / regex spec they referenced).
          *
@@ -141,37 +206,50 @@ internal class LogSnapshotScan private constructor(
          */
         fun clearCache() {
             synchronized(lock) {
-                cache.clear()
-                inFlight.clear()
+                entries.clear()
                 lastFirstId = -1L
             }
         }
 
-        fun of(
+        /**
+         * Returns the summary of [lines] from [start] on, reusing the previous scan of the same
+         * filter and only visiting the lines that were added since.
+         *
+         * Suspending on purpose: it checks the caller's cancellation (a converted regex over
+         * 60 000 lines used to burn a Default thread long after the call was cancelled) and it is
+         * serialised per key with a [Mutex]. The old implementation ran the scan on a
+         * `FutureTask` and blocked a thread in `get(5s)`, then *repeated the whole build* when the
+         * wait expired.
+         *
+         * @param sampleLimit how many matching line ids to collect (0 = none)
+         */
+        suspend fun of(
             lines: List<LogLine>,
             start: Int,
             spec: LogQuerySpec,
             floorTime: Long? = null,
+            sampleLimit: Int = 0,
         ): LogSnapshotScan {
             val firstId = if (lines.isEmpty()) -1L else lines.first().id
-            var epochSnapshot = 0L
-
-            synchronized(lock) {
+            val epochSnapshot = synchronized(lock) {
                 if (firstId >= 0) {
                     if (lastFirstId >= 0 && firstId < lastFirstId) epoch++
                     lastFirstId = firstId
                 }
 
-                epochSnapshot = epoch
+                epoch
             }
+
+            // `dateAndTime` is ordered in the buffer, so a time filter is a lower bound: binary
+            // search it instead of rejecting older lines one by one
+            var from = start.coerceIn(0, lines.size)
+            floorTime?.let { from = maxOf(from, lines.firstIndexAtOrAfter(it)) }
+            spec.fromTime?.let { from = maxOf(from, lines.firstIndexAtOrAfter(it)) }
 
             // Only plain fields in the key: holding LogQuerySpec pinned its SafeRegex/NFA
             val key = Key(
                 epoch = epochSnapshot,
-                firstId = firstId,
-                lastId = if (lines.isEmpty()) -1L else lines.last().id,
-                size = lines.size,
-                start = start,
+                start = from,
                 level = spec.level,
                 minLevel = spec.minLevel,
                 tag = spec.tag,
@@ -180,144 +258,188 @@ internal class LogSnapshotScan private constructor(
                 floorTime = floorTime,
                 fromTime = spec.fromTime,
                 toTime = spec.toTime,
+                sampleLimit = sampleLimit,
             )
 
-            var task: java.util.concurrent.FutureTask<LogSnapshotScan>? = null
-            var owner = false
+            val entry = synchronized(lock) { entries.getOrPut(key) { Entry(key) } }
 
-            // The lock only guards the cache lookup: the scan itself used to run inside it,
-            // serialising every stats/timeline call behind one global lock
-            synchronized(lock) {
-                cache[key]?.let { return it }
+            return entry.mutex.withLock {
+                val cached = entry.prefix
 
-                val existing = inFlight[key]
+                if (cached != null && canExtend(cached, lines)) {
+                    if (extend(cached, lines, spec, floorTime, sampleLimit)) {
+                        return@withLock cached.snapshot(lines.size, from)
+                    }
 
-                if (existing != null) {
-                    task = existing
-                } else {
-                    val created = java.util.concurrent.FutureTask<LogSnapshotScan>(
-                        java.util.concurrent.Callable { build(lines, start, spec, floorTime) },
-                    )
-                    inFlight[key] = created
-                    task = created
-                    owner = true
+                    // The prefix stopped early: what it holds is *not* the whole window, so it
+                    // must not be extended again (the next call would silently skip the rest)
+                    entry.prefix = null
+
+                    return@withLock cached.snapshot(lines.size, from)
                 }
+
+                val fresh = Prefix(
+                    upTo = from,
+                    lastScannedId = if (from in 1..lines.size) lines[from - 1].id else -1L,
+                    lastScannedTime = if (from in 1..lines.size) lines[from - 1].dateAndTime else -1L,
+                    firstId = firstId,
+                    firstTime = if (lines.isEmpty()) -1L else lines.first().dateAndTime,
+                )
+
+                val complete = extend(fresh, lines, spec, floorTime, sampleLimit)
+
+                entry.prefix = if (complete) fresh else null
+
+                fresh.snapshot(lines.size, from)
             }
-
-            val pending = task!!
-
-            if (owner) pending.run()
-
-            val scan = try {
-                pending.get(SCAN_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (e: java.util.concurrent.TimeoutException) {
-                // The owner is taking too long: do the work here instead of blocking forever
-                synchronized(lock) { inFlight.remove(key, pending) }
-                return build(lines, start, spec, floorTime)
-            } catch (e: java.util.concurrent.ExecutionException) {
-                synchronized(lock) { inFlight.remove(key, pending) }
-                throw e.cause ?: e
-            } catch (e: InterruptedException) {
-                synchronized(lock) { inFlight.remove(key, pending) }
-                Thread.currentThread().interrupt()
-                throw IllegalStateException("snapshot scan interrupted", e)
-            }
-
-            synchronized(lock) {
-                // The owner also runs this; a waiter that raced the same result just re-puts it
-                cache[key] = scan
-                inFlight.remove(key, pending)
-            }
-
-            return scan
         }
 
-        private fun build(
+        /**
+         * Whether [prefix] still describes a prefix of [lines].
+         *
+         * The buffer is append-only while its head does not move: same first id, no truncation
+         * below the prefix, and the line at the prefix boundary is still the one that was
+         * scanned. Anything else (cleared, restarted, head trimmed) means a full scan.
+         */
+        private fun canExtend(prefix: Prefix, lines: List<LogLine>): Boolean {
+            if (lines.size < prefix.upTo) return false
+            if (lines.isEmpty()) return prefix.upTo == 0
+
+            // The timestamps matter: a cleared-and-refilled buffer restarts its ids at 0, so a
+            // prefix from before the clear would otherwise look like a prefix of the new buffer
+            // and its histograms would be merged into the new window's numbers
+            val first = lines.first()
+
+            if (first.id != prefix.firstId || first.dateAndTime != prefix.firstTime) return false
+            if (prefix.upTo == 0) return true
+
+            val boundary = lines[prefix.upTo - 1]
+
+            return boundary.id == prefix.lastScannedId && boundary.dateAndTime == prefix.lastScannedTime
+        }
+
+        /**
+         * Visits `lines[prefix.upTo until lines.size]` and merges the matches into [prefix].
+         *
+         * @return false when the scan stopped early (the prefix is then incomplete)
+         */
+        private suspend fun extend(
+            prefix: Prefix,
             lines: List<LogLine>,
-            start: Int,
             spec: LogQuerySpec,
             floorTime: Long?,
-        ): LogSnapshotScan {
-            val levelCounts = IntArray(LogLevel.entries.size)
-            val tags = HashMap<String, Int>()
-            val packages = HashMap<String, Int>()
-            val errors = ArrayDeque<LogLine>(MAX_ERROR_LINES)
-
-            val room = (lines.size - start).coerceAtLeast(0)
-            var times = LongArray(minOf(room, INITIAL_CAPACITY))
-            var levels = ByteArray(minOf(room, INITIAL_CAPACITY))
-            var ids = LongArray(minOf(room, INITIAL_CAPACITY))
-
-            var scanned = 0
-            var matched = 0
-
+            sampleLimit: Int,
+        ): Boolean {
             val startedAtNs = System.nanoTime()
 
-            for (position in start until lines.size) {
-                // Last-resort bound. This scan runs on a plain FutureTask, so it cannot look at
-                // the caller's coroutine: without a deadline of its own a pathological regex over
-                // a 60 000 line buffer kept a thread busy long after the call was cancelled
-                if ((position and SCAN_CHECK_MASK) == 0 &&
-                    System.nanoTime() - startedAtNs > MAX_SCAN_NANOS
-                ) {
-                    throw IllegalStateException(
-                        "the log scan took longer than ${MAX_SCAN_NANOS / 1_000_000_000} s",
-                    )
+            if (sampleLimit > 0 && prefix.sampleIds.size < sampleLimit) {
+                val grown = LongArray(minOf(maxOf(sampleLimit, 16), MAX_MATCHED_ARRAY))
+
+                // A prefix that was created without a sample (log_stats) can be extended by a
+                // later call that wants one (search_and_stats): keep what was already collected
+                System.arraycopy(
+                    prefix.sampleIds,
+                    0,
+                    grown,
+                    0,
+                    minOf(prefix.sampled, prefix.sampleIds.size),
+                )
+
+                prefix.sampleIds = grown
+            }
+
+            var position = prefix.upTo
+
+            while (position < lines.size) {
+                // Cancellation and deadline, checked every 2048 lines: this loop runs a user
+                // regex per line and used to ignore a cancelled call to the very end
+                if ((position and SCAN_CHECK_MASK) == 0) {
+                    currentCoroutineContext().ensureActive()
+
+                    if (System.nanoTime() - startedAtNs > MAX_SCAN_NANOS || prefix.scanned >= MAX_SCAN_LINES) {
+                        prefix.truncated = true
+
+                        return false
+                    }
                 }
 
                 val line = lines[position]
 
+                position++
+                prefix.upTo = position
+                prefix.lastScannedId = line.id
+                prefix.lastScannedTime = line.dateAndTime
+
                 if (floorTime != null && line.dateAndTime < floorTime) continue
 
-                scanned++
+                prefix.scanned++
 
                 if (!spec.matches(line)) continue
 
-                if (matched == times.size) {
-                    val size = maxOf(times.size * 2, 16)
+                val index = prefix.matched
 
-                    times = times.copyOf(size)
-                    levels = levels.copyOf(size)
-                    ids = ids.copyOf(size)
+                if (index >= MAX_MATCHED_ARRAY) {
+                    prefix.truncated = true
+
+                    return false
                 }
 
-                times[matched] = line.dateAndTime
-                levels[matched] = line.level.ordinal.toByte()
-                ids[matched] = line.id
-                matched++
+                if (index == prefix.times.size) grow(prefix)
 
-                levelCounts[line.level.ordinal]++
+                prefix.times[index] = line.dateAndTime
+                prefix.levels[index] = line.level.ordinal.toByte()
+                prefix.ids[index] = line.id
+                prefix.matched = index + 1
 
-                if (line.tag.isNotEmpty()) tags.merge(line.tag, 1, Int::plus)
+                if (sampleLimit > 0 && prefix.sampled < sampleLimit && prefix.sampled < prefix.sampleIds.size) {
+                    prefix.sampleIds[prefix.sampled] = line.id
+                    prefix.sampled++
+                }
+
+                prefix.levelCounts[line.level.ordinal]++
+
+                if (line.tag.isNotEmpty()) prefix.tags.merge(line.tag, 1) { a, b -> a + b }
 
                 val packageName = line.packageName
-                if (!packageName.isNullOrEmpty()) packages.merge(packageName, 1, Int::plus)
+                if (!packageName.isNullOrEmpty()) prefix.packages.merge(packageName, 1) { a, b -> a + b }
 
                 if (line.level.isProblem()) {
-                    errors.addLast(line)
+                    prefix.errors.addLast(line)
 
-                    if (errors.size > MAX_ERROR_LINES) errors.removeFirst()
+                    if (prefix.errors.size > MAX_ERROR_LINES) prefix.errors.removeFirst()
                 }
             }
 
-            return LogSnapshotScan(
-                buffered = lines.size,
-                start = start,
-                scanned = scanned,
-                matched = matched,
-                newestId = if (matched == 0) null else ids[matched - 1],
-                oldestId = if (matched == 0) null else ids[0],
-                levelCounts = levelCounts,
-                tags = tags,
-                packages = packages,
-                errorLines = errors.toList(),
-                times = if (times.size == matched) times else times.copyOf(matched),
-                levels = if (levels.size == matched) levels else levels.copyOf(matched),
-                ids = if (ids.size == matched) ids else ids.copyOf(matched),
-            )
+            return true
         }
 
-        private const val INITIAL_CAPACITY = 1024
+        private fun grow(prefix: Prefix) {
+            val size = minOf(maxOf(prefix.times.size * 2, 16), MAX_MATCHED_ARRAY)
+
+            prefix.times = prefix.times.copyOf(size)
+            prefix.levels = prefix.levels.copyOf(size)
+            prefix.ids = prefix.ids.copyOf(size)
+        }
+
+        private fun Prefix.snapshot(buffered: Int, start: Int): LogSnapshotScan = LogSnapshotScan(
+            buffered = buffered,
+            start = start,
+            scanned = scanned,
+            matched = matched,
+            newestId = if (matched == 0) null else ids[matched - 1],
+            oldestId = if (matched == 0) null else ids[0],
+            // Copied: the 7 histogram counters are cheap, and a concurrent extension of the same
+            // prefix must not change the numbers of a result that was already handed out
+            levelCounts = levelCounts.copyOf(),
+            tags = tags,
+            packages = packages,
+            errorLines = errors.toList(),
+            times = times,
+            levels = levels,
+            ids = ids,
+            sampleIds = sampleIds.copyOf(sampled),
+            truncated = truncated,
+        )
     }
 }
 

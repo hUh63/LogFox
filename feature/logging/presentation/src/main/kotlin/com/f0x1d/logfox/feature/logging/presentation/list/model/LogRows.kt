@@ -239,9 +239,12 @@ internal class LogRows private constructor(
      * therefore almost every row) is shared with this instance. [transform] returns `null` for
      * "unchanged", which allocates nothing at all.
      *
-     * The result reports no [RowsChange] on purpose: rows whose *content* changed cannot be
-     * expressed as head/tail movement, so readers compare keys (which are unchanged) and rebind
-     * the rows whose instance differs.
+     * The step reports an *empty* [RowsChange] - no row moved, the window is the same - and not
+     * `null`: `null` means "this revision cannot be described", which made [changeSince] answer
+     * null for every reader of the chain, so the adapter fell back to comparing the whole window
+     * key by key on the tick after every single checkbox tap or expand. With the empty change the
+     * chain keeps replaying, and the adapter picks up the rows whose instance differs (that is
+     * what carries the new flags - see `BaseIncrementalAdapter.applyIncremental`).
      */
     fun mapChanged(transform: (LogLineItem) -> LogLineItem?): LogRows {
         if (size == 0) return this
@@ -291,7 +294,9 @@ internal class LogRows private constructor(
             blocks = changedBlocks,
             headSkip = headSkip,
             size = size,
-            change = null,
+            // Same window, different content: an empty change keeps the replay going (see the
+            // doc above), a null would make the next changeSince give up on the whole chain
+            change = EMPTY_CHANGE,
         )
     }
 

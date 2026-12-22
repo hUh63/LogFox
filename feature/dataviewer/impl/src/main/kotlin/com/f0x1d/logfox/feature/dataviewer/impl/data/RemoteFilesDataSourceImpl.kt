@@ -11,6 +11,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import javax.inject.Inject
 
 /**
@@ -55,8 +56,18 @@ internal class RemoteFilesDataSourceImpl @Inject constructor(
         /** Sits next to a cached file and records the size:mtime it was copied from. */
         const val STAMP_SUFFIX = ".stamp"
 
-        /** Base64 inflates the payload by 4/3, the encoded output is rejected before decoding. */
-        const val MAX_BASE64_LENGTH = MAX_FILE_SIZE / 3 * 4 + 4
+        /**
+         * Base64 inflates the payload by 4/3 *and* the encoder breaks its output into lines, so the
+         * encoded length of a whole file is 78/76 of that: the plain 4/3 figure rejected a file a
+         * megabyte below [MAX_FILE_SIZE].
+         */
+        const val MAX_BASE64_LENGTH = MAX_FILE_SIZE / 3 * 4 * 78 / 76 + 64
+
+        /** How much of the remote file one `dd` + `base64` round trip carries. */
+        const val STREAM_CHUNK_BYTES = 1024 * 1024
+
+        /** The encoded form of one chunk, line breaks included, with room for the padding. */
+        const val MAX_BASE64_CHUNK_LENGTH = STREAM_CHUNK_BYTES / 3 * 4 * 78 / 76 + 64
 
         val PACKAGE_NAME_REGEX = Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")
     }
@@ -111,11 +122,83 @@ internal class RemoteFilesDataSourceImpl @Inject constructor(
             return@withContext target
         }
 
+        fetchThroughStdout(quotedRemotePath, remotePath, target)
+
+        writeStamp(target, stamp)
+        trimCache(target.parentFile)
+
+        target
+    }
+
+    /**
+     * The transfer for a terminal that cannot write into our cache: the file is read through the
+     * shell's stdout, base64 encoded.
+     *
+     * One `base64 <file>` command used to put the whole encoded file (4/3 of its size) *and* the
+     * decoded bytes on the heap at once - a 32 MB database meant ~43 MB of text, ~32 MB of bytes
+     * and the copies `trim()`/`decode()` make on top: over 120 MB of peak in a screen that is
+     * otherwise busy. The file is pulled in [STREAM_CHUNK_BYTES] slices instead (`dd` bounds the
+     * read on the device) and every slice is decoded and written out before the next one is
+     * asked for, so the heap is one slice and the total is still capped at [MAX_FILE_SIZE].
+     */
+    private suspend fun fetchThroughStdout(quotedRemotePath: String, remotePath: String, target: File) {
+        val first = execute(base64Chunk(quotedRemotePath, index = 0))
+
+        val firstBytes = if (first.isSuccessful) decodeBase64Chunk(first.output, remotePath) else null
+
+        // No `dd` on this shell (an old busybox), an empty file, or a file the shell cannot read:
+        // the one-shot command is what is left, and it is also the one that reports the error
+        if (firstBytes == null || firstBytes.isEmpty()) {
+            fetchWholeThroughStdout(quotedRemotePath, remotePath, target)
+
+            return
+        }
+
+        var total = 0L
+
+        FileOutputStream(target).use { stream ->
+            var bytes = firstBytes
+            var index = 0
+
+            while (true) {
+                total += bytes.size
+
+                if (total > MAX_FILE_SIZE) throw IllegalStateException("file is larger than 32 MB: $remotePath")
+
+                stream.write(bytes)
+
+                // A short slice is the end of the file: `dd` answers with what is left of it
+                if (bytes.size < STREAM_CHUNK_BYTES) break
+
+                index++
+
+                val next = execute(base64Chunk(quotedRemotePath, index))
+
+                if (!next.isSuccessful) throw IllegalStateException(next.errorText())
+
+                bytes = decodeBase64Chunk(next.output, remotePath)
+
+                if (bytes.isEmpty()) break
+            }
+        }
+    }
+
+    /** One slice of the remote file as base64; `dd` is what keeps both sides from holding it whole. */
+    private fun base64Chunk(quotedRemotePath: String, index: Int): String =
+        "dd if=$quotedRemotePath bs=$STREAM_CHUNK_BYTES skip=$index count=1 2>/dev/null | base64"
+
+    /** The whole file in a single command: the original path, kept for shells without `dd`. */
+    private suspend fun fetchWholeThroughStdout(
+        quotedRemotePath: String,
+        remotePath: String,
+        target: File,
+    ) {
         val encoded = execute("base64 $quotedRemotePath")
 
         if (!encoded.isSuccessful) throw IllegalStateException(encoded.errorText())
 
         val output = encoded.output.trim()
+
         if (output.length > MAX_BASE64_LENGTH) throw IllegalStateException("file is larger than 32 MB: $remotePath")
 
         val bytes = runCatching { Base64.decode(output, Base64.DEFAULT) }.getOrElse { throwable ->
@@ -125,11 +208,23 @@ internal class RemoteFilesDataSourceImpl @Inject constructor(
         if (bytes.size > MAX_FILE_SIZE) throw IllegalStateException("file is larger than 32 MB: $remotePath")
 
         target.writeBytes(bytes)
+    }
 
-        writeStamp(target, stamp)
-        trimCache(target.parentFile)
+    /** Decodes one base64 slice, refusing an answer that is far larger than a slice can be. */
+    private fun decodeBase64Chunk(output: String, remotePath: String): ByteArray {
+        val text = output.trim()
 
-        target
+        if (text.isEmpty()) return ByteArray(0)
+
+        if (text.length > MAX_BASE64_CHUNK_LENGTH) {
+            throw IllegalStateException(
+                "a chunk of $remotePath is ${text.length} characters, larger than a chunk can be",
+            )
+        }
+
+        return runCatching { Base64.decode(text, Base64.DEFAULT) }.getOrElse { throwable ->
+            throw IllegalStateException("cannot decode $remotePath: ${throwable.message}")
+        }
     }
 
     /** `size:mtime` of the remote file as the shell reports it, `null` when it cannot tell. */

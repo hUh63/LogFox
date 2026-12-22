@@ -25,6 +25,12 @@ internal sealed interface EditFilterSideEffect {
     data class SaveAndClose(val save: SaveFilter) : EditFilterSideEffect
     data class ExportFilter(val uri: Uri, val filter: UserFilter?) : EditFilterSideEffect
 
+    /** Computes the tag candidates of the current log buffer (off the main thread). */
+    data object LoadTagSuggestions : EditFilterSideEffect
+
+    /** Resolves the uid / pid of the picked app (package manager, /proc, log buffer). */
+    data class ResolveAppProcess(val packageName: String) : EditFilterSideEffect
+
     // UI side effects - handled by Fragment
     data object NavigateToAppPicker : EditFilterSideEffect
     data object Close : EditFilterSideEffect

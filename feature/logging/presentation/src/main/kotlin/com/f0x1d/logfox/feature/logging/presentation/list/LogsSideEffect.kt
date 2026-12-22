@@ -2,6 +2,8 @@ package com.f0x1d.logfox.feature.logging.presentation.list
 
 import com.f0x1d.logfox.core.tea.ReliableSideEffect
 import android.net.Uri
+import com.f0x1d.logfox.feature.logging.api.model.ExportLogsOptions
+import com.f0x1d.logfox.feature.logging.api.model.ExportLogsResult
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 
@@ -15,7 +17,11 @@ internal sealed interface LogsSideEffect {
 
     data class CreateRecordingFromLines(val lines: List<LogLine>) : LogsSideEffect
 
-    data class ExportLogsTo(val uri: Uri, val lines: List<LogLine>) : LogsSideEffect
+    data class ExportLogsTo(
+        val uri: Uri,
+        val lines: List<LogLine>,
+        val options: ExportLogsOptions = ExportLogsOptions(),
+    ) : LogsSideEffect
 
     data class FormatAndCopyLog(val logLine: LogLine) : LogsSideEffect
 
@@ -91,4 +97,16 @@ internal sealed interface LogsSideEffect {
     data class LogcatSilentWarning(val property: String) : LogsSideEffect, ReliableSideEffect
 
     data object ShowExportFailed : LogsSideEffect, ReliableSideEffect
+
+    /**
+     * The export finished: the screen reports lines / size / destination.
+     *
+     * Deliberately *not* [ReliableSideEffect]: a "exported ..." toast replayed minutes later
+     * (after the view was recreated) is worse than not showing it - the file is there either
+     * way and the user can see it in the picker's last location.
+     */
+    data class ShowExportSucceeded(
+        val uri: Uri,
+        val result: ExportLogsResult,
+    ) : LogsSideEffect
 }

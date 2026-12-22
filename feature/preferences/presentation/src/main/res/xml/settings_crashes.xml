@@ -28,5 +28,13 @@
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
             app:iconSpaceReserved="false" />
+        <SwitchPreferenceCompat
+            android:title="@string/crashes_dropbox_auto_sync"
+            android:summary="@string/crashes_dropbox_auto_sync_summary"
+            android:key="pref_dropbox_crash_sync"
+            android:defaultValue="false"
+            app:singleLineTitle="false"
+            app:widgetLayout="@layout/preference_material_switch"
+            app:iconSpaceReserved="false" />
     </PreferenceCategory>
 </PreferenceScreen>

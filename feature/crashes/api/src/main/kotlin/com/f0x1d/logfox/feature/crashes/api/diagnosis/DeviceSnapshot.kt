@@ -69,8 +69,7 @@ data class DeviceSnapshot(
     }
 
     /** 键值对列表（顺序即 Markdown 里的顺序），同时供 JSON 的 `device` 对象使用。 */
-    fun entries(): List<Pair<String, String>> {
-        val items = mutableListOf<Pair<String, String>>()
+    fun entries(): List<Pair<String, String>> {        val items = mutableListOf<Pair<String, String>>()
 
         val brandModel = listOfNotNull(brand?.takeIf { it.isNotEmpty() }, model?.takeIf { it.isNotEmpty() })
             .joinToString(" ")
@@ -145,7 +144,42 @@ data class DeviceSnapshot(
         return items
     }
 
+    /**
+     * 与 [entries] 完全相同的行，只是键换成了稳定的 ASCII 标识（`brand_model`、`android`…）。
+     *
+     * 供机器可读的导出（CSV / JSON 的 `device` 对象）使用：键要能被 grep / jq 稳定命中，
+     * 中文字段名在不同的输出编码下不可靠。映射表里没有的标签原样返回，所以以后 [entries]
+     * 新增一行也不会在这里丢数据。
+     */
+    fun entriesAscii(): List<Pair<String, String>> = entries().map { (key, value) ->
+        (ASCII_KEYS[key] ?: key) to value
+    }
+
     companion object {
+
+        /** [entries] 的中文标签 → 机器可读键。 */
+        private val ASCII_KEYS: Map<String, String> = mapOf(
+            "品牌 / 型号" to "brand_model",
+            "厂商" to "manufacturer",
+            "设备代号" to "device",
+            "Android 版本" to "android",
+            "ROM / 构建号" to "build",
+            "系统补丁" to "security_patch",
+            "CPU 架构" to "abis",
+            "CPU 核心" to "cpu_cores",
+            "内核" to "kernel",
+            "Java 运行时" to "java_vm",
+            "运行内存" to "memory",
+            "本进程堆上限" to "heap_max",
+            "本进程已用堆" to "heap_used",
+            "内部存储" to "storage",
+            "屏幕" to "screen",
+            "电量" to "battery",
+            "系统语言 / 时区" to "locale_timezone",
+            "系统运行时长" to "uptime",
+            "应用版本" to "app_version",
+            "包名" to "package_name",
+        )
 
         /**
          * 采集设备与环境快照。任何一项失败都只让那一项为 null，不会抛异常。

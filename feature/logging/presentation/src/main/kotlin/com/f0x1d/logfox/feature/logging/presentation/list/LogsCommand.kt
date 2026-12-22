@@ -4,6 +4,8 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 
 import android.net.Uri
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
+import com.f0x1d.logfox.feature.logging.api.model.ExportLogsOptions
+import com.f0x1d.logfox.feature.logging.api.model.ExportLogsResult
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
 
@@ -47,7 +49,11 @@ internal sealed interface LogsCommand {
 
     data object SelectedToRecording : LogsCommand
 
-    data class ExportSelectedTo(val uri: Uri) : LogsCommand
+    data class ExportSelectedTo(
+        val uri: Uri,
+        /** What the export options dialog picked (format, device info). */
+        val options: ExportLogsOptions = ExportLogsOptions(),
+    ) : LogsCommand
 
     data object ExportSelectedClicked : LogsCommand
 
@@ -57,7 +63,10 @@ internal sealed interface LogsCommand {
 
     data class SaveCurrentPickerReady(val filename: String) : LogsCommand
 
-    data class SaveCurrentLogsTo(val uri: Uri) : LogsCommand
+    data class SaveCurrentLogsTo(
+        val uri: Uri,
+        val options: ExportLogsOptions = ExportLogsOptions(),
+    ) : LogsCommand
 
     data object SwitchState : LogsCommand
 
@@ -120,6 +129,12 @@ internal sealed interface LogsCommand {
     data object ClearQuickFilters : LogsCommand
 
     data object ExportFailed : LogsCommand
+
+    /**
+     * The export was written: [result] carries the line count and the byte size for the
+     * "exported N lines (X KB) to ..." report, [uri] is the destination the user picked.
+     */
+    data class ExportFinished(val uri: Uri, val result: ExportLogsResult) : LogsCommand
 
     /**
      * "Share as text". Shares the selection when there is one and the rows the query/filters

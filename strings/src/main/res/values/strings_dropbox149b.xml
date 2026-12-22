@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dropbox crash sync (1.149) -->
+    <string name="crashes_dropbox_auto_sync">Sync the system dropbox on start-up</string>
+    <string name="crashes_dropbox_auto_sync_summary">Needs a privileged terminal (Root / Shizuku / ADB); runs in the background</string>
+</resources>

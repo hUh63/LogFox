@@ -23,12 +23,19 @@ internal class EditFilterViewModel @Inject constructor(
         if (args.hasValidFilterId) {
             add(EditFilterSideEffect.LoadFilter(args.filterId))
         }
+
+        // Tag candidates come from the current log buffer: computed once, off the main thread,
+        // and the tag field shows them only when there is at least one
+        add(EditFilterSideEffect.LoadTagSuggestions)
     },
 ),
     AppsPickerResultHandler {
 
     override fun onAppSelected(app: InstalledApp): Boolean {
-        send(EditFilterCommand.UpdatePackageName(app.packageName))
+        // The package name is known right away, the uid (and a likely pid) is resolved by the
+        // effect handler - it needs the package manager, /proc and the log buffer, which the
+        // view model cannot touch on the main thread
+        send(EditFilterCommand.ResolveApp(app.packageName))
         return true
     }
 }

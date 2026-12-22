@@ -28,6 +28,20 @@ class LogViewHolder(
      */
     private var popupMenu: PopupMenu? = null
 
+    /**
+     * The row the open menu belongs to.
+     *
+     * Resolved from `currentItem` when the menu opens, not when an entry is tapped: the list
+     * keeps appending and evicting rows while a menu is on screen, so the adapter position the
+     * holder had at the tap is long gone by the time the user picks something - the entry either
+     * acted on another row or on nothing at all.
+     *
+     * It is deliberately *not* cleared in [bindTo]: a rebind of the same holder while the menu is
+     * open (the list does that on every tick) would empty it and the tap would do nothing. It is
+     * cleared when the menu goes away and when the holder is detached from its view.
+     */
+    private var menuItem: LogLineItem? = null
+
     private fun obtainPopupMenu(): PopupMenu = popupMenu ?: PopupMenu(
         binding.root.context,
         binding.root,
@@ -36,8 +50,10 @@ class LogViewHolder(
         inflate(R.menu.log_menu)
         setForceShowIcon(true)
 
+        setOnDismissListener { menuItem = null }
+
         setOnMenuItemClickListener {
-            val item = currentItem ?: return@setOnMenuItemClickListener false
+            val item = menuItem ?: return@setOnMenuItemClickListener false
 
             when (it.itemId) {
                 R.id.select_item -> {
@@ -95,6 +111,10 @@ class LogViewHolder(
                 onClick(item)
             }
             root.setOnLongClickListener {
+                // Resolved here, at the moment the row is pressed: this is the row the user means,
+                // whatever the list does while the menu is showing
+                menuItem = currentItem
+
                 obtainPopupMenu().show()
                 return@setOnLongClickListener true
             }
@@ -154,6 +174,7 @@ class LogViewHolder(
     }
 
     override fun ItemLogBinding.detach() {
+        menuItem = null
         popupMenu?.dismiss()
     }
 }

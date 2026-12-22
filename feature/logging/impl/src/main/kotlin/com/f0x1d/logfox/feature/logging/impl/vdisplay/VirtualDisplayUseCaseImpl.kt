@@ -18,7 +18,10 @@ import com.f0x1d.logfox.feature.terminals.api.model.TerminalResult
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -40,6 +43,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -168,6 +172,44 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var pendingStopRequestAt = 0L
 
+    /**
+     * Generation of the stop requests, bumped by every [requestStop].
+     *
+     * [pendingStopRequestAt] alone was not enough: it expires after [STOP_REQUEST_TTL_MS], so a
+     * `start` that took longer than that (a jar deploy plus a host boot easily does) reached its
+     * next stage boundary, saw "no stop pending" and launched the display - while the caller that
+     * had pressed stop had already been told it was stopping. The generation never expires: a
+     * start remembers the value it entered with and unwinds at every stage boundary, no matter
+     * how long the stage took. The timestamp keeps its own, narrower job: cancelling a start that
+     * enters the lock while a stop is still pending.
+     */
+    private val stopGeneration = AtomicLong(0L)
+
+    /**
+     * Scope for the housekeeping a read path must not wait for - finalizing the log recording of
+     * a display that just went away.
+     *
+     * [ensureRecordingFinished] on the status/preview path cancelled and joined the recording
+     * collector, flushed and fsynced its file and inserted a database row: hundreds of
+     * milliseconds that ran inside the action lock of a tap and were paid by a read-only
+     * `status` as well. It runs here instead, and [stopLocked] waits for it.
+     */
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    /** The last [finishLogRecordingIfActive] job, awaited by [stopLocked]. */
+    @Volatile
+    private var finishingRecording: Job? = null
+
+    /**
+     * Number of [previewStream] flows of this process currently holding the host's stream request.
+     *
+     * A stream request file (`vdisplay.stream`) left behind by a process that was killed while
+     * streaming makes the host encode and write frames nobody reads, forever. A `start` clears it
+     * - but only when this process is not streaming itself, otherwise it would kill the live
+     * preview that is starting up right now.
+     */
+    private val activeStreams = AtomicInteger(0)
+
     /** Filter + geometry of the last start, so [restart] reproduces the same display. */
     @Volatile
     private var lastFilter: VirtualDisplayFilter = VirtualDisplayFilter.NONE
@@ -182,9 +224,23 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var logWindowVisible = false
 
-    /** Cached answer of [detectLogWindow]: display id, elapsedRealtime, visible. */
+    /** Cached answer of [detectLogWindow]: display id, elapsedRealtime, what was seen. */
     @Volatile
-    private var lastLogWindowProbe: Triple<Int, Long, Boolean>? = null
+    private var lastLogWindowProbe: LogWindowProbeCache? = null
+
+    /**
+     * One cached [detectLogWindow] answer.
+     *
+     * A *positive* answer expires after [LOG_WINDOW_VISIBLE_TTL_MS] just like a negative one:
+     * only negatives were cached, and a positive one used to be stored in [logWindowVisible],
+     * which nothing ever cleared - closing the window from outside (or killing it) then kept
+     * reporting "shown" for the rest of the process.
+     */
+    private data class LogWindowProbeCache(
+        val displayId: Int,
+        val at: Long,
+        val probe: LogWindowProbe,
+    )
 
     /** Display id whose size was already probed without a result (legacy host has no size line). */
     @Volatile
@@ -210,6 +266,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     /** Geometry from the last state probe (`WxH@DPI`), for status/info callers. */
     @Volatile
     private var knownSize: String? = null
+
+    /** The last host read from the assets: name -> (bytes, sha256), so a restart re-hashes nothing. */
+    @Volatile
+    private var cachedAsset: Pair<String, Pair<ByteArray, String>>? = null
 
     override suspend fun isSupported(): Boolean =
         runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
@@ -364,10 +424,30 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return null
     }
 
-    /** Finalizes the display's own log recording when the display disappeared on its own. */
-    private suspend fun finishLogRecordingIfActive() {
-        runCatching { virtualDisplayLogRecorder.stop() }
-            .onFailure { Timber.w(it, "Failed to finish virtual display log recording") }
+    /**
+     * Finalizes the display's own log recording when the display disappeared on its own.
+     *
+     * Fire and forget: this runs on the status/preview read path (see [runningDisplayId]) where
+     * the cancelAndJoin + flush + fsync + database insert of the recording used to block for
+     * hundreds of milliseconds - inside the action lock when the caller was a tap. [stopLocked]
+     * awaits the job, so a stop still ends with the recording saved.
+     */
+    private fun finishLogRecordingIfActive() {
+        finishingRecording = maintenanceScope.launch {
+            runCatching { virtualDisplayLogRecorder.stop() }
+                .onFailure { Timber.w(it, "Failed to finish virtual display log recording") }
+        }
+    }
+
+    /** Waits (bounded) for an asynchronous [finishLogRecordingIfActive] to finish. */
+    private suspend fun awaitRecordingFinished() {
+        val job = finishingRecording ?: return
+
+        if (withTimeoutOrNull(RECORDING_FINALIZE_WAIT_MS) { job.join() } == null) {
+            Timber.w("Timed out waiting for the virtual display log recording to finish")
+        }
+
+        if (finishingRecording === job) finishingRecording = null
     }
 
     override suspend fun runningDisplaySize(): String? = withContext(ioDispatcher) {
@@ -400,6 +480,38 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /**
+     * Status snapshot from a single state probe.
+     *
+     * `status` used to call [runningDisplayId], [runningDisplaySize] and [logWindowOnDisplay]
+     * one after another: up to five privileged shell calls (a probe that retried, a size probe, a
+     * `dumpsys` for the window) for one line of text. This answers from the state file plus - only
+     * when the cached answer is stale - one `dumpsys` for the window.
+     */
+    override suspend fun state(): VirtualDisplayUseCase.State = withContext(ioDispatcher) {
+        val probe = probeStateWithRetry()
+
+        if (probe !is StateProbe.Running) {
+            return@withContext VirtualDisplayUseCase.State(
+                logWindowKnown = probe == StateProbe.None,
+            )
+        }
+
+        val displayId = probe.displayId
+        knownDisplayId = displayId
+        knownDisplayIdVerifiedAt = SystemClock.elapsedRealtime()
+        if (probe.size != null) knownSize = probe.size
+
+        val window = if (logWindowVisible) LogWindowProbe.VISIBLE else detectLogWindow(displayId)
+
+        VirtualDisplayUseCase.State(
+            displayId = displayId,
+            geometry = probe.size ?: knownSize,
+            logWindowVisible = window == LogWindowProbe.VISIBLE,
+            logWindowKnown = window != LogWindowProbe.UNKNOWN,
+        )
+    }
+
+    /**
      * Display id of an adaptive host that came up just after [startWith] gave up waiting.
      *
      * Each probe is bounded by [ADAPTIVE_RECOVERY_PROBE_MS] and there are only
@@ -407,11 +519,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * of one privileged call. A probe that answers "no state" is not fatal either: the caller
      * still falls back to the bundled host, it just does not disable the adaptive one.
      */
-    private suspend fun awaitAdaptiveDisplayId(): Int? {
+    private suspend fun awaitAdaptiveDisplayId(generation: Long): Int? {
         repeat(ADAPTIVE_RECOVERY_CHECKS) {
             // A stop that is waiting for the lifecycle lock ends the recovery instead of
             // spending another probe on a display that is about to be released
-            if (stopRequested()) return null
+            if (stopRequestedSince(generation)) return null
 
             // The host is still starting: give it a moment before asking again
             delay(ADAPTIVE_RECOVERY_INTERVAL_MS)
@@ -434,11 +546,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val safeSize = sanitizeSize(size)
 
         return lifecycleMutex.withLock {
+            // The stop generation this start belongs to. Every stage boundary below compares it:
+            // a stop requested while a stage runs (a jar deploy, a host boot) bumps the
+            // generation and this start unwinds instead of launching a display that the caller
+            // was already told is stopping. `pendingStopRequestAt` alone could not do this - it
+            // expires after STOP_REQUEST_TTL_MS, and a start that takes longer than that used to
+            // carry on and report Ready.
+            val entryGeneration = stopGeneration.get()
+
+            // A recording still being finalized by the maintenance scope has to be closed before
+            // a new session claims the recorder
+            withContext(ioDispatcher) { awaitRecordingFinished() }
+
             val result = withContext(ioDispatcher) {
-                // A stop() arrived while this start was waiting for the lock: bail out before
-                // deploying anything rather than leaving a display nobody asked for
+                // A stop() arrived while this start was waiting for the lock: nothing may be left
+                // behind, so make sure the display is really gone before bailing out
                 if (stopRequested()) {
                     clearStopRequest()
+                    stopLocked()
 
                     return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                 }
@@ -473,7 +598,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     // Unknown counts as alive here: starting a second host on top of a live
                     // one would leave two displays and one state file
                     if (probeHostAlive() != HostProbe.Gone) {
-                        return@withContext launchOn(existing, filter, showLogWindow, size = safeSize)
+                        if (stopRequestedSince(entryGeneration)) {
+                            return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
+                        }
+
+                        clearStaleStreamMarker()
+
+                        return@withContext launchOn(
+                            existing,
+                            filter,
+                            showLogWindow,
+                            size = safeSize,
+                            generation = entryGeneration,
+                        )
                     }
 
                     // The state file outlives a host that crashed or was killed
@@ -485,9 +622,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 // A stop() that arrived while the state was being probed ends the start here,
                 // before the expensive jar deploy
-                if (stopRequested()) {
-                    clearStopRequest()
-
+                if (stopRequestedSince(entryGeneration)) {
                     return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                 }
 
@@ -495,15 +630,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // it, so probing it there only costs a deploy + app_process start every time
                 if (!isAdaptiveDisabled() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                     // Preferred build: display size/density read from the real main display
-                    val reportedId = startWith(ASSET_ADAPTIVE, ADAPTIVE_JAR_PATH, probe = true, size = safeSize)
+                    val reportedId = startWith(
+                        ASSET_ADAPTIVE,
+                        ADAPTIVE_JAR_PATH,
+                        probe = true,
+                        size = safeSize,
+                        generation = entryGeneration,
+                    )
 
-                    if (stopRequested()) {
-                        // The host may or may not have come up: drop it and let the stop win
-                        runCatching { stopHost() }
-                        knownDisplayId = null
-                        knownDisplayIdVerifiedAt = 0L
-                        clearStopRequest()
-
+                    // A stop that arrived during the deploy/host start wins: the teardown at the
+                    // end of this method (and stop() itself) releases whatever came up
+                    if (stopRequestedSince(entryGeneration)) {
                         return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                     }
 
@@ -512,7 +649,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     // up right after that. Probing twice more stays well inside the 5 s budget
                     // of a single privileged call and keeps a slow start from disabling the
                     // adaptive host for [ADAPTIVE_RETRY_MS].
-                    val adaptiveId = reportedId ?: awaitAdaptiveDisplayId()
+                    val adaptiveId = reportedId ?: awaitAdaptiveDisplayId(entryGeneration)
+
+                    // The recovery probes take seconds as well: check again before treating the
+                    // missing display id as a broken jar
+                    if (stopRequestedSince(entryGeneration)) {
+                        return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
+                    }
 
                     if (adaptiveId != null) {
                         knownDisplayId = adaptiveId
@@ -524,7 +667,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                         hostSuspectDead = false
                         lastEmptyStateAt = 0L
 
-                        return@withContext launchOn(adaptiveId, filter, showLogWindow, size = safeSize)
+                        return@withContext launchOn(
+                            adaptiveId,
+                            filter,
+                            showLogWindow,
+                            size = safeSize,
+                            generation = entryGeneration,
+                        )
                     }
 
                     // That build could not start here (old ART, hidden-API enforcement, ...).
@@ -542,23 +691,25 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 // Same as above: a stop that arrived during the adaptive attempt ends the start
                 // before the bundled host is deployed
-                if (stopRequested()) {
-                    clearStopRequest()
-
+                if (stopRequestedSince(entryGeneration)) {
                     return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                 }
 
                 // No probe for the bundled host: it predates `--probe`, and running it with
                 // an unknown argument would create a display and then idle for five minutes.
                 // The bundled host has a fixed geometry: a requested size cannot be honoured
-                val legacyId = startWith(ASSET_LEGACY, LEGACY_JAR_PATH, probe = false, size = null)
+                val legacyId = startWith(
+                    ASSET_LEGACY,
+                    LEGACY_JAR_PATH,
+                    probe = false,
+                    size = null,
+                    generation = entryGeneration,
+                )
 
                 if (legacyId == null) {
                     // A stop that arrived during the start is not a host failure: it must say so
                     // instead of blaming the host for a display nobody is going to look at
-                    if (stopRequested()) {
-                        clearStopRequest()
-
+                    if (stopRequestedSince(entryGeneration)) {
                         return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                     }
 
@@ -576,10 +727,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 hostSuspectDead = false
                 lastEmptyStateAt = 0L
 
-                launchOn(legacyId, filter, showLogWindow, size = null)
+                launchOn(legacyId, filter, showLogWindow, size = null, generation = entryGeneration)
             }
 
-            if (stopRequested()) {
+            if (stopRequestedSince(entryGeneration)) {
                 // A stop() arrived while this start was holding the lifecycle lock (it could not
                 // wait for it): hand the lock over with everything this start created already
                 // released, instead of leaving a display running that nobody asked for
@@ -618,12 +769,22 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         filter: VirtualDisplayFilter,
         showLogWindow: Boolean = true,
         size: String? = null,
+        generation: Long = stopGeneration.get(),
     ): VirtualDisplayUseCase.Result {
+        // The start that got here was told to stop while its last stage was running: do not put
+        // a window on a display that is being released
+        if (stopRequestedSince(generation)) {
+            return VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
+        }
+
         val result = if (!showLogWindow) {
             // Bare display mode: the display exists on its own, no log window on top of it.
             // The in-memory flag is false after a process restart even though the window is
-            // still on the display, so probe it like updateFilter() does
-            if (logWindowVisible || detectLogWindow(displayId)) closeLogWindowLocked()
+            // still on the display, so probe it like updateFilter() does. An unknown probe is
+            // closed as well: sending the finish broadcast costs nothing when no window is there
+            if (logWindowVisible || detectLogWindow(displayId) != LogWindowProbe.ABSENT) {
+                closeLogWindowLocked()
+            }
 
             VirtualDisplayUseCase.Result.Ready(displayId)
         } else if (!showOnDisplay(displayId, filter)) {
@@ -641,9 +802,26 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // A display that just came up is a session of its own: a script that was still
             // running against the previous display id must not inject into it
             sessionEpoch.incrementAndGet()
+            // A display that answers is a healthy host: the flags a previous, dead host left
+            // behind (suspect-dead, a capture back-off, the failure counter) used to survive the
+            // reuse path completely, so the first capture of a fresh display was skipped again
+            resetHostHealth()
         }
 
         return result
+    }
+
+    /**
+     * Forgets everything a previous host made us believe about its health.
+     *
+     * Called once a start really has a display on screen, no matter which path produced it
+     * (fresh host, reused host, adaptive or legacy jar).
+     */
+    private fun resetHostHealth() {
+        hostSuspectDead = false
+        hostCaptureBlockedUntil = 0L
+        captureFailures = 0
+        lastEmptyStateAt = 0L
     }
 
     override suspend fun launchLogWindow(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
@@ -689,6 +867,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         if (sent) {
             logWindowVisible = false
             lastLogWindowProbe = null
+            // Aligned with stopLocked(): a window that is gone must not be launchable with the
+            // nonce of an intent that was captured before it was closed
+            logWindowNonce = ""
         }
 
         return sent
@@ -712,7 +893,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun logWindowOnDisplay(): Boolean = withContext(ioDispatcher) {
         val displayId = activeDisplayId() ?: return@withContext false
 
-        detectLogWindow(displayId)
+        when (detectLogWindow(displayId)) {
+            LogWindowProbe.VISIBLE -> true
+            LogWindowProbe.ABSENT -> false
+            // The query failed: fall back to what the window activity told this process instead
+            // of answering "hidden" for a window that is on the display
+            LogWindowProbe.UNKNOWN -> logWindowVisible
+        }
     }
 
 
@@ -722,13 +909,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         jarPath: String,
         probe: Boolean,
         size: String?,
+        generation: Long,
     ): Int? {
         lastHostFailure = null
 
         // A stop waiting for the lifecycle lock: do not deploy or spawn anything for a display
         // that is on its way out. No lastHostFailure either - this is not a host failure, and
         // start() disables the adaptive jar for failures.
-        if (stopRequested()) return null
+        if (stopRequestedSince(generation)) return null
 
         deployHost(asset, jarPath)?.let { failure ->
             Timber.w("Deploying $asset failed: $failure")
@@ -737,7 +925,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             return null
         }
 
-        if (stopRequested()) return null
+        if (stopRequestedSince(generation)) return null
 
         // A jar that cannot even load its main class (Java bytecode instead of dex, a jar the
         // runtime rejects, hidden-API blocked createVirtualDisplay) fails in under a second and
@@ -757,14 +945,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             adaptiveProbeOk = true
         }
 
-        if (stopRequested()) return null
+        if (stopRequestedSince(generation)) return null
 
         val displayId = startHost(jarPath, size)
 
         // A cancelled start must not fall through to disableAdaptive() / stopHost()
         currentCoroutineContext().ensureActive()
 
-        if (displayId == null && !stopRequested()) {
+        if (displayId == null && !stopRequestedSince(generation)) {
             lastHostFailure = "the host did not report a display id: ${hostLogTail() ?: "no host log"}"
         }
 
@@ -799,57 +987,105 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     override suspend fun currentFilter(): VirtualDisplayFilter = lastFilter
 
-    override suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
+    override suspend fun updateFilter(
+        filter: VirtualDisplayFilter,
+    ): VirtualDisplayUseCase.FilterUpdate = withContext(ioDispatcher) {
         // Serialized with start/stop: a filter update racing a stop could relaunch the window
         // on a display that was just released (or touch a stale display id)
         lifecycleMutex.withLock {
-            val displayId = activeDisplayId() ?: return@withLock false
+            val displayId = activeDisplayId()
+                ?: return@withLock VirtualDisplayUseCase.FilterUpdate.NO_DISPLAY
 
             // A bare display has no window to update: re-launching the activity here would make
             // the hidden window pop back up just because the main list's filter changed. After an
             // app process restart the in-memory flag is false even though the window is still on
             // the display (the activity that sets it never ran in this process), so probe once
             // before giving up - otherwise every filter change after a restart was ignored.
-            if (!logWindowVisible && !detectLogWindow(displayId)) {
-                // Remember it anyway: MCP reports it as stored for the next log_window show=true
-                lastFilter = filter
-                return@withLock false
+            val probe = if (logWindowVisible) LogWindowProbe.VISIBLE else detectLogWindow(displayId)
+
+            when (probe) {
+                // The probe failed (or its output could not be read). This used to be taken for
+                // "the window is not there": the filter was stored and the caller was told the
+                // window was hidden, both of which were guesses. Change nothing and say so.
+                LogWindowProbe.UNKNOWN -> return@withLock VirtualDisplayUseCase.FilterUpdate.UNKNOWN
+
+                LogWindowProbe.ABSENT -> {
+                    // Remember it anyway: MCP reports it as stored for the next log_window show=true
+                    lastFilter = filter
+                    return@withLock VirtualDisplayUseCase.FilterUpdate.STORED_NO_WINDOW
+                }
+
+                LogWindowProbe.VISIBLE -> Unit
             }
 
-            val applied = showOnDisplay(displayId, filter)
-            if (applied) lastFilter = filter
-
-            applied
+            if (showOnDisplay(displayId, filter)) {
+                lastFilter = filter
+                VirtualDisplayUseCase.FilterUpdate.APPLIED
+            } else {
+                // The `am start` was refused: the filter did not reach the window
+                VirtualDisplayUseCase.FilterUpdate.UNKNOWN
+            }
         }
     }
 
-    /** Whether the log window activity is on [displayId]; cached briefly to avoid a shell call per filter. */
-    private suspend fun detectLogWindow(displayId: Int): Boolean {
-        if (logWindowVisible) return true
-
+    /**
+     * Whether the log window activity is on [displayId]; cached briefly to avoid a shell call per filter.
+     *
+     * Three-state on purpose. The answer used to be a boolean, so a failed privileged query (a
+     * `dumpsys` that timed out, a binder blip, a dump that could not be parsed) was reported as
+     * "no window on this display" - and the caller then either stored a filter for a window that
+     * was there or reported the window as hidden.
+     *
+     * A positive answer is cached like a negative one, both with a TTL: the old code wrote a
+     * positive answer into [logWindowVisible], which nothing ever cleared, so a window that was
+     * closed or killed from outside stayed "visible" for the rest of the process.
+     */
+    private suspend fun detectLogWindow(displayId: Int): LogWindowProbe {
         val now = SystemClock.elapsedRealtime()
-        lastLogWindowProbe?.let { (id, at, visible) ->
-            if (id == displayId && now - at < LOG_WINDOW_PROBE_CACHE_MS) return visible
+
+        lastLogWindowProbe?.let { cached ->
+            if (cached.displayId == displayId) {
+                val ttl = if (cached.probe == LogWindowProbe.VISIBLE) {
+                    LOG_WINDOW_VISIBLE_TTL_MS
+                } else {
+                    LOG_WINDOW_PROBE_CACHE_MS
+                }
+
+                if (now - cached.at < ttl) return cached.probe
+            }
         }
 
-        val visible = runCatching {
-            val dump = shizukuTerminal.executeNow(
+        val dump = try {
+            shizukuTerminal.executeNow(
                 "sh",
                 "-c",
                 "dumpsys activity activities 2>/dev/null | " +
                     "grep -E '^[[:space:]]*Display #|VirtualDisplayLogsActivity'",
             ).output
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Probing the log window on display $displayId failed")
+            lastLogWindowProbe = null
 
-            parseLogWindowOnDisplay(dump, displayId)
-        }.getOrDefault(false)
+            return LogWindowProbe.UNKNOWN
+        }
 
-        if (visible) logWindowVisible = true
+        val probe = when (parseLogWindowPresence(dump, displayId)) {
+            DisplayDumpPresence.FOUND -> LogWindowProbe.VISIBLE
+            DisplayDumpPresence.NOT_FOUND -> LogWindowProbe.ABSENT
+            // The dump carried no `Display #N` header at all: the query came back empty or
+            // truncated, which says nothing about the window
+            DisplayDumpPresence.UNUSABLE -> LogWindowProbe.UNKNOWN
+        }
 
-        // Only a negative answer is cached: a cached "true" survived closeLogWindow() and made
-        // the next filter change relaunch a window the user had just hidden
-        lastLogWindowProbe = Triple(displayId, now, visible).takeIf { !visible }
+        lastLogWindowProbe = if (probe == LogWindowProbe.UNKNOWN) {
+            null
+        } else {
+            LogWindowProbeCache(displayId, now, probe)
+        }
 
-        return visible
+        return probe
     }
 
     /** Short-lived cache: package queries + label loading are not free and both the picker and MCP ask often. */
@@ -961,7 +1197,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             runCatching { shizukuTerminal.execute("sh", "-c", script) }.getOrNull()
         }
 
+        // Counted before the process exists: [clearStaleStreamMarker] must not delete the request
+        // file of a stream that is being opened right now
+        activeStreams.incrementAndGet()
+
         if (process == null) {
+            activeStreams.decrementAndGet()
+
             // The generation was already bumped, so the previous stream's finally will not
             // remove the marker. Without this the host keeps encoding into a FIFO nobody reads
             withContext(NonCancellable + ioDispatcher) {
@@ -1031,6 +1273,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 if (isLatest) runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
             }
+
+            activeStreams.decrementAndGet()
         }
     }
 
@@ -1072,6 +1316,27 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         return true
+    }
+
+    /**
+     * Deletes a `vdisplay.stream` request left behind by a process that was killed while
+     * streaming.
+     *
+     * The host encodes and writes frames for as long as that file exists, into a FIFO nobody
+     * reads: CPU and battery spent on a preview that is gone. Only called while this process is
+     * not streaming itself - deleting the marker of a stream that is starting up now would stop
+     * the live preview.
+     */
+    private suspend fun clearStaleStreamMarker() {
+        if (activeStreams.get() > 0) return
+
+        try {
+            shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH")
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Clearing a stale virtual display stream request failed")
+        }
     }
 
     /**
@@ -1186,15 +1451,21 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun tap(x: Int, y: Int): Boolean = withContext(ioDispatcher) {
-        actionMutex.withLock {
-            val displayId = activeDisplayId() ?: return@withContext false
+        // The display id is resolved *before* the action lock: [activeDisplayId] is a privileged
+        // probe (a cached fast path, but a `cat` of the state file plus a host check when stale)
+        // and it used to run inside the lock every tap took, so a replay waiting for the lock
+        // waited on a status query as well
+        val displayId = activeDisplayId() ?: return@withContext false
 
-            val result = runCatching {
+        actionMutex.withLock {
+            val result = executeNowCatching(
+                "sh",
+                "-c",
                 // `2>&1` so the refusal lands in the output this call inspects: `input` exits 0
                 // even for "No display found" / an injection exception
-                shizukuTerminal.executeNow("sh", "-c", "input -d $displayId tap $x $y 2>&1")
-            }.onFailure { Timber.w(it, "Tapping display $displayId failed") }
-                .getOrNull()
+                "input -d $displayId tap $x $y 2>&1",
+                what = "Tapping display $displayId failed",
+            )
 
             result != null && !inputFailed(result)
         }
@@ -1207,21 +1478,36 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         toY: Int,
         durationMs: Int,
     ): Boolean = withContext(ioDispatcher) {
-        actionMutex.withLock {
-            val displayId = activeDisplayId() ?: return@withContext false
+        val displayId = activeDisplayId() ?: return@withContext false
 
-            val result = runCatching {
-                shizukuTerminal.executeNow(
-                    "sh",
-                    "-c",
-                    "input -d $displayId swipe $fromX $fromY $toX $toY " +
-                        "${durationMs.coerceIn(1, MAX_SWIPE_MS)} 2>&1",
-                )
-            }.onFailure { Timber.w(it, "Swiping display $displayId failed") }
-                .getOrNull()
+        actionMutex.withLock {
+            val result = executeNowCatching(
+                "sh",
+                "-c",
+                "input -d $displayId swipe $fromX $fromY $toX $toY " +
+                    "${durationMs.coerceIn(1, MAX_SWIPE_MS)} 2>&1",
+                what = "Swiping display $displayId failed",
+            )
 
             result != null && !inputFailed(result)
         }
+    }
+
+    /**
+     * [Terminal.executeNow] with the failure logged and cancelled coroutines kept cancelled.
+     *
+     * `runCatching { … }.getOrNull()` swallowed the [CancellationException] the suspension point
+     * throws: a replay that was stopped mid-step went on to run the rest of its batch and
+     * reported a failed step instead of a cancellation.
+     */
+    private suspend fun executeNowCatching(vararg command: String, what: String): TerminalResult? = try {
+        shizukuTerminal.executeNow(*command)
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Timber.w(throwable, what)
+
+        null
     }
 
     /**
@@ -1245,19 +1531,22 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun performDetailed(
         actions: List<VirtualDisplayAction>,
     ): VirtualDisplayUseCase.PerformResult = withContext(ioDispatcher) {
-        actionMutex.withLock {
-            if (actions.isEmpty()) {
-                return@withContext VirtualDisplayUseCase.PerformResult(
-                    ok = false,
-                    reason = NO_STEPS_REASON,
-                )
-            }
-
-            val displayId = activeDisplayId() ?: return@withContext VirtualDisplayUseCase.PerformResult(
+        if (actions.isEmpty()) {
+            return@withContext VirtualDisplayUseCase.PerformResult(
                 ok = false,
-                reason = NO_DISPLAY_REASON,
+                reason = NO_STEPS_REASON,
             )
+        }
 
+        // Resolved before the action lock, like the single-step calls: the probe is privileged
+        // work that has nothing to do with the steps and must not be paid while holding the lock
+        // a replay and a manual tap share
+        val displayId = activeDisplayId() ?: return@withContext VirtualDisplayUseCase.PerformResult(
+            ok = false,
+            reason = NO_DISPLAY_REASON,
+        )
+
+        actionMutex.withLock {
             // Session this batch belongs to: stop()/start() bump it, so steps that were queued
             // for a display that no longer exists are dropped instead of being injected into
             // whatever owns that display id now
@@ -1271,9 +1560,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             var allOk = true
             var ranAny = false
             var ranSteps = 0
+            var failedSteps = 0
             var skippedSteps = 0
             val skipReasons = ArrayList<String>(MAX_SKIP_REASONS)
             val batch = ArrayList<String>(MAX_BATCH_STEPS)
+
+            // Executable steps queued in [batch], counted when the batch really ran: a step used
+            // to be counted as "ran" the moment it was queued, whether it was executed or not
+            var batchSteps = 0
 
             // Total time this call has spent sleeping in `wait` steps. Bounded by
             // [MAX_SCRIPT_WAIT_MS]: the waits run while actionMutex is held, so a script asking
@@ -1281,6 +1575,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // longer script (playback) slices it into batches that fit this budget.
             var totalWaitMs = 0L
             var waitBudgetExhausted = false
+
+            // Wait time the script asked for and did not get: a `wait` longer than the longest
+            // step the executor honours, and the pauses left over when the budget ran out
+            var droppedWaitMs = 0L
 
             // The session changed under this call: the rest of the script must not run
             var sessionLost = false
@@ -1317,6 +1615,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     sessionLost = true
                     allOk = false
                     batch.clear()
+                    batchSteps = 0
                     batchCostMs = 0L
 
                     return
@@ -1327,28 +1626,45 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     append("VD_FAIL=0\n")
 
                     batch.forEach { line ->
-                        append("( ").append(line).append(" ) || { VD_FAIL=1; echo VD_STEP_FAIL; }\n")
+                        append("( ").append(line).append(" ) || { VD_FAIL=1; echo $STEP_FAIL_MARKER; }\n")
                     }
 
                     append("echo VD_ACTIONS_DONE fail=\$VD_FAIL")
                 }
 
-                val ok = runCatching {
-                    val output = shizukuTerminal.executeNow("sh", "-c", script).output
+                val stepsInBatch = batchSteps
 
+                // Cancellation is rethrown, not reported as a failed step: a stopped replay used
+                // to keep going through the rest of its batch and blame the step
+                val output = executeNowCatching(
+                    "sh",
+                    "-c",
+                    script,
+                    what = "Running ${batch.size} display action(s) failed",
+                )?.output
+
+                val ok = output != null &&
                     // The trailing marker covers the exit codes. `am start` prints its own
                     // "Error: Activity class ... does not exist" / "Permission Denial" and can
                     // still exit 0, so its output is bracketed by markers and judged on its own:
                     // a `text` step may legitimately contain those words, and only the start
                     // region is checked for them (see startAttemptOk)
                     batchOutputOk(output) &&
-                        parseStartAttempts(output).all { attempt -> startAttemptOk(displayId, attempt) }
-                }.onFailure { Timber.w(it, "Running ${batch.size} display action(s) failed") }
-                    .getOrDefault(false)
+                    parseStartAttempts(output).all { attempt -> startAttemptOk(displayId, attempt) }
+
+                // Every step of the batch prints its own VD_STEP_FAIL line when it fails. Without
+                // counting them, a batch whose steps all failed reported as many "ran" steps as
+                // one that worked - ranSteps was incremented when the step was queued.
+                val failed = output?.let { text -> countStepFailures(text) }?.coerceAtMost(stepsInBatch)
+                    ?: stepsInBatch
+
+                failedSteps += failed
+                ranSteps += stepsInBatch - failed
 
                 if (!ok) allOk = false
                 ranAny = true
                 batch.clear()
+                batchSteps = 0
                 batchCostMs = 0L
             }
 
@@ -1370,6 +1686,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     if (remaining <= 0L) {
                         waitBudgetExhausted = true
                         allOk = false
+                        droppedWaitMs += action.millis.coerceIn(0L, MAX_WAIT_MS)
                         skip(WAIT_BUDGET_REASON)
                         Timber.w("Script wait budget of %d ms exhausted, dropping the remaining steps", MAX_SCRIPT_WAIT_MS)
 
@@ -1384,14 +1701,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     // the script is reported as dropped
                     if (sessionLost) {
                         skip(SESSION_LOST_REASON)
+                        droppedWaitMs += action.millis.coerceIn(0L, MAX_WAIT_MS)
 
                         return@forEach
                     }
 
                     // Bounded per step and in total: the wait runs while actionMutex is held, so
                     // a script (or a corrupted recording) asking to sleep for hours pinned every
-                    // other input call of the app
+                    // other input call of the app. What had to be cut is reported back
+                    // (droppedWaitMs): a replay that ran faster than recorded used to look like a
+                    // faithful one
                     val pause = minOf(action.millis.coerceIn(0L, MAX_WAIT_MS), remaining)
+
+                    droppedWaitMs += (action.millis - pause).coerceAtLeast(0L)
 
                     totalWaitMs += pause
                     delay(pause)
@@ -1437,25 +1759,33 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     }
 
                     batch.add(line)
+                    batchSteps++
                     batchCostMs += totalCostMs
-
-                    ranSteps++
                 }
             }
 
             flushBatch()
 
-            Timber.d("Performed %d display action(s), skipped %d", ranSteps, skippedSteps)
+            Timber.d(
+                "Performed %d display action(s), %d failed, %d skipped",
+                ranSteps,
+                failedSteps,
+                skippedSteps,
+            )
 
             val ok = ranAny && allOk
 
+            // The first cause that matters wins: the display going away explains a dropped tail
+            // better than the wait budget, and the budget better than a single failing step. The
+            // old order had the same branches but a script that lost its session *and* never ran
+            // a step reported "no step could be run" instead of the session loss.
             var reason: String? = null
 
             if (!ok) {
                 reason = when {
                     sessionLost -> SESSION_LOST_REASON
                     waitBudgetExhausted -> WAIT_BUDGET_REASON
-                    !allOk -> STEP_FAILED_REASON
+                    failedSteps > 0 || !allOk -> STEP_FAILED_REASON
                     else -> NO_STEP_RAN_REASON
                 }
             }
@@ -1463,8 +1793,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             VirtualDisplayUseCase.PerformResult(
                 ok = ok,
                 ranSteps = ranSteps,
+                failedSteps = failedSteps,
                 skippedSteps = skippedSteps,
                 waitBudgetExhausted = waitBudgetExhausted,
+                droppedWaitMs = droppedWaitMs,
                 reason = reason,
                 skipReasons = skipReasons.toList(),
             )
@@ -1546,6 +1878,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /**
+     * How many steps of a batch reported a failure: every step prints its own [STEP_FAIL_MARKER]
+     * line, so the count is the number of those lines (a step's own output is on separate lines,
+     * and the marker is only ever echoed by the batch script itself).
+     */
+    private fun countStepFailures(output: String): Int =
+        output.lineSequence().count { line -> line.trim() == STEP_FAIL_MARKER }
+
+    /**
      * Whether one `am start` step really started its activity.
      *
      * A refused `am start` (which exits non-zero or prints "Error:" / "Permission Denial" while
@@ -1582,14 +1922,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // Nothing to look for: do not invent a failure
         if (simpleName.isEmpty()) return true
 
-        val result = runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "dumpsys activity activities 2>/dev/null | " +
-                    "grep -E '^[[:space:]]*Display #|$simpleName'",
-            )
-        }.getOrNull() ?: return false
+        val result = executeNowCatching(
+            "sh",
+            "-c",
+            "dumpsys activity activities 2>/dev/null | " +
+                "grep -E '^[[:space:]]*Display #|$simpleName'",
+            what = "Verifying $component on display $displayId failed",
+        ) ?: return false
 
         if (result.output.isBlank()) return false
 
@@ -1665,10 +2004,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         is VirtualDisplayAction.Wait -> null
     }
 
-    override suspend fun stop() {
+    override suspend fun stop(): VirtualDisplayUseCase.StopResult {
         // Raised before waiting for the lock: a start() that is holding it (deploy + probe +
         // host start, ~10-15 s) gives up at its next stage boundary, so this call does not have
-        // to wait for the whole start. The failure keeps the sessions from interleaving.
+        // to wait for the whole start. The failure keeps the sessions from interleaving. The
+        // generation is bumped as well, which is what makes that hold for a start that takes
+        // longer than [STOP_REQUEST_TTL_MS]: it compares the generation it entered with, not an
+        // expiring timestamp.
         requestStop()
 
         // tryLock in a bounded loop rather than withTimeoutOrNull { lock() }: a timeout that
@@ -1691,12 +2033,21 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         if (!acquired) {
-            // Whoever holds the lock saw the flag (that is what it is for) and unwinds itself.
-            // Not waiting longer: the display is gone either way, and blocking a UI stop for
-            // 15 s was the bug. The flag expires on its own (see STOP_REQUEST_TTL_MS).
+            // Whoever holds the lock has been told to stop and unwinds itself (see
+            // [stopGeneration]). This used to return Unit, so the caller was told the display had
+            // stopped while a start was still deploying a host. Instead of guessing, wait a
+            // little for the state file to disappear and report what really happened.
             Timber.w("Stop request timed out waiting for the lifecycle lock, the running start unwinds it")
 
-            return
+            val confirmed = withContext(ioDispatcher) { confirmHostGone() }
+
+            if (confirmed) clearStopRequest()
+
+            return if (confirmed) {
+                VirtualDisplayUseCase.StopResult.HandedOff
+            } else {
+                VirtualDisplayUseCase.StopResult.TimedOut
+            }
         }
 
         try {
@@ -1704,6 +2055,26 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         } finally {
             clearStopRequest()
             lifecycleMutex.unlock()
+        }
+
+        return VirtualDisplayUseCase.StopResult.Released
+    }
+
+    /**
+     * Waits a bounded time for the host to be gone, for the stop that could not take the lock.
+     *
+     * The in-flight start releases the display at its next stage boundary (or right after it);
+     * the state file disappearing is the observable proof of that.
+     */
+    private suspend fun confirmHostGone(): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + STOP_HANDOFF_CONFIRM_MS
+
+        while (true) {
+            if (probeState() == StateProbe.None) return true
+
+            if (SystemClock.elapsedRealtime() >= deadline) return false
+
+            delay(STOP_WAIT_POLL_MS)
         }
     }
 
@@ -1714,6 +2085,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * while it was holding the lock), so it must never take that lock itself.
      */
     private suspend fun stopLocked() {
+        // A recording finalization that [finishLogRecordingIfActive] started on the maintenance
+        // scope has to be over before this stop saves the recording itself: two concurrent
+        // stops on the same session would save it twice (or lose one)
+        awaitRecordingFinished()
+
         // The display's own log recording belongs to the display session: finish and save
         // it before the session is torn down so nothing stays half-open (and a restart
         // starts a fresh session instead of appending to the old file)
@@ -1778,22 +2154,31 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     private suspend fun deployHost(asset: String, jarPath: String): String? {
-        val bytes = assetBytes(asset)
+        // Reading the asset used to be able to throw straight out of start(): a broken APK
+        // (missing asset, read error) crashed the caller instead of failing the start with a
+        // message. The bytes and their hash are cached for the process as well - every start
+        // read and hashed the whole jar again
+        val host = assetBytes(asset) ?: return "could not read $asset from the app's assets"
+
+        val bytes = host.first
+        val localHash = host.second
 
         // Compare content, not only size: a rebuild that happens to keep the same byte count
         // (a comment tweak in VdMain) used to leave the old jar deployed on the device
-        val localHash = sha256Hex(bytes)
-
         val remoteHash = runCatching {
             shizukuTerminal.executeNow("sh", "-c", "sha256sum $jarPath 2>/dev/null")
-                .output.trim()
+                .output
+                .trim()
                 .substringBefore(' ')
         }.getOrNull().orEmpty()
 
         if (remoteHash.equals(localHash, ignoreCase = true)) return null
 
-        // No sha256sum (old toybox): fall back to the size check the old code used
-        if (remoteHash.isEmpty() || remoteHash.startsWith("sha256sum")) {
+        // Only a real digest may skip the upload. A device without `sha256sum` prints
+        // `sh: sha256sum: not found`, whose first word is neither the local hash nor the name of
+        // the tool, so the size fallback below was never reached and the whole jar was pushed
+        // over the binder again on every single start.
+        if (!SHA256_HEX_PATTERN.matches(remoteHash)) {
             val existing = runCatching {
                 shizukuTerminal.executeNow("sh", "-c", "wc -c < $jarPath 2>/dev/null")
                     .output.trim()
@@ -1807,13 +2192,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // unit separator, so raw binary would not survive the transport
         val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
-        val result = runCatching {
+        val result = try {
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
                 "echo '$encoded' | base64 -d > $jarPath && chmod 644 $jarPath && wc -c < $jarPath",
             )
-        }.getOrElse { throwable ->
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
             Timber.w(throwable, "Deploying $asset failed")
 
             return throwable.localizedMessage ?: "Could not write the virtual display host"
@@ -1862,8 +2249,28 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return String(hex)
     }
 
-    private fun assetBytes(asset: String): ByteArray = context.assets.open(asset).use { input ->
-        ByteArrayOutputStream(32 * 1024).also { output -> input.copyTo(output) }.toByteArray()
+    /**
+     * Bytes of [asset] plus their SHA-256, cached for the process.
+     *
+     * Null when the asset could not be read. It used to throw out of the caller
+     * ([deployHost] -> [start]): a broken APK crashed the start instead of reporting a failure,
+     * and the whole jar was re-read and re-hashed on every start.
+     */
+    private fun assetBytes(asset: String): Pair<ByteArray, String>? {
+        cachedAsset?.let { (name, value) -> if (name == asset) return value }
+
+        val bytes = runCatching {
+            context.assets.open(asset).use { input ->
+                ByteArrayOutputStream(32 * 1024).also { output -> input.copyTo(output) }.toByteArray()
+            }
+        }.onFailure { Timber.w(it, "Reading the $asset host from the assets failed") }
+            .getOrNull() ?: return null
+
+        val value = bytes to sha256Hex(bytes)
+
+        cachedAsset = asset to value
+
+        return value
     }
 
     private suspend fun startHost(jarPath: String, size: String?): Int? {
@@ -1871,16 +2278,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // the original host relied on, while `-Djava.class.path` is the documented app_process
         // option. A runtime that ignores one honours the other, and a host that cannot find
         // vd.VdMain aborts inside ART instead of reporting an error we could read.
-        val started = runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "rm -f $STATE_PATH $LOG_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH $STREAM_PATH; " +
-                    "CLASSPATH=$jarPath setsid app_process -Djava.class.path=$jarPath " +
-                    "/system/bin vd.VdMain --serve" + (size?.let { " --size=$it" } ?: "") + " " +
-                    "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
-            )
-        }.getOrNull()
+        val started = executeNowCatching(
+            "sh",
+            "-c",
+            "rm -f $STATE_PATH $LOG_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH $STREAM_PATH; " +
+                "CLASSPATH=$jarPath setsid app_process -Djava.class.path=$jarPath " +
+                "/system/bin vd.VdMain --serve" + (size?.let { " --size=$it" } ?: "") + " " +
+                "> $LOG_PATH 2>&1 < /dev/null & echo STARTED",
+            what = "Starting the virtual display host failed",
+        )
 
         if (started == null || !started.output.contains("STARTED")) {
             Timber.w("Virtual display host did not start: ${started?.errorOutput}")
@@ -1891,25 +2297,25 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // Wait inside the shell: one privileged call instead of a binder round trip every
         // 250 ms (up to 60 of them), and the wait happens in the shell process rather than in
         // a coroutine that has to wake up repeatedly
-        val waited = runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "i=0; while [ \$i -lt $MAX_STATE_CHECKS ]; do " +
-                    "if [ -s $STATE_PATH ]; then break; fi; " +
-                    "if ! pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1; then echo HOST_GONE; break; fi; " +
-                    "sleep 0.2; i=\$((i+1)); done; cat $STATE_PATH 2>/dev/null",
-            )
-        }.getOrNull()
+        val waited = executeNowCatching(
+            "sh",
+            "-c",
+            "i=0; while [ \$i -lt $MAX_STATE_CHECKS ]; do " +
+                "if [ -s $STATE_PATH ]; then break; fi; " +
+                "if ! pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1; then echo HOST_GONE; break; fi; " +
+                "sleep 0.2; i=\$((i+1)); done; cat $STATE_PATH 2>/dev/null",
+            what = "Waiting for the virtual display state failed",
+        )
 
-        val displayId = parseHostDisplayId(waited?.output) ?: runCatching {
+        val displayId = parseHostDisplayId(waited?.output) ?: executeNowCatching(
             // The in-shell wait can still hit the binder deadline on a slow start (jar deploy +
             // app_process boot): the detached host keeps running and writes its state right
             // after. Ask once more instead of reporting a failure for a display that is up.
-            parseHostDisplayId(
-                shizukuTerminal.executeNow("sh", "-c", "cat $STATE_PATH 2>/dev/null").output,
-            )
-        }.getOrNull()
+            "sh",
+            "-c",
+            "cat $STATE_PATH 2>/dev/null",
+            what = "Reading the virtual display state failed",
+        )?.let { state -> parseHostDisplayId(state.output) }
 
         return displayId
     }
@@ -2107,10 +2513,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private suspend fun activeDisplayId(): Int? = runningDisplayId()
 
     /**
-     * Whether a [stop] is waiting for [lifecycleMutex] right now.
+     * Whether a [stop] was requested recently enough to cancel a [start] that is only now
+     * entering the lifecycle lock.
      *
-     * The timestamp also expires the request: a flag that was raised by a stop which never got
-     * the lock (and whose owner did not observe it) must not cancel a start minutes later.
+     * Only the entry of a start uses this. A start that is *already* running is cancelled by
+     * [stopRequestedSince]: the timestamp expires after [STOP_REQUEST_TTL_MS], and a start that
+     * took longer than that used to see "no stop pending" and launch the display anyway.
      */
     private fun stopRequested(): Boolean {
         val at = pendingStopRequestAt
@@ -2119,7 +2527,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return at != 0L && now >= at && now - at < STOP_REQUEST_TTL_MS
     }
 
+    /** True when a stop was requested after [generation] was captured. Never expires. */
+    private fun stopRequestedSince(generation: Long): Boolean = stopGeneration.get() != generation
+
     private fun requestStop() {
+        // The generation is bumped next to the timestamp: the timestamp is for a start that has
+        // not entered the lock yet, the generation is what unwinds a start that is already in it
+        stopGeneration.incrementAndGet()
         pendingStopRequestAt = SystemClock.elapsedRealtime()
     }
 
@@ -2137,13 +2551,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * killed and the dialog said "not running" while everything was fine.
      */
     private suspend fun probeHostAlive(): HostProbe {
-        val result = runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1 && echo VD_HOST_ALIVE || echo VD_HOST_GONE",
-            )
-        }.getOrNull() ?: return HostProbe.Unknown
+        val result = executeNowCatching(
+            "sh",
+            "-c",
+            "pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1 && echo VD_HOST_ALIVE || echo VD_HOST_GONE",
+            what = "Probing whether the virtual display host is alive failed",
+        ) ?: return HostProbe.Unknown
 
         val output = result.output
 
@@ -2173,13 +2586,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * successful start, and how starting again created a second host on top of the first.
      */
     private suspend fun probeState(): StateProbe {
-        val result = runCatching {
-            shizukuTerminal.executeNow(
-                "sh",
-                "-c",
-                "if [ -s $STATE_PATH ]; then cat $STATE_PATH; else echo VD_NO_STATE; fi",
-            )
-        }.getOrNull() ?: return StateProbe.Unknown
+        val result = executeNowCatching(
+            "sh",
+            "-c",
+            "if [ -s $STATE_PATH ]; then cat $STATE_PATH; else echo VD_NO_STATE; fi",
+            what = "Probing the virtual display state failed",
+        ) ?: return StateProbe.Unknown
 
         val output = result.output
 
@@ -2209,7 +2621,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         private val COMPONENT_PATTERN = Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\\$]+")
         private val STACK_DISPLAY_REGEX = Regex("displayId=([0-9]+)")
         private val STACK_TASK_REGEX = Regex("taskId=([0-9]+)")
-        private val DUMPSYS_DISPLAY_REGEX = Regex("^\\s*Display #([0-9]+)")
+
+        /**
+         * A `Display #N` header of `dumpsys activity activities` / `dumpsys display`.
+         *
+         * Anchored on the text rather than on the line start: the header is indented differently
+         * between Android versions ("Display #0 (activities from top to bottom):", "  Display #5
+         * (state=ON, ...)") and a `^\s*` anchor missed the forms that carried a prefix.
+         */
+        private val DUMPSYS_DISPLAY_REGEX = Regex("Display #([0-9]+)")
         private val DUMPSYS_TASK_REGEX = Regex("Task\\{[^}]*#([0-9]+)")
 
         /**
@@ -2273,24 +2693,50 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             parseActivityOnDisplay(dump, displayId, LOGS_ACTIVITY_SIMPLE_NAME)
 
         /**
+         * Three-state form of [parseLogWindowOnDisplay]: a dump that cannot be read at all is
+         * [DisplayDumpPresence.UNUSABLE], not "no window on this display".
+         */
+        internal fun parseLogWindowPresence(dump: String, displayId: Int): DisplayDumpPresence =
+            parseActivityPresence(dump, displayId, LOGS_ACTIVITY_SIMPLE_NAME)
+
+        /**
          * Whether a line of [displayId]'s section of the compacted `dumpsys activity activities`
          * rows contains [needle] (an activity class name).
          */
-        internal fun parseActivityOnDisplay(dump: String, displayId: Int, needle: String): Boolean {
+        internal fun parseActivityOnDisplay(dump: String, displayId: Int, needle: String): Boolean =
+            parseActivityPresence(dump, displayId, needle) == DisplayDumpPresence.FOUND
+
+        /**
+         * Looks [needle] up in the section of [displayId], telling "not there" apart from "could
+         * not read the dump".
+         *
+         * The boolean version answered `false` for both, so a `dumpsys` that came back empty (a
+         * Shizuku blip, a truncated reply) was taken for proof that the log window is not on the
+         * display - and the caller then either relaunched a window that was already there or
+         * reported it as hidden.
+         */
+        internal fun parseActivityPresence(
+            dump: String,
+            displayId: Int,
+            needle: String,
+        ): DisplayDumpPresence {
             var currentDisplay = -1
+            var sawDisplayHeader = false
 
             for (line in dump.lineSequence()) {
                 val displayMatch = DUMPSYS_DISPLAY_REGEX.find(line)
 
                 if (displayMatch != null) {
                     currentDisplay = displayMatch.groupValues[1].toIntOrNull() ?: -1
+                    sawDisplayHeader = true
+
                     continue
                 }
 
-                if (currentDisplay == displayId && line.contains(needle)) return true
+                if (currentDisplay == displayId && line.contains(needle)) return DisplayDumpPresence.FOUND
             }
 
-            return false
+            return if (sawDisplayHeader) DisplayDumpPresence.NOT_FOUND else DisplayDumpPresence.UNUSABLE
         }
 
         const val BASE_PATH = "/data/local/tmp"
@@ -2319,16 +2765,26 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */
         const val CAPTURE_WIDTH = 720
         const val MAX_PREVIEW_STREAM_WIDTH = 1080
-        // 60 x 50 ms = 3 s, the same budget the 30 x 100 ms loop had
-        const val CAPTURE_WAIT_CHECKS = 60
-        const val CAPTURE_TIMEOUT_MS = 6_000L
+
+        /**
+         * How long the host gets to answer a capture request: 24 x 50 ms = 1.2 s in the shell
+         * loop, and 2 s for the pipe read.
+         *
+         * Both the host request and the `screencap` fallback run under the same lock, so their
+         * budgets add up: the old 6 s + 4 s let one preview request hold the lock for 10 s - a
+         * second client (or the MCP preview) waited all of it. 2 s + 2.5 s keeps the worst case
+         * under 5 s, which is also the deadline of one `executeNow` call. A host that has no
+         * capture protocol (the bundled legacy one) now also gives up after 1.2 s instead of 3 s.
+         */
+        const val CAPTURE_WAIT_CHECKS = 24
+        const val CAPTURE_TIMEOUT_MS = 2_000L
 
         /**
          * Budget of the `screencap -d` fallback. It has to stay below the 5 s deadline of one
          * Shizuku `executeNow` call: with the old 8 s the client gave up before the stream did,
          * so every slow frame was also reported as a failed privileged call.
          */
-        const val SCREENCAP_TIMEOUT_MS = 4_000L
+        const val SCREENCAP_TIMEOUT_MS = 2_500L
 
         /**
          * A `screencap` frame is reused for this long: the legacy fallback costs a shell spawn
@@ -2343,6 +2799,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         /** "No display" answers are reused this long to avoid a privileged cat on every poll. */
         const val EMPTY_STATE_CACHE_MS = 2_000L
         const val LOG_WINDOW_PROBE_CACHE_MS = 5_000L
+
+        /**
+         * How long a *positive* "the log window is on the display" answer is trusted.
+         *
+         * A positive answer used to be written into the process-local `logWindowVisible` flag,
+         * which nothing ever cleared: a window closed from outside (or killed) stayed "shown" for
+         * the rest of the process. It is re-checked like a negative one now, just less often.
+         */
+        const val LOG_WINDOW_VISIBLE_TTL_MS = 10_000L
 
         /** How long the launchable-app list is reused before querying the package manager again. */
         const val APPS_CACHE_MS = 10_000L
@@ -2449,10 +2914,31 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val STOP_WAIT_POLL_MS = 50L
 
         /**
-         * How long a `requestStop` stays valid. A stop that never got the lock must not cancel a
-         * start that happens minutes later, so the request expires on its own.
+         * How long a `requestStop` stays valid for a start that has not entered the lifecycle
+         * lock yet. A stop that never got the lock must not cancel a start that happens minutes
+         * later, so the request expires on its own.
+         *
+         * A start that is *already* running is cancelled by [stopGeneration], which never
+         * expires - this timestamp alone was what let a start that took longer than the TTL reach
+         * its next stage boundary, find "no stop pending" and launch the display anyway.
          */
         const val STOP_REQUEST_TTL_MS = 10_000L
+
+        /**
+         * How long a stop that could not take the lifecycle lock waits for the host to disappear,
+         * so [VirtualDisplayUseCase.StopResult.HandedOff] is a confirmed answer and not a guess.
+         */
+        const val STOP_HANDOFF_CONFIRM_MS = 3_000L
+
+        /** How long `stopLocked` waits for an asynchronous recording finalization. */
+        const val RECORDING_FINALIZE_WAIT_MS = 2_000L
+
+        /**
+         * A SHA-256 as `sha256sum` prints it. Only such an answer may cancel a host upload: the
+         * output of a device without `sha256sum` (`sh: sha256sum: not found`) is not a digest, and
+         * reading its first word as one re-uploaded the whole jar on every start.
+         */
+        val SHA256_HEX_PATTERN = Regex("[0-9a-fA-F]{64}")
 
         const val START_CANCELLED_MESSAGE = "The start was cancelled by a stop request"
 
@@ -2469,6 +2955,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val START_FALLBACK_MARKER = "VD_START_FALLBACK"
         const val ACTIONS_DONE_OK = "VD_ACTIONS_DONE fail=0"
 
+        /** Echoed by the batch script for every step that failed, counted for `failedSteps`. */
+        const val STEP_FAIL_MARKER = "VD_STEP_FAIL"
+
         /**
          * `input` exits 0 even when it injected nothing, so its output is read as well. Only
          * these markers are looked for outside the `am start` regions: a `text` step may
@@ -2480,8 +2969,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
          * Upper bound of one swipe's duration. `input swipe` blocks for exactly that long
          * inside the privileged batch, whose deadline is 5 s: an unbounded value (a mistyped
          * script or MCP parameter) made the whole batch time out.
+         *
+         * It has to fit inside [MAX_BATCH_MILLIS] together with [BATCH_STEP_COST_MS] as well:
+         * with the old 5 000 ms a recording with a single 5 s swipe asked the batch for 5.3 s
+         * while the batch budget was 3.5 s, so the very batch that carried it timed out and every
+         * replay of that recording failed. Both the recording side (which stores the duration)
+         * and the playback side (which replays it) go through this one constant.
          */
-        const val MAX_SWIPE_MS = 5_000
+        const val MAX_SWIPE_MS = 3_000
 
         /**
          * Extra probes for an adaptive host whose state file was not there yet when [startWith]
@@ -2494,4 +2989,33 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val ADAPTIVE_RECOVERY_PROBE_MS = 600L
 
     }
+}
+
+/**
+ * What a privileged probe of the log window on the display really found.
+ *
+ * [UNKNOWN] is the whole point: the answer used to be a `Boolean`, so a failed `dumpsys` (a
+ * Shizuku blip, a truncated reply, a dump without any `Display #N` header) came back as "the
+ * window is not on the display" - and the caller then stored a filter for a window that was
+ * there, or told the user the window was hidden.
+ */
+private enum class LogWindowProbe {
+    /** The log window activity is in the section of the display. */
+    VISIBLE,
+
+    /** The dump could be read and the display has no log window. */
+    ABSENT,
+
+    /** The query failed or its output could not be parsed: nothing can be said. */
+    UNKNOWN,
+}
+
+/** Outcome of looking a needle up in one display's section of a `dumpsys` dump. */
+private enum class DisplayDumpPresence {
+    FOUND,
+
+    NOT_FOUND,
+
+    /** No `Display #N` header at all: the dump was empty, truncated or not a dump. */
+    UNUSABLE,
 }

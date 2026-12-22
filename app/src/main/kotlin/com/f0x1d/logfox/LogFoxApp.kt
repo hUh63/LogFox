@@ -13,7 +13,9 @@ import androidx.preference.PreferenceManager
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.f0x1d.logfox.activitychain.ActivityChainStore
+import com.f0x1d.logfox.crashselfcheck.DropboxCrashAutoSync
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import com.f0x1d.logfox.links.LinkEventStore
 import com.f0x1d.logfox.sensitive.SensitiveEventStore
 import com.f0x1d.logfox.core.context.notificationManagerCompat
 import com.f0x1d.logfox.core.logging.TimberFileTree
@@ -60,6 +62,12 @@ class LogFoxApp : Application(), ImageLoaderFactory {
 
     @Inject
     lateinit var sensitiveEventStore: SensitiveEventStore
+
+    @Inject
+    lateinit var linkEventStore: LinkEventStore
+
+    @Inject
+    lateinit var dropboxCrashAutoSync: DropboxCrashAutoSync
 
     @Inject
     lateinit var getSelectedTerminalUseCase: GetSelectedTerminalUseCase
@@ -196,6 +204,18 @@ class LogFoxApp : Application(), ImageLoaderFactory {
 
             StartupGuard.step("sensitiveEvents") {
                 sensitiveEventStore.start()
+            }
+
+            StartupGuard.step("linkEvents") {
+                linkEventStore.start()
+            }
+
+            // Only runs when the user enabled it in Settings -> Crashes; it needs a privileged
+            // terminal, so it must never run on the main thread or block start-up.
+            StartupGuard.step("dropboxCrashAutoSync") {
+                appScope.launch(Dispatchers.IO) {
+                    runCatching { dropboxCrashAutoSync.runIfEnabled() }
+                }
             }
         }
 

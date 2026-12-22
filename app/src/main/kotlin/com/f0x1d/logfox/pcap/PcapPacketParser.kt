@@ -22,7 +22,16 @@ internal class PcapPacketParser(val linkType: Int) {
         val l4Offset: Int,
         val l4Length: Int,
         val truncated: Boolean,
+        /** Any fragment of a fragmented datagram, the first one included. */
         val fragmented: Boolean,
+        /**
+         * A fragment that does *not* start with the L4 header: there is nothing to parse in it.
+         *
+         * The first fragment of a fragmented datagram still carries the transport header and is
+         * read normally; no reassembly is attempted, so the payload of that first fragment is a
+         * prefix of the datagram and the following fragments are only counted.
+         */
+        val nonFirstFragment: Boolean,
     )
 
     class TcpHeader(
@@ -128,7 +137,10 @@ internal class PcapPacketParser(val linkType: Int) {
         while (guard < 3 && (etherType == ETHERTYPE_VLAN || etherType == ETHERTYPE_VLAN_QINQ)) {
             guard++
 
-            if (offset + 4 > length) return -1
+            // The next type field sits at offset + 4, i.e. two bytes past the TCI: the whole
+            // 6 bytes (the current tag's type and the 4 bytes that follow it) have to be inside
+            // the captured packet, or readU16 below would read past the end of it
+            if (offset + 6 > length) return -1
 
             etherType = readU16(packet, offset + 4)
             offset += 4
@@ -166,6 +178,9 @@ internal class PcapPacketParser(val linkType: Int) {
         val available = length - offset - headerLength
         val declared = if (totalLength >= headerLength) totalLength - headerLength else available
 
+        val fragmentOffset = flagsAndOffset and 0x1FFF
+        val moreFragments = flagsAndOffset and 0x2000
+
         return IpPacket(
             version = 4,
             protocol = protocol,
@@ -174,7 +189,10 @@ internal class PcapPacketParser(val linkType: Int) {
             l4Offset = offset + headerLength,
             l4Length = minOf(available, declared),
             truncated = declared > available,
-            fragmented = (flagsAndOffset and 0x1FFF) != 0 || (flagsAndOffset and 0x2000) != 0,
+            fragmented = fragmentOffset != 0 || moreFragments != 0,
+            // Only a fragment at a non-zero offset lacks the transport header; the first one of a
+            // fragmented datagram carries it and is read like any other packet
+            nonFirstFragment = fragmentOffset != 0,
         )
     }
 
@@ -193,6 +211,8 @@ internal class PcapPacketParser(val linkType: Int) {
         val declaredEnd = minOf(offset + 40 + payloadLength, length)
 
         var fragmented = false
+
+        var nonFirstFragment = false
 
         // Extension headers: hop-by-hop (0), routing (43), destination options (60),
         // fragment (44), authentication (51) - each one names the header that follows it
@@ -214,10 +234,13 @@ internal class PcapPacketParser(val linkType: Int) {
                     if (position + 8 > declaredEnd) return null
 
                     val fragmentField = readU16(packet, position + 2)
+                    val fragmentOffset = fragmentField and 0xFFF8
+                    val moreFragments = fragmentField and 0x0001
 
-                    if ((fragmentField and 0xFFF8) != 0 || (fragmentField and 0x0001) != 0) {
-                        fragmented = true
-                    }
+                    if (fragmentOffset != 0 || moreFragments != 0) fragmented = true
+
+                    // Only the fragment at offset 0 carries the transport header
+                    if (fragmentOffset != 0) nonFirstFragment = true
 
                     nextHeader = packet[position].toInt() and 0xFF
                     position += 8
@@ -252,6 +275,7 @@ internal class PcapPacketParser(val linkType: Int) {
             l4Length = minOf(available, declared),
             truncated = declared > available,
             fragmented = fragmented,
+            nonFirstFragment = nonFirstFragment,
         )
     }
 

@@ -8,6 +8,8 @@ import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 
@@ -120,10 +122,15 @@ class StoredLogsTool(
             return ToolResult.Error("line_count must be 0 or more (0 = to the end of the file).", badRequest = true)
         }
 
-        when {
-            requestedPath != null -> readOne(requestedPath, maxChars, startLine, lineCount)
-            params.booleanOrNull("list_only") -> listFiles()
-            else -> readAll(maxChars)
+        // Every branch reads files (or walks a directory tree). Doing that on the caller's
+        // thread meant a server IO thread spent the whole call in blocking file I/O while it
+        // was also responsible for other requests.
+        withContext(Dispatchers.IO) {
+            when {
+                requestedPath != null -> readOne(requestedPath, maxChars, startLine, lineCount)
+                params.booleanOrNull("list_only") -> listFiles()
+                else -> readAll(maxChars)
+            }
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
@@ -163,7 +170,12 @@ class StoredLogsTool(
         roots().forEach { root ->
             if (!root.exists()) return@forEach
 
+            // Bounded *walk*: `.take()` after the sort still descended into every directory of
+            // the tree. The sequence stops after MAX_WALK_ENTRIES entries, so a big stored-log
+            // directory cannot make one call walk it all.
             root.walkTopDown()
+                .onEnter { it.isDirectory }
+                .take(MAX_WALK_ENTRIES)
                 .filter { it.isFile }
                 .sortedBy { it.path }
                 .take((MAX_LISTED_FILES - count).coerceAtLeast(0))
@@ -259,6 +271,11 @@ class StoredLogsTool(
         var truncated = false
         var more = false
 
+        // Where the *next* window has to start when the reader had to stop. The skip phase
+        // used to break with `more = false`, so a window that never reached its first line
+        // answered "this was the end of the file" instead of pointing at the line it stopped on.
+        var stoppedAtLine = -1
+
         try {
             file.bufferedReader().use { reader ->
                 while (true) {
@@ -270,7 +287,11 @@ class StoredLogsTool(
                         index++
 
                         if (bytes > MAX_READ_BYTES) {
+                            // Skipped 4 MB without reaching `start_line`: the window continues at
+                            // the line the scan stopped on, it is not the end of the file
                             truncated = true
+                            more = true
+                            stoppedAtLine = index
                             break
                         }
 
@@ -315,7 +336,11 @@ class StoredLogsTool(
         return LineRange(
             text = builder.toString(),
             lines = taken,
-            nextStartLine = if (more) startLine + taken else -1,
+            nextStartLine = when {
+                !more -> -1
+                stoppedAtLine >= 0 -> stoppedAtLine
+                else -> startLine + taken
+            },
             truncated = truncated,
         )
     }
@@ -435,5 +460,8 @@ class StoredLogsTool(
 
         /** Hard cap on the input bytes one line-window read may touch (skip included). */
         const val MAX_READ_BYTES = 4L * 1024 * 1024
+
+        /** Cap on the number of filesystem entries one listing walks through. */
+        const val MAX_WALK_ENTRIES = 4_000
     }
 }

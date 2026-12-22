@@ -24,6 +24,12 @@ internal sealed interface CrashesCommand {
 
     data object ClearCrashes : CrashesCommand
 
+    /** Pull the crashes the system kept in its dropbox into the crash list. */
+    data object SyncDropbox : CrashesCommand
+
+    /** A one-shot message for the user (the result of the dropbox import). */
+    data class ShowMessage(val text: String) : CrashesCommand
+
     data class CheckAppDisabled(val packageName: String, val disabled: Boolean? = null) : CrashesCommand
 
     // Navigation commands

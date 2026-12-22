@@ -40,6 +40,14 @@ class DnsRelay(
 
     private val inFlight = AtomicInteger(0)
 
+    /**
+     * The receive buffer of each pool thread, allocated the first time that thread answers a
+     * query. `MAX_RESPONSE_SIZE` bytes per query was pure garbage: every query allocated 12 KB
+     * and nothing but the answer kept a reference to it.
+     */
+    private val receiveBuffer: ThreadLocal<ByteArray> =
+        ThreadLocal.withInitial<ByteArray> { ByteArray(MAX_RESPONSE_SIZE) }
+
     @Volatile
     private var upstreams: List<InetSocketAddress> = DEFAULT_UPSTREAMS
 
@@ -64,7 +72,11 @@ class DnsRelay(
 
     /**
      * Resolves [query] (whose transaction id is [txid]) and hands the raw response to [onResult],
-     * or null when every upstream failed. [onResult] runs on a relay thread, never on the caller.
+     * or null when every upstream failed.
+     *
+     * [onResult] runs on a relay thread, except when the request is refused outright (more than
+     * [MAX_IN_FLIGHT] in flight, or the pool is gone): then it is called with null on the calling
+     * thread, so the caller is never left waiting for an answer that will not come.
      */
     fun submit(query: ByteArray, txid: Int, onResult: (ByteArray?) -> Unit) {
         if (inFlight.incrementAndGet() > MAX_IN_FLIGHT) {
@@ -109,7 +121,10 @@ class DnsRelay(
     }
 
     private fun resolve(query: ByteArray, txid: Int): ByteArray? {
-        val buffer = ByteArray(MAX_RESPONSE_SIZE)
+        // One 12 KB buffer per pool thread instead of one per query: a resolver storm allocated
+        // and threw away megabytes a second that nothing kept. It is only ever used inside this
+        // method on the thread that owns it, and the result is copied out of it
+        val buffer: ByteArray = receiveBuffer.get()
 
         for (upstream in upstreams) {
             val response = tryUpstream(upstream, query, txid, buffer)
@@ -158,11 +173,16 @@ class DnsRelay(
 
                 // A datagram that filled the whole receive buffer was cut off by the socket:
                 // handing a truncated answer on would make the client parse garbage. Dropping it
-                // leaves the client its own retry (TCP, or the next upstream)
+                // leaves the client its own retry (TCP, or the next upstream).
+                //
+                // `break`, not `continue`: this upstream answered, just not with something we can
+                // use. Waiting out the rest of its timeout for a second datagram that is not
+                // coming would add up to UPSTREAM_TIMEOUT_MS to every query to it, while the next
+                // upstream is one send away
                 if (packet.length >= buffer.size) {
                     Timber.w("upstream %s answered with a truncated datagram", upstream)
 
-                    continue
+                    break
                 }
 
                 // A late answer to an earlier query on a reused port must not be passed on

@@ -3,6 +3,7 @@ package com.f0x1d.logfox.crashselfcheck
 import android.os.Bundle
 import android.os.Process
 import android.util.Log
+import android.widget.LinearLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -10,9 +11,12 @@ import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
 import com.f0x1d.logfox.databinding.ActivityCrashSelfcheckBinding
 import com.f0x1d.logfox.feature.crashes.api.data.CrashesRepository
+import com.f0x1d.logfox.feature.crashes.api.model.DropboxSyncFailureReason
 import com.f0x1d.logfox.feature.strings.Strings
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -36,6 +40,10 @@ import javax.inject.Inject
  *   result can be checked a moment later.
  * - **system dropbox** - read-only dump of what the platform stored, through the selected
  *   terminal (Root / Shizuku / ADB).
+ * - **import the system dropbox crashes** - the same read, followed by writing the entries into
+ *   the crash list through [DropboxCrashImporter] (the same pipeline, notification included).
+ *   Without a privileged terminal the read fails with a permission error, which is shown
+ *   together with the hint to pick Root / Shizuku / ADB.
  * - **real Java crash** - the honest end-to-end check: an uncaught exception on the main
  *   thread. It closes the app, so it is behind a confirmation dialog.
  *
@@ -47,11 +55,15 @@ import javax.inject.Inject
 class CrashSelfTestActivity : AppCompatActivity() {
 
     private companion object {
+        const val TAG = "CrashSelfTest"
         const val TAG_RUNTIME = "AndroidRuntime"
         const val TAG_ACTIVITY_MANAGER = "ActivityManager"
 
         /** Time the collector gets to store the crash the lines describe. */
         const val VERIFY_DELAY_MS = 2_500L
+
+        /** Same gap the layout uses between its buttons. */
+        const val BUTTON_TOP_MARGIN_DP = 12
     }
 
     @Inject
@@ -59,6 +71,9 @@ class CrashSelfTestActivity : AppCompatActivity() {
 
     @Inject
     lateinit var dropboxCrashReader: DropboxCrashReader
+
+    @Inject
+    lateinit var dropboxCrashImporter: DropboxCrashImporter
 
     private lateinit var binding: ActivityCrashSelfcheckBinding
 
@@ -82,6 +97,40 @@ class CrashSelfTestActivity : AppCompatActivity() {
         binding.crashSelfcheckAnrLine.setOnClickListener { writeTestAnr() }
         binding.crashSelfcheckDropbox.setOnClickListener { readDropbox() }
         binding.crashSelfcheckJava.setOnClickListener { confirmRealCrash() }
+
+        addDropboxImportButton()
+    }
+
+    /**
+     * The import button is created here instead of in `activity_crash_selfcheck.xml`: that
+     * layout is an app-module resource shared with nothing else, and inserting the view into
+     * the existing column keeps the change inside this screen. Styled like its neighbours
+     * (outlined) and placed right under the read-only dropbox button, so the two read "look at
+     * the dropbox" then "write it into the crash list".
+     */
+    private fun addDropboxImportButton() {
+        val container = binding.crashSelfcheckContent
+        val reference = binding.crashSelfcheckDropbox
+
+        val button = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle,
+        ).apply {
+            text = getString(Strings.crash_selfcheck_dropbox_import)
+            setOnClickListener { importDropbox() }
+        }
+
+        val params = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = (BUTTON_TOP_MARGIN_DP * resources.displayMetrics.density).toInt()
+        }
+
+        val index = container.indexOfChild(reference).let { if (it >= 0) it + 1 else container.childCount }
+
+        container.addView(button, index, params)
     }
 
     private fun writeTestCrash() {
@@ -161,51 +210,127 @@ class CrashSelfTestActivity : AppCompatActivity() {
 
         job = lifecycleScope.launch {
             when (val result = dropboxCrashReader.read()) {
-                is DropboxReadResult.Failure -> {
-                    binding.crashSelfcheckStatus.text =
-                        getString(Strings.crash_selfcheck_dropbox_failed, result.message)
-                }
+                is DropboxReadResult.Failure -> showDropboxFailure(result.message)
+
+                is DropboxReadResult.Success -> showDropboxEntries(result)
+            }
+        }
+    }
+
+    /**
+     * Reads the dropbox and writes what it found into the crash list.
+     *
+     * The read is the same one the read-only button does; on top of it
+     * [DropboxCrashImporter] stores every entry through the normal crash pipeline, so the
+     * crashes appear in the crash list and - if crash notifications are on - notify like a
+     * crash that was just detected. Entries that are already stored are counted as duplicates,
+     * so pressing the button twice adds nothing the second time.
+     *
+     * A failed read (no terminal permission is the usual reason) collapses the whole run:
+     * nothing is written, and the message is shown with the hint to pick a privileged terminal.
+     */
+    private fun importDropbox() {
+        if (job?.isActive == true) return
+
+        binding.crashSelfcheckStatus.setText(Strings.crash_selfcheck_dropbox_reading)
+        binding.crashSelfcheckOutput.text = ""
+
+        job = lifecycleScope.launch {
+            when (val read = dropboxCrashReader.read()) {
+                is DropboxReadResult.Failure -> showDropboxFailure(read.message)
 
                 is DropboxReadResult.Success -> {
-                    binding.crashSelfcheckStatus.text = if (result.entries.isEmpty()) {
-                        getString(Strings.crash_selfcheck_dropbox_empty)
-                    } else {
-                        getString(Strings.crash_selfcheck_dropbox_found, result.entries.size)
+                    showDropboxEntries(read)
+
+                    if (read.entries.isEmpty()) return@launch
+
+                    binding.crashSelfcheckStatus.setText(Strings.crash_selfcheck_dropbox_importing)
+
+                    val summary = try {
+                        dropboxCrashImporter.importEntries(read)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        // The screen reports, it never crashes: an import that fails as a whole
+                        // is shown like any other failure
+                        Log.w(TAG, "Dropbox import failed", throwable)
+
+                        binding.crashSelfcheckStatus.text = getString(
+                            Strings.crash_selfcheck_dropbox_failed,
+                            throwable.message ?: throwable.javaClass.simpleName,
+                        )
+
+                        return@launch
                     }
 
-                    binding.crashSelfcheckOutput.text = buildString {
-                        if (result.truncated) {
-                            append(getString(Strings.crash_selfcheck_dropbox_truncated)).append("\n\n")
-                        }
+                    val summaryText = getString(
+                        Strings.crash_selfcheck_dropbox_import_summary,
+                        summary.stored,
+                        summary.found,
+                        summary.duplicates,
+                        summary.skipped,
+                        summary.failed,
+                    )
 
-                        if (result.failures.isNotEmpty()) {
-                            append(
-                                getString(
-                                    Strings.crash_selfcheck_dropbox_failed_tags,
-                                    result.failures.joinToString("; "),
-                                ),
-                            ).append("\n\n")
-                        }
-
-                        for (entry in result.entries) {
-                            append(entry.kind)
-                            append(" · ").append(entry.timestamp)
-                            append("\n  ")
-
-                            append(entry.process ?: "?")
-
-                            entry.packageName?.takeIf { it.isNotEmpty() }?.let { packageName ->
-                                append(" (").append(packageName).append(")")
-                            }
-
-                            if (entry.summary.isNotEmpty()) {
-                                append("\n  ").append(entry.summary)
-                            }
-
-                            append("\n\n")
-                        }
-                    }
+                    binding.crashSelfcheckStatus.text = summaryText
+                    binding.crashSelfcheckOutput.append("\n" + summaryText)
                 }
+            }
+        }
+    }
+
+    /** The read as a whole failed: nothing to list, and possibly a hint on how to fix it. */
+    private fun showDropboxFailure(message: String) {
+        val needsTerminal =
+            DropboxCrashMapper.failureReason(message) == DropboxSyncFailureReason.NO_PERMISSION
+
+        binding.crashSelfcheckStatus.text = buildString {
+            append(getString(Strings.crash_selfcheck_dropbox_failed, message))
+
+            if (needsTerminal) {
+                append("\n\n")
+                append(getString(Strings.crash_selfcheck_dropbox_no_permission))
+            }
+        }
+    }
+
+    private fun showDropboxEntries(result: DropboxReadResult.Success) {
+        binding.crashSelfcheckStatus.text = if (result.entries.isEmpty()) {
+            getString(Strings.crash_selfcheck_dropbox_empty)
+        } else {
+            getString(Strings.crash_selfcheck_dropbox_found, result.entries.size)
+        }
+
+        binding.crashSelfcheckOutput.text = buildString {
+            if (result.truncated) {
+                append(getString(Strings.crash_selfcheck_dropbox_truncated)).append("\n\n")
+            }
+
+            if (result.failures.isNotEmpty()) {
+                append(
+                    getString(
+                        Strings.crash_selfcheck_dropbox_failed_tags,
+                        result.failures.joinToString("; "),
+                    ),
+                ).append("\n\n")
+            }
+
+            for (entry in result.entries) {
+                append(entry.kind)
+                append(" · ").append(entry.timestamp)
+                append("\n  ")
+
+                append(entry.process ?: "?")
+
+                entry.packageName?.takeIf { it.isNotEmpty() }?.let { packageName ->
+                    append(" (").append(packageName).append(")")
+                }
+
+                if (entry.summary.isNotEmpty()) {
+                    append("\n  ").append(entry.summary)
+                }
+
+                append("\n\n")
             }
         }
     }

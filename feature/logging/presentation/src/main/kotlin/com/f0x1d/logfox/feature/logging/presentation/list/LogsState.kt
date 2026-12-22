@@ -79,4 +79,80 @@ internal data class LogsState(
 
     fun isSelected(id: Long): Boolean =
         (selectAllRange != null && id in selectAllRange) || id in selectedIds
+
+    /**
+     * The buffer, [logs], is compared by *identity*; every other field by value.
+     *
+     * The state is published through a `MutableStateFlow` and the store writes it on every
+     * command (`_state.value = reduced.state`), so every write runs `equals` on the old and the
+     * new state - on the thread that sent the command, i.e. the main one. With the buffer as an
+     * ordinary field that comparison walked all 10 000 lines (each of them a ten-field data class
+     * comparison) several times a second, only to conclude that the snapshots differ.
+     *
+     * The buffer hands out the very same list instance while nothing is appended and a new one
+     * as soon as something is, so identity answers the same question in O(1). Two states built
+     * from two equal-content instances therefore compare unequal, which makes the flow emit one
+     * more value than strictly needed - the safe direction, since a wrong "equal" would drop an
+     * update.
+     *
+     * Note for anyone adding a field: it has to be added to both `equals` and `hashCode` below,
+     * or two states that differ in it would be treated as the same one.
+     */
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LogsState) return false
+
+        return logs === other.logs &&
+            paused == other.paused &&
+            query == other.query &&
+            searchMode == other.searchMode &&
+            quickTag == other.quickTag &&
+            quickPid == other.quickPid &&
+            quickPackage == other.quickPackage &&
+            levelFilters == other.levelFilters &&
+            crashOnly == other.crashOnly &&
+            secretsOnly == other.secretsOnly &&
+            keepScreenOn == other.keepScreenOn &&
+            caseSensitive == other.caseSensitive &&
+            filters == other.filters &&
+            showLogValues == other.showLogValues &&
+            selectedIds == other.selectedIds &&
+            selectAllRange == other.selectAllRange &&
+            expandedOverrides == other.expandedOverrides &&
+            logsExpanded == other.logsExpanded &&
+            textSize == other.textSize &&
+            resumeLoggingWithBottomTouch == other.resumeLoggingWithBottomTouch &&
+            pendingExportLines == other.pendingExportLines &&
+            pendingSaveCurrentLines == other.pendingSaveCurrentLines &&
+            appendedTotal == other.appendedTotal
+    }
+
+    override fun hashCode(): Int {
+        var result = System.identityHashCode(logs)
+
+        result = 31 * result + paused.hashCode()
+        result = 31 * result + (query?.hashCode() ?: 0)
+        result = 31 * result + searchMode.hashCode()
+        result = 31 * result + (quickTag?.hashCode() ?: 0)
+        result = 31 * result + (quickPid?.hashCode() ?: 0)
+        result = 31 * result + (quickPackage?.hashCode() ?: 0)
+        result = 31 * result + levelFilters.hashCode()
+        result = 31 * result + crashOnly.hashCode()
+        result = 31 * result + secretsOnly.hashCode()
+        result = 31 * result + keepScreenOn.hashCode()
+        result = 31 * result + caseSensitive.hashCode()
+        result = 31 * result + filters.hashCode()
+        result = 31 * result + showLogValues.hashCode()
+        result = 31 * result + selectedIds.hashCode()
+        result = 31 * result + (selectAllRange?.hashCode() ?: 0)
+        result = 31 * result + expandedOverrides.hashCode()
+        result = 31 * result + logsExpanded.hashCode()
+        result = 31 * result + textSize
+        result = 31 * result + resumeLoggingWithBottomTouch.hashCode()
+        result = 31 * result + (pendingExportLines?.hashCode() ?: 0)
+        result = 31 * result + (pendingSaveCurrentLines?.hashCode() ?: 0)
+        result = 31 * result + appendedTotal.hashCode()
+
+        return result
+    }
 }

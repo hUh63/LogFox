@@ -14,13 +14,11 @@ internal class ExportRepositoryImpl @Inject constructor(
         localDataSource.writeContentToUri(uri, content)
     }
 
-    override suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>) {
+    override suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>): Long =
         localDataSource.writeLinesToUri(uri, lines)
-    }
 
-    override suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>) {
+    override suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>): Long =
         localDataSource.writeLinesToGzipUri(uri, lines)
-    }
 
     override suspend fun writeContentAndFileToUri(uri: Uri, content: String, file: File) {
         localDataSource.writeContentAndFileToUri(uri, content, file)

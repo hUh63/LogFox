@@ -23,6 +23,14 @@
             android:hint="@string/crashes"/>
     </com.google.android.material.appbar.AppBarLayout>
 
+    <ProgressBar
+        android:id="@+id/crashes_loading"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:visibility="gone"
+        app:layout_anchor="@id/crashes_recycler"
+        app:layout_anchorGravity="center" />
+
     <include
         android:id="@+id/placeholder_layout"
         android:layout_width="wrap_content"

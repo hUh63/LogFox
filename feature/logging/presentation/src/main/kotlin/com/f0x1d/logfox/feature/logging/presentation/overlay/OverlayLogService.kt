@@ -3,10 +3,12 @@ package com.f0x1d.logfox.feature.logging.presentation.overlay
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -27,10 +29,12 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.service.MainActivityPendingIntentProvider
 import com.f0x1d.logfox.feature.notifications.api.LOGGING_STATUS_CHANNEL_ID
+import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import timber.log.Timber
 import javax.inject.Inject
@@ -78,6 +82,40 @@ class OverlayLogService : LifecycleService() {
         private const val KEY_W = "width"
         private const val KEY_H = "height"
 
+        /**
+         * Opacity of the whole panel, stored in the same preference file as the bounds.
+         *
+         * Read as a float 0.3..1.0; an int value is read as a percentage (30..100), so a
+         * SeekBar preference works without this falling back to the default. Nothing writes the
+         * key yet - the default is what the panel has always looked like.
+         */
+        private const val KEY_ALPHA = "alpha"
+        private const val DEFAULT_ALPHA = 0.85f
+        private const val DEFAULT_PERCENT = 85
+        private const val MIN_ALPHA = 0.3f
+        private const val MAX_ALPHA = 1.0f
+
+        /** Text size of the panel until the main list's preference is read (the layout's 10sp). */
+        private const val DEFAULT_TEXT_SIZE_SP = 10f
+
+        // The log list allows a much wider range than a 320dp overlay can show: clamped so the
+        // panel stays usable whatever the preference says
+        private const val MIN_TEXT_SIZE_SP = 8
+        private const val MAX_TEXT_SIZE_SP = 24
+
+        // The panel was designed dark: these are the night colours of overlay_log_panel.xml,
+        // repeated here because the day ones have to be applied by code (the layout carries one
+        // background per view, not a ?attr color)
+        private val COLOR_NIGHT_BACKGROUND = 0xFF101214.toInt()
+        private val COLOR_NIGHT_HEADER = 0xFF1E2124.toInt()
+        private val COLOR_NIGHT_TITLE = 0xFF9AA0A6.toInt()
+        private val COLOR_NIGHT_TEXT = 0xFFE3E3E3.toInt()
+
+        private val COLOR_DAY_BACKGROUND = 0xFFF7F8FA.toInt()
+        private val COLOR_DAY_HEADER = 0xFFE8EAED.toInt()
+        private val COLOR_DAY_TITLE = 0xFF5F6368.toInt()
+        private val COLOR_DAY_TEXT = 0xFF202124.toInt()
+
         // Edge flags for the resize handles
         private const val EDGE_LEFT = 1
         private const val EDGE_TOP = 2
@@ -94,6 +132,13 @@ class OverlayLogService : LifecycleService() {
     @Inject
     internal lateinit var mainActivityPendingIntentProvider: MainActivityPendingIntentProvider
 
+    /**
+     * The text size of the log list, which the panel follows so the two never disagree. It needs
+     * no switch of its own: whoever reads the list also reads the panel.
+     */
+    @Inject
+    internal lateinit var getLogsTextSizeFlowUseCase: GetLogsTextSizeFlowUseCase
+
     private lateinit var windowManager: WindowManager
 
     private var panelView: View? = null
@@ -103,7 +148,11 @@ class OverlayLogService : LifecycleService() {
     private var pauseButton: TextView? = null
 
     private var collectJob: Job? = null
+    private var textSizeJob: Job? = null
     private var paused = false
+
+    /** Text size last applied to [panelText], in sp. */
+    private var currentTextSizeSp = DEFAULT_TEXT_SIZE_SP
 
     private var lastRenderAt = 0L
 
@@ -177,6 +226,9 @@ class OverlayLogService : LifecycleService() {
         collectJob?.cancel()
         collectJob = null
 
+        textSizeJob?.cancel()
+        textSizeJob = null
+
         pendingRender?.let { pending -> panelText?.removeCallbacks(pending) }
         pendingRender = null
 
@@ -187,6 +239,16 @@ class OverlayLogService : LifecycleService() {
         }
 
         super.onDestroy()
+    }
+
+    /**
+     * A running service is not recreated for a configuration change, so the panel would keep the
+     * colours of the mode it was created in - it has to be repainted by hand.
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+
+        panelView?.let { view -> applyTheme(view) }
     }
 
     private fun ensureForeground() {
@@ -254,6 +316,11 @@ class OverlayLogService : LifecycleService() {
         panelScroll = view.findViewById(R.id.panelScroll)
         pauseButton = view.findViewById(R.id.pauseButton)
 
+        // Opacity, day/night colours and the log text size of the main list: a few property
+        // writes on the view that was just inflated - nothing is re-inflated, the panel keeps
+        // the size and position it was restored with
+        applyAppearance(view)
+
         // A fresh TextView is empty: whatever the previous panel showed must be painted again
         appliedText = null
 
@@ -315,6 +382,7 @@ class OverlayLogService : LifecycleService() {
         panelParams = params
 
         startCollecting()
+        startFollowingTextSize()
     }
 
     private fun hidePanel() {
@@ -506,6 +574,104 @@ class OverlayLogService : LifecycleService() {
     }
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+
+    // ----------------------------------------------------------------- look of the panel
+
+    /**
+     * Puts the panel's look on a freshly inflated view: the opacity from the preference, the
+     * day/night colours of the system and the log text size of the main list.
+     *
+     * Everything here is a couple of property writes on views that already exist - nothing is
+     * re-inflated and the panel keeps its size and position.
+     */
+    private fun applyAppearance(view: View) {
+        view.alpha = panelOpacity()
+
+        applyTheme(view)
+
+        panelText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, currentTextSizeSp)
+    }
+
+    /**
+     * Opacity of the whole panel, clamped to [MIN_ALPHA]..[MAX_ALPHA].
+     *
+     * The preference lives in the same file as the bounds (`overlay_panel`): a float 0.3..1.0 is
+     * what this writes and reads; an int is read as a percentage (30..100), so a SeekBar
+     * preference can use it without the panel silently falling back to the default. Nothing
+     * writes the key yet, so an untouched install keeps [DEFAULT_ALPHA].
+     */
+    private fun panelOpacity(): Float {
+        val stored = runCatching { prefs().getFloat(KEY_ALPHA, DEFAULT_ALPHA) }.getOrNull()
+
+        if (stored != null) return stored.coerceIn(MIN_ALPHA, MAX_ALPHA)
+
+        // Stored as an int (a percentage) rather than falling back to the default
+        val percent = runCatching { prefs().getInt(KEY_ALPHA, DEFAULT_PERCENT) }
+            .getOrDefault(DEFAULT_PERCENT)
+
+        return (percent / 100f).coerceIn(MIN_ALPHA, MAX_ALPHA)
+    }
+
+    /**
+     * Day or night, following the system.
+     *
+     * The layout carries the night colours (the panel was designed dark, the backgrounds are
+     * hardcoded hex there); on a light system the three surfaces are repainted so the text stays
+     * readable. The buttons keep their accent colours - they are readable on both.
+     */
+    private fun applyTheme(view: View) {
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+        runCatching {
+            view.setBackgroundColor(if (night) COLOR_NIGHT_BACKGROUND else COLOR_DAY_BACKGROUND)
+
+            view.findViewById<View>(R.id.panelHeader)?.setBackgroundColor(
+                if (night) COLOR_NIGHT_HEADER else COLOR_DAY_HEADER,
+            )
+
+            view.findViewById<TextView>(R.id.panelTitle)?.setTextColor(
+                if (night) COLOR_NIGHT_TITLE else COLOR_DAY_TITLE,
+            )
+
+            panelText?.setTextColor(if (night) COLOR_NIGHT_TEXT else COLOR_DAY_TEXT)
+        }.onFailure { throwable -> Timber.w(throwable, "Failed to theme the floating panel") }
+    }
+
+    /**
+     * Follows the log text size of the main list, so a user who enlarged the log text does not
+     * have to read a 10sp panel (and the other way round). There is no switch of its own.
+     *
+     * A changed size invalidates the frame: what fits the panel is a different number of lines
+     * now, and the text on screen was laid out with the old size.
+     */
+    private fun applyTextSize(sizeSp: Int) {
+        val clamped = sizeSp.coerceIn(MIN_TEXT_SIZE_SP, MAX_TEXT_SIZE_SP)
+
+        if (clamped == currentTextSizeSp) return
+
+        currentTextSizeSp = clamped
+
+        val text = panelText ?: return
+
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, clamped.toFloat())
+
+        appliedText = null
+        lastRenderedLines = null
+
+        lastLines?.let { lines -> safelyRenderNow(lines) }
+    }
+
+    private fun startFollowingTextSize() {
+        textSizeJob?.cancel()
+
+        textSizeJob = lifecycleScope.launch {
+            val flow = runCatching { getLogsTextSizeFlowUseCase() }.getOrNull() ?: return@launch
+
+            flow.catch { throwable -> Timber.w(throwable, "Floating panel: lost the log text size") }
+                .collect { size -> applyTextSize(size) }
+        }
+    }
 
     /** Restores the last position and size, clamped to the current screen. */
     private fun restorePanelBounds(params: WindowManager.LayoutParams) {

@@ -24,12 +24,21 @@ import javax.inject.Singleton
  */
 @Singleton
 internal class SearchHistoryStore @Inject constructor(
-    @ApplicationContext context: Context,
+    @ApplicationContext private val context: Context,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) {
 
-    private val preferences: SharedPreferences =
+    /**
+     * Resolved on first use, never in the constructor.
+     *
+     * `getSharedPreferences` reads the file synchronously the first time it is called for a
+     * process - and the store is a Hilt singleton created while the screen's object graph is
+     * built, i.e. on the main thread. Every access below already runs inside
+     * `withContext(ioDispatcher)`, so resolving it lazily moves that read onto the IO pool.
+     */
+    private val preferences: SharedPreferences by lazy {
         context.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
+    }
 
     suspend fun load(): List<SearchHistoryEntry> = withContext(ioDispatcher) {
         readEntries()

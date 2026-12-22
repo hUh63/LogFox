@@ -24,17 +24,59 @@ data class VirtualDisplayRecording(
      *
      * Only [VirtualDisplayAction.Wait] is scaled: the input steps themselves are immediate
      * shell calls, and a UI that needs more time between taps is expressed with a wait.
+     *
+     * [speed] is clamped to [MIN_SPEED]..[MAX_SPEED] and the arithmetic is done in double
+     * precision: with float math a pause of a few hundred milliseconds came back as 0 for large
+     * speeds, and a speed of 0.0001 turned one pause into a multi-minute one. A pause that ends
+     * up longer than [VirtualDisplayUseCase.MAX_WAIT_STEP_MS] (which the executor would cut
+     * silently) is clamped as well; use [scaleWaits] to learn how much pause time that dropped.
      */
-    fun atSpeed(speed: Float): List<VirtualDisplayAction> {
-        if (speed <= 0f || speed == 1f) return actions
+    fun atSpeed(speed: Float): List<VirtualDisplayAction> = scaleWaits(speed).actions
 
-        return actions.map { action ->
-            if (action is VirtualDisplayAction.Wait) {
-                VirtualDisplayAction.Wait((action.millis / speed).toLong().coerceAtLeast(0L))
-            } else {
-                action
-            }
+    /**
+     * Same as [atSpeed], plus how much pause time had to be cut to fit
+     * [VirtualDisplayUseCase.MAX_WAIT_STEP_MS].
+     *
+     * Playback reports the number back: a replay that ran faster than recorded because its
+     * pauses were cut used to look exactly like a faithful one.
+     */
+    fun scaleWaits(speed: Float): ScaledActions {
+        val effective = speed.toDouble()
+
+        if (effective.isNaN() || effective.isInfinite()) return ScaledActions(actions, 0L)
+
+        val clamped = effective.coerceIn(MIN_SPEED, MAX_SPEED)
+
+        if (clamped == 1.0) return ScaledActions(actions, 0L)
+
+        var dropped = 0L
+
+        val scaled = actions.map { action ->
+            if (action !is VirtualDisplayAction.Wait) return@map action
+
+            val wanted = (action.millis.toDouble() / clamped).toLong().coerceAtLeast(0L)
+            val applied = wanted.coerceAtMost(VirtualDisplayUseCase.MAX_WAIT_STEP_MS)
+
+            dropped += wanted - applied
+
+            VirtualDisplayAction.Wait(applied)
         }
+
+        return ScaledActions(scaled, dropped)
+    }
+
+    /** Result of [scaleWaits]: the steps to run and the pause time that did not fit. */
+    data class ScaledActions(
+        val actions: List<VirtualDisplayAction>,
+        val droppedWaitMs: Long = 0L,
+    )
+
+    companion object {
+        /** Slowest playback: four times the recorded pauses. */
+        const val MIN_SPEED = 0.25
+
+        /** Fastest playback: pauses are divided by eight (they never get longer). */
+        const val MAX_SPEED = 8.0
     }
 }
 
@@ -54,6 +96,21 @@ fun VirtualDisplayAction.toScriptLine(): String = when (this) {
     is VirtualDisplayAction.Wait -> "wait $millis"
 }
 
+/** How [VirtualDisplayRecorder.start] ended. */
+enum class VirtualDisplayRecordStart {
+    /** Capture started; steps are appended from now on. */
+    STARTED,
+
+    /** A recording was already in progress and was left untouched. */
+    ALREADY_RECORDING,
+
+    /**
+     * A replay is running and capture is suspended for it, so every step would have been dropped:
+     * starting "successfully" while nothing is captured reported a recording that was empty.
+     */
+    PLAYBACK_RUNNING,
+}
+
 /**
  * Captures steps while the virtual display is being driven, and stores named recordings.
  *
@@ -68,8 +125,14 @@ interface VirtualDisplayRecorder {
     /** Name of the recording in progress, or null. */
     fun recordingName(): String?
 
-    /** Starts capturing. Returns false when a recording is already in progress. */
-    fun start(name: String? = null): Boolean
+    /**
+     * Starts capturing, saying why it did not when it refused.
+     *
+     * [VirtualDisplayRecordStart.PLAYBACK_RUNNING] instead of a plain `false`: while a replay
+     * runs capture is suspended, so a recording started in that window captured nothing at all
+     * while the UI reported "recording started".
+     */
+    fun start(name: String? = null): VirtualDisplayRecordStart
 
     /** Throws the in-progress recording away. */
     fun cancel()
@@ -81,7 +144,8 @@ interface VirtualDisplayRecorder {
      * [stop] returns null both for "nothing was captured" and for "the write failed", and
      * [delete] returns false for both "no such recording" and "the file could not be written";
      * without this flag the UI reported a full recording as "nothing was recorded" and a
-     * storage error as "no such recording".
+     * storage error as "no such recording". Reset by the next [start] *and* by the next [stop],
+     * so a failed save is not reported again for a later, empty session.
      */
     val lastWriteFailed: Boolean get() = false
 
@@ -124,4 +188,38 @@ interface PlayVirtualDisplayRecordingUseCase {
         repeat: Int = 1,
         intervalMs: Long = 0L,
     ): Boolean
+
+    /**
+     * Same as [invoke], but says why a replay stopped.
+     *
+     * [invoke] answers a plain boolean, so a replay that ran out of its time budget, one whose
+     * round failed and one that could not start because the display is gone all looked the same
+     * to the caller.
+     */
+    suspend fun playDetailed(
+        id: String,
+        speed: Float = 1f,
+        repeat: Int = 1,
+        intervalMs: Long = 0L,
+    ): PlayResult = if (invoke(id, speed, repeat, intervalMs)) {
+        PlayResult(ok = true, rounds = repeat)
+    } else {
+        PlayResult(ok = false)
+    }
 }
+
+/** How [PlayVirtualDisplayRecordingUseCase.playDetailed] ended. */
+data class PlayResult(
+    val ok: Boolean,
+    /** Rounds that ran their whole step list. */
+    val rounds: Int = 0,
+    /** Why the replay stopped early, or null when it did not. */
+    val reason: String? = null,
+    /** True when the replay was cut by a time budget (not by a failing step). */
+    val timedOut: Boolean = false,
+    /**
+     * Pause time that could not be replayed as recorded: pauses clamped to the longest wait the
+     * executor honours, or pauses that had to be dropped for the wait budget.
+     */
+    val droppedWaitMs: Long = 0L,
+)

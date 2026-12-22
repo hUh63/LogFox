@@ -3,6 +3,7 @@ package com.f0x1d.logfox.mcp.impl
 import android.content.Context
 import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
+import com.f0x1d.logfox.feature.crashes.api.domain.SyncDropboxCrashesUseCase
 import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
@@ -24,11 +25,18 @@ import com.f0x1d.logfox.feature.notes.domain.SearchNoteSummariesUseCase
 import com.f0x1d.logfox.mcp.api.McpServerManager
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.activitychain.ActivityChainStore
+import com.f0x1d.logfox.dex.ApkAnalyzer
+import com.f0x1d.logfox.dex.DexApkIndex
 import com.f0x1d.logfox.pcap.PcapStore
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.tools.ActivityChainTool
+import com.f0x1d.logfox.mcp.impl.tools.ApkReviewTool
 import com.f0x1d.logfox.mcp.impl.tools.ApkScanTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
+import com.f0x1d.logfox.mcp.impl.tools.DexApiTool
+import com.f0x1d.logfox.mcp.impl.tools.DexClassesTool
+import com.f0x1d.logfox.mcp.impl.tools.DexStringsTool
+import com.f0x1d.logfox.mcp.impl.tools.DnsStatsTool
 import com.f0x1d.logfox.mcp.impl.tools.CrashesTool
 import com.f0x1d.logfox.mcp.impl.tools.DnsEventsTool
 import com.f0x1d.logfox.mcp.impl.tools.ExportLogsTool
@@ -95,6 +103,9 @@ class McpServerManagerImpl @Inject constructor(
     private val httpTransactionStore: HttpTransactionStore,
     private val activityChainStore: ActivityChainStore,
     private val pcapStore: PcapStore,
+    private val syncDropboxCrashesUseCase: SyncDropboxCrashesUseCase,
+    private val dexApkIndex: DexApkIndex,
+    private val apkAnalyzer: ApkAnalyzer,
     private val getSelectedTerminalUseCase: GetSelectedTerminalUseCase,
     private val gson: Gson,
     @ApplicationContext private val context: Context,
@@ -371,6 +382,7 @@ class McpServerManagerImpl @Inject constructor(
                 getAllCrashesFlowUseCase = getAllCrashesFlowUseCase,
                 getCrashAndLogByIdFlowUseCase = getCrashAndLogByIdFlowUseCase,
                 getLogsSnapshotUseCase = getLogsSnapshotUseCase,
+                syncDropboxCrashesUseCase = syncDropboxCrashesUseCase,
             ),
             ApkScanTool(context = context),
             StoredLogsTool(context = context),
@@ -410,6 +422,11 @@ class McpServerManagerImpl @Inject constructor(
             ActivityChainTool(store = activityChainStore),
             PcapTool(store = pcapStore),
             ServerDiagnosticsTool(),
+            DnsStatsTool(eventStore = dnsEventStore),
+            ApkReviewTool(context = context, analyzer = apkAnalyzer),
+            DexClassesTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer),
+            DexStringsTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer),
+            DexApiTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer),
         ).forEach { tool ->
             result[tool.name] = tool
 

@@ -14,6 +14,7 @@ import timber.log.Timber
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -38,6 +39,19 @@ class PcapStore @Inject constructor(
     private val lock = Any()
 
     private var importJob: Job? = null
+
+    /**
+     * Which import is allowed to publish.
+     *
+     * Cancelling the job of the import that was running does not stop it at once: the parse only
+     * notices the cancellation at its next `ensureActive`, and the file read in between can take
+     * a while. Two imports started in quick succession therefore both wrote to [progressFlow],
+     * [errorFlow] and [resultFlow], and the *older* one - which is still unwinding - could
+     * overwrite the progress (or the result, or the error) of the newer one, leaving the screen
+     * showing a capture that was replaced. Every import gets a generation number and only the one
+     * that still holds the newest number may publish anything.
+     */
+    private val generation = AtomicLong(0L)
 
     private val resultFlow = MutableStateFlow<PcapResult?>(null)
 
@@ -66,15 +80,24 @@ class PcapStore @Inject constructor(
         synchronized(lock) {
             importJob?.cancel()
 
+            val token = generation.incrementAndGet()
+
             val job = scope.launch {
                 try {
-                    importBlocking(sourceName = sourceName, fileSize = fileSize, open = open)
+                    importBlocking(
+                        sourceName = sourceName,
+                        fileSize = fileSize,
+                        open = open,
+                        token = token,
+                    )
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (throwable: Throwable) {
                     Timber.w(throwable, "pcap import failed")
 
-                    errorFlow.value = throwable.message ?: throwable.javaClass.simpleName
+                    if (isCurrent(token)) {
+                        errorFlow.value = throwable.message ?: throwable.javaClass.simpleName
+                    }
                 }
             }
 
@@ -85,7 +108,11 @@ class PcapStore @Inject constructor(
     }
 
     fun cancelImport() {
-        synchronized(lock) { importJob?.cancel() }
+        synchronized(lock) {
+            // The cancelled job must not publish the progress step it is still working on
+            generation.incrementAndGet()
+            importJob?.cancel()
+        }
 
         progressFlow.value = null
     }
@@ -103,9 +130,21 @@ class PcapStore @Inject constructor(
         if (!file.exists()) throw PcapImportException("no such file: $path")
         if (file.isDirectory) throw PcapImportException("not a file: $path")
 
-        return importBlocking(sourceName = file.name, fileSize = file.length()) {
-            FileInputStream(file)
+        // A direct import replaces the background one: it takes the newest generation, so a job
+        // that is still unwinding cannot publish over it
+        val token = synchronized(lock) {
+            importJob?.cancel()
+            importJob = null
+
+            generation.incrementAndGet()
         }
+
+        return importBlocking(
+            sourceName = file.name,
+            fileSize = file.length(),
+            open = { FileInputStream(file) },
+            token = token,
+        )
     }
 
     /** Runs one import and publishes it. Suspends until it is done. */
@@ -113,9 +152,12 @@ class PcapStore @Inject constructor(
         sourceName: String?,
         fileSize: Long?,
         open: () -> InputStream?,
+        token: Long = UNTRACKED_GENERATION,
     ): PcapResult {
-        errorFlow.value = null
-        progressFlow.value = PcapProgress(bytesRead = 0, packets = 0, fileSize = fileSize)
+        if (isCurrent(token)) {
+            errorFlow.value = null
+            progressFlow.value = PcapProgress(bytesRead = 0, packets = 0, fileSize = fileSize)
+        }
 
         try {
             val input = withContext(Dispatchers.IO) { open() }
@@ -126,23 +168,37 @@ class PcapStore @Inject constructor(
                     input = stream,
                     sourceName = sourceName,
                     fileSize = fileSize,
-                    onProgress = { progress -> progressFlow.value = progress },
+                    onProgress = { progress ->
+                        if (isCurrent(token)) progressFlow.value = progress
+                    },
                 )
             }
 
-            resultFlow.value = result
+            if (isCurrent(token)) resultFlow.value = result
 
             return result
         } finally {
-            progressFlow.value = null
+            if (isCurrent(token)) progressFlow.value = null
         }
     }
 
     fun clear() {
-        synchronized(lock) { importJob?.cancel() }
+        synchronized(lock) {
+            generation.incrementAndGet()
+            importJob?.cancel()
+        }
 
         resultFlow.value = null
         progressFlow.value = null
         errorFlow.value = null
+    }
+
+    /** True when [token] is still the newest import, i.e. when it may write into the flows. */
+    private fun isCurrent(token: Long): Boolean =
+        token == UNTRACKED_GENERATION || generation.get() == token
+
+    private companion object {
+        /** A caller that publishes unconditionally (no import was started in front of it). */
+        const val UNTRACKED_GENERATION = -1L
     }
 }

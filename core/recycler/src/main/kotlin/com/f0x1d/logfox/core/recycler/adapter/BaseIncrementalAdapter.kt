@@ -160,6 +160,14 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
         if (expected != rows.size) return false
 
         if (change.isEmpty) {
+            // Nothing moved, but the rows themselves may have been rewritten in place: selection
+            // and the expanded state are per-row flags that are applied by replacing the item
+            // instance (see `LogRows.mapChanged`), so a reader that skips the rows here keeps
+            // rendering the previous flags forever. Only the instances that differ are copied in
+            // and reported; a tick that changed nothing at all walks the window with identity
+            // comparisons and tells RecyclerView nothing.
+            rebindChangedRows(rows)
+
             lastSubmitted = source
             lastRevision = rows.revision
             return true
@@ -187,9 +195,42 @@ abstract class BaseIncrementalAdapter<T, D : ViewBinding> :
             notifyItemRangeInserted(start, change.insertedTail)
         }
 
+        // A change that is the merge of several revisions - the reader skipped one, which happens
+        // whenever two states come in before this adapter is handed the newer one - cannot say
+        // which rows were rewritten in place in the steps it collapsed: the appended and evicted
+        // rows are described, a selection or an expansion that came with them is not. Those rows
+        // are picked up here by comparing instances, which is one reference comparison per row and
+        // only runs when the reader actually fell behind.
+        if (rows.revision != lastRevision + 1) rebindChangedRows(rows)
+
         lastSubmitted = source
         lastRevision = rows.revision
         return true
+    }
+
+    /**
+     * Copies in the rows whose instance differs from the one held and rebinds them.
+     *
+     * The window has to match [rows] element by element, which is what every caller above has
+     * established before it gets here.
+     */
+    private fun rebindChangedRows(rows: IncrementalRows<T>) {
+        var runStart = -1
+
+        for (index in 0 until rows.size) {
+            val row = rows[index]
+
+            if (items[index] !== row) {
+                if (runStart < 0) runStart = index
+
+                items[index] = row
+            } else if (runStart >= 0) {
+                onRowsChanged(runStart, index - runStart)
+                runStart = -1
+            }
+        }
+
+        if (runStart >= 0) onRowsChanged(runStart, rows.size - runStart)
     }
 
     private fun sync(newItems: List<T>) {

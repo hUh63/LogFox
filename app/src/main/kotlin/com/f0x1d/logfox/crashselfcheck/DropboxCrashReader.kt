@@ -15,6 +15,12 @@ data class DropboxCrashEntry(
     val packageName: String?,
     /** First lines of the body (the exception and the top of the stack), capped. */
     val summary: String,
+    /**
+     * The entry text itself (header lines, exception, stack trace), capped at
+     * [DropboxCrashParser.MAX_BODY_CHARS]. [summary] is what the screen shows; the body is
+     * what is imported as the crash's log, where a readable stack trace is the whole point.
+     */
+    val body: String = "",
 )
 
 /** Result of [DropboxCrashReader.read]. */
@@ -40,11 +46,10 @@ sealed interface DropboxReadResult {
  * therefore answers "what did this device crash on while I was not looking", which no other
  * screen of the app can.
  *
- * It is deliberately **read-only**: nothing here writes to the crash database. Merging dropbox
- * entries into `CrashesRepository` would need the crash feature to know about a second source
- * and to deduplicate it against the logcat-derived crashes - a change in `feature/crashes`,
- * which this round does not touch. The entries are shown and can be copied; wiring them into
- * the crash list is left as an explicit follow-up.
+ * It is deliberately **read-only**: nothing here writes to the crash database.
+ * [DropboxCrashImporter] is what turns these entries into crash rows, through the normal crash
+ * pipeline; keeping the two apart means reading the dropbox (which can fail, needs a terminal
+ * and prints a lot) never has a side effect on the crash list.
  *
  * The command runs through the terminal the user already picked (`Root` / `Shizuku` / `ADB`),
  * exactly like the crash dumps do, so it needs no permission of its own.
@@ -153,6 +158,13 @@ object DropboxCrashParser {
     private const val MAX_SUMMARY_CHARS = 400
     private const val MAX_PACKAGE_CHARS = 120
 
+    /**
+     * Cap of the imported crash text. A dropbox entry can be a few hundred kilobytes of build
+     * fingerprint and repeated frames; the crash log stored in the database is meant to be read
+     * (details screen, diagnosis), and 8 000 characters hold a full stack trace.
+     */
+    const val MAX_BODY_CHARS = 8_000
+
     /** `2024-06-01 12:34:56 tag (type, size bytes)` - only the prefix is required. */
     private val headerRegex = Regex("""^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s+(\S+)""")
 
@@ -179,6 +191,7 @@ object DropboxCrashParser {
         var process: String? = null
         var packageName: String? = null
         val summary = StringBuilder()
+        val body = StringBuilder()
         var summaryLines = 0
 
         fun flush() {
@@ -191,6 +204,7 @@ object DropboxCrashParser {
                     process = process,
                     packageName = packageName,
                     summary = summary.toString().trim(),
+                    body = body.toString().trim(),
                 ),
             )
 
@@ -198,6 +212,7 @@ object DropboxCrashParser {
             process = null
             packageName = null
             summary.setLength(0)
+            body.setLength(0)
             summaryLines = 0
         }
 
@@ -216,6 +231,8 @@ object DropboxCrashParser {
 
             // Before the first header there is only the "Drop box contents: N entries" line
             if (timestamp == null) continue
+
+            if (body.length < MAX_BODY_CHARS) body.append(line).append('\n')
 
             // `trimEnd()` above means an empty value reads as "Process:" - match the prefix
             // without the trailing space so it does not fall through to the summary

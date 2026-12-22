@@ -64,13 +64,27 @@ internal class PcapTcpTracker(
             streams[key] = stream
         }
 
-        stream.packets++
-        if (stream.packets == 1) stream.firstTimestampMs = timestampMs
-        stream.lastTimestampMs = timestampMs
-
         val direction = if (source == key.a) stream.aToB else stream.bToA
 
         val syn = flags and FLAG_SYN != 0
+        val synAck = syn && (flags and FLAG_ACK) != 0
+
+        // A SYN without ACK opens a connection. Reaching one on a four tuple that already carried
+        // a connection (the port was reused, the previous one ended with FIN/RST, or a fresh SYN
+        // arrives on state that was already initialised) means everything tracked for it belongs
+        // to the connection that is over: its next sequence number, its out-of-order segments and
+        // its preview would read the new bytes from the wrong offset and glue the two connections
+        // into one stream - and into one HTTP message.
+        //
+        // A SYN-ACK is not this case: it belongs to the connection the SYN just opened, and
+        // resetting on it would throw away what the SYN already set up.
+        if (syn && !synAck && (direction.initialized || stream.fin || stream.rst)) {
+            reset(stream)
+        }
+
+        stream.packets++
+        if (stream.packets == 1) stream.firstTimestampMs = timestampMs
+        stream.lastTimestampMs = timestampMs
 
         if (syn) {
             stream.syn = true
@@ -289,6 +303,29 @@ internal class PcapTcpTracker(
         }
     }
 
+    /** Drops everything tracked for one four tuple: the next SYN on it starts a new connection. */
+    private fun reset(stream: Stream) {
+        resetDirection(stream.aToB)
+        resetDirection(stream.bToA)
+
+        stream.packets = 0
+        stream.firstTimestampMs = 0L
+        stream.lastTimestampMs = 0L
+        stream.syn = false
+        stream.fin = false
+        stream.rst = false
+        stream.synSender = null
+    }
+
+    private fun resetDirection(direction: DirectionState) {
+        // Both budgets are global to the capture: whatever this direction held has to be handed
+        // back or the limits would be reached by connections that are already gone
+        totalPendingBytes = (totalPendingBytes - direction.pendingBytes).coerceAtLeast(0)
+        totalPreviewBytes = (totalPreviewBytes - direction.preview.size()).coerceAtLeast(0)
+
+        direction.reset()
+    }
+
     private fun insertPending(direction: DirectionState, segment: Segment) {
         val tooMany = direction.pending.size >= MAX_PENDING_SEGMENTS
         val tooLarge = direction.pendingBytes + segment.data.size > MAX_PENDING_BYTES_PER_DIRECTION
@@ -331,6 +368,18 @@ internal class PcapTcpTracker(
         var droppedBytes = 0L
         var gaps = 0
         val preview = ByteArrayOutputStream()
+
+        /** Back to the state of a direction nothing was seen on yet. */
+        fun reset() {
+            initialized = false
+            nextSeq = 0L
+            pending.clear()
+            pendingBytes = 0
+            assembledBytes = 0L
+            droppedBytes = 0L
+            gaps = 0
+            preview.reset()
+        }
     }
 
     private class Stream {

@@ -4,6 +4,7 @@ import android.content.Context
 import com.f0x1d.logfox.core.context.asUri
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
+import com.f0x1d.logfox.feature.crashes.api.diagnosis.DeviceSnapshot
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ExportLogsToUriUseCase
@@ -183,15 +184,32 @@ internal class LogsEffectHandler @Inject constructor(
             }
 
             is LogsSideEffect.ExportLogsTo -> {
-                // The write can now fail (unusable URI, storage full, size cap). Reporting
+                // The write can fail (unusable URI, storage full, size cap). Reporting
                 // that is required, otherwise the export looks successful and produces
                 // nothing
-                runCatching { exportLogsToUriUseCase(effect.lines, effect.uri) }
-                    .onFailure { throwable ->
-                        if (throwable is CancellationException) throw throwable
-                        Timber.w(throwable, "Logs effect failed")
-                        onCommand(LogsCommand.ExportFailed)
+                runCatching {
+                    // The device snapshot reads /proc/version and the memory info: it belongs
+                    // on the IO thread like the write itself, and it is only collected when the
+                    // user asked for it in the export options
+                    val deviceInfo = if (effect.options.includeDeviceInfo) {
+                        collectDeviceInfo()
+                    } else {
+                        emptyList()
                     }
+
+                    val result = exportLogsToUriUseCase(
+                        lines = effect.lines,
+                        uri = effect.uri,
+                        options = effect.options,
+                        deviceInfo = deviceInfo,
+                    )
+
+                    onCommand(LogsCommand.ExportFinished(uri = effect.uri, result = result))
+                }.onFailure { throwable ->
+                    if (throwable is CancellationException) throw throwable
+                    Timber.w(throwable, "Logs effect failed")
+                    onCommand(LogsCommand.ExportFailed)
+                }
             }
 
             is LogsSideEffect.PrepareExport -> {
@@ -287,6 +305,31 @@ internal class LogsEffectHandler @Inject constructor(
             // UI side effects - handled by Fragment
             else -> Unit
         }
+    }
+
+    /**
+     * The permission-free device snapshot as `label to value` rows.
+     *
+     * Uses the same collector the crash diagnosis report uses
+     * ([com.f0x1d.logfox.feature.crashes.api.diagnosis.DeviceSnapshot]): no root, no Shizuku,
+     * no permission, only `Build.*`, `ActivityManager.MemoryInfo`, `StatFs`, the display
+     * metrics and `/proc/version`. The keys are the ASCII variants so the exported meta block
+     * stays grep-able.
+     *
+     * Runs on the IO dispatcher: `/proc/version` is a file read.
+     */
+    @Suppress("DEPRECATION")
+    private suspend fun collectDeviceInfo(): List<Pair<String, String>> = withContext(ioDispatcher) {
+        val appVersion = runCatching {
+            val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+
+            "${packageInfo.versionName ?: "?"} (${packageInfo.versionCode})"
+        }.getOrNull()
+
+        DeviceSnapshot.collect(
+            context = context,
+            appVersion = appVersion,
+        ).entriesAscii()
     }
 
     /**

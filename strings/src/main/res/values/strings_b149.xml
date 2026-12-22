@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DNS capture: the watched-domain list (manage dialog, add/remove feedback, hit notification) -->
+    <string name="dns_watch_button">Watched</string>
+    <string name="dns_watch_title">Watched domains</string>
+    <string name="dns_watch_add">Add</string>
+    <string name="dns_watch_add_hint">example.com, ~word or =host</string>
+    <string name="dns_watch_empty">No watched domains yet</string>
+    <string name="dns_watch_clear">Clear all</string>
+    <string name="dns_watch_limit">Watched domain limit reached (%1$d)</string>
+    <string name="dns_watch_invalid">Not a valid domain</string>
+    <string name="dns_watch_added">Watching %1$s</string>
+    <string name="dns_watch_removed">Removed %1$s</string>
+    <string name="dns_watch_channel">Watched domains</string>
+    <string name="dns_watch_notification_title">Watched domain hit</string>
+    <string name="dns_watch_notification_text">%1$s was queried</string>
+
+    <!-- DNS capture: watch badge, the "watched only" chip and the aggregated top-names line -->
+    <string name="dns_capture_filter_watched">Watched</string>
+    <string name="dns_capture_watched_badge">★</string>
+    <string name="dns_capture_empty_watched">No watched domain hit yet</string>
+    <string name="dns_capture_stats_watch">Watched %1$d · %2$d domains · top: %3$s</string>
+    <string name="dns_capture_top_empty">none</string>
+
+    <!-- HTTP capture: per-category counts of what was captured (hosts / requests) -->
+    <string name="http_proxy_stats_categories">Ads: %1$d hosts (%2$d requests) · trackers: %3$d (%4$d)</string>
+
+    <!-- Links panel: URLs found in the log stream -->
+    <string name="links_title">Links</string>
+    <string name="links_filter_all">All</string>
+    <string name="links_filter_media">Media</string>
+    <string name="links_clear">Clear</string>
+    <string name="links_empty">No links in the log yet</string>
+    <string name="links_stats">%1$d links · %2$d media · %3$d shown</string>
+    <string name="links_copied">Link copied</string>
+    <string name="links_open_failed">No app can open this link</string>
+    <string name="links_kind_web">link</string>
+    <string name="links_kind_media">media</string>
+    <string name="links_count">×%1$d</string>
+
+    <!-- Floating log panel: the opacity preference the panel reads from "overlay_panel" (key: alpha) -->
+    <string name="overlay_alpha_pref_title">Floating panel opacity</string>
+    <string name="overlay_alpha_pref_summary">Between 0.3 and 1.0, default 0.85</string>
+</resources>

@@ -18,6 +18,9 @@ internal sealed interface CrashesSideEffect {
 
     data object ClearAllCrashes : CrashesSideEffect
 
+    /** Reads the system dropbox and imports the crashes it still had (needs a terminal). */
+    data object SyncDropboxCrashes : CrashesSideEffect
+
     data class CheckAppDisabled(val packageName: String, val disabled: Boolean?) : CrashesSideEffect
 
     // UI side effects - handled by Fragment
@@ -29,4 +32,7 @@ internal sealed interface CrashesSideEffect {
     }
     data class NavigateToAppCrashes(val packageName: String, val appName: String?) : CrashesSideEffect, ReliableSideEffect
     data object NavigateToBlacklist : CrashesSideEffect, ReliableSideEffect
+
+    /** One-shot text for the user: the outcome of the dropbox import. */
+    data class ShowMessage(val text: String) : CrashesSideEffect
 }

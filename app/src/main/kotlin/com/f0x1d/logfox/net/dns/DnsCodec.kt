@@ -59,7 +59,12 @@ object DnsCodec {
         val id: Int,
         val flags: Int,
         val question: Question,
-        /** The packet as received, so a failure can be answered without re-encoding anything. */
+        /**
+         * The packet as received, so a failure can be answered without re-encoding anything.
+         *
+         * When the whole datagram was parsed this is the caller's own array (no copy), see
+         * [parseQuery]: treat it as read only, never write into it.
+         */
         val bytes: ByteArray,
     )
 
@@ -116,7 +121,10 @@ object DnsCodec {
                 qclass = qclass,
                 endOffset = name.endOffset + 4,
             ),
-            bytes = packet.copyOfRange(0, length),
+            // `Ipv4.parseUdp` hands out a private array holding exactly this datagram, so when
+            // the whole thing was read there is nothing to copy: the payload already is that
+            // array. A shorter length still needs its own copy
+            bytes = if (length == packet.size) packet else packet.copyOfRange(0, length),
         )
     }
 

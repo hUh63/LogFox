@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Badge on an activity chain hop: the error / crash lines the package printed while that
+         activity was the one on screen (see ActivityChainTracker.observeError) -->
+    <string name="activity_chain_hop_errors">⚠ %1$d</string>
+    <string name="activity_chain_hop_crashes">☠ %1$d</string>
+    <!-- Note under the "Original line" of the credentials panel: only a preview of the line is kept -->
+    <string name="sensitive_line_preview">(only the first %1$d characters of the line are kept)</string>
+</resources>

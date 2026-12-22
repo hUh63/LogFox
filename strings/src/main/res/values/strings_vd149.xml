@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Virtual display, round 8: honest stop / record answers -->
+    <string name="virtual_display_record_playback_busy">A replay is running: nothing can be recorded until it ends</string>
+    <string name="virtual_display_stop_timed_out">Stop is pending: another start or stop still holds the display</string>
+    <string name="virtual_display_stop_handed_off">Virtual display stopped (a start in progress was wound down)</string>
+</resources>

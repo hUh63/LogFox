@@ -7,6 +7,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetBufferedLogsCountUseCase
 import com.f0x1d.logfox.mcp.impl.buildQueryFromFilter
 import com.f0x1d.logfox.mcp.impl.McpHttpServer
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
@@ -64,7 +65,11 @@ class ServerInfoTool(
             // The enabled filters used to be a tool of their own (get_filters). They answer the
             // same question - "what is this server actually doing to my logs" - and are tiny,
             // so they belong in the environment report instead of costing a separate schema
-            val filters = runCatching { getAllEnabledFiltersFlowUseCase().first() }.getOrDefault(emptyList())
+            // Bounded: the filters come from the database, and an unbounded `first()` hung the
+            // whole server_info call (and its request permit) when that query stalled
+            val filters = withTimeoutOrNull(FILTERS_LOOKUP_MS) {
+                runCatching { getAllEnabledFiltersFlowUseCase().first() }.getOrDefault(emptyList())
+            } ?: emptyList()
 
             add(
                 "filters",
@@ -112,6 +117,9 @@ class ServerInfoTool(
 
     private companion object {
         const val DEFAULT_PORT = 8765
+
+        /** How long the enabled-filters query may take before server_info answers without it. */
+        const val FILTERS_LOOKUP_MS = 2_000L
 
         // Mirrors McpServerManagerImpl's published state keys
         const val PREF_RUNNING = "pref_mcp_server_running"

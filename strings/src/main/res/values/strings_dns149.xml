@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The window between "start" and the tunnel being up: the buttons already act on it -->
+    <string name="dns_capture_state_starting">Tunnel is coming up</string>
+    <!-- Empty list while no capture is running: not "nothing happened", just nothing is listening -->
+    <string name="dns_capture_empty_idle">DNS capture is not running</string>
+    <!-- Empty list with a category chip selected: the capture runs, this category has no rows -->
+    <string name="dns_capture_empty_filter">No queries in this category</string>
+</resources>

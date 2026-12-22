@@ -5,12 +5,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import com.f0x1d.logfox.feature.logging.api.domain.PlayResult
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecordStart
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecording
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.parseVirtualDisplayGeometry
@@ -91,7 +94,7 @@ class VirtualDisplayTool(
         backgroundScope.cancel()
     }
 
-    private class BackgroundPlay(val id: String) {
+    private class BackgroundPlay(val id: String, val background: Boolean = true) {
         @Volatile
         var job: Job? = null
 
@@ -104,6 +107,14 @@ class VirtualDisplayTool(
         /** `record_play_stop` (or a cancelled request) ended it, not a failing round. */
         @Volatile
         var cancelled: Boolean = false
+
+        /** True when the replay was cut by its own time budget, not by a failing step. */
+        @Volatile
+        var timedOut: Boolean = false
+
+        /** What the replay reported, once it ended. */
+        @Volatile
+        var result: PlayResult? = null
     }
 
     override val name: String = "virtual_display"
@@ -297,13 +308,22 @@ class VirtualDisplayTool(
         "geometry_unknown" to prop("boolean"),
         "image_processing_failed" to prop("boolean"),
         "ran_steps" to prop("integer"),
+        "failed_steps" to prop("integer"),
         "skipped_steps" to prop("integer"),
         "wait_budget_exhausted" to prop("boolean"),
+        "dropped_wait_ms" to prop("integer"),
         "reason" to prop("string"),
         "message" to prop("string"),
         "log_window" to prop("boolean"),
+        "log_window_unknown" to prop("boolean"),
         "log_recording" to prop("boolean"),
         "step_recording" to prop("boolean"),
+        "outcome" to prop("string"),
+        "dropped_bytes" to prop("integer"),
+        "timed_out" to prop("boolean"),
+        "budget_ms" to prop("integer"),
+        "rounds" to prop("integer"),
+        "image_omitted" to prop("boolean"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -377,15 +397,18 @@ class VirtualDisplayTool(
     }
 
     private suspend fun status(): ToolResult {
-        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-        val size = if (displayId != null) {
-            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull()
-        } else {
-            null
-        }
+        // One snapshot from one privileged probe. This used to ask runningDisplayId(),
+        // runningDisplaySize() and logWindowOnDisplay() one after another - up to five shell
+        // calls (a retried state probe, a size probe, a `dumpsys` for the window) for one line of
+        // text, on every poll of a client.
+        val state = runCatching { virtualDisplayUseCase.state() }.getOrNull()
+            ?: VirtualDisplayUseCase.State()
+
+        val displayId = state.displayId
+        val size = state.geometry
         val supported = runCatching { virtualDisplayUseCase.isSupported() }.getOrDefault(false)
 
-        val state = if (displayId != null) {
+        val stateText = if (displayId != null) {
             "running (display $displayId${size?.let { ", $it" } ?: ""})"
         } else {
             "not running"
@@ -393,14 +416,20 @@ class VirtualDisplayTool(
         val shizuku = if (supported) "available" else "unavailable"
         // Real state, not only what the window activity told this process: the flag is false
         // after a restart while the window is still on the display. No display, no window.
-        val windowVisible = displayId != null &&
-            runCatching { virtualDisplayUseCase.logWindowOnDisplay() }.getOrDefault(false)
-        val windowState = if (windowVisible) "shown" else "hidden"
+        val windowVisible = displayId != null && state.logWindowVisible
+        // The privileged query of the window state failed: say "unknown" instead of "hidden",
+        // which is what a failed probe used to be reported as
+        val windowUnknown = displayId != null && !state.logWindowKnown
+        val windowState = when {
+            windowUnknown -> "unknown"
+            windowVisible -> "shown"
+            else -> "hidden"
+        }
         val logRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
         val stepRecording = runCatching { recorder.isRecording() }.getOrDefault(false)
 
         return ToolResult.text(
-            "virtual display: $state (log window $windowState, Shizuku $shizuku" +
+            "virtual display: $stateText (log window $windowState, Shizuku $shizuku" +
                 (if (logRecording) ", log recording on" else "") +
                 (if (stepRecording) ", step recording on" else "") + ")",
             JsonObject().apply {
@@ -409,6 +438,7 @@ class VirtualDisplayTool(
                 displayId?.let { addProperty("display_id", it) }
                 size?.let { addProperty("geometry", it) }
                 addProperty("log_window", windowVisible)
+                if (windowUnknown) addProperty("log_window_unknown", true)
                 addProperty("log_recording", logRecording)
                 addProperty("step_recording", stepRecording)
             },
@@ -622,7 +652,9 @@ class VirtualDisplayTool(
 
                 if (recording != null) {
                     ToolResult.text(
-                        "log recording saved: ${recording.title} (${recording.path}, ${recording.lines} lines)",
+                        "log recording saved: ${recording.title} (${recording.path}, " +
+                            "${recording.lines} lines" +
+                            droppedBytesSuffix(recording.droppedBytes) + ")",
                         JsonObject().apply {
                             addProperty("action", "log_record")
                             addProperty("ok", true)
@@ -631,6 +663,9 @@ class VirtualDisplayTool(
                             addProperty("title", recording.title)
                             addProperty("path", recording.path)
                             addProperty("lines", recording.lines)
+                            if (recording.droppedBytes > 0L) {
+                                addProperty("dropped_bytes", recording.droppedBytes)
+                            }
                         },
                     )
                 } else {
@@ -690,6 +725,10 @@ class VirtualDisplayTool(
         ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
         ?: true
 
+    /** `", N bytes dropped"` when a recording lost lines, empty otherwise. */
+    private fun droppedBytesSuffix(droppedBytes: Long): String =
+        if (droppedBytes > 0L) ", $droppedBytes bytes dropped (the buffer was full)" else ""
+
     private suspend fun filter(params: JsonObject): ToolResult {
         val levels = params.jsonArrayOrNull("levels")
             ?.mapNotNull { element -> runCatching { element.asString }.getOrNull() }
@@ -706,12 +745,10 @@ class VirtualDisplayTool(
             caseSensitive = caseSensitive,
         )
 
-        val ok = runCatching { virtualDisplayUseCase.updateFilter(filter) }.getOrDefault(false)
+        val update = runCatching { virtualDisplayUseCase.updateFilter(filter) }
+            .getOrDefault(VirtualDisplayUseCase.FilterUpdate.UNKNOWN)
 
-        // updateFilter() also returns false for a running display whose log window is hidden
-        // (bare display): the filter is stored, only nothing was re-launched
-        val displayRunning = ok ||
-            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull() != null
+        val ok = update == VirtualDisplayUseCase.FilterUpdate.APPLIED
 
         val structured = JsonObject().apply {
             addProperty("action", "filter")
@@ -719,46 +756,89 @@ class VirtualDisplayTool(
             add("levels", JsonArray().apply { levels.forEach { add(it) } })
             query?.let { addProperty("query", it) }
             addProperty("case_sensitive", caseSensitive)
+            addProperty("outcome", update.name.lowercase(Locale.ROOT))
         }
 
-        return when {
-            ok -> ToolResult.text("filter applied to the virtual display log window", structured)
+        return when (update) {
+            VirtualDisplayUseCase.FilterUpdate.APPLIED ->
+                ToolResult.text("filter applied to the virtual display log window", structured)
 
-            displayRunning -> ToolResult.text(
+            // The display runs without a log window: the filter is kept for the next launch
+            VirtualDisplayUseCase.FilterUpdate.STORED_NO_WINDOW -> ToolResult.text(
                 "filter stored for the virtual display; its log window is hidden " +
                     "(use log_window show=true to show it)",
                 structured,
             )
 
-            else -> ToolResult.Error("no virtual display is running")
+            VirtualDisplayUseCase.FilterUpdate.NO_DISPLAY ->
+                ToolResult.Error("no virtual display is running")
+
+            // The privileged query of the window state failed (or the `am start` was refused).
+            // This used to be reported as "the window is hidden", which was a guess, and the
+            // filter was stored as if it had taken effect
+            VirtualDisplayUseCase.FilterUpdate.UNKNOWN -> ToolResult.Error(
+                "could not apply the filter: the log window state on the display could not be " +
+                    "read (Shizuku did not answer). Nothing was changed - try again",
+            )
         }
     }
 
     private suspend fun stop(): ToolResult {
         val wasRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
 
-        virtualDisplayUseCase.stop()
+        val result = virtualDisplayUseCase.stop()
 
-        val saved = logRecorder.lastStoppedRecording
+        // Only a stop that found a session can have saved something: the recorder keeps its last
+        // saved recording, so reading it unconditionally reported an older recording as saved by
+        // this call
+        val saved = logRecorder.lastStoppedRecording?.takeIf { wasRecording }
         // Reported so an agent does not read "no matching lines" for a session that actually
         // failed to write its file
         val writeError = logRecorder.lastWriteError
         val suffix = when {
-            saved != null -> ", log recording saved: ${saved.title} (${saved.lines} lines)"
+            saved != null ->
+                ", log recording saved: ${saved.title} (${saved.lines} lines" +
+                    droppedBytesSuffix(saved.droppedBytes) + ")"
+
             writeError != null -> ", log recording failed: $writeError"
             wasRecording -> ", log recording had no matching lines (nothing saved)"
             else -> ""
         }
 
+        val text = when (result) {
+            VirtualDisplayUseCase.StopResult.Released -> "virtual display stopped$suffix"
+
+            // The lifecycle lock was busy: the in-flight start was told to stop, unwinds itself
+            // and tears the display down. The host state was checked afterwards
+            VirtualDisplayUseCase.StopResult.HandedOff ->
+                "virtual display stopped (an in-flight start was unwound)$suffix"
+
+            // The lock stayed busy and the host could not be confirmed gone: the display may
+            // still be there. Saying "stopped" here is what made a client believe a display was
+            // gone while it was still being created
+            VirtualDisplayUseCase.StopResult.TimedOut ->
+                "stop is pending: another start/stop is still holding the display and the host " +
+                    "could not be confirmed gone. Call action=stop again or check action=status"
+        }
+
         return ToolResult.text(
-            "virtual display stopped$suffix",
+            text,
             JsonObject().apply {
                 addProperty("action", "stop")
-                addProperty("ok", true)
+                addProperty("ok", result != VirtualDisplayUseCase.StopResult.TimedOut)
+                addProperty(
+                    "outcome",
+                    when (result) {
+                        VirtualDisplayUseCase.StopResult.Released -> "released"
+                        VirtualDisplayUseCase.StopResult.HandedOff -> "handed_off"
+                        VirtualDisplayUseCase.StopResult.TimedOut -> "timed_out"
+                    },
+                )
                 if (saved != null) {
                     addProperty("log_recording_saved", true)
                     addProperty("log_recording_title", saved.title)
                     addProperty("log_recording_lines", saved.lines)
+                    if (saved.droppedBytes > 0L) addProperty("dropped_bytes", saved.droppedBytes)
                 }
             },
         )
@@ -805,6 +885,12 @@ class VirtualDisplayTool(
             ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
             ?: true
 
+        // An image that could not be re-encoded is only attached while it is small: a raw
+        // full-size `screencap` PNG is several megabytes, and base64 of that in one JSON answer
+        // either breaks the client or drowns it. The frame is always written to a file, so the
+        // answer can still point at it.
+        val attachImage = inline && !(prepared == null && frame.size > MAX_UNPROCESSED_IMAGE_BYTES)
+
         // Taps are in display pixels while the attached frame is downscaled (720 px):
         // width/height are the display geometry a client has to tap in, the frame's own
         // pixels are reported separately so no one taps using the preview's coordinates
@@ -847,9 +933,16 @@ class VirtualDisplayTool(
         val text = buildString {
             append("captured ").append(frame.size).append(" bytes")
             if (file.isFile) append(" into ").append(file.relativeTo(context.filesDir).path)
-            if (inline) append(" (image attached)")
+            if (attachImage) append(" (image attached)")
             if (prepared == null) {
-                append(" - the frame could not be decoded for preview, the original bytes are attached")
+                append(
+                    if (attachImage) {
+                        " - the frame could not be decoded for preview, the original bytes are attached"
+                    } else {
+                        " - the frame could not be decoded for preview and is too large to attach " +
+                            "as it is; open the file above instead"
+                    },
+                )
             }
             if (geometry == null) {
                 append(" - display geometry unknown, call action=status for width/height before tapping")
@@ -857,8 +950,9 @@ class VirtualDisplayTool(
         }
 
         structured.addProperty("mime_type", mimeType)
+        if (!attachImage && inline) structured.addProperty("image_omitted", true)
 
-        if (!inline) return ToolResult.text(text, structured)
+        if (!attachImage) return ToolResult.text(text, structured)
 
         return ToolResult.Value(
             listOf(
@@ -952,6 +1046,13 @@ class VirtualDisplayTool(
                 result.reason?.let { reason -> append(": ").append(reason) }
             }
 
+            // Steps that ran but failed are reported apart from the ones that worked: ran_steps
+            // used to count a step as soon as it was queued, so a batch whose steps all failed
+            // reported as many "ran" steps as one that worked
+            if (result.failedSteps > 0) {
+                append(" - ").append(result.failedSteps).append(" step(s) failed")
+            }
+
             // Dropped steps are reported instead of vanishing: a script whose wait budget ran out
             // used to look like a script that ran
             if (result.skippedSteps > 0) {
@@ -960,6 +1061,10 @@ class VirtualDisplayTool(
                 if (result.skipReasons.isNotEmpty()) {
                     append(": ").append(result.skipReasons.joinToString("; "))
                 }
+            }
+
+            if (result.droppedWaitMs > 0L) {
+                append(" - ").append(result.droppedWaitMs).append(" ms of waiting was cut")
             }
         }
 
@@ -970,16 +1075,29 @@ class VirtualDisplayTool(
                 addProperty("ok", result.ok)
                 addProperty("steps", actions.size)
                 addProperty("ran_steps", result.ranSteps)
+                addProperty("failed_steps", result.failedSteps)
                 addProperty("skipped_steps", result.skippedSteps)
                 addProperty("wait_budget_exhausted", result.waitBudgetExhausted)
+                if (result.droppedWaitMs > 0L) addProperty("dropped_wait_ms", result.droppedWaitMs)
                 result.reason?.let { reason -> addProperty("reason", reason) }
             },
         )
     }
 
     private suspend fun recordStart(params: JsonObject): ToolResult {
-        if (!recorder.start(params.stringOrNull("name"))) {
-            return ToolResult.Error("a recording is already in progress; call record_stop first")
+        when (recorder.start(params.stringOrNull("name"))) {
+            VirtualDisplayRecordStart.STARTED -> Unit
+
+            VirtualDisplayRecordStart.ALREADY_RECORDING -> return ToolResult.Error(
+                "a recording is already in progress; call record_stop first",
+            )
+
+            // A replay suspends capture, so a recording started now would swallow every step.
+            // Saying so beats reporting "recording $name", which was a recording of nothing
+            VirtualDisplayRecordStart.PLAYBACK_RUNNING -> return ToolResult.Error(
+                "a replay is running: capture is suspended while it runs, so nothing would be " +
+                    "recorded. Wait for it to finish or stop it with record_play_stop",
+            )
         }
 
         val name = recorder.recordingName().orEmpty()
@@ -1158,6 +1276,15 @@ class VirtualDisplayTool(
             return ToolResult.Error("recording $id has no steps to replay")
         }
 
+        // The budget covers what the recording itself needs (its pauses and its steps) instead
+        // of being a flat five minutes: replaying a four-minute recording twice could not finish
+        // in time, and running out was reported as "no running display, or a round failed"
+        val totalEstimateMs = estimateRoundMs(recording, speed) * repeat + (repeat - 1) * intervalMs
+        val budgetMs = playBudgetMs(
+            if (background) MAX_BACKGROUND_PLAY_MS else MAX_FOREGROUND_PLAY_MS,
+            totalEstimateMs,
+        )
+
         if (background) {
             // Check + start under one lock: two concurrent background requests both passed the
             // "is something running" check and the first replay became an unstoppable orphan
@@ -1168,14 +1295,14 @@ class VirtualDisplayTool(
                     return ToolResult.Error("a background replay is already running: ${current.id}")
                 }
 
-                return startBackgroundPlay(id, speed, repeat, intervalMs)
+                return startBackgroundPlay(id, speed, repeat, intervalMs, budgetMs)
             }
         }
 
         // A foreground replay is tracked like a background one and then awaited, so the request
         // still blocks as before - but its Job is now reachable from record_play_stop. Without
         // it the only way to end a long repeat/interval replay was to drop the connection.
-        val play = BackgroundPlay("play-" + System.currentTimeMillis())
+        val play = BackgroundPlay("play-" + System.currentTimeMillis(), background = false)
 
         synchronized(backgroundLock) {
             val current = backgroundPlay
@@ -1187,12 +1314,12 @@ class VirtualDisplayTool(
             }
 
             play.job = backgroundScope.launch {
-                val played = runCatching {
+                val outcome = runCatching {
                     // Same total budget as the background path: a foreground replay must not
                     // keep one MCP request (and the display) busy for hours either
-                    withTimeoutOrNull(MAX_FOREGROUND_PLAY_MS) {
-                        playRecordingUseCase(id, speed, repeat, intervalMs)
-                    } ?: false
+                    withTimeoutOrNull(budgetMs) {
+                        playRecordingUseCase.playDetailed(id, speed, repeat, intervalMs)
+                    }
                 }.onFailure { throwable ->
                     // A cancelled replay must not be reported as "a round failed", and the
                     // cancellation must not be swallowed: rethrowing keeps the Job's state
@@ -1202,9 +1329,12 @@ class VirtualDisplayTool(
 
                         throw throwable
                     }
-                }.getOrDefault(false)
+                }.getOrNull()
 
-                play.success = played
+                play.result = outcome
+                // A null result is the budget running out, not a failing round
+                play.timedOut = outcome == null && !play.cancelled
+                play.success = outcome?.ok == true
                 play.finished = true
             }
 
@@ -1219,18 +1349,30 @@ class VirtualDisplayTool(
             if (!play.finished) play.job?.cancel()
         }
 
+        // The foreground replay is over: keeping its handle made record_play_status describe a
+        // finished foreground replay as a background one ("background replay ... finished ok")
+        synchronized(backgroundLock) {
+            if (backgroundPlay === play) backgroundPlay = null
+        }
+
+        val outcome = play.result
         val played = play.success
 
+        val text = when {
+            played -> "replayed recording $id at ${speed}x" + if (repeat > 1) " x$repeat" else ""
+
+            play.cancelled -> "replay of recording $id was cancelled"
+
+            // A budget overrun is not a failed round: it says how long the replay was allowed to
+            // run, and the recording is still fine
+            play.timedOut -> "replay of recording $id ran out of its time budget of " +
+                "${budgetMs / 1000} s (repeat=$repeat, interval_ms=$intervalMs)"
+
+            else -> "replay failed: " + (outcome?.reason ?: "the round could not run")
+        }
+
         return ToolResult.text(
-            when {
-                played -> "replayed recording $id at ${speed}x" + if (repeat > 1) " x$repeat" else ""
-
-                // The id was validated above, so the remaining reasons are a missing display,
-                // a failed round, or a stop
-                play.cancelled -> "replay of recording $id was cancelled"
-
-                else -> "replay failed (no running display, or a round failed)"
-            },
+            text,
             JsonObject().apply {
                 addProperty("action", "record_play")
                 addProperty("ok", played)
@@ -1238,7 +1380,14 @@ class VirtualDisplayTool(
                 addProperty("speed", speed)
                 addProperty("repeat", repeat)
                 addProperty("interval_ms", intervalMs)
+                addProperty("budget_ms", budgetMs)
                 addProperty("cancelled", play.cancelled)
+                addProperty("timed_out", play.timedOut)
+                play.result?.let { result ->
+                    addProperty("rounds", result.rounds)
+                    result.reason?.let { reason -> addProperty("reason", reason) }
+                    if (result.droppedWaitMs > 0L) addProperty("dropped_wait_ms", result.droppedWaitMs)
+                }
             },
         )
     }
@@ -1248,18 +1397,19 @@ class VirtualDisplayTool(
         speed: Float,
         repeat: Int,
         intervalMs: Long,
+        budgetMs: Long,
     ): ToolResult {
         val play = BackgroundPlay("play-" + System.currentTimeMillis())
 
         play.job = backgroundScope.launch {
-            val played = runCatching {
+            val outcome = runCatching {
                 // Total budget of a background replay: the per-round caps say nothing about how
                 // many rounds run, so repeat=100 with long gaps kept driving the display for
                 // hours after the caller had stopped asking. Running out ends the replay as a
-                // failed one instead of leaving it behind.
-                withTimeoutOrNull(MAX_BACKGROUND_PLAY_MS) {
-                    playRecordingUseCase(recordingId, speed, repeat, intervalMs)
-                } ?: false
+                // timed out one instead of leaving it behind.
+                withTimeoutOrNull(budgetMs) {
+                    playRecordingUseCase.playDetailed(recordingId, speed, repeat, intervalMs)
+                }
             }.onFailure { throwable ->
                 // See recordPlay: a stop/cancel is not a failing round, and the cancellation
                 // itself must keep propagating
@@ -1268,16 +1418,19 @@ class VirtualDisplayTool(
 
                     throw throwable
                 }
-            }.getOrDefault(false)
+            }.getOrNull()
 
-            play.success = played
+            play.result = outcome
+            play.timedOut = outcome == null && !play.cancelled
+            play.success = outcome?.ok == true
             play.finished = true
         }
 
         backgroundPlay = play
 
         return ToolResult.text(
-            "replaying recording $recordingId in the background (task ${play.id})",
+            "replaying recording $recordingId in the background (task ${play.id}, " +
+                "budget ${budgetMs / 1000} s)",
             JsonObject().apply {
                 addProperty("action", "record_play")
                 addProperty("ok", true)
@@ -1286,6 +1439,7 @@ class VirtualDisplayTool(
                 addProperty("recording_id", recordingId)
                 addProperty("repeat", repeat)
                 addProperty("interval_ms", intervalMs)
+                addProperty("budget_ms", budgetMs)
             },
         )
     }
@@ -1293,13 +1447,16 @@ class VirtualDisplayTool(
     private fun recordPlayStatus(): ToolResult {
         val play = backgroundPlay
         val running = play?.job?.isActive == true
+        val kind = if (play?.background == false) "replay" else "background replay"
 
         val text = when {
-            play == null -> "no background replay has been started"
-            running -> "background replay ${play.id} is running"
-            play.success -> "background replay ${play.id} finished ok"
-            play.cancelled -> "background replay ${play.id} was cancelled"
-            else -> "background replay ${play.id} stopped (cancelled or a round failed)"
+            play == null -> "no replay has been started"
+            running -> "$kind ${play.id} is running"
+            play.success -> "$kind ${play.id} finished ok"
+            play.cancelled -> "$kind ${play.id} was cancelled"
+            play.timedOut -> "$kind ${play.id} ran out of its time budget"
+            else -> "$kind ${play.id} stopped (a round failed: " +
+                (play.result?.reason ?: "unknown reason") + ")"
         }
 
         return ToolResult.text(
@@ -1309,9 +1466,12 @@ class VirtualDisplayTool(
                 addProperty("running", running)
                 play?.let { current ->
                     addProperty("task", current.id)
+                    addProperty("background", current.background)
                     addProperty("finished", current.finished)
                     addProperty("success", current.success)
                     addProperty("cancelled", current.cancelled)
+                    addProperty("timed_out", current.timedOut)
+                    current.result?.reason?.let { reason -> addProperty("reason", reason) }
                 }
             },
         )
@@ -1386,12 +1546,61 @@ class VirtualDisplayTool(
         /** Total pause budget of a foreground (blocking) replay: 5 minutes. */
         const val MAX_FOREGROUND_PLAY_MS = 5 * 60 * 1000L
 
+        /**
+         * Ceiling of a replay budget once the recording's own duration is counted in. Thirty
+         * minutes is far more than a replay of a recording can need (the longest recorded pause is
+         * 30 s and a recording holds at most [MAX_REPEAT] rounds), and it keeps a mistyped
+         * `repeat` from pinning the display - and, for a foreground replay, one MCP request -
+         * for hours.
+         */
+        const val MAX_PLAY_BUDGET_MS = 30 * 60 * 1000L
+
+        /**
+         * A replay gets twice what the recording itself needs plus this much slack: a device that
+         * is slower than the recording must not be cut off mid-round, and the budget has to say
+         * "timed out" instead of "a round failed".
+         */
+        const val PLAY_BUDGET_SLACK_MS = 60_000L
+
+        /** Rough cost of one recorded step that spawns a process (`input` / `am start`). */
+        const val REPLAY_STEP_COST_MS = 500L
+
         /** Width of the attached preview; enough to read a log line, small enough to ship. */
         const val MAX_PREVIEW_WIDTH = 720
+
+        /**
+         * A frame that could not be decoded is only attached while it is this small. The raw
+         * bytes of a full-size `screencap` PNG are megabytes; base64 of that in one answer broke
+         * the client. The frame is written to a file either way, so the answer points at it.
+         */
+        const val MAX_UNPROCESSED_IMAGE_BYTES = 512 * 1024
 
         /** How many saved preview frames are kept in the app's files directory. */
         const val PREVIEW_FILES_KEPT = 10
     }
+
+    /**
+     * How long one round of [recording] takes at [speed], from the pauses and the steps that spawn
+     * a process. Used to size the replay budget so a recording longer than the flat budget can be
+     * replayed at all.
+     */
+    private fun estimateRoundMs(recording: VirtualDisplayRecording, speed: Float): Long {
+        val actions = recording.scaleWaits(speed).actions
+
+        return actions.sumOf { action ->
+            if (action is VirtualDisplayAction.Wait) {
+                action.millis.coerceIn(0L, VirtualDisplayUseCase.MAX_WAIT_STEP_MS) + REPLAY_STEP_COST_MS
+            } else {
+                REPLAY_STEP_COST_MS
+            }
+        }
+    }
+
+    /** Replay budget: never less than [base], enough for [totalEstimateMs], never more than the cap. */
+    private fun playBudgetMs(base: Long, totalEstimateMs: Long): Long =
+        (totalEstimateMs * 2 + PLAY_BUDGET_SLACK_MS)
+            .coerceAtLeast(base)
+            .coerceAtMost(MAX_PLAY_BUDGET_MS)
 
     private fun intProp(description: String): JsonObject = JsonObject().apply {
         addProperty("type", "integer")

@@ -192,6 +192,40 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.LogFox" />
 
+        <!-- DEX browser: classes, strings and API references straight out of the dex files of
+             an installed APK. No decompiler. -->
+        <activity
+            android:name=".dex.DexBrowserActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/dex_browser_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Device information page (no permissions needed). -->
+        <activity
+            android:name=".devinfo.DeviceInfoActivity"
+            android:exported="false"
+            android:label="@string/devinfo_title"
+            android:theme="@style/Theme.LogFox" />
+
+        <!-- About / licence page. -->
+        <activity
+            android:name=".about.AboutActivity"
+            android:exported="false"
+            android:label="@string/about_app"
+            android:theme="@style/Theme.LogFox" />
+
+        <!-- Links extracted from the collected logs. -->
+        <activity
+            android:name=".links.LinksActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/links_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.LogFox" />
+
         <receiver android:name=".receiver.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>

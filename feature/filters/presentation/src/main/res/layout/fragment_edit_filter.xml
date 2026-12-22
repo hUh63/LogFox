@@ -196,10 +196,14 @@
                 app:boxCornerRadiusTopStart="10dp"
                 app:endIconMode="clear_text">
 
-                <com.google.android.material.textfield.TextInputEditText
+                <!-- AutoComplete (not a plain edit text): the tag field offers the most frequent
+                     tags of the current log buffer. The adapter is attached by the fragment and
+                     only while the field has focus. -->
+                <com.google.android.material.textfield.MaterialAutoCompleteTextView
                     android:id="@+id/tag_text"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:completionThreshold="1"
                     android:inputType="text"
                     android:maxLines="1" />
             </com.google.android.material.textfield.TextInputLayout>

@@ -41,6 +41,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayApp
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecordStart
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecording
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayScript
@@ -86,6 +87,21 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private lateinit var binding: ActivityVirtualDisplayPreviewBinding
 
     private var captureJob: Job? = null
+
+    /**
+     * True while [startDisplay] is waiting for the use case.
+     *
+     * The placeholder button stayed enabled, so a double tap started two displays: the second
+     * `start()` waited for the lifecycle lock (10-15 s) and then reused or replaced the display
+     * the first one had just deployed, while both coroutines reported their own result.
+     */
+    private var starting = false
+
+    /** Guards [decodeBuffers]/[decodeBufferIndex] against a second decode running at the same time. */
+    private val decodeLock = Any()
+
+    /** Cached SharedPreferences: [prefs] is called on every layout pass of the size dialogs. */
+    private var cachedPrefs: android.content.SharedPreferences? = null
 
     /** True while the host FIFO stream is actively delivering frames. */
     @Volatile
@@ -293,8 +309,20 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // Cancelled explicitly instead of waiting for lifecycleScope to do it in onDestroy: the
+        // capture loop's finally block removes the stream request file over Shizuku, and it has
+        // to run before the next page opens its own stream (with a longer window than the
+        // framework gives a destroyed scope)
+        captureJob?.cancel()
+        streamActive = false
+        starting = false
+
         binding.previewImage.setImageDrawable(null)
-        decodeBuffers.fill(null)
+
+        synchronized(decodeLock) {
+            decodeBuffers.fill(null)
+            decodeBufferIndex = 0
+        }
 
         // The icon cache holds one Drawable per package for as long as the process lives and
         // this page is opened/closed repeatedly; pending requests must not outlive the adapter
@@ -583,10 +611,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         // kept a Shizuku shell + FIFO reader + decoder running in the background. Keep the
         // reference to the cancelled job: clearing it made the next start skip previous.join()
         // and race the old stream cleanup (which deleted the new stream request file)
-        if (!displayRunning) {
-            captureJob = null
-            return
-        }
+        if (!displayRunning) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
 
         captureJob = lifecycleScope.launch {
@@ -794,78 +819,91 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         }
     }
 
-    private fun decodePreview(bytes: ByteArray): Bitmap? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    private fun decodePreview(bytes: ByteArray): Bitmap? = synchronized(decodeLock) {
+        runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
 
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= MAX_PREVIEW_WIDTH) sample *= 2
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= MAX_PREVIEW_WIDTH) sample *= 2
 
-        val targetWidth = (bounds.outWidth / sample).coerceAtLeast(1)
-        val targetHeight = (bounds.outHeight / sample).coerceAtLeast(1)
+            val targetWidth = (bounds.outWidth / sample).coerceAtLeast(1)
+            val targetHeight = (bounds.outHeight / sample).coerceAtLeast(1)
 
-        val slot = decodeBufferIndex
-        val buffer = decodeBuffers[slot]
+            val slot = decodeBufferIndex
+            val buffer = decodeBuffers[slot]
 
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = sample
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sample
 
-            if (buffer != null &&
-                !buffer.isRecycled &&
-                buffer.width == targetWidth &&
-                buffer.height == targetHeight &&
-                buffer.config == Bitmap.Config.ARGB_8888
-            ) {
-                inMutable = true
-                inBitmap = buffer
+                if (buffer != null &&
+                    !buffer.isRecycled &&
+                    buffer.width == targetWidth &&
+                    buffer.height == targetHeight &&
+                    buffer.config == Bitmap.Config.ARGB_8888
+                ) {
+                    inMutable = true
+                    inBitmap = buffer
+                }
             }
-        }
 
-        val decoded = runCatching {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-        }.getOrNull() ?: BitmapFactory.decodeByteArray(
-            bytes,
-            0,
-            bytes.size,
-            BitmapFactory.Options().apply { inSampleSize = sample },
-        )
+            val decoded = runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            }.getOrNull() ?: BitmapFactory.decodeByteArray(
+                bytes,
+                0,
+                bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )
 
-        if (decoded != null && decoded.config == Bitmap.Config.ARGB_8888) {
-            decodeBuffers[slot] = decoded
-            decodeBufferIndex = 1 - slot
-        }
+            if (decoded != null && decoded.config == Bitmap.Config.ARGB_8888) {
+                decodeBuffers[slot] = decoded
+                decodeBufferIndex = 1 - slot
+            }
 
-        decoded
-    }.getOrNull()
+            decoded
+        }.getOrNull()
+    }
 
     // ---------------------------------------------------------------------------------------
     // Display lifecycle
     // ---------------------------------------------------------------------------------------
 
     private fun startDisplay() {
+        // A second tap while the first start is still deploying (10-15 s) must not run a second
+        // start: both would fight for the lifecycle lock and the display would be created twice
+        if (starting) return
+
+        starting = true
+        binding.placeholderButton.isEnabled = false
         binding.statusText.text = getString(Strings.virtual_display_starting)
 
         lifecycleScope.launch {
-            val filter = safely { virtualDisplayUseCase.currentFilter() }
-                .getOrDefault(VirtualDisplayFilter.NONE)
+            try {
+                val filter = safely { virtualDisplayUseCase.currentFilter() }
+                    .getOrDefault(VirtualDisplayFilter.NONE)
 
-            when (val result = safely { virtualDisplayUseCase.start(filter) }.getOrNull()) {
-                is VirtualDisplayUseCase.Result.Ready -> onDisplayStarted(result.displayId)
+                when (val result = safely { virtualDisplayUseCase.start(filter) }.getOrNull()) {
+                    is VirtualDisplayUseCase.Result.Ready -> onDisplayStarted(result.displayId)
 
-                is VirtualDisplayUseCase.Result.Failed -> {
-                    restoreNotRunningStatus()
-                    toast(getString(Strings.virtual_display_failed, result.message))
+                    is VirtualDisplayUseCase.Result.Failed -> {
+                        restoreNotRunningStatus()
+                        toast(getString(Strings.virtual_display_failed, result.message))
+                    }
+
+                    is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
+                        restoreNotRunningStatus()
+                        toast(getString(Strings.virtual_display_shizuku_unavailable))
+                    }
+
+                    null -> {
+                        restoreNotRunningStatus()
+                        toast(getString(Strings.virtual_display_failed, "unknown"))
+                    }
                 }
-
-                is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
-                    restoreNotRunningStatus()
-                    toast(getString(Strings.virtual_display_shizuku_unavailable))
-                }
-
-                null -> {
-                    restoreNotRunningStatus()
-                    toast(getString(Strings.virtual_display_failed, "unknown"))
-                }
+            } finally {
+                starting = false
+                binding.placeholderButton.isEnabled = true
             }
         }
     }
@@ -948,9 +986,25 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         streamActive = false
 
         lifecycleScope.launch {
-            safely { virtualDisplayUseCase.stop() }
+            // stop() reports how it ended: a stop that could not take the lifecycle lock in time
+            // used to return silently, so the page said "stopped" for a display a start was still
+            // creating
+            val result = safely { virtualDisplayUseCase.stop() }.getOrNull()
+
             onDisplayStopped()
-            toast(getString(Strings.virtual_display_stopped))
+            toast(
+                getString(
+                    when (result) {
+                        VirtualDisplayUseCase.StopResult.TimedOut ->
+                            Strings.virtual_display_stop_timed_out
+
+                        VirtualDisplayUseCase.StopResult.HandedOff ->
+                            Strings.virtual_display_stop_handed_off
+
+                        else -> Strings.virtual_display_stopped
+                    },
+                ),
+            )
         }
     }
 
@@ -1247,14 +1301,20 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         getString(Strings.virtual_display_record_empty)
                     }
                 } else {
-                    val started = recorder.start(null)
+                    when (recorder.start(null)) {
+                        VirtualDisplayRecordStart.STARTED ->
+                            getString(Strings.virtual_display_record_started)
 
-                    if (started) {
-                        getString(Strings.virtual_display_record_started)
-                    } else {
                         // Recording is already active elsewhere (MCP / another screen): say so
                         // instead of claiming a recording this page did not start
-                        getString(Strings.virtual_display_record_busy)
+                        VirtualDisplayRecordStart.ALREADY_RECORDING ->
+                            getString(Strings.virtual_display_record_busy)
+
+                        // A replay holds capture suspended, so every step of this recording would
+                        // have been dropped while the toast said "recording started". Saying it
+                        // cannot be started now is the only honest answer.
+                        VirtualDisplayRecordStart.PLAYBACK_RUNNING ->
+                            getString(Strings.virtual_display_record_playback_busy)
                     }
                 }
             }
@@ -1422,7 +1482,16 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     // Preview size
     // ---------------------------------------------------------------------------------------
 
-    private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    /**
+     * The activity's preferences, resolved once.
+     *
+     * `getSharedPreferences` goes through the ContextImpl cache on every call; the size dialogs
+     * and `restorePreviewSize` (called from `onCreate` and on every rotation) asked for it again
+     * and again. The instance is a process-wide singleton inside the framework, so caching it for
+     * the activity's lifetime cannot go stale.
+     */
+    private fun prefs(): android.content.SharedPreferences =
+        cachedPrefs ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also { cachedPrefs = it }
 
     private fun restorePreviewSize() {
         val p = prefs()

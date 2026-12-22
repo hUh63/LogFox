@@ -576,6 +576,25 @@ class NotesTool(
         )
     }
 
+    /**
+     * Rejects a note that is over the size limits.
+     *
+     * @return the error to answer with, or `null` when the note is acceptable
+     */
+    private fun validateNoteSize(title: String, body: String): ToolResult? = when {
+        title.length > MAX_TITLE_CHARS -> ToolResult.Error(
+            "title is limited to $MAX_TITLE_CHARS characters (got ${title.length})",
+            badRequest = true,
+        )
+
+        body.length > MAX_BODY_CHARS -> ToolResult.Error(
+            "body is limited to $MAX_BODY_CHARS characters (got ${body.length})",
+            badRequest = true,
+        )
+
+        else -> null
+    }
+
     private suspend fun create(params: JsonObject): ToolResult {
         val title = params.stringOrNull("title").orEmpty().trim()
         val body = params.stringOrNull("body").orEmpty()
@@ -583,6 +602,10 @@ class NotesTool(
         if (title.isEmpty() && body.isBlank()) {
             return ToolResult.Error("title or body is required for action=create.")
         }
+
+        // No upper bound used to mean that one tool call could store a multi-megabyte note in
+        // SQLite (and every later listing/search had to page it)
+        validateNoteSize(title, body)?.let { return it }
 
         val id = withContext(Dispatchers.IO) {
             saveNoteUseCase(id = null, title = title, body = body)
@@ -611,6 +634,8 @@ class NotesTool(
         val title = params.stringOrNull("title") ?: existing.title
         val body = params.stringOrNull("body") ?: existing.body
 
+        validateNoteSize(title, body)?.let { return it }
+
         withContext(Dispatchers.IO) { saveNoteUseCase(id, title, body) }
 
         Timber.d("MCP notes/update: id=$id")
@@ -628,6 +653,21 @@ class NotesTool(
         val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
             ?: return ToolResult.Error("'id' is required for action=delete.")
 
+        // Check first: the delete used to answer "note deleted" for an id that never existed
+        // (a typo or a note deleted twice looked like success)
+        val existing = withContext(Dispatchers.IO) { getNoteOnceUseCase(id) }
+
+        if (existing == null) {
+            return ToolResult.text(
+                "No note with id=$id.",
+                JsonObject().apply {
+                    addProperty("action", ACTION_DELETE)
+                    addProperty("id", id)
+                    addProperty("deleted", false)
+                },
+            )
+        }
+
         withContext(Dispatchers.IO) { deleteNoteByIdUseCase(id) }
 
         Timber.d("MCP notes/delete: id=$id")
@@ -637,6 +677,7 @@ class NotesTool(
             JsonObject().apply {
                 addProperty("action", ACTION_DELETE)
                 addProperty("id", id)
+                addProperty("deleted", true)
             },
         )
     }
@@ -671,10 +712,14 @@ class NotesTool(
         private const val MAX_COUNT = 500
 
         /** Rows per SQLite page while a time window is applied. */
-        private const val SCAN_PAGE = 100
+        private const val SCAN_PAGE = 500
 
-        /** Upper bound of rows a filtered listing may look at (8 pages of 100). */
-        private const val MAX_SCAN_ROWS = 800
+        /** Upper bound of rows a filtered listing may look at (4 pages of 500). */
+        private const val MAX_SCAN_ROWS = 2_000
+
+        /** A note is a note, not a log dump. */
+        private const val MAX_TITLE_CHARS = 200
+        private const val MAX_BODY_CHARS = 64 * 1024
     }
 }
 

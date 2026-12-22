@@ -304,6 +304,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 LogsSideEffect.ExportLogsTo(
                     uri = command.uri,
                     lines = state.pendingExportLines ?: state.selectedLines(),
+                    options = command.options,
                 ),
             )
         }
@@ -331,12 +332,19 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                     uri = command.uri,
                     // "Save current logs" means what the list shows, not the whole buffer
                     lines = state.pendingSaveCurrentLines ?: state.visibleLogs(),
+                    options = command.options,
                 ),
             )
         }
 
         is LogsCommand.ExportFailed -> {
             state.withSideEffects(LogsSideEffect.ShowExportFailed)
+        }
+
+        is LogsCommand.ExportFinished -> {
+            // Nothing changed in the state: the report (lines / size / destination) is a pure
+            // UI side effect
+            state.withSideEffects(LogsSideEffect.ShowExportSucceeded(uri = command.uri, result = command.result))
         }
 
         is LogsCommand.ShareLogsAsText -> {

@@ -44,6 +44,7 @@ import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -87,6 +88,14 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
          * the IO thread.
          */
         const val BUFFER_FLUSH_BYTES = 64 * 1024
+
+        /**
+         * Hard limit of the pending buffer. It is only ever reached when the file cannot be
+         * written (the flush ticker retries and gives up after [FLUSH_ATTEMPTS]), but in that
+         * window the buffer used to grow without bound. 2 MB is about a minute of a chatty log:
+         * enough to ride out a slow flush, small enough to stay harmless in memory.
+         */
+        const val MAX_PENDING_BYTES = 2 * 1024 * 1024
 
         /**
          * Longest a byte may sit in the buffer. A single line logged while the buffer is nearly
@@ -159,15 +168,40 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     @Volatile
     private var needsFinalize = false
 
+    /**
+     * Filter the running session records, so [start] can tell a repeat of the same request from a
+     * change of filter.
+     */
+    private var recordingFilter: VirtualDisplayFilter = VirtualDisplayFilter.NONE
+
+    /**
+     * Bytes dropped because [pending] hit [MAX_PENDING_BYTES]. Reported through
+     * [VirtualDisplayLogRecording.droppedBytes]: a recording that lost lines is still saved, but
+     * it is not complete and must not be presented as if it were.
+     */
+    private val droppedBytesValue = AtomicLong(0L)
+
+    override val droppedBytes: Long get() = droppedBytesValue.get()
+
     override suspend fun start(filter: VirtualDisplayFilter): Boolean = sessionMutex.withLock {
         if (stateValue.value == VirtualDisplayLogRecordingState.RECORDING) {
-            if (!needsFinalize) return true
-
-            // The previous session failed without finishing its cleanup (its coroutine was
-            // cancelled before it could take the lock): finalize it now and start fresh instead
-            // of returning true for a session that no longer exists.
-            needsFinalize = false
-            finalizeAfterFailureLocked()
+            if (needsFinalize) {
+                // The previous session failed without finishing its cleanup (its coroutine was
+                // cancelled before it could take the lock): finalize it now and start fresh
+                // instead of returning true for a session that no longer exists.
+                needsFinalize = false
+                finalizeAfterFailureLocked()
+            } else if (filter == recordingFilter) {
+                return true
+            } else {
+                // The session that is running records the *old* filter. Returning true here kept
+                // it running with that filter, so the caller was told "recording with this
+                // filter" and got lines that filter would have dropped. The running session is
+                // finalized and saved (exactly like a stop) and a new one starts with the
+                // requested filter.
+                Log.i(TAG, "log recording filter changed, finalizing the running session")
+                stopLocked()
+            }
         }
 
         try {
@@ -199,6 +233,8 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 
                 writtenLines = 0
                 writtenBytes = 0L
+                droppedBytesValue.set(0L)
+                recordingFilter = filter
                 stateValue.value = VirtualDisplayLogRecordingState.RECORDING
                 recordingJob = scope.launch {
                     var failure: Throwable? = null
@@ -252,23 +288,42 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         private set
 
     override suspend fun stop(): VirtualDisplayLogRecording? = withContext(NonCancellable) {
+        // Reset at the entry of the stop, not at the entry of the start: [lastWriteError] is what
+        // a caller reads right after stop() to tell "nothing matched" from "the file could not be
+        // written", and the failure of an *earlier* session used to be reported again for this
+        // one - a session that had nothing to record was reported as a write failure.
+        lastWriteError = null
+
+        sessionMutex.withLock { stopLocked() }
+    }
+
+    /**
+     * Body of [stop] with [sessionMutex] already held (also used by [start] when the session
+     * that is running was recorded with a different filter and has to be finalized first).
+     */
+    private suspend fun stopLocked(): VirtualDisplayLogRecording? {
+        val file = recordingFile
+        if (file == null && stateValue.value != VirtualDisplayLogRecordingState.RECORDING) {
+            // Nothing was running: this call has nothing to say and must not clear
+            // [lastStoppedRecording]. It used to, so a stop that came right after the automatic
+            // one (the display going away, then the user's own stop) erased the recording the
+            // first stop had just saved and the caller reported "no recording".
+            return null
+        }
+
+        // A session ends here: whatever comes out of it below is the new last stopped recording
         lastStoppedRecording = null
-        sessionMutex.withLock {
-            val file = recordingFile
-            if (file == null && stateValue.value != VirtualDisplayLogRecordingState.RECORDING) {
-                return@withLock null
-            }
 
-            val job = recordingJob
-            recordingJob = null
-            // Wait for the collector (and any in-flight append) to actually finish before the row is
-            // inserted: the row must not point at a file that is still being written
-            runCatching { job?.cancelAndJoin() }
+        val job = recordingJob
+        recordingJob = null
+        // Wait for the collector (and any in-flight append) to actually finish before the row is
+        // inserted: the row must not point at a file that is still being written
+        runCatching { job?.cancelAndJoin() }
 
-            // Buffered bytes reach the file here, and the file descriptor is fsynced before the
-            // row below points at it: a crash right after stop() used to leave a recording the
-            // database listed but with its tail (or all of it) still in the page cache
-            if (!flushAndClose()) lastWriteError = WRITE_FAILED_MESSAGE
+        // Buffered bytes reach the file here, and the file descriptor is fsynced before the
+        // row below points at it: a crash right after stop() used to leave a recording the
+        // database listed but with its tail (or all of it) still in the page cache
+        if (!flushAndClose()) lastWriteError = WRITE_FAILED_MESSAGE
 
         try {
             withContext(ioDispatcher) {
@@ -298,6 +353,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     title = title,
                     path = target.absolutePath,
                     lines = lines,
+                    droppedBytes = droppedBytesValue.get(),
                 ).also { lastStoppedRecording = it }
             }
         } finally {
@@ -320,7 +376,6 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             // second failure)
             needsFinalize = false
             stateValue.value = VirtualDisplayLogRecordingState.IDLE
-        }
         }
     }
 
@@ -550,8 +605,40 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             // give up on the session
             if (pending.size() >= BUFFER_FLUSH_BYTES) flushLocked()
 
+            // Hard limit: while the file cannot be written the buffer grew without any bound
+            // (a chatty log fills it in a second), and an OOM of the whole app is a worse answer
+            // than a recording that is missing the oldest lines. What is dropped is counted and
+            // reported with the recording.
+            if (pending.size() > MAX_PENDING_BYTES) trimPendingLocked()
+
             true
         }
+    }
+
+    /**
+     * Drops the oldest bytes of [pending] down to [MAX_PENDING_BYTES], cutting at a line
+     * boundary when there is one so no half line is kept or counted. Caller must hold [writeLock].
+     */
+    private fun trimPendingLocked() {
+        val all = pending.toByteArray()
+        val excess = all.size - MAX_PENDING_BYTES
+
+        if (excess <= 0) return
+
+        var start = excess
+
+        // Keep whole lines: skip to just past the next newline (never past the end)
+        while (start < all.size && all[start] != '\n'.code.toByte()) start++
+
+        if (start < all.size) start++
+
+        pending.reset()
+
+        if (start < all.size) pending.write(all, start, all.size - start)
+
+        droppedBytesValue.addAndGet(start.toLong())
+
+        Log.w(TAG, "dropped $start bytes of the virtual display log recording: the buffer is full")
     }
 
     /** Writes [pending] to the file. Caller must hold [writeLock]. */

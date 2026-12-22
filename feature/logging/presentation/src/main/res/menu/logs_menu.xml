@@ -152,6 +152,22 @@
                 android:id="@+id/crash_selfcheck_item"
                 android:title="@string/crash_selfcheck_title"
                 app:showAsAction="never" />
+            <item
+                android:id="@+id/dex_browser_item"
+                android:title="@string/dex_browser_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/links_item"
+                android:title="@string/links_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/device_info_item"
+                android:title="@string/devinfo_title"
+                app:showAsAction="never" />
+            <item
+                android:id="@+id/about_item"
+                android:title="@string/about_app"
+                app:showAsAction="never" />
             <!-- No icon: a bare text row in the overflow menu, the icon is what made this
                  entry look different from the rest of the group for no reason -->
             <item

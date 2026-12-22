@@ -18,6 +18,7 @@ internal class CrashesReducer @Inject constructor() : Reducer<CrashesState, Cras
             crashes = command.crashes,
             currentSort = command.sortType,
             sortInReversedOrder = command.sortInReversedOrder,
+            loaded = true,
         ).noSideEffects()
 
         is CrashesCommand.SearchedCrashesLoaded -> state.copy(
@@ -47,6 +48,14 @@ internal class CrashesReducer @Inject constructor() : Reducer<CrashesState, Cras
 
         is CrashesCommand.ClearCrashes -> state.withSideEffects(
             CrashesSideEffect.ClearAllCrashes,
+        )
+
+        is CrashesCommand.SyncDropbox -> state.withSideEffects(
+            CrashesSideEffect.SyncDropboxCrashes,
+        )
+
+        is CrashesCommand.ShowMessage -> state.withSideEffects(
+            CrashesSideEffect.ShowMessage(command.text),
         )
 
         is CrashesCommand.CheckAppDisabled -> state.withSideEffects(

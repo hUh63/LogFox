@@ -126,6 +126,11 @@ class PcapAnalyzer @Inject constructor() {
         val recordHeader = ByteArray(16)
 
         while (true) {
+            // Checked on every record, not only every [PROGRESS_EVERY] packets: the records that
+            // end the import (a truncated one, a corrupt length) used to leave through a `break`
+            // without ever reaching the check below
+            context.ensureActive()
+
             if (collector.packets >= limits.maxPackets) {
                 collector.notes.add("stopped after ${limits.maxPackets} packets")
                 collector.stoppedEarly = true
@@ -201,8 +206,18 @@ class PcapAnalyzer @Inject constructor() {
         var collector: Collector? = null
         val interfaceScales = ArrayList<Double>()
         val interfaceSnaplens = ArrayList<Int>()
-        val danglingNotes = ArrayList<String>()
+
+        /**
+         * One parser per described interface: a capture with several interfaces (or with several
+         * sections, each with its own interface table) can mix link types, and reading a packet
+         * with the parser of another interface decodes noise as a packet.
+         */
+        val interfaceParsers = ArrayList<PcapPacketParser>()
+        val danglingNotes = NoteBuffer()
         var stoppedEarly = false
+
+        /** Sections (a pcapng concatenation of captures) seen so far. */
+        var sections = 0
 
         val blockHeader = ByteArray(8)
 
@@ -210,7 +225,16 @@ class PcapAnalyzer @Inject constructor() {
         // the first pass through the loop only has its length left to read
         var firstBlock = true
 
+        // Packet count of the last progress report. Reported from the top of the loop instead of
+        // the bottom: a skipped block (a `continue` for a section header, a short interface
+        // description or a malformed packet block) used to jump over both the cancellation check
+        // and the progress callback, so a capture made of blocks that are skipped stayed
+        // uncancellable until the whole file was read
+        var reportedPackets = -1
+
         while (true) {
+            context.ensureActive()
+
             val packets = collector?.packets ?: 0
 
             if (packets >= limits.maxPackets) {
@@ -225,6 +249,12 @@ class PcapAnalyzer @Inject constructor() {
                 stoppedEarly = true
 
                 break
+            }
+
+            if (collector != null && packets != reportedPackets && packets % PROGRESS_EVERY == 0) {
+                reportedPackets = packets
+
+                onProgress?.invoke(PcapProgress(stream.count, packets, fileSize))
             }
 
             val headerRead: Int
@@ -289,6 +319,17 @@ class PcapAnalyzer @Inject constructor() {
                     break
                 }
 
+                // A section has its own interface table and its own link type: the tables of the
+                // previous section must not be used to read the blocks of this one - an interface
+                // id is only an index into the *current* section's descriptions, so a stale entry
+                // reads a packet with another interface's link type, timestamp resolution and
+                // snaplen. The collector itself is kept: it is what the whole file counts into.
+                interfaceScales.clear()
+                interfaceSnaplens.clear()
+                interfaceParsers.clear()
+
+                sections++
+
                 continue
             }
 
@@ -316,9 +357,14 @@ class PcapAnalyzer @Inject constructor() {
                     interfaceScales.add(readInterfaceScale(body, little))
                     interfaceSnaplens.add(u32(body, 4, little).toInt())
 
-                    if (collector == null) {
-                        val parser = PcapPacketParser(linkType)
+                    val parser = PcapPacketParser(linkType)
 
+                    if (collector == null) {
+                        // The link type of the first interface is what the summary reports, and an
+                        // unsupported one is what the whole import is refused for. A *later*
+                        // interface of a capture that is being read fine is not a reason to fail:
+                        // its parser answers `null` for every packet, so they are counted as
+                        // unreadable instead of being decoded as something they are not.
                         if (!parser.isSupported()) {
                             throw PcapImportException(
                                 "unsupported link type $linkType in the interface description",
@@ -340,6 +386,9 @@ class PcapAnalyzer @Inject constructor() {
 
                         collector = created
                     }
+
+                    // Position matters: an interface id is an index into this list
+                    interfaceParsers.add(parser)
                 }
 
                 PCAPNG_ENHANCED_PACKET -> {
@@ -359,7 +408,11 @@ class PcapAnalyzer @Inject constructor() {
                     val low = u32(body, 8, little)
                     val capturedLength = u32(body, 12, little).toInt()
 
-                    if (capturedLength < 0 || 20 + capturedLength > body.size) {
+                    // `20 + capturedLength` overflowed to a negative number for a length field
+                    // above Int.MAX_VALUE, which passed the size check and then blew up (or read
+                    // garbage) in copyOfRange: the sum is only ever compared, so it is done as a
+                    // subtraction of what actually holds the packet
+                    if (capturedLength < 0 || capturedLength > body.size - PCAPNG_EPB_HEADER_BYTES) {
                         active.notes.add("a packet claims $capturedLength bytes it does not hold")
 
                         continue
@@ -368,9 +421,17 @@ class PcapAnalyzer @Inject constructor() {
                     val scale = interfaceScales.getOrElse(interfaceId) { DEFAULT_SCALE_MS }
                     val timestampMs = (((high shl 32) or low).toDouble() * scale).toLong()
 
+                    // The interface the packet belongs to names the link type it was captured
+                    // with; an id with no description of its own falls back to the first one
+                    val parser = interfaceParsers.getOrNull(interfaceId) ?: active.parser
+
                     active.onPacket(
                         timestampMs = timestampMs,
-                        packet = body.copyOfRange(20, 20 + capturedLength),
+                        packet = body.copyOfRange(
+                            PCAPNG_EPB_HEADER_BYTES,
+                            PCAPNG_EPB_HEADER_BYTES + capturedLength,
+                        ),
+                        parser = parser,
                     )
                 }
 
@@ -388,20 +449,13 @@ class PcapAnalyzer @Inject constructor() {
                     active.onPacket(
                         timestampMs = UNKNOWN_TIMESTAMP,
                         packet = body.copyOfRange(4, 4 + capturedLength),
+                        parser = interfaceParsers.firstOrNull() ?: active.parser,
                     )
                 }
 
                 else -> {
                     // Statistics, name resolution, custom blocks: nothing to read, already skipped
                 }
-            }
-
-            val active = collector
-
-            if (active != null && active.packets % PROGRESS_EVERY == 0) {
-                context.ensureActive()
-
-                onProgress?.invoke(PcapProgress(stream.count, active.packets, fileSize))
             }
         }
 
@@ -410,6 +464,8 @@ class PcapAnalyzer @Inject constructor() {
         val active = collector ?: throw PcapImportException(
             "not a pcapng capture: no interface description was found",
         )
+
+        if (sections > 1) active.notes.add("the capture has $sections sections")
 
         active.notes.addAll(danglingNotes)
         if (stoppedEarly) active.stoppedEarly = true
@@ -475,7 +531,7 @@ class PcapAnalyzer @Inject constructor() {
 
         private val addresses = HashSet<String>()
 
-        val notes = ArrayList<String>()
+        val notes = NoteBuffer()
 
         var packets = 0
 
@@ -493,7 +549,11 @@ class PcapAnalyzer @Inject constructor() {
         private var firstTimestampMs = 0L
         private var lastTimestampMs = 0L
 
-        fun onPacket(timestampMs: Long, packet: ByteArray) {
+        fun onPacket(
+            timestampMs: Long,
+            packet: ByteArray,
+            parser: PcapPacketParser = this.parser,
+        ) {
             packets++
 
             if (timestampMs > 0) {
@@ -518,16 +578,18 @@ class PcapAnalyzer @Inject constructor() {
 
             if (ip.truncated) truncatedPackets++
 
-            // A non-first fragment has no L4 header to read: it is counted, never reassembled
+            // A fragmented datagram is counted per fragment. Only its first fragment carries the
+            // transport header: the ones behind it are dropped, and no reassembly is attempted,
+            // so the first fragment is read as the (prefix of the) L4 segment it is
             if (ip.fragmented) {
                 fragments++
 
-                return
+                if (ip.nonFirstFragment) return
             }
 
             when (ip.protocol) {
-                PROTOCOL_TCP -> onTcp(timestampMs, packet, ip)
-                PROTOCOL_UDP -> onUdp(timestampMs, packet, ip)
+                PROTOCOL_TCP -> onTcp(timestampMs, packet, ip, parser)
+                PROTOCOL_UDP -> onUdp(timestampMs, packet, ip, parser)
                 else -> otherPackets++
             }
         }
@@ -581,7 +643,12 @@ class PcapAnalyzer @Inject constructor() {
             )
         }
 
-        private fun onTcp(timestampMs: Long, packet: ByteArray, ip: PcapPacketParser.IpPacket) {
+        private fun onTcp(
+            timestampMs: Long,
+            packet: ByteArray,
+            ip: PcapPacketParser.IpPacket,
+            parser: PcapPacketParser,
+        ) {
             val header = parser.readTcp(packet, ip.l4Offset, ip.l4Length)
 
             if (header == null) {
@@ -604,7 +671,12 @@ class PcapAnalyzer @Inject constructor() {
             )
         }
 
-        private fun onUdp(timestampMs: Long, packet: ByteArray, ip: PcapPacketParser.IpPacket) {
+        private fun onUdp(
+            timestampMs: Long,
+            packet: ByteArray,
+            ip: PcapPacketParser.IpPacket,
+            parser: PcapPacketParser,
+        ) {
             val header = parser.readUdp(packet, ip.l4Offset, ip.l4Length)
 
             if (header == null) {
@@ -640,6 +712,68 @@ class PcapAnalyzer @Inject constructor() {
             ) ?: return
 
             dns.add(record)
+        }
+    }
+
+    /**
+     * The notes a summary carries, bounded.
+     *
+     * A capture is external input and every bound that is hit is reported as a note: a file made
+     * of millions of blocks that are each too short appended a note *per block*, i.e. an
+     * unbounded list of identical strings for a file that produced nothing (the notes then
+     * travelled into the result, into the summary row and into the MCP answer). Identical notes
+     * are therefore counted instead of repeated, and the number of distinct notes is capped.
+     */
+    private class NoteBuffer {
+
+        private val counts = LinkedHashMap<String, Int>()
+
+        private var dropped = 0
+
+        fun add(message: String) {
+            val existing = counts[message]
+
+            if (existing != null) {
+                counts[message] = existing + 1
+
+                return
+            }
+
+            if (counts.size >= MAX_NOTES) {
+                dropped++
+
+                return
+            }
+
+            counts[message] = 1
+        }
+
+        fun addAll(other: NoteBuffer) {
+            other.counts.forEach { (message, count) -> repeat(count) { add(message) } }
+
+            dropped += other.dropped
+        }
+
+        fun clear() {
+            counts.clear()
+            dropped = 0
+        }
+
+        fun toList(): List<String> {
+            val result = ArrayList<String>(counts.size + 1)
+
+            counts.forEach { (message, count) ->
+                result.add(if (count > 1) "$message (x$count)" else message)
+            }
+
+            if (dropped > 0) result.add("$dropped further notes were dropped")
+
+            return result
+        }
+
+        private companion object {
+            /** Distinct notes one summary keeps; the rest is counted in one trailing note. */
+            const val MAX_NOTES = 8
         }
     }
 
@@ -768,6 +902,9 @@ class PcapAnalyzer @Inject constructor() {
 
         const val PCAPNG_OPTION_END = 0
         const val PCAPNG_OPTION_IF_TSRESOL = 9
+
+        /** Interface id, timestamp and captured length in front of the packet of an EPB. */
+        const val PCAPNG_EPB_HEADER_BYTES = 20
 
         /** Microseconds: the pcapng default. */
         const val DEFAULT_SCALE_MS = 1e-3

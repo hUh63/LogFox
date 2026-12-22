@@ -1,0 +1,333 @@
+package com.f0x1d.logfox.dex
+
+import kotlinx.coroutines.CancellationException
+import java.io.File
+import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * The parsed view of the APKs LogFox has looked at, cached by path + size + mtime.
+ *
+ * Why a cache: the browser re-renders on every keystroke and the MCP tools are polled in loops,
+ * and parsing a 20 MB APK takes a second or two. Why only two entries: a snapshot holds every
+ * class name, the API reference index and the header of each dex - a few MB - and the device
+ * this runs on is a phone. Two entries cover the "open a package, peek at another, come back"
+ * pattern without letting the cache grow with the number of installed apps.
+ *
+ * All the heavy calls are blocking and meant to be run on `Dispatchers.IO`/`Default` by the
+ * caller; nothing here touches the main thread on its own.
+ */
+@Singleton
+class DexApkIndex @Inject constructor() {
+
+    private val lock = Any()
+
+    private val snapshots = ArrayList<DexApkSnapshot>(CACHE_ENTRIES)
+
+    /**
+     * Returns the index of [apkFile], parsing it when it is not cached yet.
+     *
+     * [onProgress] is called from the parsing thread once per dex entry (and not at all when the
+     * snapshot is already cached).
+     *
+     * Blocking: run it off the main thread.
+     */
+    fun snapshot(
+        apkFile: File,
+        limits: DexLimits = DexLimits.Default,
+        onProgress: (DexScanProgress) -> Unit = {},
+    ): DexApkSnapshot {
+        val key = cacheKey(apkFile)
+
+        synchronized(lock) {
+            for (cached in snapshots) {
+                if (cached.cacheKey == key) return cached
+            }
+        }
+
+        val started = System.currentTimeMillis()
+        val scan = DexFileParser.forEachDex(apkFile, limits, onProgress)
+        val snapshot = DexApkSnapshot(
+            cacheKey = key,
+            apkPath = apkFile.absolutePath,
+            apkSize = apkFile.length(),
+            apkModifiedMs = apkFile.lastModified(),
+            dexNames = scan.dexNames,
+            dexBytes = scan.dexBytes,
+            classes = scan.classes,
+            apiRefs = scan.apiRefs,
+            methodCount = scan.methodCount,
+            fieldCount = scan.fieldCount,
+            stringCount = scan.stringCount,
+            nativeLibs = scan.nativeLibs,
+            notes = scan.notes,
+            truncated = scan.truncated,
+            elapsedMs = System.currentTimeMillis() - started,
+        )
+
+        synchronized(lock) {
+            snapshots.removeAll { cached -> cached.cacheKey == key }
+            snapshots.add(0, snapshot)
+
+            while (snapshots.size > CACHE_ENTRIES) snapshots.removeAt(snapshots.size - 1)
+        }
+
+        return snapshot
+    }
+
+    /** Drops the cached index of one APK. */
+    fun forget(apkFile: File) {
+        val key = cacheKey(apkFile)
+
+        synchronized(lock) {
+            snapshots.removeAll { cached -> cached.cacheKey == key }
+        }
+    }
+
+    private fun cacheKey(apkFile: File): String =
+        apkFile.absolutePath + "|" + apkFile.length() + "|" + apkFile.lastModified()
+
+    /**
+     * Reads the members of one class: the dex entry is read again and one `class_data_item` is
+     * walked. Blocking, run it off the main thread.
+     */
+    fun classMembers(
+        snapshot: DexApkSnapshot,
+        dexName: String,
+        classDataOff: Int,
+        limits: DexLimits = DexLimits.Default,
+    ): DexClassMembers {
+        if (classDataOff <= 0) {
+            return DexClassMembers(methods = emptyList(), fields = emptyList(), truncated = false)
+        }
+
+        val bytes = DexFileParser.readDexEntry(File(snapshot.apkPath), dexName, limits)
+            ?: return DexClassMembers(methods = emptyList(), fields = emptyList(), truncated = false)
+
+        return try {
+            DexFileParser.parseClassMembers(bytes, classDataOff, limits)
+        } catch (error: DexFormatException) {
+            DexClassMembers(methods = emptyList(), fields = emptyList(), truncated = true)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        }
+    }
+
+    /**
+     * Searches the string tables of [apkFile] for the strings [accept] returns true for.
+     *
+     * One string is decoded at a time and the walk stops at [limit] hits, so the cost does not
+     * depend on how many strings the APK holds - only on how long its tables are. Blocking,
+     * run it off the main thread.
+     */
+    fun searchStrings(
+        apkFile: File,
+        limit: Int,
+        maxLength: Int,
+        limits: DexLimits = DexLimits.Default,
+        accept: (String) -> Boolean,
+    ): DexStringSearchResult {
+        val cappedLimit = limit.coerceIn(1, MAX_RESULTS)
+        val cappedLength = maxLength.coerceIn(8, limits.maxStringChars)
+        val matches = ArrayList<DexStringMatch>()
+        val notes = ArrayList<String>()
+
+        var decoded = 0
+        var truncated = false
+
+        val readNotes = DexFileParser.forEachDexBytes(apkFile, limits) { name, bytes ->
+            if (matches.size >= cappedLimit || decoded >= limits.maxStringsDecoded) {
+                truncated = true
+                return@forEachDexBytes
+            }
+
+            val remaining = limits.maxStringsDecoded - decoded
+
+            try {
+                var left = cappedLimit - matches.size
+
+                val visit: (Int, String) -> Boolean = { index, value ->
+                    if (left <= 0) {
+                        false
+                    } else if (accept(value)) {
+                        matches.add(
+                            DexStringMatch(
+                                value = value.take(cappedLength),
+                                dexName = name,
+                                index = index,
+                            ),
+                        )
+
+                        left -= 1
+
+                        left > 0
+                    } else {
+                        true
+                    }
+                }
+
+                decoded += DexFileParser.forEachString(bytes, limits, remaining, visit)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                notes.add("$name: ${error.message ?: error.javaClass.simpleName}")
+            }
+        }
+
+        notes.addAll(readNotes)
+
+        return DexStringSearchResult(
+            matches = matches,
+            decoded = decoded,
+            truncated = truncated || decoded >= limits.maxStringsDecoded,
+            notes = notes,
+        )
+    }
+
+    /**
+     * Looks for a fixed set of lowercase needles in the string tables of [apkFile].
+     *
+     * This is the cheap half of the SuperAnalysis rules: a keyword such as `aes/ecb` or `frida`
+     * is evidence that the code path exists, without anybody having to decompile anything.
+     * Blocking, run it off the main thread.
+     */
+    fun scanStrings(
+        apkFile: File,
+        needles: List<String>,
+        limits: DexLimits = DexLimits.Default,
+    ): DexStringScan {
+        val set = DexNeedleSet(needles)
+
+        if (set.isEmpty) {
+            return DexStringScan(hits = emptyList(), decoded = 0, truncated = false, notes = emptyList())
+        }
+
+        val counts = HashMap<String, Int>(64)
+        val examples = HashMap<String, String>(64)
+        val sources = HashMap<String, String>(64)
+        val notes = ArrayList<String>()
+
+        var decoded = 0
+        var truncated = false
+
+        val readNotes = DexFileParser.forEachDexBytes(apkFile, limits) { name, bytes ->
+            if (decoded >= limits.maxStringsDecoded) {
+                truncated = true
+                return@forEachDexBytes
+            }
+
+            val remaining = limits.maxStringsDecoded - decoded
+
+            try {
+                val visit: (Int, String) -> Boolean = { _, value ->
+                    set.scan(value.lowercase(Locale.ROOT)) { needle ->
+                        counts[needle] = (counts[needle] ?: 0) + 1
+
+                        if (!examples.containsKey(needle)) {
+                            examples[needle] = value.take(EXAMPLE_LENGTH)
+                            sources[needle] = name
+                        }
+                    }
+
+                    true
+                }
+
+                decoded += DexFileParser.forEachString(bytes, limits, remaining, visit)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                notes.add("$name: ${error.message ?: error.javaClass.simpleName}")
+            }
+        }
+
+        notes.addAll(readNotes)
+
+        val hits = ArrayList<DexStringHit>(counts.size)
+
+        for ((needle, count) in counts) {
+            hits.add(
+                DexStringHit(
+                    needle = needle,
+                    count = count,
+                    example = examples[needle].orEmpty(),
+                    dexName = sources[needle].orEmpty(),
+                ),
+            )
+        }
+
+        hits.sortBy { hit -> hit.needle }
+
+        return DexStringScan(
+            hits = hits,
+            decoded = decoded,
+            truncated = truncated || decoded >= limits.maxStringsDecoded,
+            notes = notes,
+        )
+    }
+
+    /**
+     * Every reference in [snapshot] that matches [query]: `owner`, `owner#name`, or a glob such
+     * as `*Socket*`. Pure in-memory work on the cached index.
+     */
+    fun apiMatches(snapshot: DexApkSnapshot, query: String, limit: Int): List<DexApiMatch> {
+        val trimmed = query.trim()
+
+        if (trimmed.isEmpty()) return emptyList()
+
+        val capped = limit.coerceIn(1, MAX_RESULTS)
+        val result = ArrayList<DexApiMatch>()
+
+        if (!DexWildcard.hasWildcard(trimmed)) {
+            snapshot.apiRefs[trimmed]?.let { callers -> result.add(DexApiMatch(api = trimmed, callers = callers)) }
+
+            if (!trimmed.contains('#')) {
+                val prefix = "$trimmed#"
+
+                for ((key, callers) in snapshot.apiRefs) {
+                    if (result.size >= capped) break
+                    if (key.startsWith(prefix)) result.add(DexApiMatch(api = key, callers = callers))
+                }
+            }
+
+            return result.take(capped)
+        }
+
+        for ((key, callers) in snapshot.apiRefs) {
+            if (result.size >= capped) break
+            if (DexWildcard.matches(trimmed, key)) result.add(DexApiMatch(api = key, callers = callers))
+        }
+
+        return result
+    }
+
+    /**
+     * The classes that reference one API: exact `owner#name`, or every member of a type when
+     * only the owner is given (`dalvik.system.DexClassLoader`).
+     */
+    fun apiCallers(snapshot: DexApkSnapshot, api: String): List<String> {
+        snapshot.apiRefs[api]?.let { callers -> return callers }
+
+        if (api.contains('#')) return emptyList()
+
+        val prefix = "$api#"
+        val result = ArrayList<String>()
+
+        for ((key, callers) in snapshot.apiRefs) {
+            if (key.startsWith(prefix)) result.addAll(callers)
+        }
+
+        return result
+    }
+
+    private companion object {
+        /** Snapshots kept at once - see the class comment. */
+        const val CACHE_ENTRIES = 2
+
+        /** Upper bound of the rows a search may ask for. */
+        const val MAX_RESULTS = 500
+
+        /** Characters of an example string kept in a keyword hit. */
+        const val EXAMPLE_LENGTH = 160
+    }
+}

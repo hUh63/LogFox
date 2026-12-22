@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DNS 抓包：关注域名列表（管理对话框、增删提示、命中通知） -->
+    <string name="dns_watch_button">关注</string>
+    <string name="dns_watch_title">关注域名</string>
+    <string name="dns_watch_add">添加</string>
+    <string name="dns_watch_add_hint">example.com、~关键词 或 =主机</string>
+    <string name="dns_watch_empty">还没有关注域名</string>
+    <string name="dns_watch_clear">全部清除</string>
+    <string name="dns_watch_limit">已达关注域名上限（%1$d）</string>
+    <string name="dns_watch_invalid">不是有效的域名</string>
+    <string name="dns_watch_added">已关注 %1$s</string>
+    <string name="dns_watch_removed">已移除 %1$s</string>
+    <string name="dns_watch_channel">关注域名</string>
+    <string name="dns_watch_notification_title">关注域名命中</string>
+    <string name="dns_watch_notification_text">查询了 %1$s</string>
+
+    <!-- DNS 抓包：关注徽标、「仅关注」筛选与 Top 域名汇总行 -->
+    <string name="dns_capture_filter_watched">仅关注</string>
+    <string name="dns_capture_watched_badge">★</string>
+    <string name="dns_capture_empty_watched">暂无关注域名命中</string>
+    <string name="dns_capture_stats_watch">关注命中 %1$d · %2$d 个域名 · Top：%3$s</string>
+    <string name="dns_capture_top_empty">无</string>
+
+    <!-- HTTP 抓包：按分类统计（域名数 / 请求数） -->
+    <string name="http_proxy_stats_categories">广告 %1$d 域（%2$d 次）· 追踪 %3$d 域（%4$d 次）</string>
+
+    <!-- 链接面板：从日志流里提取的 URL -->
+    <string name="links_title">链接</string>
+    <string name="links_filter_all">全部</string>
+    <string name="links_filter_media">媒体</string>
+    <string name="links_clear">清空</string>
+    <string name="links_empty">日志里还没有链接</string>
+    <string name="links_stats">%1$d 条链接 · 媒体 %2$d · 当前 %3$d</string>
+    <string name="links_copied">已复制链接</string>
+    <string name="links_open_failed">没有可打开该链接的应用</string>
+    <string name="links_kind_web">链接</string>
+    <string name="links_kind_media">媒体</string>
+    <string name="links_count">×%1$d</string>
+
+    <!-- 悬浮窗：面板读取 "overlay_panel" 里的 alpha（透明度）偏好 -->
+    <string name="overlay_alpha_pref_title">悬浮窗透明度</string>
+    <string name="overlay_alpha_pref_summary">0.3 至 1.0，默认 0.85</string>
+</resources>

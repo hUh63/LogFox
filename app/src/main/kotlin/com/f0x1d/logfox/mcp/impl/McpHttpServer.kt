@@ -19,6 +19,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +34,6 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
@@ -95,15 +95,38 @@ internal class McpHttpServer(
     }
 
     /**
-     * The server's own dispatcher.
+     * The dispatcher that runs *work* (a tool call, a resource read, a REST alias).
      *
      * The accept loop, every accepted connection and every stream used to run on
      * `Dispatchers.IO`, whose pool is shared with the whole app: 32 connections plus 8 streams
      * could pin most of it and starve the app's own file/database work. A private view of the
      * same pool bounds how much this server can take.
+     *
+     * Only work runs here. Blocking socket reads (accept + one blocking read per connection)
+     * used to share this budget, and because a limited view hands out [IO_PARALLELISM] threads
+     * no matter whether a coroutine is computing or blocked in `read()`, eight idle keep-alive
+     * sockets (plus the accept loop sitting in `accept()`) took every single thread: the server
+     * answered nothing at all, not even `/health`. Reads now run on [connectionDispatcher] and
+     * [acceptDispatcher]; see [IO_PARALLELISM] for the thread budget.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     private val ioDispatcher = Dispatchers.IO.limitedParallelism(IO_PARALLELISM)
+
+    /**
+     * Blocking socket reads: the per-connection request loop (bounded by [MAX_CLIENTS]) and the
+     * streams that own their socket. 32 connections can therefore all wait in `read()` at the
+     * same time without touching the work budget above.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val connectionDispatcher = Dispatchers.IO.limitedParallelism(CONNECTION_PARALLELISM)
+
+    /**
+     * The accept loop blocks in `ServerSocket.accept()` for the whole lifetime of the server, so
+     * it gets a thread of its own instead of competing with the connections (it was the 8th
+     * coroutine that completed the deadlock described on [ioDispatcher]).
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val acceptDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     private var scope = CoroutineScope(SupervisorJob() + ioDispatcher + scopeExceptionHandler)
     private val running = AtomicBoolean(false)
@@ -127,6 +150,21 @@ internal class McpHttpServer(
     /** Streams rejected with 429 because every stream slot was taken. */
     private val rejectedStreams = java.util.concurrent.atomic.AtomicLong()
 
+    /**
+     * Log lines a `/logs` stream had to drop because its client stopped keeping up. The stream
+     * reports them to the client as `event: dropped` and the total is visible here.
+     */
+    private val logsStreamDropped = java.util.concurrent.atomic.AtomicLong()
+
+    /** SSE responses refused because that session's response queue was over its byte budget. */
+    private val sessionQueueRejects = java.util.concurrent.atomic.AtomicLong()
+
+    /**
+     * Requests the connection layer itself refused with 400/408/431/505: malformed frames that
+     * never became an [HttpRequest] and therefore never reached a handler.
+     */
+    private val requestRejects = java.util.concurrent.atomic.AtomicLong()
+
     /** How long requests waited for an execution slot: the "am I queued" signal. */
     private val queueNanos = java.util.concurrent.atomic.AtomicLong()
     private val queueWaits = java.util.concurrent.atomic.AtomicLong()
@@ -146,6 +184,15 @@ internal class McpHttpServer(
     // start then failed with "port already in use" until the process died
     private val stopped = AtomicBoolean(false)
     private val sessions = ConcurrentHashMap<String, McpSession>()
+
+    /**
+     * One-time SSE session token -> session id.
+     *
+     * The legacy SSE transport hands the client a `/messages?sessionId=..&token=..` URL. That URL
+     * used to embed the server's shared secret; it now carries a per-session token that is only
+     * good for that session's message endpoint and dies with the stream.
+     */
+    private val sessionTokens = ConcurrentHashMap<String, String>()
 
     // Keep-alive connections outlive a single request, so stop() has to close them itself
     // instead of waiting for the socket read timeout to expire
@@ -185,7 +232,7 @@ internal class McpHttpServer(
 
         try {
             socket.reuseAddress = true
-            socket.bind(InetSocketAddress(HOST, port))
+            socket.bind(InetSocketAddress(bindHost, port))
         } catch (e: Exception) {
             // A failed bind used to leave the unbound socket to the garbage collector
             runCatching { socket.close() }
@@ -227,6 +274,7 @@ internal class McpHttpServer(
 
         sessions.values.forEach { session -> runCatching { session.channel.close() } }
         sessions.clear()
+        sessionTokens.clear()
         httpSessionIds.clear()
 
         // cancelChildren() left the scope active, so work started after stop() (or by a
@@ -261,7 +309,7 @@ internal class McpHttpServer(
             // accepting sockets while every slot was pinned, so a LAN attacker could pile up
             // thousands of file descriptors before EMFILE. When all slots are busy the new
             // socket is simply closed.
-            scope.launch {
+            scope.launch(connectionDispatcher) {
                 if (!clientSemaphore.tryAcquire()) {
                     // Tell the client the server is busy instead of closing with a bare EOF
                     runCatching {
@@ -319,7 +367,19 @@ internal class McpHttpServer(
             // Only requests whose body was fully consumed may be followed by another one:
             // readRequest closes the connection itself for oversized or unauthorized bodies.
             while (running.get()) {
-                val request = readRequest(input, client)?.copy(connectionId = connectionId) ?: break
+                val read = readRequest(input, client)
+
+                // A request that never became a valid HttpRequest is answered with the status
+                // code that describes it (400/408/431/505) and the socket is closed afterwards:
+                // whatever is left in the stream cannot be trusted to start a new request. An
+                // idle socket that was simply closed by the peer gets no answer at all.
+                if (read is RequestReadResult.Failure) {
+                    writeRequestFailure(output, read)
+                    break
+                }
+
+                val request = (read as? RequestReadResult.Ok)?.request?.copy(connectionId = connectionId)
+                    ?: break
 
                 requestsServed.incrementAndGet()
 
@@ -376,8 +436,11 @@ internal class McpHttpServer(
                     // answered every other tool call - and /health - with a 503.
                     val semaphore = admissionSemaphore(request)
 
+                    // The handler runs on the work dispatcher, not on the connection thread that
+                    // is blocked in `read()` between requests: an idle keep-alive socket must not
+                    // cost a work thread (see ioDispatcher).
                     if (semaphore == null) {
-                        if (!routeGuarded(client, request, routeOutput)) break
+                        if (!withContext(ioDispatcher) { routeGuarded(client, request, routeOutput) }) break
                     } else {
                         val queueStart = SystemClock.elapsedRealtime()
                         val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
@@ -404,7 +467,7 @@ internal class McpHttpServer(
                         var handled = true
 
                         try {
-                            handled = routeGuarded(client, request, routeOutput)
+                            handled = withContext(ioDispatcher) { routeGuarded(client, request, routeOutput) }
                         } finally {
                             activeRequests.decrementAndGet()
                             semaphore.release()
@@ -554,22 +617,59 @@ internal class McpHttpServer(
     }
 
     /**
-     * A call that blocks on device output rather than working: `read_logs` with `wait_ms` or
-     * `mode=live`. Only those move to the long-poll budget - a plain `read_logs` snapshot is a
-     * normal request and keeps using the request budget.
+     * A call that blocks on device output rather than working: `read_logs` with `wait_ms` +
+     * `since_id` or `mode=live`. Only those move to the long-poll budget - a plain `read_logs`
+     * snapshot is a normal request and keeps using the request budget.
+     *
+     * The verdict is taken from the parsed arguments instead of a substring of the body: any
+     * call whose text happened to contain `"live"` (a `search_logs` with `contains: "\"live\""`,
+     * a note body mentioning `wait_ms`) counted as a long poll and was refused by the 4-slot
+     * long-poll budget although it never sleeps.
      */
     private fun isLongPollRequest(request: HttpRequest): Boolean {
         val body = request.body
 
+        // Cheap pre-filter: without one of the two markers there is nothing to parse (this runs
+        // for every request, and most of them are /health or metadata)
         if (!body.contains(LONG_WAIT_WAIT_MS_QUOTED) && !body.contains(LONG_WAIT_LIVE_QUOTED)) return false
 
-        val name = if (request.path.startsWith("/tools/") && request.path.endsWith("/call")) {
+        val pathTool = if (request.path.startsWith("/tools/") && request.path.endsWith("/call")) {
             request.path.removePrefix("/tools/").removeSuffix("/call")
         } else {
-            TOOL_READ_LOGS.takeIf { body.contains("\"$TOOL_READ_LOGS\"") }
+            null
         }
 
-        return tools[name]?.isLongPolling == true
+        val json = parseJson(body) ?: return false
+
+        val toolName: String
+        val arguments: JsonObject
+
+        if (pathTool != null) {
+            // POST /tools/<name>/call: the body *is* the argument object
+            toolName = pathTool
+            arguments = json
+        } else {
+            // POST /mcp and POST /messages: JSON-RPC envelope, the tool is params.name
+            if (json.stringOrNull("method") != METHOD_TOOLS_CALL) return false
+
+            val params = json.objOrNull("params") ?: return false
+
+            toolName = params.stringOrNull("name") ?: return false
+            arguments = params.objOrNull("arguments") ?: JsonObject()
+        }
+
+        if (toolName != TOOL_READ_LOGS) return false
+
+        // A tool that does not declare itself long-polling keeps its plain request budget
+        if (tools[toolName]?.isLongPolling != true) return false
+
+        if (arguments.stringOrNull("mode")?.trim()?.lowercase(Locale.ROOT) == READ_LOGS_MODE_LIVE) return true
+
+        // wait_ms alone is a plain read: only since_id + wait_ms blocks waiting for new lines
+        val waitMs = arguments.intOrNull("wait_ms") ?: 0
+        val sinceId = arguments.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+
+        return waitMs > 0 && sinceId != null
     }
 
     /**
@@ -607,9 +707,28 @@ internal class McpHttpServer(
             if (MessageDigest.isEqual(presented.toByteArray(), expected)) return true
         }
 
-        val queryToken = request.query["token"]
+        val queryToken = request.query["token"] ?: return false
 
-        return queryToken != null && MessageDigest.isEqual(queryToken.toByteArray(), expected)
+        if (MessageDigest.isEqual(queryToken.toByteArray(), expected)) return true
+
+        // Legacy SSE message URL: a per-session one-time token instead of the shared secret
+        return isSessionTokenValid(request, queryToken)
+    }
+
+    /**
+     * Accepts the one-time token [handleSse] hands out.
+     *
+     * Bound to `/messages` and to that exact session id, so a token that leaked through a log or
+     * a proxy cannot be replayed against `/logs`, `/mcp` or another client's session.
+     */
+    private fun isSessionTokenValid(request: HttpRequest, presented: String): Boolean {
+        if (request.path != "/messages" && request.path != "/mcp/messages") return false
+
+        val sessionId = sessionTokens[presented] ?: return false
+
+        if (request.query["sessionId"] != sessionId) return false
+
+        return sessions.containsKey(sessionId)
     }
 
     private fun isAllowedOrigin(request: HttpRequest): Boolean {
@@ -741,12 +860,8 @@ internal class McpHttpServer(
         val address = ByteArray(4)
 
         for (index in parts.indices) {
-            val part = parts[index]
+            val value = parts[index].toIntOrNull() ?: return null
 
-            if (part.isEmpty() || part.length > 3) return null
-            if (!part.all { char -> char in '0'..'9' }) return null
-
-            val value = part.toIntOrNull() ?: return null
             if (value !in 0..255) return null
 
             address[index] = value.toByte()
@@ -814,7 +929,27 @@ internal class McpHttpServer(
         }
 
         when {
-            request.method == METHOD_OPTIONS -> writeResponse(output, "204 No Content", CONTENT_TYPE_TEXT, ByteArray(0))
+            // Anything but the five methods below is refused before a path is looked at. The
+            // handlers match on the path alone, so a PUT/PATCH fell through to them (`PUT
+            // /health` answered 200), and TRACE/CONNECT are cross-site tracing vectors no client
+            // of this server needs
+            !KNOWN_METHODS.contains(request.method) -> writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Method Not Allowed: ${request.method}") },
+                status = "405 Method Not Allowed",
+                extraHeaders = mapOf("Allow" to ALLOW_METHODS, "Connection" to "close"),
+            )
+
+            // OPTIONS says what may be asked here (RFC 9110 9.3.7 asks for the Allow header; a
+            // bare 204 left a client guessing). `OPTIONS *` lands here as well: the request
+            // target "*" becomes the path "*" and nothing else matches it
+            request.method == METHOD_OPTIONS -> writeResponse(
+                output,
+                "204 No Content",
+                CONTENT_TYPE_TEXT,
+                EMPTY_BYTES,
+                mapOf("Allow" to ALLOW_METHODS),
+            )
 
             // Both discovery documents are immutable for this server instance: the body, its
             // ETag and its gzip form are built once, so a poll costs one compare + one write.
@@ -879,13 +1014,16 @@ internal class McpHttpServer(
             // `GET /exports/<name>` downloads a file that `export_logs` wrote. The export tool
             // used to answer with a path inside the app's private storage that no client could
             // read: the answer was useless without shell access.
-            path.startsWith("/exports/") && request.method == "GET" -> handleExportDownload(path, output)
+            // HEAD too: a download client (or curl -I) that only wants the size got a 405 while
+            // GET answered 200. The head-only output stream drops the body, so HEAD costs nothing
+            path.startsWith("/exports/") && (request.method == "GET" || request.method == "HEAD") ->
+                handleExportDownload(path, output)
 
             path.startsWith("/exports/") -> writeJson(
                 output,
                 JsonObject().apply { addProperty("error", "Method Not Allowed") },
                 status = "405 Method Not Allowed",
-                extraHeaders = mapOf("Allow" to "GET", "Connection" to "close"),
+                extraHeaders = mapOf("Allow" to "GET, HEAD", "Connection" to "close"),
             )
 
             // /logs is a one-way SSE stream: only GET opens it. A POST used to be accepted and
@@ -956,13 +1094,27 @@ internal class McpHttpServer(
             // the endpoint (its `data.filters` field is the old response)
             path == "/filters" -> handleToolByName("server_info", "", output)
 
-            path == "/tools" -> writeRawJson(
-                output,
-                toolsListBytes(),
-                etag = cachedToolsListEtag,
-                ifNoneMatch = request.headers[IF_NONE_MATCH_HEADER],
-                gzipped = cachedToolsListGzipBytes,
-            )
+            // `?detail=names|brief|full` (default full, the historical payload): a client that
+            // only wants the tool names should not have to parse 20 JSON schemas per poll
+            path == "/tools" -> {
+                val detail = normalizeToolsDetail(request.query["detail"])
+
+                if (detail == TOOLS_DETAIL_FULL) {
+                    writeRawJson(
+                        output,
+                        cachedToolsListBytes,
+                        etag = cachedToolsListEtag,
+                        ifNoneMatch = request.headers[IF_NONE_MATCH_HEADER],
+                        gzipped = cachedToolsListGzipBytes,
+                    )
+                } else {
+                    writeJson(
+                        output,
+                        toolsListJson(detail),
+                        ifNoneMatch = request.headers[IF_NONE_MATCH_HEADER],
+                    )
+                }
+            }
 
             path.startsWith("/tools/") && path.endsWith("/call") && request.method == "POST" ->
                 handleToolByName(
@@ -1027,14 +1179,64 @@ internal class McpHttpServer(
         }
     }
 
+    /**
+     * Queues one JSON-RPC response for the session's SSE writer.
+     *
+     * The payload is serialised here (once) so its size is known: the session queue is bounded
+     * in bytes, not in messages. A client that stops reading used to accumulate suspended
+     * coroutines and their payloads until the process ran out of memory; now the response is
+     * refused with -32000 and counted in /health.
+     *
+     * Bounded wait: a send that cannot make progress is abandoned instead of pinning the caller.
+     */
+    private suspend fun enqueueSessionResponse(session: McpSession, response: JsonObject, label: String) {
+        val payload = gson.toJson(response)
+        val cost = payload.length * 2
+
+        if (!session.reserve(cost)) {
+            sessionQueueRejects.incrementAndGet()
+
+            Timber.w("[MCP] Session queue over its byte budget, refusing a %d byte response for %s", cost, label)
+
+            // Tell the client why it got nothing, in a compact answer that always fits
+            val refusal = gson.toJson(
+                errorResponse(
+                    response.get("id"),
+                    -32000,
+                    "Session queue over budget: a response of $cost bytes was refused",
+                ),
+            )
+
+            if (session.reserve(refusal.length * 2)) {
+                val queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) { session.channel.send(refusal) } != null
+
+                if (!queued) session.release(refusal.length * 2)
+            }
+
+            return
+        }
+
+        val queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) { session.channel.send(payload) } != null
+
+        if (!queued) session.release(cost)
+    }
+
     private suspend fun handleSse(output: OutputStream, client: Socket) {
-        val session = McpSession(UUID.randomUUID().toString())
+        val session = McpSession(
+            id = UUID.randomUUID().toString(),
+            messageToken = UUID.randomUUID().toString(),
+        )
 
         sessions[session.id] = session
+        sessionTokens[session.messageToken] = session.id
 
         // Buffered: an event is three writes (prefix, payload, terminator), and every response
         // used to turn into three syscalls on the raw socket
         val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
+
+        // Events go through a char writer: a response used to be serialised to a String and then
+        // copied into a byte array before it reached the socket
+        val writer = OutputStreamWriter(buffered, Charsets.UTF_8)
 
         val watchdog = StreamWriteWatchdog(client)
         watchdog.start()
@@ -1045,10 +1247,14 @@ internal class McpHttpServer(
             // POST kept pushing responses into a channel nobody reads
             writeSseHeaders(buffered)
             watchdog.progress()
-            // The client posts to the URL we hand out here, so it must carry the token
-            val endpointSuffix = token.takeIf { it.isNotEmpty() }?.let { "&token=$it" }.orEmpty()
 
-            writeEvent(buffered, EVENT_ENDPOINT, "/messages?sessionId=${session.id}$endpointSuffix")
+            // The message URL carries a one-time token of this session, not the shared secret:
+            // the URL ends up in client logs, shell history and proxy logs, and the long-lived
+            // token must never travel there. A client that sends the main token still works.
+            val endpointSuffix = token.takeIf { it.isNotEmpty() }?.let { "&token=${session.messageToken}" }.orEmpty()
+
+            writeEventText(writer, EVENT_ENDPOINT, "/messages?sessionId=${session.id}$endpointSuffix")
+            writer.flush()
             watchdog.progress()
 
             Timber.d("[MCP] SSE opened, sessionId=${session.id}")
@@ -1062,17 +1268,21 @@ internal class McpHttpServer(
                 // select: withTimeoutOrNull { channel.receive() } can drop an element that was
                 // resumed in the same instant the timeout cancelled the coroutine - that lost a
                 // JSON-RPC response the client was waiting for
-                val response = select<JsonObject?> {
+                val response = select<String?> {
                     session.channel.onReceive { it }
                     onTimeout(SSE_KEEPALIVE_MS) { null }
                 }
 
                 if (response == null) {
-                    buffered.write(SSE_KEEPALIVE_BYTES)
-                    buffered.flush()
+                    writer.write(SSE_KEEPALIVE_TEXT)
+                    writer.flush()
                     watchdog.progress()
                 } else {
-                    writeEvent(buffered, EVENT_MESSAGE, gson.toJson(response))
+                    // The queue's byte budget is released as soon as the response left it
+                    session.release(response.length * 2)
+
+                    writeEventText(writer, EVENT_MESSAGE, response)
+                    writer.flush()
                     watchdog.progress()
                 }
             }
@@ -1084,6 +1294,7 @@ internal class McpHttpServer(
             watchdog.stop()
 
             sessions.remove(session.id)
+            sessionTokens.remove(session.messageToken)
             session.channel.close()
 
             Timber.d("[MCP] SSE closed for ${session.id}")
@@ -1123,7 +1334,10 @@ internal class McpHttpServer(
             return
         }
 
-        if (jsonNestingTooDeep(request.body)) {
+        // One pass over the body: the nesting guard used to run here and again inside parseJson
+        val parsedBody = parseJsonBody(request.body)
+
+        if (parsedBody.tooDeep) {
             writeJson(
                 output,
                 errorResponse(null, -32700, "JSON nesting too deep (max $MAX_JSON_DEPTH)"),
@@ -1132,7 +1346,7 @@ internal class McpHttpServer(
             return
         }
 
-        val message = parseJson(request.body)
+        val message = parsedBody.value
 
         if (message == null) {
             writeJson(
@@ -1142,7 +1356,6 @@ internal class McpHttpServer(
             )
             return
         }
-
         Timber.d("[MCP] Processing msg for $sessionId")
 
         writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, "Accepted".toByteArray())
@@ -1158,13 +1371,11 @@ internal class McpHttpServer(
             if (!admitted) {
                 rejectedBusy.incrementAndGet()
 
-                runCatching {
-                    withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
-                        session.channel.send(
-                            errorResponse(message.get("id"), -32000, "Server busy, retry later"),
-                        )
-                    }
-                }
+                enqueueSessionResponse(
+                    session,
+                    errorResponse(message.get("id"), -32000, "Server busy, retry later"),
+                    "sse:$sessionId",
+                )
 
                 return@launch
             }
@@ -1210,13 +1421,7 @@ internal class McpHttpServer(
             }
 
             if (response != null) {
-                // Bounded wait: a client that stops reading would otherwise accumulate
-                // suspended coroutines (and their payloads) without limit
-                runCatching {
-                    withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
-                        session.channel.send(response)
-                    }
-                }.onFailure { Timber.e(it, "[MCP] Failed to send to $sessionId") }
+                enqueueSessionResponse(session, response, "sse:$sessionId")
             }
         }
     }
@@ -1252,7 +1457,10 @@ internal class McpHttpServer(
             return
         }
 
-        if (jsonNestingTooDeep(request.body)) {
+        // One pass over the body: the nesting guard used to run here and again inside parseJson
+        val parsedBody = parseJsonBody(request.body)
+
+        if (parsedBody.tooDeep) {
             writeJson(
                 output,
                 errorResponse(null, -32700, "JSON nesting too deep (max $MAX_JSON_DEPTH)"),
@@ -1261,7 +1469,7 @@ internal class McpHttpServer(
             return
         }
 
-        val message = parseJson(request.body)
+        val message = parsedBody.value
 
         if (message == null) {
             writeJson(
@@ -1426,7 +1634,12 @@ internal class McpHttpServer(
                 initializeResult(message.objOrNull("params")?.stringOrNull("protocolVersion")),
             )
             METHOD_PING -> successResponse(id, JsonObject())
-            METHOD_TOOLS_LIST -> successResponse(id, toolsListJson())
+            // Optional `params.detail` = names|brief|full (default full): the tool list is
+            // polled, and the full schema payload is the biggest context block of this server
+            METHOD_TOOLS_LIST -> successResponse(
+                id,
+                toolsListJson(message.objOrNull("params")?.stringOrNull("detail")),
+            )
             METHOD_TOOLS_CALL -> handleToolsCall(id, message.objOrNull("params"))
             METHOD_RESOURCES_LIST -> successResponse(id, resourcesListJson())
             METHOD_RESOURCES_READ -> {
@@ -1593,7 +1806,7 @@ internal class McpHttpServer(
             notesResourceCache = null
         }
 
-        return toolResultJson(result)
+        return toolResultJson(result, tool.outputSchema)
     }
 
     private val resourcesListCache: JsonObject by lazy { buildResourcesListJson() }
@@ -1681,6 +1894,18 @@ internal class McpHttpServer(
      */
     private suspend fun virtualDisplayJson(): JsonObject {
         val now = SystemClock.elapsedRealtime()
+        val logRecording = virtualDisplayLogRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
+
+        // The cache is consulted *before* anything expensive. It used to be checked after
+        // `runningDisplayId()` and `logWindowOnDisplay()`, i.e. after two privileged shell
+        // probes: a client polling the resource every 2 s paid for both on every read even
+        // though the answer was already cached. The recording state is process-local and free,
+        // so a start/stop is still visible immediately.
+        virtualDisplayCache?.let { (at, value) ->
+            val cachedRecording = runCatching { value.get("log_recording")?.asBoolean }.getOrNull()
+
+            if (now - at < RESOURCE_CACHE_MS && cachedRecording == logRecording) return value
+        }
 
         val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
@@ -1689,20 +1914,6 @@ internal class McpHttpServer(
         // means nothing to show.
         val windowVisible = displayId != null &&
             runCatching { virtualDisplayUseCase.logWindowOnDisplay() }.getOrDefault(false)
-        val logRecording = virtualDisplayLogRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
-
-        virtualDisplayCache?.let { (at, value) ->
-            // A log-window toggle or a recording start/stop is local and instant: never serve
-            // the pre-change state from the cache
-            val cachedWindow = runCatching { value.get("log_window")?.asBoolean }.getOrNull()
-            val cachedRecording = runCatching { value.get("log_recording")?.asBoolean }.getOrNull()
-            if (now - at < RESOURCE_CACHE_MS &&
-                cachedWindow == windowVisible &&
-                cachedRecording == logRecording
-            ) {
-                return value
-            }
-        }
 
         val size = if (displayId != null) {
             runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull()
@@ -1789,6 +2000,18 @@ internal class McpHttpServer(
         // How much of the server's own IO budget is in use: the accept loop, every connection
         // and every tool run on this dispatcher, so its parallelism is the real ceiling
         addProperty("io_parallelism", IO_PARALLELISM)
+        addProperty("work_parallelism", IO_PARALLELISM)
+        // Blocking socket reads have their own budget now (see ioDispatcher): 8 idle keep-alive
+        // sockets can no longer take every work thread
+        addProperty("connection_parallelism", CONNECTION_PARALLELISM)
+        // Admitted requests that are waiting for a work thread: >0 means the work budget is the
+        // bottleneck (the old counter could not tell "queued for a permit" from "queued for a
+        // thread", because both were the same 8 threads)
+        addProperty(
+            "queued_requests",
+            (MAX_CONCURRENT_REQUESTS - requestSemaphore.availablePermits - activeRequests.get())
+                .coerceAtLeast(0),
+        )
         addProperty("threads", Thread.activeCount())
 
         addProperty("sessions", sessions.size)
@@ -1800,6 +2023,15 @@ internal class McpHttpServer(
         addProperty("stream_stalls", streamStalls.get())
         addProperty("rejected_busy", rejectedBusy.get())
         addProperty("rejected_streams", rejectedStreams.get())
+
+        // A silent drop used to be the only symptom of a slow /logs client or a slow SSE reader
+        addProperty("logs_stream_dropped", logsStreamDropped.get())
+        addProperty("session_queue_rejects", sessionQueueRejects.get())
+
+        // Malformed frames the connection layer answered itself (400/408/431/505): a climbing
+        // number here means a broken client, a port scanner or a smuggling attempt - none of
+        // which ever reached a tool
+        addProperty("rejected_malformed", requestRejects.get())
 
         // Transport capabilities a client can rely on without probing for them
         addProperty("gzip", true)
@@ -1838,7 +2070,11 @@ internal class McpHttpServer(
             if (now - at < RESOURCE_CACHE_MS) return value
         }
 
-        val value = toolStructured(TOOL_SERVER_INFO)
+        // `server_info` reads the buffer count and every enabled filter from the database and
+        // used to have no bound at all: a stuck query hung the resource read (and its request
+        // permit) forever. A timed-out read is not cached.
+        val value = withTimeoutOrNull(SERVER_INFO_LOOKUP_MS) { toolStructured(TOOL_SERVER_INFO) }
+            ?: return JsonObject().apply { addProperty("error", "server_info timed out") }
 
         serverInfoResourceCache = now to value
 
@@ -1869,16 +2105,114 @@ internal class McpHttpServer(
         return value
     }
 
-    private suspend fun toolResultJson(result: ToolResult): JsonObject = when (result) {        is ToolResult.Value -> JsonObject().apply {
-            add("content", blocksJson(result.content))
+    /**
+     * The MCP tool result envelope: `content` blocks plus `structuredContent`.
+     *
+     * [outputSchema] is the tool's declared `outputSchema`. When the machine-readable payload no
+     * longer fits the response budget, a client that was promised one gets its skeleton
+     * (`required` fields with empty values + `truncated: true`) instead of nothing at all -
+     * protocol 2025-06-18 says a tool that declares `outputSchema` returns `structuredContent`.
+     * Only when even that does not fit the answer becomes `isError`.
+     */
+    private suspend fun toolResultJson(result: ToolResult, outputSchema: JsonObject? = null): JsonObject =
+        when (result) {
+            is ToolResult.Value -> {
+                val blocks = blocksJson(result.content)
 
-            // Protocol 2025-06-18: machine-readable payload alongside the text. It used to be
-            // exempt from MAX_CONTENT_BYTES, so a tool whose text was truncated (a notes search,
-            // stored_logs) still shipped the whole payload a second time in structured form.
-            result.structured?.takeIf(::fitsStructuredBudget)?.let { add("structuredContent", it) }
+                val envelope = JsonObject().apply { add("content", blocks.content) }
+
+                // ONE budget for the whole response, text first. Text and structured used to get
+                // MAX_CONTENT_BYTES each (so a response could reach ~1 MB) and the structured
+                // part was serialised twice: once to be measured, once to be sent.
+                val remaining = MAX_CONTENT_BYTES - blocks.usedBytes
+
+                when (val fit = fitStructured(result.structured, remaining, outputSchema)) {
+                    is StructuredFit.Full -> envelope.add("structuredContent", fit.value)
+                    is StructuredFit.Skeleton -> envelope.add("structuredContent", fit.value)
+                    StructuredFit.Drop -> Unit
+                    StructuredFit.Fail -> return toolErrorJson(
+                        "The result does not fit the $MAX_CONTENT_BYTES byte response budget; " +
+                            "narrow the query (count, limit, since_id, ...)",
+                    )
+                }
+
+                envelope
+            }
+
+            is ToolResult.Error -> toolErrorJson(result.message)
         }
 
-        is ToolResult.Error -> toolErrorJson(result.message)
+    /** What is left of the machine-readable payload after the response budget was applied. */
+    private sealed interface StructuredFit {
+        /** Fits: send it as it is. */
+        class Full(val value: JsonElement) : StructuredFit
+
+        /** Too big, but the tool declares an outputSchema: send its skeleton. */
+        class Skeleton(val value: JsonElement) : StructuredFit
+
+        /** Too big and no schema was declared: drop it (the text block carries the same JSON). */
+        object Drop : StructuredFit
+
+        /** Too big, a schema was declared, and not even the skeleton fits: answer isError. */
+        object Fail : StructuredFit
+    }
+
+    private fun fitStructured(
+        structured: JsonElement?,
+        remaining: Int,
+        outputSchema: JsonObject?,
+    ): StructuredFit {
+        if (structured == null || structured.isJsonNull) return StructuredFit.Drop
+
+        if (remaining > 0 && fitsStructuredBudget(structured, remaining)) return StructuredFit.Full(structured)
+
+        if (outputSchema == null) {
+            Log.w(TAG, "Dropping structuredContent: no room left in the $MAX_CONTENT_BYTES byte budget")
+
+            return StructuredFit.Drop
+        }
+
+        val skeleton = structuredSkeleton(outputSchema)
+
+        if (!fitsStructuredBudget(skeleton, MAX_STRUCTURED_SKELETON_BYTES)) {
+            Log.w(TAG, "structuredContent over budget and the skeleton does not fit either")
+
+            return StructuredFit.Fail
+        }
+
+        Log.w(TAG, "structuredContent over budget: sending the schema skeleton (truncated=true)")
+
+        return StructuredFit.Skeleton(skeleton)
+    }
+
+    /**
+     * A minimal payload that still satisfies a tool's `outputSchema`: every `required` property
+     * with an empty value of its declared type, plus `truncated: true`.
+     */
+    private fun structuredSkeleton(outputSchema: JsonObject): JsonObject {
+        val skeleton = JsonObject()
+        val properties = outputSchema.objOrNull("properties")
+
+        outputSchema.jsonArrayOrNull("required")?.forEach { element ->
+            val name = runCatching { element.asString }.getOrNull() ?: return@forEach
+
+            if (name == STRUCTURED_TRUNCATED_FIELD) return@forEach
+
+            skeleton.add(
+                name,
+                when (properties?.objOrNull(name)?.stringOrNull("type")) {
+                    "integer", "number" -> JsonPrimitive(0)
+                    "boolean" -> JsonPrimitive(false)
+                    "array" -> JsonArray()
+                    "object" -> JsonObject()
+                    else -> JsonPrimitive("")
+                },
+            )
+        }
+
+        skeleton.addProperty(STRUCTURED_TRUNCATED_FIELD, true)
+
+        return skeleton
     }
 
     private fun toolErrorJson(message: String): JsonObject = JsonObject().apply {
@@ -1903,18 +2237,14 @@ internal class McpHttpServer(
      * The text block is the contract: a client that reads it already gets the same JSON, so
      * dropping an oversized structured payload loses nothing and bounds the response size.
      */
-    private fun fitsStructuredBudget(structured: JsonElement): Boolean {
+    private fun fitsStructuredBudget(structured: JsonElement, budget: Int): Boolean {
         // Measuring used to call toString() - a full serialization into a temporary String that
-        // writeJson then repeated. A counting writer measures without allocating the text.
+        // writeJson then repeated. A counting writer measures without allocating the text, and
+        // the budget is the *remaining* part of the shared response budget, not a second one.
         val counter = CountingWriter()
         gson.toJson(structured, counter)
-        val bytes = counter.bytes
 
-        if (bytes <= MAX_CONTENT_BYTES) return true
-
-        Log.w(TAG, "Dropping structuredContent of $bytes bytes (budget $MAX_CONTENT_BYTES)")
-
-        return false
+        return counter.bytes <= budget
     }
 
     /**
@@ -1948,7 +2278,17 @@ internal class McpHttpServer(
         override fun close() = Unit
     }
 
-    private fun blocksJson(blocks: List<ContentBlock>): JsonArray = JsonArray().apply {
+    /**
+     * The content blocks of one tool result together with the bytes they used.
+     *
+     * The caller keeps the rest of the response budget for `structuredContent`, which used to
+     * have a full [MAX_CONTENT_BYTES] of its own.
+     */
+    private class BudgetedBlocks(val content: JsonArray, val usedBytes: Int)
+
+    private fun blocksJson(blocks: List<ContentBlock>): BudgetedBlocks {
+        val array = JsonArray()
+
         // One cap for every tool: a 200k-line buffer asked for the whole thing used to build
         // tens of megabytes of JSON in memory (then copy it twice while writing) and stall
         // the client while it parsed it. Truncation is explicit so a caller knows to narrow
@@ -1967,7 +2307,7 @@ internal class McpHttpServer(
                 val imageCap = MAX_IMAGE_CHARS - imageUsed
 
                 if (data.length <= imageCap) {
-                    add(
+                    array.add(
                         JsonObject().apply {
                             addProperty("type", ContentBlock.TYPE_IMAGE)
                             addProperty("data", data)
@@ -1976,7 +2316,7 @@ internal class McpHttpServer(
                     )
                     imageUsed += data.length
                 } else {
-                    add(textBlockJson("[image omitted: ${data.length} base64 chars exceeds the image budget $imageCap]"))
+                    array.add(textBlockJson("[image omitted: ${data.length} base64 chars exceeds the image budget $imageCap]"))
                 }
 
                 continue
@@ -1994,20 +2334,24 @@ internal class McpHttpServer(
                 // The budget is in escaped bytes: taking `remaining` RAW chars could still be
                 // up to 6x over it for control-character-heavy text
                 val prefix = takeWithinEscapedBudget(text, remaining)
-                add(textBlockJson(prefix))
+                array.add(textBlockJson(prefix))
                 used += McpLogLine.jsonEscapedUtf8Length(prefix)
 
                 val notice = "\n[TRUNCATED: response exceeded $MAX_CONTENT_BYTES bytes, " +
                     "narrow the query (count/limit/since_id)]"
-                add(textBlockJson(notice))
+                array.add(textBlockJson(notice))
                 used += McpLogLine.jsonEscapedUtf8Length(notice)
 
                 break
             }
 
-            add(textBlockJson(text))
+            array.add(textBlockJson(text))
             used += cost
         }
+
+        // What the content blocks used, so the caller knows how much of the shared response
+        // budget is left for `structuredContent`
+        return BudgetedBlocks(array, used)
     }
 
     private fun textBlockJson(text: String): JsonObject = JsonObject().apply {
@@ -2018,21 +2362,14 @@ internal class McpHttpServer(
     /** Longest prefix of [text] whose JSON-escaped UTF-8 length fits [budget]. */
     private fun takeWithinEscapedBudget(text: String, budget: Int): String {
         if (budget <= 0) return ""
-        if (McpLogLine.jsonEscapedUtf8Length(text) <= budget) return text
 
-        var low = 0
-        var high = text.length
+        // One forward pass answers both "does it fit" and "where to cut". The old binary search
+        // recounted `substring(0, mid)` on every step: O(n log n) characters allocated for a
+        // single over-budget response, on the hot path of every truncated tool result.
+        val fit = McpLogLine.prefixFittingEscapedUtf8Budget(text, budget)
 
-        while (low < high) {
-            val mid = (low + high + 1) ushr 1
-
-            if (McpLogLine.jsonEscapedUtf8Length(text.substring(0, mid)) <= budget) low = mid else high = mid - 1
-        }
-
-        // Never split a surrogate pair
-        if (low in 1 until text.length && text[low - 1].isHighSurrogate() && text[low].isLowSurrogate()) low--
-
-        return text.substring(0, low)
+        // Never split a surrogate pair (the helper already guarantees it)
+        return if (fit >= text.length) text else text.substring(0, fit)
     }
 
     // endregion
@@ -2065,7 +2402,11 @@ internal class McpHttpServer(
         // Carries LogLine references (no copies): the consumer serialises each one with the
         // hand-written writer below, so a busy device no longer allocates a snapshot object
         // plus a Gson String per line.
-        val lines = Channel<LogLine>(capacity = 1024, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        // DROP_OLDEST dropped lines silently: the consumer could not tell a gap from a quiet
+        // device. The channel is suspended-full instead, and a line that does not fit is counted
+        // (`event: dropped` in the stream, `logs_stream_dropped` in /health).
+        val lines = Channel<LogLine>(capacity = LOGS_STREAM_BUFFER_LINES)
+        val dropped = java.util.concurrent.atomic.AtomicLong()
 
         val collecting = scope.launch {
             // Ids are assigned monotonically, so "newer than the last id we sent" is both
@@ -2110,7 +2451,13 @@ internal class McpHttpServer(
                         if (level != null && line.level != level) continue
                         if (tagFilter != null && !line.tag.contains(tagFilter, ignoreCase = true)) continue
 
-                        lines.send(line)
+                        if (lines.trySend(line).isFailure) {
+                            // The stream is over (the writer closed the channel): stop collecting
+                            if (lines.isClosedForSend) return@collect
+
+                            dropped.incrementAndGet()
+                            logsStreamDropped.incrementAndGet()
+                        }
                     }
                 }
             } catch (throwable: Throwable) {
@@ -2181,6 +2528,17 @@ internal class McpHttpServer(
                         watchdog.progress()
                         pendingEvents = 0
                     }
+                }
+
+                // A bounded buffer means lines can be lost when the client stops reading; it is
+                // told how many, so a gap in the stream is never silent
+                val missed = dropped.getAndSet(0)
+
+                if (missed > 0) {
+                    writer.write(EVENT_DROPPED_PREFIX_TEXT)
+                    writer.write(missed.toString())
+                    writer.write(EVENT_DROPPED_SUFFIX_TEXT)
+                    pendingEvents++
                 }
             }
         } catch (throwable: Throwable) {
@@ -2257,6 +2615,11 @@ internal class McpHttpServer(
             // export tool writes it), and bytes past the announced Content-Length would be
             // parsed as the head of the next response by a keep-alive client
             while (remaining > 0) {
+                // A multi-megabyte export is copied in 16 KB steps and used to ignore
+                // cancellation until the end: a client that went away kept the copy (and the
+                // request permit) until the whole file had been read and written
+                currentCoroutineContext().ensureActive()
+
                 val wanted = minOf(buffer.size.toLong(), remaining).toInt()
                 val count = input.read(buffer, 0, wanted)
 
@@ -2357,24 +2720,38 @@ internal class McpHttpServer(
         // be hidden by the 2 s notes resource cache
         if (name == TOOL_NOTES) notesResourceCache = null
 
-        writeRestResult(output, result)
+        writeRestResult(output, result, tool.outputSchema)
     }
 
-    private suspend fun writeRestResult(output: OutputStream, result: ToolResult) {
+    private suspend fun writeRestResult(
+        output: OutputStream,
+        result: ToolResult,
+        outputSchema: JsonObject? = null,
+    ) {
         val json = JsonObject().apply {
             when (result) {
                 is ToolResult.Value -> {
+                    val blocks = blocksJson(result.content)
+
                     addProperty("ok", true)
-                    add("content", blocksJson(result.content))
-                    // Same budget as the MCP path: an oversized structured payload used to be
-                    // dropped there but returned in full here
-                    result.structured?.takeIf(::fitsStructuredBudget)?.let { add("data", it) }
+                    add("content", blocks.content)
+
+                    // The same single response budget as the MCP path: text first, then the
+                    // machine-readable payload from what is left (it used to be a second,
+                    // independent 512 KB)
+                    when (val fit = fitStructured(result.structured, MAX_CONTENT_BYTES - blocks.usedBytes, outputSchema)) {
+                        is StructuredFit.Full -> add("data", fit.value)
+                        is StructuredFit.Skeleton -> add("data", fit.value)
+                        StructuredFit.Drop -> Unit
+                        // REST has no isError: say so in the payload instead
+                        StructuredFit.Fail -> addProperty("data_truncated", true)
+                    }
                 }
 
                 is ToolResult.Error -> {
                     addProperty("ok", false)
                     addProperty("error", result.message)
-                    add("content", blocksJson(listOf(ContentBlock.text(result.message))))
+                    add("content", blocksJson(listOf(ContentBlock.text(result.message))).content)
                 }
             }
         }
@@ -2407,6 +2784,9 @@ internal class McpHttpServer(
     // whole schema tree on every tools/list call (clients poll it) was pure allocation
     private val cachedToolsList: JsonObject by lazy { buildToolsListJson() }
 
+    // The reduced payloads are tiny, but without this they were rebuilt on every poll
+    private val toolsListsByDetail = java.util.concurrent.ConcurrentHashMap<String, JsonObject>()
+
     // Discovery endpoints are pure, immutable data and clients poll them: re-serialising every
     // tool schema (and the whole help document, which embeds them as strings) on every request
     // was pure waste.
@@ -2430,8 +2810,6 @@ internal class McpHttpServer(
 
     private val cachedHelpDocGzipBytes: ByteArray? by lazy { gzipBytes(cachedHelpDocBytes) }
 
-    private fun toolsListBytes(): ByteArray = cachedToolsListBytes
-
     private val cachedHelpDoc: JsonObject by lazy { buildHelpDoc() }
 
     /**
@@ -2441,9 +2819,27 @@ internal class McpHttpServer(
     private fun negotiateProtocolVersion(requested: String?): String =
         SUPPORTED_PROTOCOL_VERSIONS.firstOrNull { it == requested } ?: PROTOCOL_VERSION
 
-    private fun toolsListJson(): JsonObject = cachedToolsList
+    /**
+     * `tools/list` payloads by detail level. `full` is the pre-existing payload and stays the
+     * default, so no client breaks; `brief` and `names` exist because the schemas of ~20 tools
+     * are the single largest block of context a client pays for on every poll.
+     */
+    private fun normalizeToolsDetail(detail: String?): String =
+        when (detail?.trim()?.lowercase(Locale.ROOT)) {
+            TOOLS_DETAIL_BRIEF -> TOOLS_DETAIL_BRIEF
+            TOOLS_DETAIL_NAMES -> TOOLS_DETAIL_NAMES
+            else -> TOOLS_DETAIL_FULL
+        }
 
-    private fun buildToolsListJson(): JsonObject = JsonObject().apply {
+    private fun toolsListJson(detail: String? = null): JsonObject {
+        val level = normalizeToolsDetail(detail)
+
+        if (level == TOOLS_DETAIL_FULL) return cachedToolsList
+
+        return toolsListsByDetail.getOrPut(level) { buildToolsListJson(level) }
+    }
+
+    private fun buildToolsListJson(detail: String = TOOLS_DETAIL_FULL): JsonObject = JsonObject().apply {
         add(
             "tools",
             JsonArray().apply {
@@ -2451,24 +2847,32 @@ internal class McpHttpServer(
                     add(
                         JsonObject().apply {
                             addProperty("name", tool.name)
-                            addProperty("description", tool.description)
-                            add("inputSchema", tool.inputSchema)
 
-                            // Protocol 2025-06-18: describe the machine-readable result too
-                            tool.outputSchema?.let { add("outputSchema", it) }
+                            // `names` is exactly that: the names, for a client that only needs to
+                            // know which tools exist - it should not pay for ~20 schemas
+                            if (detail != TOOLS_DETAIL_NAMES) {
+                                addProperty("description", tool.description)
 
-                            // Protocol 2025-06-18 tool annotations: a client can auto-approve
-                            // read-only tools and keep destructive ones behind a confirmation
-                            add(
-                                "annotations",
-                                JsonObject().apply {
-                                    addProperty("readOnlyHint", tool.name in READ_ONLY_TOOLS)
-                                    addProperty("destructiveHint", tool.name in DESTRUCTIVE_TOOLS)
-                                    addProperty("idempotentHint", tool.name in READ_ONLY_TOOLS)
-                                    // Everything this server exposes is local device data
-                                    addProperty("openWorldHint", false)
-                                },
-                            )
+                                if (detail == TOOLS_DETAIL_FULL) {
+                                    add("inputSchema", tool.inputSchema)
+
+                                    // Protocol 2025-06-18: describe the machine-readable result too
+                                    tool.outputSchema?.let { add("outputSchema", it) }
+                                }
+
+                                // Protocol 2025-06-18 tool annotations: a client can auto-approve
+                                // read-only tools and keep destructive ones behind a confirmation
+                                add(
+                                    "annotations",
+                                    JsonObject().apply {
+                                        addProperty("readOnlyHint", tool.name in READ_ONLY_TOOLS)
+                                        addProperty("destructiveHint", tool.name in DESTRUCTIVE_TOOLS)
+                                        addProperty("idempotentHint", tool.name in READ_ONLY_TOOLS)
+                                        // Everything this server exposes is local device data
+                                        addProperty("openWorldHint", false)
+                                    },
+                                )
+                            }
                         },
                     )
                 }
@@ -2479,7 +2883,12 @@ internal class McpHttpServer(
     private fun buildHelpDoc(): JsonObject = JsonObject().apply {
         addProperty("server", "LogFox MCP Server")
         addProperty("port", port)
-        addProperty("description", "LogFox MCP Server - Standard MCP SSE Transport + REST API")
+        addProperty(
+            "description",
+            "LogFox MCP Server - Streamable HTTP (POST /mcp), legacy SSE (GET /sse) and REST API",
+        )
+        // Tools can be listed with less detail: see the tools/list params.detail field
+        addProperty("tools_detail_values", "full, brief, names (default full)")
 
         addProperty("protocol_version", PROTOCOL_VERSION)
 
@@ -2538,36 +2947,232 @@ internal class McpHttpServer(
 
     private class BodyTimeoutException : Exception()
 
+    private class IncompleteBodyException : Exception()
+
     private class WriteDeadlineException : Exception()
 
-    private fun readRequest(input: HttpInput, socket: Socket): HttpRequest? = try {
-        readRequestInner(input, socket)
-    } catch (tooLong: LineTooLongException) {
-        // A header line over the limit used to end the header block mid-way: the rest of the
-        // headers was read as the body, or as the next request line on a reused socket
-        null
-    } catch (timeout: HeaderTimeoutException) {
-        // Slowloris: a socket read timeout only fires between reads, so one byte every 14 s kept
-        // a connection alive forever. The header block now has a hard wall-clock deadline.
-        null
-    } catch (bodyTimeout: BodyTimeoutException) {
-        // Same slow-send trick for the body: the socket read timeout alone let a client drip
-        // one byte every 14 s for hours while holding a client slot
-        null
+    /**
+     * Outcome of reading one request off a connection.
+     *
+     * `readRequest` used to hand back a nullable [HttpRequest]: a header line over the limit, a
+     * slowloris trickle, an unparsable Content-Length - everything collapsed into `null` and the
+     * socket was closed without a word, so a client could not tell "my request is malformed"
+     * from "the server died" (and neither could anyone reading the logcat). Each rejection now
+     * carries the status code that describes it.
+     */
+    private sealed interface RequestReadResult {
+
+        class Ok(val request: HttpRequest) : RequestReadResult
+
+        /** The peer sent nothing usable (or closed the socket): close without an answer. */
+        object Eof : RequestReadResult
+
+        /** The request was malformed or unacceptable: answer [status] and close. */
+        class Failure(val status: String, val message: String) : RequestReadResult
     }
 
-    private fun readRequestInner(input: HttpInput, socket: Socket): HttpRequest? {
-        val headerDeadline = SystemClock.elapsedRealtime() + HEADER_PHASE_TIMEOUT_MS
+    private fun readRequest(input: HttpInput, socket: Socket): RequestReadResult {
+        val receivedBefore = input.receivedBytes
 
-        val requestLine = input.readLine(headerDeadline, socket) ?: return null
-        val parts = requestLine.split(' ')
+        return try {
+            readRequestInner(input, socket)
+        } catch (tooLong: LineTooLongException) {
+            // A header line over the limit used to end the header block mid-way: the rest of the
+            // headers was read as the body, or as the next request line on a reused socket
+            RequestReadResult.Failure(STATUS_HEADER_TOO_LARGE, "Request header line too large")
+        } catch (incomplete: IncompleteBodyException) {
+            // Fewer body bytes than Content-Length announced: the request is incomplete, not
+            // merely short (a partial JSON body used to reach the tool handlers)
+            RequestReadResult.Failure(STATUS_BAD_REQUEST, "Incomplete request body")
+        } catch (timeout: HeaderTimeoutException) {
+            // Slowloris: a socket read timeout only fires between reads, so one byte every 14 s
+            // kept a connection alive forever. The header block now has a hard wall-clock
+            // deadline, and the client is told that it ran out of time
+            timedOut(input, receivedBefore)
+        } catch (bodyTimeout: BodyTimeoutException) {
+            // Same slow-send trick for the body: the socket read timeout alone let a client drip
+            // one byte every 14 s for hours while holding a client slot. A body phase always
+            // follows a complete request head, so a 408 is due here even though the socket only
+            // went quiet
+            RequestReadResult.Failure(STATUS_REQUEST_TIMEOUT, "Request body not received in time")
+        } catch (socketTimeout: java.net.SocketTimeoutException) {
+            timedOut(input, receivedBefore)
+        }
+    }
 
-        if (parts.size < 2) {
-            return null
+    /**
+     * A header phase that ran out of time.
+     *
+     * An answer is only due when the client actually started a request: an idle keep-alive
+     * socket that simply expired is closed silently, because writing 408 there would turn every
+     * idle reconnect into an error in the client's log.
+     */
+    private fun timedOut(input: HttpInput, receivedBefore: Long): RequestReadResult =
+        if (input.receivedBytes > receivedBefore) {
+            RequestReadResult.Failure(STATUS_REQUEST_TIMEOUT, "Request not received in time")
+        } else {
+            RequestReadResult.Eof
         }
 
-        val method = parts[0].uppercase(Locale.ROOT)
+    /**
+     * End of stream before the request head was complete.
+     *
+     * A peer that half-closed the connection (`shutdown(WR)` is what a client does when it gives
+     * up) still reads, so it gets the 400; one that never sent a byte is just an idle socket.
+     */
+    private fun incompleteOrEof(input: HttpInput, receivedAtStart: Long): RequestReadResult =
+        if (input.receivedBytes > receivedAtStart) {
+            RequestReadResult.Failure(STATUS_BAD_REQUEST, "Incomplete request")
+        } else {
+            RequestReadResult.Eof
+        }
+
+    /** RFC 9110 tchar: the only characters a method or a header name may consist of. */
+    private fun isToken(text: String): Boolean {
+        if (text.isEmpty()) return false
+
+        for (index in 0 until text.length) {
+            val code = text[index].code
+
+            if (code >= TOKEN_CHARS.size || !TOKEN_CHARS[code]) return false
+        }
+
+        return true
+    }
+
+    /**
+     * A request target must be visible ASCII.
+     *
+     * The request line has already been split on spaces, so a space cannot appear here; control
+     * characters can ("/he\u0000alth"), and they must not reach a path comparison.
+     */
+    private fun isRequestTarget(text: String): Boolean {
+        if (text.isEmpty()) return false
+
+        for (index in 0 until text.length) {
+            val code = text[index].code
+
+            if (code <= 0x20 || code == 0x7F) return false
+        }
+
+        return true
+    }
+
+    /**
+     * A header value: printable ASCII plus HTAB.
+     *
+     * obs-text (bytes >= 0x80) reaches this point as UTF-8 replacement characters and stays
+     * legal - some clients send raw UTF-8 in a header - but NUL, VT, FF and DEL do not.
+     */
+    private fun isFieldValue(text: String): Boolean {
+        for (index in 0 until text.length) {
+            val code = text[index].code
+
+            if (code == 0x7F) return false
+            if (code < 0x20 && code != '\t'.code) return false
+        }
+
+        return true
+    }
+
+    /**
+     * `HTTP/<major>.<minor>` packed as `major * 10 + minor`, or `null` when the token is not a
+     * version at all.
+     *
+     * Both numbers are a single digit (RFC 9112 2.3), so "HTTP/1.01", "HTTP/2" or "hTtP/1.1" are
+     * syntax errors (400) rather than versions to guess at; anything well-formed that is not
+     * 1.0/1.1 is answered 505.
+     */
+    private fun parseHttpVersion(token: String): Int? {
+        if (token.length != 8) return null
+        if (!token.startsWith("HTTP/") || token[6] != '.') return null
+
+        val major = token[5]
+        val minor = token[7]
+
+        if (major !in '0'..'9' || minor !in '0'..'9') return null
+
+        return (major - '0') * 10 + (minor - '0')
+    }
+
+    /**
+     * Answers a request that never became an [HttpRequest].
+     *
+     * Shape of the body matches every other error answer (`{"error": "..."}`), the connection is
+     * closed afterwards and a failed write is ignored - the peer may already be gone (that is
+     * what a 408 usually answers to).
+     */
+    private fun writeRequestFailure(output: OutputStream, failure: RequestReadResult.Failure) {
+        requestRejects.incrementAndGet()
+
+        // A previous request on this keep-alive socket may have negotiated gzip. The reject body
+        // is a few dozen bytes, far below GZIP_MIN_BYTES, and saying so keeps the answer free of
+        // a Content-Encoding the client would have to undo
+        if (output is ConnectionOutput) output.gzipAllowed = false
+
+        runCatching {
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", failure.message) },
+                status = failure.status,
+                extraHeaders = mapOf("Connection" to "close"),
+            )
+        }
+    }
+
+    private fun readRequestInner(input: HttpInput, socket: Socket): RequestReadResult {
+        val receivedAtStart = input.receivedBytes
+        val headerDeadline = SystemClock.elapsedRealtime() + HEADER_PHASE_TIMEOUT_MS
+
+        var requestLine = input.readLine(headerDeadline, socket)
+            ?: return incompleteOrEof(input, receivedAtStart)
+
+        // RFC 9112 2.2: a server should ignore at least one empty line before the request line
+        // (plenty of clients leave a stray CRLF behind after a POST body). Only a couple are
+        // skipped: a stream of empty lines would otherwise spend the whole header budget.
+        var blankLines = 0
+
+        while (requestLine.isEmpty()) {
+            if (++blankLines > MAX_LEADING_BLANK_LINES) {
+                return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed request line")
+            }
+
+            requestLine = input.readLine(headerDeadline, socket)
+                ?: return incompleteOrEof(input, receivedAtStart)
+        }
+
+        val parts = requestLine.split(' ')
+
+        // request-line = method SP request-target SP HTTP-version: a missing version, a target
+        // with a space in it ("GET /a b HTTP/1.1") or a doubled space is not a request line
+        if (parts.size != 3) {
+            return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed request line")
+        }
+
+        val rawMethod = parts[0]
         val target = parts[1]
+        val version = parts[2]
+
+        if (!isToken(rawMethod)) {
+            return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed method")
+        }
+
+        if (!isRequestTarget(target)) {
+            return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed request target")
+        }
+
+        val versionNumber = parseHttpVersion(version)
+            ?: return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed HTTP version")
+
+        // HTTP/1.0 and HTTP/1.1 are the only versions this server speaks. An h2c client starts
+        // with "PRI * HTTP/2.0", which used to be read as an unknown method and answered 404 -
+        // 505 is what tells it to fall back to HTTP/1.1.
+        if (versionNumber != HTTP_VERSION_1_0 && versionNumber != HTTP_VERSION_1_1) {
+            return RequestReadResult.Failure(STATUS_VERSION_NOT_SUPPORTED, "HTTP version not supported")
+        }
+
+        val http10 = versionNumber == HTTP_VERSION_1_0
+        val method = rawMethod.uppercase(Locale.ROOT)
 
         val headers = LinkedHashMap<String, String>()
 
@@ -2575,7 +3180,8 @@ internal class McpHttpServer(
         var headerBytes = requestLine.length + 2
 
         while (true) {
-            val line = input.readLine(headerDeadline, socket) ?: break
+            val line = input.readLine(headerDeadline, socket)
+                ?: return incompleteOrEof(input, receivedAtStart)
 
             if (line.isEmpty()) {
                 break
@@ -2583,29 +3189,70 @@ internal class McpHttpServer(
 
             headerBytes += line.length + 2
 
+            // Both budgets answer 431: a client that sends 100 headers of 8 KB each is told its
+            // request head is too large instead of being dropped without a word
             if (++headerCount > MAX_HEADERS || headerBytes > MAX_HEADER_BYTES) {
-                return null
+                return RequestReadResult.Failure(STATUS_HEADER_TOO_LARGE, "Too many or too large headers")
             }
 
             val index = line.indexOf(':')
 
-            if (index > 0) {
-                val name = line.substring(0, index).trim().lowercase(Locale.ROOT)
-                val value = line.substring(index + 1).trim()
+            // No colon at all, or an "obs-fold" continuation line that starts with SP/HTAB
+            // (index == 0 is a name of length 0 once the colon is at position 0): RFC 9112 5.1
+            // tells a server to reject both with 400
+            if (index <= 0) {
+                return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed header line")
+            }
 
-                // Duplicate Content-Length / Transfer-Encoding is the classic request-smuggling
-                // shape: the later value used to win, shifting the body into the next request
-                if ((name == "content-length" || name == "transfer-encoding") &&
-                    headers[name]?.let { it != value } == true
-                ) {
-                    return null
+            val rawName = line.substring(0, index)
+
+            // The name is taken verbatim (it used to be trimmed, so "Host : x" was accepted):
+            // whitespace before the colon is a request-smuggling vector, and any other stray
+            // character is not a tchar - isToken refuses both
+            if (!isToken(rawName)) {
+                return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed header name")
+            }
+
+            val value = line.substring(index + 1).trim()
+
+            if (!isFieldValue(value)) {
+                return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Malformed header value")
+            }
+
+            val name = rawName.lowercase(Locale.ROOT)
+
+            // Duplicate Content-Length / Transfer-Encoding is the classic request-smuggling
+            // shape: the later value used to win, shifting the body into the next request.
+            // Two identical Content-Lengths are tolerated (RFC 9112 6.3), two different ones are
+            // not; a repeated Transfer-Encoding and a repeated Host never are
+            val previous = headers[name]
+
+            if (previous != null) {
+                if (name == "content-length" && previous != value) {
+                    return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Conflicting Content-Length headers")
                 }
 
-                headers[name] = value
+                if (name == "transfer-encoding") {
+                    return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Duplicate Transfer-Encoding headers")
+                }
+
+                // Two Host headers: one of them is the real origin and nobody can tell which
+                if (name == "host") {
+                    return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Duplicate Host headers")
+                }
             }
+
+            headers[name] = value
         }
 
         val rawContentLength = headers["content-length"]
+        val rawTransferEncoding = headers["transfer-encoding"]
+
+        // HTTP/1.1 requires a Host header: a request without one cannot be attributed to an
+        // origin, and isAllowedOrigin() cannot check a header that is absent
+        if (!http10 && headers["host"].isNullOrEmpty()) {
+            return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Missing Host header")
+        }
 
         // An unparsable or overflowing Content-Length used to become 0: the body was left in
         // the socket and parsed as the next request line. Refuse the request (closes the
@@ -2613,22 +3260,42 @@ internal class McpHttpServer(
         val contentLengthLong = rawContentLength?.trim()?.toLongOrNull()
 
         if (rawContentLength != null && (contentLengthLong == null || contentLengthLong < 0)) {
-            return null
+            return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Invalid Content-Length")
+        }
+
+        // Content-Length together with Transfer-Encoding is the textbook smuggling shape:
+        // RFC 9112 6.3 tells a server to refuse such a message instead of picking a winner and
+        // letting a proxy in front pick the other one
+        if (rawContentLength != null && rawTransferEncoding != null) {
+            return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Content-Length with Transfer-Encoding")
+        }
+
+        // `chunked` is recognised (and answered 411 Length Required in route(), because these
+        // endpoints only ever receive Content-Length bodies); gzip, deflate, "chunked, chunked"
+        // and everything else would need a decoder this server does not have
+        val chunked = rawTransferEncoding?.trim().equals("chunked", ignoreCase = true)
+
+        if (rawTransferEncoding != null && !chunked) {
+            return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Unsupported Transfer-Encoding")
         }
 
         val contentLength = (contentLengthLong ?: 0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
         if (contentLength > MAX_BODY_BYTES) {
             // The body was not drained, so the remaining bytes would be parsed as the next
-            // request line: this connection must not be reused
-            return HttpRequest(
-                method = method,
-                path = target.substringBefore('?'),
-                query = emptyMap(),
-                body = "",
-                oversized = true,
-                headers = headers,
-                keepAlive = false,
+            // request line: this connection must not be reused. route() answers 413 Payload Too
+            // Large with Connection: close for it (the path has been doing that since before the
+            // connection layer learned to classify its own failures)
+            return RequestReadResult.Ok(
+                HttpRequest(
+                    method = method,
+                    path = target.substringBefore('?'),
+                    query = emptyMap(),
+                    body = "",
+                    oversized = true,
+                    headers = headers,
+                    keepAlive = false,
+                ),
             )
         }
 
@@ -2650,16 +3317,15 @@ internal class McpHttpServer(
             }.toMap()
         }
 
-        // HTTP/1.1 defaults to keep-alive; HTTP/1.0 only when it asked for it explicitly
+        // HTTP/1.1 defaults to keep-alive; HTTP/1.0 only when it asked for it explicitly.
+        // A chunked body is never decoded, so the socket still holds unread bytes and must not
+        // be reused for another request either (route() answers 411 for it).
         val connectionHeader = headers["connection"]?.lowercase(Locale.ROOT).orEmpty()
-        // A chunked body is not parsed (these endpoints only receive Content-Length bodies), so
-        // the socket still holds unread bytes and must not be reused for another request
-        val chunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
 
         val keepAlive = when {
             chunked -> false
             connectionHeader.contains("close") -> false
-            (parts.getOrNull(2) ?: "HTTP/1.1") == "HTTP/1.0" -> connectionHeader.contains("keep-alive")
+            http10 -> connectionHeader.contains("keep-alive")
             else -> true
         }
 
@@ -2686,14 +3352,18 @@ internal class McpHttpServer(
         if (!authorized || !originAllowed) {
             // Rejected before the body was read: the leftover bytes must not be parsed as a
             // follow-up request on this socket
-            return checked.copy(keepAlive = false)
+            return RequestReadResult.Ok(checked.copy(keepAlive = false))
         }
 
-        return checked.copy(
-            body = input.readBody(
-                contentLength,
-                SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS,
-                socket,
+        // Throws BodyTimeoutException (408) or IncompleteBodyException (400): both are caught by
+        // readRequest, which turns them into the matching answer
+        return RequestReadResult.Ok(
+            checked.copy(
+                body = input.readBody(
+                    contentLength,
+                    SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS,
+                    socket,
+                ),
             ),
         )
     }
@@ -2719,11 +3389,22 @@ internal class McpHttpServer(
         private var limit = 0
 
         /**
+         * Bytes the socket has handed over since this connection was accepted.
+         *
+         * Lets [readRequest] tell a peer that never said anything (an idle keep-alive socket
+         * that simply expired: no answer is due) from one that sent half a request and then
+         * stopped or half-closed (408 / 400). One Long increment per socket read.
+         */
+        var receivedBytes = 0L
+            private set
+
+        /**
          * Fills the window. [socket] is armed with what is left of [deadlineAt] before every
          * blocking read: a socket read timeout only fires between reads, so a client that sent
          * one byte every 14 s (just under [SOCKET_TIMEOUT_MS]) kept a connection slot alive for
          * minutes, and checking the deadline only every 32 bytes *after* they arrived did not
-         * stop it either.
+         * stop it either. A deadline that has already passed clamps to a 1 ms timeout, so the
+         * read fails at once instead of blocking again.
          *
          * @return the number of bytes now in the window, or -1 at end of stream
          */
@@ -2736,6 +3417,7 @@ internal class McpHttpServer(
 
             position = 0
             limit = read
+            receivedBytes += read
 
             return read
         }
@@ -2745,17 +3427,27 @@ internal class McpHttpServer(
          *
          * Throws [LineTooLongException] for a line over [MAX_LINE_BYTES] (a header without a
          * newline used to grow the buffer until the process ran out of memory) and
-         * [HeaderTimeoutException] when the header deadline expires.
+         * [HeaderTimeoutException] when the header deadline expires - either by passing it
+         * mid-line or because the armed socket timeout fired, which is the same event seen from
+         * the kernel side.
          */
         fun readLine(deadlineAt: Long, socket: Socket?): String? {
             var line: ByteArrayOutputStream? = null
             var checked = 0
 
             while (true) {
-                if (position >= limit && fill(deadlineAt, socket) < 0) {
-                    val partial = line ?: return null
+                if (position >= limit) {
+                    val filled = try {
+                        fill(deadlineAt, socket)
+                    } catch (timeout: java.net.SocketTimeoutException) {
+                        throw HeaderTimeoutException()
+                    }
 
-                    return if (partial.size() == 0) null else partial.toString("UTF-8")
+                    if (filled < 0) {
+                        val partial = line ?: return null
+
+                        return if (partial.size() == 0) null else partial.toString("UTF-8")
+                    }
                 }
 
                 val byte = window[position++].toInt() and 0xFF
@@ -2782,12 +3474,15 @@ internal class McpHttpServer(
         }
 
         /**
-         * Reads one request body of [length] bytes (fewer only at end of stream).
+         * Reads one request body of exactly [length] bytes.
          *
          * Bytes left in the window by [readLine] are consumed first - the body of a request
          * whose head and body arrived in the same segment starts there.
          *
-         * Throws [BodyTimeoutException] when the body deadline expires mid-transfer.
+         * Throws [BodyTimeoutException] when the body deadline expires mid-transfer and
+         * [IncompleteBodyException] when the stream ends before the announced Content-Length:
+         * a truncated body used to be handed to the tool handlers as a short (and therefore
+         * confusingly invalid) JSON document instead of being reported as a broken request.
          */
         fun readBody(length: Int, deadlineAt: Long, socket: Socket): String {
             if (length <= 0) return ""
@@ -2815,7 +3510,13 @@ internal class McpHttpServer(
                     continue
                 }
 
-                if (fill(deadlineAt, socket) < 0) break
+                val filled = try {
+                    fill(deadlineAt, socket)
+                } catch (timeout: java.net.SocketTimeoutException) {
+                    throw BodyTimeoutException()
+                }
+
+                if (filled < 0) throw IncompleteBodyException()
             }
 
             return String(target, 0, read, Charsets.UTF_8)
@@ -2929,14 +3630,26 @@ internal class McpHttpServer(
         //
         // The buffer used to start at 1 KB and double ~10 times for a big result, copying
         // itself on every step; the size hint below avoids that.
-        val buffer = ByteArrayOutputStream(estimateJsonBytes(value))
+        val buffer = ResponseBuffer(estimateJsonBytes(value))
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
+        // Compression: a log dump is ~10-20x smaller gzipped, and the client parses it anyway.
+        // Only above GZIP_MIN_BYTES - below that the header+trailer cost more than the saving.
+        //
+        // Decided before the conditional-request check: the two representations are different
+        // bytes, so they need different validators (see GZIP_ETAG_SUFFIX). One ETag for both let
+        // a cache answer a gzip request with the identity body it had stored.
+        val compressed = if (gzipAllowed(output) && buffer.size() >= GZIP_MIN_BYTES) {
+            gzipStream(buffer, buffer.size())
+        } else {
+            null
+        }
+
         // Conditional GET. The ETag is a hash of exactly these bytes: it is computed here, not
-        // cached, so it can never describe an older payload. The copy it needs is one pass
-        // over the response and only happens when the client actually sent If-None-Match.
-        val etag = ifNoneMatch?.let { etagOf(buffer) }
+        // cached, so it can never describe an older payload. It is taken straight from the
+        // buffer's own array - `toByteArray()` copied the whole 512 KB response just to hash it.
+        val etag = ifNoneMatch?.let { etagFor(buffer, compressed != null) }
 
         if (etag != null && etagMatches(ifNoneMatch.orEmpty(), etag)) {
             writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(etag, extraHeaders))
@@ -2945,14 +3658,6 @@ internal class McpHttpServer(
         }
 
         val headers = if (etag == null) extraHeaders else extraHeaders + ("ETag" to etag)
-
-        // Compression: a log dump is ~10-20x smaller gzipped, and the client parses it anyway.
-        // Only above GZIP_MIN_BYTES - below that the header+trailer cost more than the saving.
-        val compressed = if (gzipAllowed(output) && buffer.size() >= GZIP_MIN_BYTES) {
-            gzipStream(buffer, buffer.size())
-        } else {
-            null
-        }
 
         if (compressed != null) {
             writeHead(output, status, CONTENT_TYPE_JSON, compressed.size, headers + GZIP_HEADERS)
@@ -3006,14 +3711,6 @@ internal class McpHttpServer(
         ifNoneMatch: String? = null,
         gzipped: ByteArray? = null,
     ) {
-        if (etag != null && ifNoneMatch != null && etagMatches(ifNoneMatch, etag)) {
-            writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(etag, extraHeaders))
-            output.flush()
-            return
-        }
-
-        val headers = if (etag == null) extraHeaders else extraHeaders + ("ETag" to etag)
-
         // `gzipped` is the pre-computed compressed form of an immutable body (the tool list is
         // built once per server instance and polled by every client): compressing it again on
         // every request would burn CPU on bytes that never change.
@@ -3022,6 +3719,19 @@ internal class McpHttpServer(
             gzipped != null -> gzipped
             else -> gzipIfWorthIt(output, body)
         }
+
+        // The gzip form is a different representation, so it carries its own validator: sharing
+        // one ETag between the identity and the compressed body let a cache hand out the wrong
+        // bytes for the Accept-Encoding the client sent.
+        val variantEtag = etag?.let { if (compressed != null) it + GZIP_ETAG_SUFFIX else it }
+
+        if (variantEtag != null && ifNoneMatch != null && etagMatches(ifNoneMatch, variantEtag)) {
+            writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(variantEtag, extraHeaders))
+            output.flush()
+            return
+        }
+
+        val headers = if (variantEtag == null) extraHeaders else extraHeaders + ("ETag" to variantEtag)
 
         if (compressed != null) {
             writeHead(output, status, CONTENT_TYPE_JSON, compressed.size, headers + GZIP_HEADERS)
@@ -3096,20 +3806,41 @@ internal class McpHttpServer(
         return false
     }
 
-    private fun etagOf(body: ByteArray): String = "\"${fnv1a(body)}\""
+    private fun etagOf(body: ByteArray): String = "\"${fnv1a(body, body.size)}\""
 
-    private fun etagOf(buffer: ByteArrayOutputStream): String = etagOf(buffer.toByteArray())
+    /**
+     * Validator of a response buffer: the hash is taken from the buffer's own array.
+     *
+     * `etagOf(buffer.toByteArray())` copied the whole (up to 512 KB) response just to walk it
+     * once; [ResponseBuffer] exposes its array instead, so the ETag costs no allocation at all.
+     */
+    private fun etagFor(buffer: ResponseBuffer, gzipped: Boolean): String {
+        val identity = "\"${fnv1a(buffer.buffer, buffer.length)}\""
 
-    /** 64-bit FNV-1a: no allocation, one pass, and enough spread for a change to be seen. */
-    private fun fnv1a(body: ByteArray): String {
+        return if (gzipped) identity + GZIP_ETAG_SUFFIX else identity
+    }
+
+    /** 64-bit FNV-1a over `body[0 until length]`: no allocation, one pass, enough spread. */
+    private fun fnv1a(body: ByteArray, length: Int): String {
         var hash = FNV_OFFSET_BASIS
 
-        for (byte in body) {
-            hash = hash xor (byte.toLong() and 0xFF)
+        for (index in 0 until length) {
+            hash = hash xor (body[index].toLong() and 0xFF)
             hash *= FNV_PRIME
         }
 
-        return java.lang.Long.toHexString(hash) + "-" + body.size.toString(16)
+        return java.lang.Long.toHexString(hash) + "-" + length.toString(16)
+    }
+
+    /**
+     * [ByteArrayOutputStream] that lets its owner look at the buffer it filled.
+     *
+     * Used for the response body: hashing it for an ETag must not need a copy of the payload.
+     */
+    private class ResponseBuffer(initialSize: Int) : ByteArrayOutputStream(initialSize) {
+        val buffer: ByteArray get() = buf
+
+        val length: Int get() = count
     }
 
     /**
@@ -3206,6 +3937,20 @@ internal class McpHttpServer(
         if (flush) output.flush()
     }
 
+    /**
+     * [writeEvent] for a char writer: `event: X\ndata: <data>\n\n`.
+     *
+     * The SSE transport writes its payload through an [OutputStreamWriter] straight into the
+     * socket buffer instead of serialising it to a String and then copying it into a byte array.
+     */
+    private fun writeEventText(writer: OutputStreamWriter, event: String, data: String) {
+        writer.write("event: ")
+        writer.write(event)
+        writer.write("\ndata: ")
+        writer.write(data)
+        writer.write(SSE_END_TEXT)
+    }
+
     /** `/query/set` takes JSON or a raw string body; both become `{"action":"set", ...}`. */
     private fun querySetBody(raw: String): String {
         val parsed = parseJson(raw)
@@ -3221,12 +3966,25 @@ internal class McpHttpServer(
         return body.toString()
     }
 
-    private fun parseJson(body: String): JsonObject? {
-        if (jsonNestingTooDeep(body)) return null
+    private fun parseJson(body: String): JsonObject? = parseJsonBody(body).value
 
-        return runCatching {
+    /**
+     * A parsed request body, or the reason it was rejected.
+     *
+     * The nesting guard ([jsonNestingTooDeep]) and the parse are one pass over the text now:
+     * every caller ran the guard itself and then called [parseJson], which ran the very same
+     * character scan a second time on a body of up to [MAX_BODY_BYTES].
+     */
+    private class JsonBody(val value: JsonObject?, val tooDeep: Boolean)
+
+    private fun parseJsonBody(body: String): JsonBody {
+        if (jsonNestingTooDeep(body)) return JsonBody(null, true)
+
+        val value = runCatching {
             JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
         }.getOrNull()
+
+        return JsonBody(value, false)
     }
 
     /**
@@ -3287,14 +4045,36 @@ internal class McpHttpServer(
 
     private class McpSession(
         val id: String,
+        /** One-time token for this session's `/messages?sessionId=..&token=..` URL. */
+        val messageToken: String,
     ) {
         // Bounded, and blocking instead of dropping. Dropping silently lost responses for
         // requests that already received 202 Accepted - the client just waited until its
         // own timeout. Backpressure suspends the producing coroutine (which holds a request
         // permit), so a slow reader throttles itself instead of losing data or OOMing.
-        // 16, not 1024: each queued response can be up to MAX_CONTENT_BYTES (~512 KB), so the
-        // old capacity allowed a non-reading client to pin ~500 MB
-        val channel = Channel<JsonObject>(capacity = 16)
+        //
+        // The queue holds the *serialised* response: its size is exact, so the byte budget below
+        // can be enforced and the writer does not have to serialise the payload again.
+        // 16 messages is only an upper bound - 16 x 512 KB x 8 streams was still ~64 MB per
+        // session set, which is why [SESSION_QUEUE_MAX_BYTES] caps the real memory use.
+        val channel = Channel<String>(capacity = SESSION_QUEUE_MAX_MESSAGES)
+
+        private val queuedBytes = java.util.concurrent.atomic.AtomicInteger(0)
+
+        /** Reserves room for one response; false when it would exceed the session's budget. */
+        fun reserve(bytes: Int): Boolean {
+            while (true) {
+                val current = queuedBytes.get()
+
+                if (current + bytes > SESSION_QUEUE_MAX_BYTES) return false
+
+                if (queuedBytes.compareAndSet(current, current + bytes)) return true
+            }
+        }
+
+        fun release(bytes: Int) {
+            queuedBytes.addAndGet(-bytes)
+        }
     }
 
     /**
@@ -3522,6 +4302,11 @@ internal class McpHttpServer(
             "activity_chain",
             "pcap",
             "server_diagnostics",
+            "dns_stats",
+            "apk_review",
+            "dex_classes",
+            "dex_strings",
+            "dex_api",
         )
 
         /** Tools that can drop data: clients should ask the user first (destructiveHint). */
@@ -3535,6 +4320,36 @@ internal class McpHttpServer(
 
         private const val STATUS_NOT_MODIFIED = "304 Not Modified"
         private const val IF_NONE_MATCH_HEADER = "if-none-match"
+
+        /** Answers of the connection layer: malformed frames that never reach a handler. */
+        private const val STATUS_BAD_REQUEST = "400 Bad Request"
+        private const val STATUS_REQUEST_TIMEOUT = "408 Request Timeout"
+        private const val STATUS_HEADER_TOO_LARGE = "431 Request Header Fields Too Large"
+        private const val STATUS_VERSION_NOT_SUPPORTED = "505 HTTP Version Not Supported"
+
+        /** `HTTP/1.0` and `HTTP/1.1` as packed by [parseHttpVersion]. */
+        private const val HTTP_VERSION_1_0 = 10
+        private const val HTTP_VERSION_1_1 = 11
+
+        /** Empty lines tolerated before a request line (RFC 9112 2.2 asks for at least one). */
+        private const val MAX_LEADING_BLANK_LINES = 2
+
+        /** RFC 9110 tchar lookup: the only characters a method or a header name may contain. */
+        private val TOKEN_CHARS = BooleanArray(128).also { table ->
+            for (c in 'a'..'z') table[c.code] = true
+            for (c in 'A'..'Z') table[c.code] = true
+            for (c in '0'..'9') table[c.code] = true
+            for (c in "!#$%&'*+-.^_`|~") table[c.code] = true
+        }
+
+        /** What this server accepts anywhere, for the Allow header of 204/405 answers. */
+        private const val ALLOW_METHODS = "GET, HEAD, POST, DELETE, OPTIONS"
+
+        /** Methods that reach the router at all: everything else is 405 without a lookup. */
+        private val KNOWN_METHODS = setOf("GET", "HEAD", "POST", "DELETE", METHOD_OPTIONS)
+
+        /** Body of the answers that carry none (204/202): one shared array instead of one each. */
+        private val EMPTY_BYTES = ByteArray(0)
 
         /**
          * Below this the gzip header (10 B) + trailer (8 B) plus the client's inflate cost more
@@ -3554,6 +4369,14 @@ internal class McpHttpServer(
 
         /** Says "this answer depends on Accept-Encoding" so a cache never mixes variants. */
         private val VARY_ACCEPT_ENCODING = mapOf("Vary" to "Accept-Encoding")
+
+        /**
+         * Appended to the ETag of the gzip representation.
+         *
+         * One validator for two different byte streams let a shared cache answer a request with
+         * the other variant's body; a suffix keeps them apart while staying a valid strong tag.
+         */
+        private const val GZIP_ETAG_SUFFIX = "-gzip"
 
         /**
          * Gzip staging buffer, shared by every server instance (the IO pool is process-wide).
@@ -3596,6 +4419,13 @@ internal class McpHttpServer(
         private const val SSE_END_TEXT = "\n\n"
         private const val LAST_EVENT_ID_HEADER = "last-event-id"
         private const val SSE_KEEPALIVE_TEXT = ": keepalive  \n\n"
+
+        /** How many lines one `/logs` stream buffers before it starts dropping and reporting. */
+        private const val LOGS_STREAM_BUFFER_LINES = 1024
+
+        /** `event: dropped` carries {"count":N}: how many lines the buffer had to lose. */
+        private const val EVENT_DROPPED_PREFIX_TEXT = "event: dropped\ndata: {\"count\":"
+        private const val EVENT_DROPPED_SUFFIX_TEXT = "}\n\n"
         private val SSE_KEEPALIVE_BYTES = SSE_KEEPALIVE_TEXT.toByteArray(Charsets.UTF_8)
         const val MAX_CONCURRENT_STREAMS = 8
 
@@ -3630,14 +4460,40 @@ internal class McpHttpServer(
         /** Hard cap on the textual payload of one tool result, in UTF-8 bytes (~512 KB). */
         private const val MAX_CONTENT_BYTES = 512 * 1024
 
+        /**
+         * How big the `outputSchema` skeleton that replaces an over-budget structured payload may
+         * be. Well below any real payload: a skeleton is a handful of empty fields.
+         */
+        private const val MAX_STRUCTURED_SKELETON_BYTES = 4 * 1024
+
+        /** Marker of a structured payload that was replaced by its skeleton. */
+        private const val STRUCTURED_TRUNCATED_FIELD = "truncated"
+
         /** Cap on the up-front JSON buffer: a huge payload must not be reserved twice. */
         private const val MAX_JSON_PREALLOC_BYTES = 2 * 1024 * 1024
 
         /** Deepest JSON nesting accepted in a request body (a stack-overflow guard). */
         private const val MAX_JSON_DEPTH = 32
 
-        /** Threads this server may use out of the shared IO pool. */
-        private const val IO_PARALLELISM = 8
+        /**
+         * Work threads (tools, resource reads, REST aliases) out of the shared IO pool.
+         *
+         * Equal to [MAX_CONCURRENT_REQUESTS]: a full request budget can now really run at the
+         * same time. With 8, 16 admitted requests queued behind each other, and 8 idle
+         * keep-alive sockets pinned the whole view (see ioDispatcher).
+         */
+        private const val IO_PARALLELISM = MAX_CONCURRENT_REQUESTS
+
+        /**
+         * Connection threads: the per-connection request loop that sits in a blocking `read()`.
+         * One thread per accepted connection - a connection never needs two - so [MAX_CLIENTS]
+         * idle sockets can wait at the same time without touching the work budget.
+         *
+         * Thread budget: `Dispatchers.IO` tops out at max(64, cores) threads and the three views
+         * are disjoint: 16 (work) + 32 (connections) + 1 (accept) = 49 < 64. The server can
+         * therefore neither starve the app's IO work nor deadlock itself.
+         */
+        private const val CONNECTION_PARALLELISM = MAX_CLIENTS
 
         /** Long waits (read_logs with wait_ms / mode=live) that may sleep at the same time. */
         private const val MAX_CONCURRENT_LONG_POLLS = 4
@@ -3665,6 +4521,10 @@ internal class McpHttpServer(
          * A socket read timeout only fires between reads: arming `soTimeout` with the remaining
          * budget of the phase makes the read itself fail when the budget runs out, so a trickle
          * can no longer stretch a header/body phase beyond its deadline.
+         *
+         * A deadline that has already passed gives a negative `remaining`; it clamps to 1 ms
+         * (soTimeout = 0 means "wait forever" on a socket, which would be the opposite of what
+         * is wanted here) and the read fails at once instead of blocking again.
          */
         private fun armReadDeadline(socket: Socket, deadlineAt: Long) {
             val remaining = deadlineAt - SystemClock.elapsedRealtime()
@@ -3677,6 +4537,9 @@ internal class McpHttpServer(
         /** Bounded wait for the buffered line count reported by /health. */
         private const val HEALTH_BUFFER_LOOKUP_MS = 250L
 
+        /** Bounded wait for the `server_info` payload behind `logfox://status`. */
+        private const val SERVER_INFO_LOOKUP_MS = 2_000L
+
         private const val EXPORT_SUFFIX = ".log"
         private const val MAX_EXPORT_NAME_CHARS = 80
         private const val EXPORT_COPY_BUFFER_BYTES = 16 * 1024
@@ -3686,6 +4549,11 @@ internal class McpHttpServer(
 
         /** Quoted JSON-RPC method names, used to tell metadata calls from real work. */
         private const val METHOD_TOOLS_CALL_QUOTED = "\"tools/call\""
+
+        /** `tools/list` / `GET /tools?detail=` levels. */
+        private const val TOOLS_DETAIL_FULL = "full"
+        private const val TOOLS_DETAIL_BRIEF = "brief"
+        private const val TOOLS_DETAIL_NAMES = "names"
         private const val METHOD_RESOURCES_READ_QUOTED = "\"resources/read\""
 
         /** Markers of a read_logs call that blocks waiting for output. */
@@ -3693,6 +4561,9 @@ internal class McpHttpServer(
         private const val LONG_WAIT_LIVE_QUOTED = "\"live\""
 
         private const val TOOL_READ_LOGS = "read_logs"
+
+        /** `read_logs(mode="live")` streams instead of returning a window. */
+        private const val READ_LOGS_MODE_LIVE = "live"
 
         /** How long a resource read may reuse the last notes listing. */
         private const val RESOURCE_CACHE_MS = 2_000L
@@ -3720,6 +4591,17 @@ internal class McpHttpServer(
         const val MAX_CONCURRENT_REQUESTS = 16
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L
 
+        /** Upper bound on queued SSE responses per session (the queue is byte-bounded below). */
+        private const val SESSION_QUEUE_MAX_MESSAGES = 16
+
+        /**
+         * Memory a session's response queue may pin, in UTF-16 bytes (a String is 2 bytes/char).
+         *
+         * 16 slots x MAX_CONTENT_BYTES per session meant ~8 MB per stream and ~64 MB for the 8
+         * allowed streams: a client that simply never read its SSE stream could hold that.
+         */
+        private const val SESSION_QUEUE_MAX_BYTES = 2 * 1024 * 1024
+
         private val ENDPOINTS = listOf(
             Triple("/sse", "GET", "MCP SSE transport"),
             Triple("/messages?sessionId=xxx", "POST", "MCP JSON-RPC"),
@@ -3732,9 +4614,17 @@ internal class McpHttpServer(
             Triple("/tools/{name}/call", "POST", "Call tool"),
             Triple("/exports/{name}", "GET", "Download a file written by export_logs"),
             Triple("/mcp", "POST", "Streamable HTTP JSON-RPC (Mcp-Session-Id from initialize)"),
-            Triple("/mcp", "GET", "Optional server -> client SSE stream"),
+            // GET /mcp used to be advertised as an optional SSE stream although the server
+            // answers it with 405: a client followed the help and got an error
+            Triple(
+                "/mcp",
+                "GET",
+                "Not supported: answers 405 (server -> client streams are GET /sse and GET /logs)",
+            ),
             Triple("/mcp", "DELETE", "End the Streamable HTTP session"),
             Triple("/health", "GET", "Health check"),
+            Triple("/", "GET", "Same help document as /help"),
+            Triple("/health", "GET", "Health check (counters, queue limits, dropped lines)"),
             Triple("/help", "GET", "This help"),
         )
     }

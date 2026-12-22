@@ -515,15 +515,23 @@ internal class LogsViewStateMapper @Inject constructor(
         // Selection is deliberately *not* part of the signature: it does not change the
         // rendered text, and "select all" flips it for every row at once - which used to
         // re-format every line (buildString per row) instead of copying a small item object.
-        var signature = line.dateAndTime.hashCode() * 31 + formatSignature
-        signature = signature * 31 + if (expanded) 1 else 0
+        //
+        // The same goes for the expanded state: expanding a line only changes the `maxLines` the
+        // holder applies (see LogViewHolder.bindTo), not the text - it was in the signature, so
+        // one tap re-formatted the line and re-ran the query highlight for nothing. It is copied
+        // into the cached item below instead.
+        val signature = line.dateAndTime.hashCode() * 31 + formatSignature
 
         val cached = itemCache[line.id]
 
         if (cached != null && cached.signature == signature) {
             val item = cached.item
 
-            return if (item.selected == selected) item else item.copy(selected = selected)
+            return if (item.selected == selected && item.expanded == expanded) {
+                item
+            } else {
+                item.copy(selected = selected, expanded = expanded)
+            }
         }
 
         val values = state.showLogValues

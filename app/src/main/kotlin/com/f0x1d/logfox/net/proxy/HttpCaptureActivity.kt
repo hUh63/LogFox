@@ -20,9 +20,13 @@ import com.f0x1d.logfox.databinding.ActivityHttpCaptureBinding
 import com.f0x1d.logfox.databinding.ItemHttpTransactionBinding
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import com.f0x1d.logfox.net.dns.DnsCategory
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -75,11 +79,24 @@ class HttpCaptureActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    store.transactions.collect { list ->
-                        adapter.submitList(list)
+                    // The category counts walk the whole (up to 1000 row) list, so they happen
+                    // on a Default thread instead of on the main one five times a second
+                    store.transactions
+                        .map { list -> Snapshot(list, CategoryCounts.of(list)) }
+                        .flowOn(Dispatchers.Default)
+                        .collect { snapshot ->
+                            adapter.submitList(snapshot.list)
 
-                        binding.textEmpty.isVisible = list.isEmpty()
-                    }
+                            binding.textEmpty.isVisible = snapshot.list.isEmpty()
+
+                            binding.textStats.text = getString(
+                                Strings.http_proxy_stats_categories,
+                                snapshot.counts.adHosts,
+                                snapshot.counts.adRequests,
+                                snapshot.counts.trackerHosts,
+                                snapshot.counts.trackerRequests,
+                            )
+                        }
                 }
 
                 launch {
@@ -307,6 +324,64 @@ class HttpCaptureActivity : AppCompatActivity() {
 }
 
 /**
+ * What the list shows on one tick: the transactions and the numbers the header prints.
+ *
+ * Both are computed together, off the main thread (see [HttpCaptureActivity.collect]): the counts
+ * walk up to 1000 rows and the header used to be rebuilt from the very same list on the UI thread
+ * on every emission.
+ */
+private class Snapshot(val list: List<HttpTransaction>, val counts: CategoryCounts)
+
+/**
+ * How many distinct hosts (and how many requests) fell into the ad and the tracker category.
+ *
+ * "Hosts" rather than rows on purpose: one ad network asked for a thousand banners is one host,
+ * which is what a user can act on (a DNS block, a filter) - the request count is printed next to
+ * it so the volume stays visible.
+ */
+private class CategoryCounts(
+    val adHosts: Int,
+    val adRequests: Int,
+    val trackerHosts: Int,
+    val trackerRequests: Int,
+) {
+
+    companion object {
+
+        fun of(list: List<HttpTransaction>): CategoryCounts {
+            var adRequests = 0
+            var trackerRequests = 0
+
+            val adHosts = HashSet<String>()
+            val trackerHosts = HashSet<String>()
+
+            for (transaction in list) {
+                when (transaction.category) {
+                    DnsCategory.AD -> {
+                        adRequests++
+                        adHosts.add(transaction.host)
+                    }
+
+                    DnsCategory.TRACKER -> {
+                        trackerRequests++
+                        trackerHosts.add(transaction.host)
+                    }
+
+                    DnsCategory.VIDEO, DnsCategory.NORMAL -> Unit
+                }
+            }
+
+            return CategoryCounts(
+                adHosts = adHosts.size,
+                adRequests = adRequests,
+                trackerHosts = trackerHosts.size,
+                trackerRequests = trackerRequests,
+            )
+        }
+    }
+}
+
+/**
  * One row per captured transaction: method, host, status (coloured), path, time, size and
  * duration.
  *
@@ -403,6 +478,18 @@ private class HttpTransactionsAdapter(
 
             binding.textMethod.text = transaction.method ?: none
             binding.textHost.text = transaction.authority
+
+            val category = transaction.category
+
+            binding.textCategory.isVisible = category != DnsCategory.NORMAL
+
+            if (category != DnsCategory.NORMAL) {
+                binding.textCategory.text = context.getString(categoryLabel(category))
+                binding.textCategory.setTextColor(
+                    ContextCompat.getColor(context, categoryColor(category)),
+                )
+            }
+
             binding.textPath.text = transaction.path ?: transaction.kind.name
             binding.textStatus.text = when {
                 transaction.statusCode != null -> transaction.statusCode.toString()
@@ -453,6 +540,26 @@ private fun statusColor(context: Context, transaction: HttpTransaction): Int {
     }
 
     return ContextCompat.getColor(context, color)
+}
+
+/**
+ * Label of the vendor badge of a row. The same wording the DNS capture uses for its category
+ * column, so a host read as "ad" in one screen reads as "ad" in the other ([DnsCategory] and
+ * [com.f0x1d.logfox.net.dns.DomainVendorDb] are shared, see [HttpTransactionStore.add]).
+ */
+private fun categoryLabel(category: DnsCategory): Int = when (category) {
+    DnsCategory.AD -> Strings.dns_capture_category_ad
+    DnsCategory.TRACKER -> Strings.dns_capture_category_tracker
+    DnsCategory.VIDEO -> Strings.dns_capture_category_video
+    DnsCategory.NORMAL -> Strings.dns_capture_category_normal
+}
+
+/** Badge colour, taken from the palette the HTTP screen already uses for its status column. */
+private fun categoryColor(category: DnsCategory): Int = when (category) {
+    DnsCategory.AD -> R.color.net148_status_error
+    DnsCategory.TRACKER -> R.color.net148_status_redirect
+    DnsCategory.VIDEO -> R.color.net148_status_ok
+    DnsCategory.NORMAL -> R.color.net148_status_neutral
 }
 
 private fun formatBytes(context: Context, bytes: Long): String = when {

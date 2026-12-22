@@ -15,6 +15,12 @@
         app:showAsAction="ifRoom" />
 
     <item
+        android:id="@+id/dropbox_item"
+        android:icon="@drawable/ic_terminal"
+        android:title="@string/crashes_dropbox_sync"
+        app:showAsAction="ifRoom" />
+
+    <item
         android:id="@+id/clear_item"
         android:icon="@drawable/ic_clear_all"
         android:title="@string/clear"

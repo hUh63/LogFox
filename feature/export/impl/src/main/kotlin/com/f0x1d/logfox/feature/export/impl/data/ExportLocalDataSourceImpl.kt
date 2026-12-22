@@ -40,20 +40,30 @@ internal class ExportLocalDataSourceImpl @Inject constructor(
         }
     }
 
-    override suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>): Unit = withContext(ioDispatcher) {
-        openOutputStreamOrThrow(uri).bufferedWriter().use { writer ->
+    override suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>): Long = withContext(ioDispatcher) {
+        // The counter sits under the writer: what is reported is the byte size on disk, not a
+        // second pass over the export and not the character count of a UTF-16 String
+        val counter = CountingOutputStream(openOutputStreamOrThrow(uri))
+
+        counter.bufferedWriter().use { writer ->
             writeLines(writer, lines)
         }
+
+        counter.bytesWritten
     }
 
-    override suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>): Unit = withContext(ioDispatcher) {
+    override suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>): Long = withContext(ioDispatcher) {
         // Buffered on both sides: deflating line by line (a log line is ~100 bytes) turned
         // every line into its own deflate block, and a normal gzip member is written on close
-        val raw = BufferedOutputStream(openOutputStreamOrThrow(uri), GZIP_BUFFER_SIZE)
+        val counter = CountingOutputStream(openOutputStreamOrThrow(uri))
+        val raw = BufferedOutputStream(counter, GZIP_BUFFER_SIZE)
 
         GZIPOutputStream(raw, GZIP_BUFFER_SIZE).bufferedWriter().use { writer ->
             writeLines(writer, lines)
         }
+
+        // The gzip stream finishes the member on close, so every byte is through the counter by now
+        counter.bytesWritten
     }
 
     private suspend fun writeLines(writer: Writer, lines: Sequence<String>) {

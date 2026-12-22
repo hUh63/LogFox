@@ -137,7 +137,21 @@ class FastScrollBar @JvmOverloads constructor(
                 animate().cancel()
                 alpha = 0f
                 setExposedToAccessibility(false)
+
+                // A drag that is still going when the view goes away (a rotation with the thumb
+                // held, a screen being torn down) has to be *reported* as ended: the screen keeps
+                // "the user is dragging, do not follow the tail" in its own state, and leaving it
+                // there after the bar is gone is a list that silently stopped following new rows.
+                //
+                // The host is tearing its view binding down at this very moment (the fragment's
+                // onDestroyView has already run), so an owner that reads its binding from the
+                // callback can fail: failing to deliver this one notification is a state that
+                // recovers on the next scroll, a crash in the middle of a rotation is not.
+                val wasDragging = isDragging
+
                 isDragging = false
+
+                if (wasDragging) runCatching { onDragStateChanged?.invoke(false) }
             }
         })
     }

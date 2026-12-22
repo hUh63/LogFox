@@ -6,8 +6,8 @@ import java.util.zip.ZipOutputStream
 
 internal interface ExportLocalDataSource {
     suspend fun writeContentToUri(uri: Uri, content: String)
-    suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>)
-    suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>)
+    suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>): Long
+    suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>): Long
     suspend fun writeContentAndFileToUri(uri: Uri, content: String, file: File)
     suspend fun copyFileToUri(uri: Uri, file: File)
     suspend fun writeZipToUri(uri: Uri, block: ZipOutputStream.() -> Unit)

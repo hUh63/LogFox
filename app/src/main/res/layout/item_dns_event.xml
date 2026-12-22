@@ -24,6 +24,20 @@
             android:textSize="12sp"
             tools:ignore="SpUsage" />
 
+        <!-- Shown only for a query whose name matched the watch list: the row keeps the badge
+             it was recorded with, even after the pattern is removed again -->
+        <TextView
+            android:id="@+id/event_watched"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="@string/dns_capture_watched_badge"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone"
+            tools:ignore="SpUsage"
+            tools:visibility="visible" />
+
         <TextView
             android:id="@+id/event_category"
             android:layout_width="0dp"

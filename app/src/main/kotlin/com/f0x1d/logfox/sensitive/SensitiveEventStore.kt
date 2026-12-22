@@ -24,9 +24,11 @@ import javax.inject.Singleton
  * reaches the id it saw last (exactly like `ActivityChainStore`), so a tick that appended three
  * lines costs three detections - never a scan of the ten thousand lines the buffer holds.
  *
- * Where the credential values live: **only here**, in memory, capped at [MAX_EVENTS] entries
- * with every value capped at [SensitiveDetector.MAX_VALUE_CHARS]. Nothing is written to a file,
- * to the database or to logcat - a JWT pasted into the panel is gone with the process.
+ * Where the credential values live: **only here**, in memory, capped at [MAX_EVENTS] entries and
+ * at [MAX_TOTAL_CHARS] characters in total, with every value capped at
+ * [SensitiveDetector.MAX_VALUE_CHARS] and every original line kept as a
+ * [SENSITIVE_MAX_RAW_LINE_CHARS]-character preview. Nothing is written to a file, to the database
+ * or to logcat - a JWT pasted into the panel is gone with the process.
  *
  * [start] is idempotent, so the screen calls it on open and the application may call it at
  * start-up; whichever comes first wins.
@@ -37,7 +39,24 @@ class SensitiveEventStore @Inject constructor(
 ) {
 
     private companion object {
-        const val MAX_EVENTS = 2000
+        /**
+         * Events kept in memory.
+         *
+         * Every event carries its value (up to 4 KB) and its raw line, i.e. plain-text credentials
+         * that live for the whole session: 2000 of them were ~30 MB of secrets in a process that
+         * is otherwise sized for a log buffer. A few hundred is more than the panel ever shows at
+         * once and the char budget below is what really bounds the memory.
+         */
+        const val MAX_EVENTS = 600
+
+        /**
+         * Characters kept for everything the ring buffer holds (value + raw line + description).
+         *
+         * The count is the thing that actually decides the footprint: 600 events of a 4 KB value
+         * would still be 2.4 M characters, so the oldest events are dropped once the budget is
+         * reached, whatever their number.
+         */
+        const val MAX_TOTAL_CHARS = 1_000_000
 
         /** Publishes at most four times a second, so a burst re-renders the list once. */
         const val PUBLISH_INTERVAL_MS = 250L
@@ -50,6 +69,9 @@ class SensitiveEventStore @Inject constructor(
 
     /** Ring buffer: the oldest event is dropped when it is full. */
     private val buffer = ArrayDeque<SensitiveEvent>(MAX_EVENTS)
+
+    /** Characters held by the events in [buffer]; guarded by [lock]. */
+    private var totalChars = 0
 
     private val ids = AtomicLong(0)
 
@@ -95,7 +117,10 @@ class SensitiveEventStore @Inject constructor(
     fun snapshot(): List<SensitiveEvent> = synchronized(lock) { buffer.toList() }
 
     fun clear() {
-        synchronized(lock) { buffer.clear() }
+        synchronized(lock) {
+            buffer.clear()
+            totalChars = 0
+        }
 
         publish()
     }
@@ -141,11 +166,18 @@ class SensitiveEventStore @Inject constructor(
 
         if (matches.isEmpty()) return
 
-        val rawLine = line.content.take(SensitiveDetector.MAX_VALUE_CHARS)
+        // A preview of the line, not the line: the value of the match is kept in full (up to
+        // MAX_VALUE_CHARS), the surrounding text only up to the preview length
+        val rawLineTruncated = line.content.length > SENSITIVE_MAX_RAW_LINE_CHARS
+        val rawLine = if (rawLineTruncated) {
+            line.content.take(SENSITIVE_MAX_RAW_LINE_CHARS)
+        } else {
+            line.content
+        }
 
         synchronized(lock) {
             for (match in matches) {
-                if (buffer.size >= MAX_EVENTS) buffer.removeFirst()
+                if (buffer.size >= MAX_EVENTS) totalChars -= dropOldest()
 
                 buffer.addLast(
                     SensitiveEvent(
@@ -158,13 +190,31 @@ class SensitiveEventStore @Inject constructor(
                         packageName = line.packageName,
                         rawLine = rawLine,
                         truncated = match.truncated,
-                    ),
+                        rawLineTruncated = rawLineTruncated,
+                    ).also { event -> totalChars += event.chars() },
                 )
+
+                // The budget wins over the count: a few thousand 4 KB values are the thing that
+                // would be held in memory, not the number of rows
+                while (totalChars > MAX_TOTAL_CHARS && buffer.size > 1) totalChars -= dropOldest()
             }
         }
 
         publishThrottled()
     }
+
+    /** Drops the oldest event and returns how many characters it held. Runs with [lock] held. */
+    private fun dropOldest(): Int {
+        if (buffer.isEmpty()) return 0
+
+        val removed = buffer.removeFirst()
+
+        return removed.chars()
+    }
+
+    /** What one event costs the buffer: its strings are what the process holds. */
+    private fun SensitiveEvent.chars(): Int =
+        value.length + rawLine.length + description.length + sourceTag.length + (packageName?.length ?: 0)
 
     private fun publishThrottled() {
         val now = System.nanoTime() / 1_000_000

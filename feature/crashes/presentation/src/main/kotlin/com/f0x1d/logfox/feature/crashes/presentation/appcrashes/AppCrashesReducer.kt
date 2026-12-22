@@ -14,6 +14,7 @@ internal class AppCrashesReducer @Inject constructor() : Reducer<AppCrashesState
     ): ReduceResult<AppCrashesState, AppCrashesSideEffect> = when (command) {
         is AppCrashesCommand.CrashesLoaded -> state.copy(
             crashes = command.crashes,
+            loaded = true,
         ).noSideEffects()
 
         is AppCrashesCommand.DeleteCrash -> state.withSideEffects(

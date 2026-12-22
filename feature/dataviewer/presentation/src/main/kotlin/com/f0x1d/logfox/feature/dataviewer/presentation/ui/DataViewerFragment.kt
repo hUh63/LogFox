@@ -10,7 +10,9 @@ import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.viewModels
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
+import com.f0x1d.logfox.core.ui.view.setThrottledClickListener
 import com.f0x1d.logfox.core.ui.view.setupBackButton
 import com.f0x1d.logfox.feature.dataviewer.presentation.DataViewerCommand
 import com.f0x1d.logfox.feature.dataviewer.presentation.DataViewerScreen
@@ -62,16 +64,22 @@ internal class DataViewerFragment :
         toolbar.setupBackButton { send(DataViewerCommand.BackClicked) }
 
         recycler.layoutManager = LinearLayoutManager(requireContext())
+        // A page/table/screen is swapped as a whole: no layout pass per submission and no
+        // cross-fade of the rows that stayed
+        recycler.setupForWholeListUpdates()
         recycler.adapter = adapter
 
         packageInput.doAfterTextChanged { text ->
             send(DataViewerCommand.PackageNameChanged(text?.toString().orEmpty()))
         }
 
-        loadRemoteButton.setOnClickListener { send(DataViewerCommand.LoadRemoteClicked) }
-        previousButton.setOnClickListener { send(DataViewerCommand.PreviousPageClicked) }
-        nextButton.setOnClickListener { send(DataViewerCommand.NextPageClicked) }
-        exportButton.setOnClickListener { send(DataViewerCommand.ExportClicked) }
+        // "/": loading the remote directory starts a terminal command, the pager buttons run a
+        // database query and export opens a document picker - a double tap used to start each of
+        // them twice (two terminal commands in flight, two pickers)
+        loadRemoteButton.setThrottledClickListener { send(DataViewerCommand.LoadRemoteClicked) }
+        previousButton.setThrottledClickListener { send(DataViewerCommand.PreviousPageClicked) }
+        nextButton.setThrottledClickListener { send(DataViewerCommand.NextPageClicked) }
+        exportButton.setThrottledClickListener { send(DataViewerCommand.ExportClicked) }
     }
 
     override fun render(state: DataViewerViewState) {
@@ -83,7 +91,13 @@ internal class DataViewerFragment :
         binding.nextButton.isEnabled = state.nextEnabled
         binding.exportButton.isVisible = state.exportVisible
 
-        binding.breadcrumb.text = breadcrumb(state)
+        // Written only when it really differs: setText() always requests a layout pass, and
+        // render() runs for every state change (a progress flip, an enabled flag, ...)
+        val crumbs = breadcrumb(state)
+
+        if (binding.breadcrumb.text != crumbs) {
+            binding.breadcrumb.text = crumbs
+        }
 
         // Only written back when it really differs: setText() re-enters the watcher above
         if (binding.packageInput.text?.toString().orEmpty() != state.packageName) {

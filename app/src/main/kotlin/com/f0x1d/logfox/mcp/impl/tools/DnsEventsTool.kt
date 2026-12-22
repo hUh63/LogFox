@@ -188,6 +188,9 @@ class DnsEventsTool(
         "events" to arraySchema(),
         "domains" to arraySchema("object"),
         "summary" to prop("boolean"),
+        // summary:true answers these two instead of `events` (they were missing from the schema)
+        "domains_total" to prop("integer"),
+        "returned" to prop("integer"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -278,11 +281,13 @@ class DnsEventsTool(
 
         val matched = buffered.filter { event ->
             (category == null || event.category == category) &&
+                // contains(ignoreCase = true) compares in place: lowercasing every qname and
+                // package name allocated two strings per event for a filter most calls do not use
                 (
                     packageFilter == null ||
-                        event.packageName?.lowercase(Locale.ROOT)?.contains(packageFilter) == true
+                        event.packageName?.contains(packageFilter, ignoreCase = true) == true
                     ) &&
-                (contains == null || event.qname.lowercase(Locale.ROOT).contains(contains)) &&
+                (contains == null || event.qname.contains(contains, ignoreCase = true)) &&
                 (qtype == null || event.qtype == qtype) &&
                 (rcode == null || event.rcode == rcode) &&
                 (minDurationMs == null || event.elapsedMs >= minDurationMs) &&
@@ -294,7 +299,9 @@ class DnsEventsTool(
         }
 
         // The buffer is in arrival order: the newest events are its tail, the oldest its head
-        val selected = if (oldestFirst) matched.take(limit) else matched.takeLast(limit)
+        // `order=newest` (the default) promised the newest events first but returned
+        // `takeLast(limit)` in buffer order, i.e. the oldest of the newest N
+        val selected = if (oldestFirst) matched.take(limit) else matched.takeLast(limit).asReversed()
 
         val events = JsonArray().apply {
             selected.forEach { event -> add(event.toJson()) }

@@ -146,6 +146,28 @@ internal class EditFilterReducer @Inject constructor(
             state.withSideEffects(EditFilterSideEffect.NavigateToAppPicker)
         }
 
+        is EditFilterCommand.ResolveApp -> {
+            state.withSideEffects(EditFilterSideEffect.ResolveAppProcess(command.packageName))
+        }
+
+        is EditFilterCommand.AppProcessResolved -> {
+            // The package name always lands in the field (that is what was picked); uid and pid
+            // only when they could be resolved - an unknown pid must not wipe a value the user
+            // typed by hand
+            state.copy(
+                packageName = command.packageName,
+                uid = command.uid ?: state.uid,
+                pid = command.pid ?: state.pid,
+                isDirty = true,
+            ).noSideEffects()
+        }
+
+        is EditFilterCommand.TagSuggestionsReady -> {
+            // Candidates only: this is not an edit, so it must not mark the form dirty and must
+            // not trigger the auto-save
+            state.copy(tagSuggestions = command.tags).noSideEffects()
+        }
+
         is EditFilterCommand.AttemptClose -> {
             // No save button anymore: leaving the screen persists the filter (F0x1d/LogFox#261).
             // A brand new filter with nothing filled in must not be created though - an empty
@@ -228,6 +250,8 @@ internal class EditFilterReducer @Inject constructor(
             is EditFilterCommand.ToggleContentRegex,
             is EditFilterCommand.FilterLevel,
             is EditFilterCommand.ClearLevels,
+            // Picking an app fills packageName / uid / pid: that is a real edit of the filter
+            is EditFilterCommand.AppProcessResolved,
             -> true
 
             else -> false

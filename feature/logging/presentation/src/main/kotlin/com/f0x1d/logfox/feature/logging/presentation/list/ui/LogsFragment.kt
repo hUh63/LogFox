@@ -36,12 +36,15 @@ import com.f0x1d.logfox.core.ui.view.invalidateNavigationButton
 import com.f0x1d.logfox.core.ui.view.setClickListenerOn
 import com.f0x1d.logfox.core.ui.view.setupCloseButton
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
+import com.f0x1d.logfox.feature.logging.api.model.ExportLogsFormat
+import com.f0x1d.logfox.feature.logging.api.model.ExportLogsOptions
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.databinding.FragmentLogsBinding
+import com.f0x1d.logfox.feature.logging.presentation.databinding.DialogExportOptionsBinding
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsCommand
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsSideEffect
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsState
@@ -206,6 +209,18 @@ internal class LogsFragment :
     private var lastRenderedSelecting: Boolean? = null
     private var lastRenderedSelectedCount: Int = -1
 
+    /**
+     * What the export options dialog picked last.
+     *
+     * Lives on the fragment (not in the store): the dialog is a view concern and the choice has
+     * to survive only until the picker returns the URI, which happens in this same instance.
+     * The chosen options travel with the command, so the reducer never has to hold UI state.
+     */
+    private var exportOptions: ExportLogsOptions = ExportLogsOptions()
+
+    /** The indeterminate "exporting…" bar; also the flag telling whether an export is running. */
+    private var exportInProgressSnackbar: Snackbar? = null
+
     private fun levelButtons(): List<Pair<Chip, LogLevel>> = levelButtonsCache ?: listOf(
         binding.levelV to LogLevel.VERBOSE,
         binding.levelD to LogLevel.DEBUG,
@@ -267,14 +282,22 @@ internal class LogsFragment :
 
     private val exportLogsLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*"),
-    ) {
-        it?.let { uri -> send(LogsCommand.ExportSelectedTo(uri)) }
+    ) { uri ->
+        if (uri != null) {
+            // The write starts as soon as the picker returns: from here on the screen shows
+            // "exporting" and both export entries are disabled until the result arrives
+            showExportInProgress()
+            send(LogsCommand.ExportSelectedTo(uri = uri, options = exportOptions))
+        }
     }
 
     private val saveCurrentLogsLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*"),
-    ) {
-        it?.let { uri -> send(LogsCommand.SaveCurrentLogsTo(uri)) }
+    ) { uri ->
+        if (uri != null) {
+            showExportInProgress()
+            send(LogsCommand.SaveCurrentLogsTo(uri = uri, options = exportOptions))
+        }
     }
 
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = FragmentLogsBinding.inflate(inflater, container, false)
@@ -441,7 +464,14 @@ internal class LogsFragment :
                 send(LogsCommand.SelectedToRecording)
             }
             setClickListenerOn(R.id.export_selected_item) {
-                send(LogsCommand.ExportSelectedClicked)
+                // The dialog sits in front of the system picker: format (TXT / CSV / JSON) and
+                // whether the device info block is attached, the range is stated instead of
+                // being configurable (it is the selection here, exactly what the reducer
+                // exports - a switch that can only ever produce the same file is noise)
+                showExportOptionsDialog(selectionCount = lastRenderedSelectedCount.coerceAtLeast(0)) { options ->
+                    exportOptions = options
+                    send(LogsCommand.ExportSelectedClicked)
+                }
             }
             // Grouped entries live in a sub menu: Menu.findItem() only looks at the top level,
             // so they are resolved through the parent's subMenu (same as notes/tools below)
@@ -498,8 +528,25 @@ internal class LogsFragment :
                 setClickListenerOn(R.id.crash_selfcheck_item) {
                     openToolScreen("com.f0x1d.logfox.crashselfcheck.CrashSelfTestActivity")
                 }
+                setClickListenerOn(R.id.dex_browser_item) {
+                    openToolScreen("com.f0x1d.logfox.dex.DexBrowserActivity")
+                }
+                setClickListenerOn(R.id.links_item) {
+                    openToolScreen("com.f0x1d.logfox.links.LinksActivity")
+                }
+                setClickListenerOn(R.id.device_info_item) {
+                    openToolScreen("com.f0x1d.logfox.devinfo.DeviceInfoActivity")
+                }
+                setClickListenerOn(R.id.about_item) {
+                    openToolScreen("com.f0x1d.logfox.about.AboutActivity")
+                }
                 setClickListenerOn(R.id.save_current_log_item) {
-                    send(LogsCommand.SaveCurrentLogsClicked)
+                    // "Save current logs" exports what the list shows (search + filters
+                    // applied), so the dialog states that range instead of the selection
+                    showExportOptionsDialog(selectionCount = 0) { options ->
+                        exportOptions = options
+                        send(LogsCommand.SaveCurrentLogsClicked)
+                    }
                 }
                 setClickListenerOn(R.id.clear_item) {
                     send(LogsCommand.ClearLogs)
@@ -781,6 +828,8 @@ internal class LogsFragment :
      * bookkeeping that goes with it) resumes exactly as it does after a normal scroll.
      */
     private fun onFastScrollDragChanged(dragging: Boolean) {
+        if (view == null) return
+
         if (dragging) {
             // An arriving row must not pull the list back to the end under the finger
             followTail = false
@@ -1336,7 +1385,20 @@ internal class LogsFragment :
             }
 
             is LogsSideEffect.ShowExportFailed -> {
+                hideExportInProgress()
                 snackbar(Strings.cannot_open_file)
+            }
+
+            is LogsSideEffect.ShowExportSucceeded -> {
+                hideExportInProgress()
+                // Lines, size and destination: the export used to finish silently, so there was
+                // no way to tell whether 400 or 40 000 lines were written
+                snackbar(
+                    Strings.export_succeeded,
+                    sideEffect.result.lineCount,
+                    exportSize(sideEffect.result.byteCount),
+                    exportDestination(sideEffect.uri),
+                )
             }
 
             is LogsSideEffect.CopyText -> {
@@ -1345,7 +1407,7 @@ internal class LogsFragment :
             }
 
             is LogsSideEffect.LaunchExportPicker -> {
-                exportLogsLauncher.launch(sideEffect.filename)
+                exportLogsLauncher.launch(exportFilename(sideEffect.filename))
             }
 
             is LogsSideEffect.LaunchShareText -> {
@@ -1365,7 +1427,7 @@ internal class LogsFragment :
             }
 
             is LogsSideEffect.LaunchSaveCurrentPicker -> {
-                saveCurrentLogsLauncher.launch(sideEffect.filename)
+                saveCurrentLogsLauncher.launch(exportFilename(sideEffect.filename))
             }
 
             else -> Unit
@@ -1799,6 +1861,113 @@ internal class LogsFragment :
         }
     }
 
+    /**
+     * Export options (format + device info) shown before the system document picker.
+     *
+     * The range is *stated*, not offered: an export already carries the active query, the
+     * filters and the selection ("the same range copy selected / export selected use"), so a
+     * "apply the current filter" switch could only ever produce the same file.
+     *
+     * @param selectionCount how many selected rows the export is going to contain; 0 means
+     *   "what the list shows"
+     */
+    private fun showExportOptionsDialog(
+        selectionCount: Int,
+        onConfirm: (ExportLogsOptions) -> Unit,
+    ) {
+        val context = context ?: return
+
+        val optionsBinding = DialogExportOptionsBinding.inflate(LayoutInflater.from(context))
+
+        optionsBinding.exportFormatGroup.check(
+            when (exportOptions.format) {
+                ExportLogsFormat.TXT -> R.id.export_format_txt
+                ExportLogsFormat.CSV -> R.id.export_format_csv
+                ExportLogsFormat.JSON -> R.id.export_format_json
+            },
+        )
+        optionsBinding.exportDeviceInfo.isChecked = exportOptions.includeDeviceInfo
+        optionsBinding.exportRangeNote.text = if (selectionCount > 0) {
+            getString(Strings.export_options_range_selected, selectionCount)
+        } else {
+            getString(Strings.export_options_range_visible, lastVisibleLogs.size)
+        }
+
+        MaterialAlertDialogBuilder(context)
+            .setTitle(Strings.export_options_title)
+            .setView(optionsBinding.root)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(Strings.export_action) { _, _ ->
+                val format = when (optionsBinding.exportFormatGroup.checkedRadioButtonId) {
+                    R.id.export_format_csv -> ExportLogsFormat.CSV
+                    R.id.export_format_json -> ExportLogsFormat.JSON
+                    else -> ExportLogsFormat.TXT
+                }
+
+                val options = ExportLogsOptions(
+                    format = format,
+                    includeDeviceInfo = optionsBinding.exportDeviceInfo.isChecked,
+                )
+
+                onConfirm(options)
+            }
+            .show()
+    }
+
+    /**
+     * Suggests the file name for the picked format.
+     *
+     * The name comes from the "log file extension" setting (`.log`, `.txt`, `.log.gz`): a CSV
+     * or JSON export must not be saved under a name claiming to be a `.log`. TXT keeps the
+     * suggestion as-is (including the gzip suffix, the gzip setting covers that format).
+     */
+    private fun exportFilename(suggested: String): String {
+        val format = exportOptions.format
+
+        if (format == ExportLogsFormat.TXT) return suggested
+
+        val base = suggested
+            .removeSuffix(".log.gz")
+            .removeSuffix(".txt")
+            .removeSuffix(".log")
+
+        return "$base.${format.extension}"
+    }
+
+    /** The destination shown in the result report: the readable tail of the picked URI. */
+    private fun exportDestination(uri: Uri): String = uri.lastPathSegment ?: uri.toString()
+
+    /**
+     * "Exporting…" for the whole write plus the two export entries disabled.
+     *
+     * The write happens after the picker returns and can take seconds on a 200 000 line
+     * buffer; without this the screen looked dead and a second tap opened a second picker.
+     */
+    private fun showExportInProgress() {
+        val root = view?.let { binding.root } ?: return
+
+        setExportMenuEnabled(false)
+
+        exportInProgressSnackbar?.dismiss()
+        exportInProgressSnackbar = Snackbar
+            .make(root, Strings.export_in_progress, Snackbar.LENGTH_INDEFINITE)
+            .also { it.show() }
+    }
+
+    private fun hideExportInProgress() {
+        exportInProgressSnackbar?.dismiss()
+        exportInProgressSnackbar = null
+
+        if (view != null) setExportMenuEnabled(true)
+    }
+
+    private fun setExportMenuEnabled(enabled: Boolean) {
+        val menu = binding.toolbar.menu
+
+        menu.findItem(R.id.export_selected_item)?.isEnabled = enabled
+        menu.findItem(R.id.save_current_log_item)?.isEnabled = enabled
+    }
+
     private fun snackbar(messageRes: Int) {
         Snackbar.make(binding.root, messageRes, Snackbar.LENGTH_SHORT).show()
     }
@@ -1844,3 +2013,15 @@ private const val STATS_CANCELLATION_STRIDE = 4096
 
 /** De-bounce for mirroring the filter: one `am start` per settled change, not per frame. */
 private const val MIRROR_FILTER_DEBOUNCE_MS = 400L
+
+/**
+ * Human readable size for the export report.
+ *
+ * A local helper instead of `DeviceSnapshot.fmtBytes`: the fragment only needs three buckets
+ * and must not pull the crash-diagnosis model into the log screen's UI code.
+ */
+private fun exportSize(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+}

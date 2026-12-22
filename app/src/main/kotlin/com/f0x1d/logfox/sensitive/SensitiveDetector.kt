@@ -41,6 +41,26 @@ object SensitiveDetector {
     private const val MAX_ALGORITHM_MENTIONS = 3
     private const val MAX_JWT_PAYLOAD_PREVIEW_CHARS = 160
 
+    /**
+     * How much of a JWT segment is decoded to read its header and preview its claims.
+     *
+     * A claims set is shown as [MAX_JWT_PAYLOAD_PREVIEW_CHARS] characters, so decoding more of the
+     * token than that is decoding bytes nobody looks at - and a megabyte-long token used to be
+     * decoded in full, twice.
+     */
+    private const val MAX_JWT_DECODE_CHARS = 1024
+
+    /** Shortest run of hex digits the digest pass can match, and of base64 characters the blob pass. */
+    private const val HEX_MIN_RUN = 32
+    private const val BASE64_MIN_RUN = 40
+
+    /** Shapes a line can carry, as found by the single pass in [shapesOf]. */
+    private const val SHAPE_SEPARATOR = 1
+
+    private const val SHAPE_DASH = 2
+    private const val SHAPE_HEX_RUN = 4
+    private const val SHAPE_BASE64_RUN = 8
+
     /** Same pattern as the «only credentials» filter: a JWT always starts with a `{` header. */
     private val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}""")
 
@@ -71,18 +91,28 @@ object SensitiveDetector {
     fun detect(content: String): List<SensitiveMatch> {
         if (content.length < MIN_LINE_LENGTH) return emptyList()
 
+        // One pass over the characters says which of the regex passes below can match at all.
+        // The detector sees every line of the live log (the «credentials and algorithms» panel is
+        // fed from the same buffer the log screen renders), and running five regexes over every
+        // line was the fixed cost of that panel being open, for lines that hold nothing.
+        val shapes = shapesOf(content)
+
         val matches = ArrayList<SensitiveMatch>(4)
         val occupied = ArrayList<IntRange>(4)
 
-        fun add(kind: SensitiveKind, value: String, description: String, range: IntRange) {
+        fun add(
+            kind: SensitiveKind,
+            value: String,
+            description: String,
+            range: IntRange,
+            truncated: Boolean = value.length > MAX_VALUE_CHARS,
+        ) {
             if (matches.size >= MAX_MATCHES_PER_LINE || value.isEmpty()) return
 
             // The most specific kind wins the characters it covers
             if (occupied.any { taken -> taken.first <= range.last && range.first <= taken.last }) return
 
             occupied.add(range)
-
-            val truncated = value.length > MAX_VALUE_CHARS
 
             matches.add(
                 SensitiveMatch(
@@ -99,12 +129,19 @@ object SensitiveDetector {
             for (match in jwtRegex.findAll(content)) {
                 if (matches.size >= MAX_MATCHES_PER_LINE) break
 
-                add(SensitiveKind.JWT, match.value, describeJwt(match.value), match.range)
+                // The value is cut *before* it is decoded and described: describing the whole
+                // token first meant a 300 KB token allocated its decoded header and payload (and
+                // a description string) that were then thrown away by the cut in `add`
+                val token = match.value
+                val cut = token.length > MAX_VALUE_CHARS
+                val value = if (cut) token.take(MAX_VALUE_CHARS) else token
+
+                add(SensitiveKind.JWT, value, describeJwt(value), match.range, truncated = cut)
             }
         }
 
         // 2. A labelled credential ("token=...", "password: ...")
-        if (content.indexOf('=') >= 0 || content.indexOf(':') >= 0) {
+        if ((shapes and SHAPE_SEPARATOR) != 0) {
             for (match in labeledSecretRegex.findAll(content)) {
                 if (matches.size >= MAX_MATCHES_PER_LINE) break
 
@@ -125,7 +162,7 @@ object SensitiveDetector {
         }
 
         // 3. Hex digests, classified by length
-        if (content.length >= 32) {
+        if ((shapes and SHAPE_HEX_RUN) != 0) {
             for (match in hexDigestRegex.findAll(content)) {
                 if (matches.size >= MAX_MATCHES_PER_LINE) break
 
@@ -141,7 +178,7 @@ object SensitiveDetector {
         }
 
         // 4. Long base64 blobs; a hex digest above is also valid base64, so both orders matter
-        if (content.length >= 40) {
+        if ((shapes and SHAPE_BASE64_RUN) != 0) {
             for (match in base64Regex.findAll(content)) {
                 if (matches.size >= MAX_MATCHES_PER_LINE) break
 
@@ -157,7 +194,7 @@ object SensitiveDetector {
         }
 
         // 5. UUIDs
-        if (content.length >= 36) {
+        if ((shapes and SHAPE_DASH) != 0 && content.length >= 36) {
             for (match in uuidRegex.findAll(content)) {
                 if (matches.size >= MAX_MATCHES_PER_LINE) break
 
@@ -200,6 +237,43 @@ object SensitiveDetector {
     }
 
     /**
+     * The shapes of a line, as a mask, in one pass over its characters.
+     *
+     * Every bit is a *necessary* condition of one of the regex passes - the runs are counted the
+     * same way the patterns describe them, and only the digit run the pass needs is flagged, so a
+     * set bit never means "no hit" (it may mean "scan and find nothing", which is the case that
+     * matters to keep the check cheap). A line of plain text therefore runs one `indexOf` on top
+     * of the algorithm pass instead of five regexes.
+     */
+    private fun shapesOf(content: String): Int {
+        var shapes = 0
+        var hexRun = 0
+        var base64Run = 0
+
+        for (index in content.indices) {
+            val char = content[index]
+
+            if (char == '=' || char == ':') shapes = shapes or SHAPE_SEPARATOR
+            if (char == '-') shapes = shapes or SHAPE_DASH
+
+            val isHex = char in '0'..'9' || char in 'a'..'f' || char in 'A'..'F'
+            val isBase64 = isHex ||
+                char in 'g'..'z' ||
+                char in 'G'..'Z' ||
+                char == '+' ||
+                char == '/'
+
+            hexRun = if (isHex) hexRun + 1 else 0
+            base64Run = if (isBase64) base64Run + 1 else 0
+
+            if (hexRun == HEX_MIN_RUN) shapes = shapes or SHAPE_HEX_RUN
+            if (base64Run == BASE64_MIN_RUN) shapes = shapes or SHAPE_BASE64_RUN
+        }
+
+        return shapes
+    }
+
+    /**
      * `JWT alg=HS256 typ=JWT · payload: {"sub":"42",...}` - decoded, never verified: the panel
      * shows what a token claims, not that the claim is true.
      */
@@ -207,8 +281,10 @@ object SensitiveDetector {
         val parts = token.split('.')
         if (parts.size < 2) return "JWT"
 
-        val header = decodeBase64(parts[0], urlSafe = true)
-        val payload = decodeBase64(parts[1], urlSafe = true)
+        // Bounded: the preview below shows [MAX_JWT_PAYLOAD_PREVIEW_CHARS] characters, so decoding
+        // more of a (possibly truncated) token than that only burns memory
+        val header = decodeBase64(parts[0].take(MAX_JWT_DECODE_CHARS), urlSafe = true)
+        val payload = decodeBase64(parts[1].take(MAX_JWT_DECODE_CHARS), urlSafe = true)
 
         return buildString {
             append("JWT")
@@ -233,11 +309,24 @@ object SensitiveDetector {
         }
     }
 
-    private fun jsonStringField(json: String, name: String): String? {
-        // Built by concatenation: a raw string ending in a quote would be ambiguous to lex
-        val pattern = "\"" + Regex.escape(name) + "\"\\s*:\\s*\"([^\"]*)\""
+    /**
+     * The regexes of the two header fields a JWT preview shows, built once.
+     *
+     * This runs for every token of every line, and compiling the pattern per call was the most
+     * expensive thing the detector did (a `Regex` is a parsed pattern tree, not a string compare).
+     */
+    private val jsonFieldRegexes = mapOf(
+        "alg" to Regex("\"alg\"\\s*:\\s*\"([^\"]*)\""),
+        "typ" to Regex("\"typ\"\\s*:\\s*\"([^\"]*)\""),
+    )
 
-        return Regex(pattern).find(json)?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }
+    private fun jsonStringField(json: String, name: String): String? {
+        // Built by concatenation for a field that is not one of the two known ones: a raw string
+        // ending in a quote would be ambiguous to lex
+        val regex = jsonFieldRegexes[name]
+            ?: Regex("\"" + Regex.escape(name) + "\"\\s*:\\s*\"([^\"]*)\"")
+
+        return regex.find(json)?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }
     }
 
     /**

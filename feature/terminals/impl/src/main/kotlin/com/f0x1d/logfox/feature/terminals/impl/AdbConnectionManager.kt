@@ -228,9 +228,13 @@ internal class AdbConnectionManager @Inject constructor(
             }
 
             val message = lastFailure.readableMessage()
+
+            // Only the state of the attempt goes into the status: the host and the port shown are
+            // the *saved* ones (what the setup screen and the terminal are configured with), and
+            // writing the address that just failed in there replaced them - a failed attempt at a
+            // wrong port made the screen show that wrong port as the configured one, and the
+            // "not configured" state became unreachable because host/port were filled in
             _status.value = _status.value.copy(
-                host = trimmedHost,
-                port = port,
                 connected = false,
                 lastError = message,
             )
@@ -294,7 +298,11 @@ internal class AdbConnectionManager @Inject constructor(
         }.getOrElse { throwable ->
             val message = throwable.readableMessage()
             Timber.w(throwable, "Background ADB connect failed")
-            _status.value = AdbStatus(host = host, port = port, connected = false, lastError = message)
+
+            // Same as the suspending connect: a failed attempt changes the connection state, not
+            // the address that is configured (and it keeps whatever else the status carried, the
+            // "paired" flag included - this used to build a fresh status and drop it)
+            _status.value = _status.value.copy(connected = false, lastError = message)
 
             null
         }
@@ -322,6 +330,12 @@ internal class AdbConnectionManager @Inject constructor(
                     // that in 3 s.
                     probeTcp(trimmedHost, pairingPort)
 
+                    // kadb's pairing call blocks on the socket (it waits inside its own
+                    // `runBlocking`), so this timeout does *not* interrupt it: a coroutine timeout
+                    // can only win where the callee suspends. What actually bounds the wait for an
+                    // unreachable address is the TCP probe above; the timeout is kept as a guard
+                    // for the case where kadb suspends here (and for the cancellation it still
+                    // delivers, which stops the caller from waiting any longer than it has to)
                     withTimeoutOrNull(PAIR_TIMEOUT_MS) {
                         Kadb.pair(host = trimmedHost, port = pairingPort, pairingCode = pairingCode)
                     } ?: error("Pairing timed out after ${PAIR_TIMEOUT_MS / 1000} s")

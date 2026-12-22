@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.notes.ui.notes
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
@@ -13,9 +14,11 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.f0x1d.logfox.core.copy.copyText
+import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
+import com.f0x1d.logfox.core.ui.view.setThrottledClickListener
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.navigation.api.Directions
 import com.f0x1d.logfox.feature.notes.R
@@ -43,6 +46,13 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
     private var _binding: FragmentNotesBinding? = null
     private val binding get() = requireNotNull(_binding)
 
+    /** What the toolbar currently shows; reset with the view so a recreated view is titled again. */
+    private var renderedCount = -1
+    private var renderedSearching = false
+
+    /** Elapsed time of the last accepted "open the editor" navigation, 0 before the first one. */
+    private var lastOpenAt = 0L
+
     private val adapter = NotesAdapter(
         onClick = { note -> openEditor(note.id) },
         onLongClick = { note -> showActions(note) },
@@ -52,6 +62,9 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
         super.onViewCreated(view, savedInstanceState)
 
         _binding = FragmentNotesBinding.bind(view)
+
+        renderedCount = -1
+        renderedSearching = false
 
         binding.toolbar.setupBackButtonForNavController()
         binding.toolbar.inflateMenu(R.menu.notes_menu)
@@ -72,9 +85,13 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
         }
 
         binding.recycler.layoutManager = LinearLayoutManager(requireContext())
+        // The list is replaced as a whole (one snapshot per query/sort): no layout pass per
+        // submission and no cross-fade of the edited row
+        binding.recycler.setupForWholeListUpdates()
         binding.recycler.adapter = adapter
 
-        binding.addButton.setOnClickListener { openEditor(null) }
+        // Two fast taps used to push two editors on the back stack
+        binding.addButton.setThrottledClickListener { openEditor(null) }
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -86,13 +103,23 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
                         renderEmpty(rows.size)
 
                         // The count makes the list self-describing (and, while searching,
-                        // proves the query actually ran even when the rows look the same)
-                        binding.toolbar.title = "${getString(Strings.notes)} (${rows.size})"
+                        // proves the query actually ran even when the rows look the same).
+                        // Rebuilt only when it changed: the flow re-emits on every note edit
+                        // (the "N minutes ago" text), and each of those used to build two
+                        // strings and re-set the toolbar title for the same text
+                        val searching = viewModel.searching
 
-                        binding.toolbar.subtitle = if (viewModel.searching) {
-                            getString(Strings.notes_found_count, rows.size)
-                        } else {
-                            null
+                        if (rows.size != renderedCount || searching != renderedSearching) {
+                            renderedCount = rows.size
+                            renderedSearching = searching
+
+                            binding.toolbar.title = "${getString(Strings.notes)} ($renderedCount)"
+
+                            binding.toolbar.subtitle = if (searching) {
+                                getString(Strings.notes_found_count, renderedCount)
+                            } else {
+                                null
+                            }
                         }
                     }.onFailure { throwable ->
                         if (throwable is CancellationException) throw throwable
@@ -173,9 +200,21 @@ internal class NotesFragment : Fragment(R.layout.fragment_notes) {
     }
 
     private fun openEditor(noteId: Long?) {
+        // A double tap on a row (or on the add button) pushed two editors: the second navigate
+        // ran before the first screen had even replaced the list
+        val now = SystemClock.elapsedRealtime()
+
+        if (lastOpenAt != 0L && now - lastOpenAt < OPEN_EDITOR_INTERVAL_MS) return
+
+        lastOpenAt = now
+
         findNavController().navigate(
             resId = Directions.action_notesFragment_to_noteEditFragment,
             args = bundleOf("noteId" to (noteId ?: -1L)),
         )
+    }
+
+    private companion object {
+        const val OPEN_EDITOR_INTERVAL_MS = 450L
     }
 }

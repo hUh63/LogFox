@@ -68,7 +68,6 @@
             android:paddingStart="12dp"
             android:paddingEnd="12dp"
             app:selectionRequired="true"
-            app:singleLine="true"
             app:singleSelection="true">
 
             <com.google.android.material.chip.Chip
@@ -114,6 +113,16 @@
                 android:text="@string/dns_capture_filter_video"
                 app:checkedIconVisible="false"
                 app:chipMinHeight="32dp" />
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chip_watched"
+                style="@style/Widget.Material3.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checkable="true"
+                android:text="@string/dns_capture_filter_watched"
+                app:checkedIconVisible="false"
+                app:chipMinHeight="32dp" />
         </com.google.android.material.chip.ChipGroup>
 
         <LinearLayout
@@ -131,9 +140,16 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:fontFamily="monospace"
-                android:maxLines="2"
+                android:maxLines="4"
                 android:textSize="12sp"
                 tools:ignore="SpUsage" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/watch_button"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/dns_watch_button" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/clear_button"

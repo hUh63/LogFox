@@ -36,4 +36,26 @@ internal sealed interface EditFilterCommand {
 
     // Navigation
     data object SelectApp : EditFilterCommand
+
+    /**
+     * An app was picked: resolve its uid (and a likely pid) before filling the fields in.
+     * The resolution reads the package manager, `/proc` and the log buffer, so it is done by the
+     * effect handler and comes back as [AppProcessResolved].
+     */
+    data class ResolveApp(val packageName: String) : EditFilterCommand
+
+    /**
+     * The uid / pid of [packageName] if they could be resolved.
+     *
+     * A pid is a snapshot of "what is running right now", so it is only a convenience: the uid
+     * always comes from the package manager and is what the filter usually wants.
+     */
+    data class AppProcessResolved(
+        val packageName: String,
+        val uid: String?,
+        val pid: String?,
+    ) : EditFilterCommand
+
+    /** The top tags of the current log buffer, for the tag field's drop down. */
+    data class TagSuggestionsReady(val tags: List<String>) : EditFilterCommand
 }

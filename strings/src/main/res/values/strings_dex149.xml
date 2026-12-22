@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DEX browser screen -->
+    <string name="dex_browser_title">DEX browser</string>
+    <string name="dex_browser_package_hint">Package name, e.g. com.example.app</string>
+    <string name="dex_browser_analyze">Analyze</string>
+    <string name="dex_browser_cancel">Cancel</string>
+    <string name="dex_browser_close">Close</string>
+    <string name="dex_browser_hint">Reads the classes, the string tables and the API references straight out of the dex files of the APK, plus the manifest as PackageManager reports it. No decompiler, no network.</string>
+    <string name="dex_browser_tab_overview">Overview</string>
+    <string name="dex_browser_tab_classes">Classes</string>
+    <string name="dex_browser_tab_strings">Strings</string>
+    <string name="dex_browser_tab_api">API</string>
+    <string name="dex_browser_status_idle">Enter a package name and tap Analyze</string>
+    <string name="dex_browser_status_parsing">Parsing %1$s…</string>
+    <string name="dex_browser_status_progress">%1$d/%2$d %3$s · %4$d KB read</string>
+    <string name="dex_browser_status_done">Done in %1$d ms</string>
+    <string name="dex_browser_status_failed">Could not analyze %1$s: %2$s</string>
+    <string name="dex_browser_status_not_installed">Package %1$s is not installed</string>
+    <string name="dex_browser_query_classes_hint">Filter class name</string>
+    <string name="dex_browser_query_strings_hint">Search strings (at least 3 characters)</string>
+    <string name="dex_browser_query_api_hint">API class, class#method or *glob*</string>
+    <string name="dex_browser_empty_idle">Nothing analyzed yet</string>
+    <string name="dex_browser_empty_classes">No class matches</string>
+    <string name="dex_browser_empty_strings_short">Type at least 3 characters</string>
+    <string name="dex_browser_empty_strings">No string matches</string>
+    <string name="dex_browser_empty_api">No reference matches</string>
+    <string name="dex_browser_row_package">Package</string>
+    <string name="dex_browser_row_version">Version</string>
+    <string name="dex_browser_row_sdk">min / target SDK</string>
+    <string name="dex_browser_row_dex">DEX files</string>
+    <string name="dex_browser_row_counts">Classes / methods / fields / strings</string>
+    <string name="dex_browser_row_score">Score</string>
+    <string name="dex_browser_row_findings">Findings</string>
+    <string name="dex_browser_row_native">Native libraries</string>
+    <string name="dex_browser_row_state">State</string>
+    <string name="dex_browser_value_debuggable">debuggable</string>
+    <string name="dex_browser_value_release">release</string>
+    <string name="dex_browser_value_truncated">stopped at the parse budget</string>
+    <string name="dex_browser_value_complete">read completely</string>
+    <string name="dex_browser_value_score">%1$d · %2$s</string>
+    <string name="dex_browser_value_finding">%1$s · %2$d · %3$s</string>
+    <string name="dex_browser_value_counts">%1$d / %2$d / %3$d / %4$d</string>
+    <string name="dex_browser_value_dex">%1$d · %2$d KB · %3$s</string>
+    <string name="dex_browser_class_subtitle">%1$s · %2$d methods · %3$d fields</string>
+    <string name="dex_browser_api_subtitle">%1$d callers: %2$s</string>
+    <string name="dex_browser_members_count">%1$d methods, %2$d fields</string>
+    <string name="dex_browser_members_empty">This class has no members in its dex</string>
+    <string name="dex_browser_members_truncated">… list truncated</string>
+
+    <!-- Severity labels -->
+    <string name="dex_severity_info">info</string>
+    <string name="dex_severity_low">low</string>
+    <string name="dex_severity_medium">medium</string>
+    <string name="dex_severity_high">high</string>
+
+    <!-- SuperAnalysis dimensions: what was found, never a verdict -->
+    <string name="dex_rule_exported_components">Exported components without a permission</string>
+    <string name="dex_rule_dangerous_permissions">Dangerous permissions requested</string>
+    <string name="dex_rule_cleartext_allowed">Cleartext traffic is allowed</string>
+    <string name="dex_rule_cleartext_urls">Cleartext URLs in the string tables</string>
+    <string name="dex_rule_webview_js">WebView with JavaScript / file access</string>
+    <string name="dex_rule_dynamic_loading">Code loaded at runtime</string>
+    <string name="dex_rule_reflection">Reflection</string>
+    <string name="dex_rule_weak_crypto">Crypto calls and weak algorithm names</string>
+    <string name="dex_rule_sensitive_api">Sensitive platform APIs referenced</string>
+    <string name="dex_rule_sql_raw">Raw SQL statements</string>
+    <string name="dex_rule_external_storage">External storage paths</string>
+    <string name="dex_rule_network">Socket / HTTP classes referenced</string>
+    <string name="dex_rule_anti_analysis">Root / hook / emulator keywords</string>
+    <string name="dex_rule_native_libs">Native libraries bundled</string>
+</resources>

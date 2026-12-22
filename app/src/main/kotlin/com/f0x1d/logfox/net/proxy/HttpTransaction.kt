@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.net.proxy
 
+import com.f0x1d.logfox.net.dns.DnsCategory
 import java.util.Locale
 
 /**
@@ -36,6 +37,18 @@ data class HttpTransaction(
     val bodyPreview: String? = null,
     val bodyTruncated: Boolean = false,
     val error: String? = null,
+
+    /**
+     * What the local suffix database ([com.f0x1d.logfox.net.dns.DomainVendorDb]) makes of [host].
+     *
+     * Filled in once by [HttpTransactionStore.add] and immutable afterwards, so a row of the list
+     * carries its own verdict and rendering 1000 of them never re-matches a host. [DnsCategory.NORMAL]
+     * is both "not classified yet" and "nothing known about this host".
+     */
+    val category: DnsCategory = DnsCategory.NORMAL,
+
+    /** The vendor behind [category], e.g. `Google Ads`; null when unknown. */
+    val vendor: String? = null,
 ) {
 
     enum class Kind { HTTP, HTTPS_TUNNEL, CONNECT_FAILED }

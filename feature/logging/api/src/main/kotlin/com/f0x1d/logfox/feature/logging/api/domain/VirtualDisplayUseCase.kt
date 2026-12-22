@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.logging.api.domain
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
@@ -44,12 +45,85 @@ interface VirtualDisplayUseCase {
      */
     data class PerformResult(
         val ok: Boolean,
+        /** Steps that ran and succeeded (a step that failed is not counted here). */
         val ranSteps: Int = 0,
+        /**
+         * Steps that ran and failed.
+         *
+         * [ranSteps] used to be incremented when a step was put into a batch, so a batch whose
+         * steps all failed reported as many "ran" steps as one that worked.
+         */
+        val failedSteps: Int = 0,
         val skippedSteps: Int = 0,
         val waitBudgetExhausted: Boolean = false,
+        /**
+         * Wait time that could not be honoured: a `wait` longer than [MAX_WAIT_STEP_MS] and the
+         * pauses dropped after the script budget ran out. The script still reports what it did,
+         * but a caller that needs the pauses to be exact (playback) has to know they were cut.
+         */
+        val droppedWaitMs: Long = 0L,
         val reason: String? = null,
         /** Why steps were dropped, one entry per reason (a few at most). */
         val skipReasons: List<String> = emptyList(),
+    )
+
+    /**
+     * How a [stop] call ended.
+     *
+     * [stop] used to return `Unit` and returned normally even when it gave up waiting for the
+     * lifecycle lock, so a caller was told "stopped" while the display was still being created
+     * by an in-flight [start].
+     */
+    sealed interface StopResult {
+        /** The lifecycle lock was taken and the display was torn down. */
+        data object Released : StopResult
+
+        /**
+         * The lifecycle lock was busy (a [start] or another [stop] was running). The in-flight
+         * call was told to stop, unwinds itself and tears the display down; the host state was
+         * checked afterwards and the display is gone.
+         */
+        data object HandedOff : StopResult
+
+        /**
+         * The lock stayed busy and the display could not be confirmed gone: the stop request is
+         * pending and the display may still be running. Call again (or check [runningDisplayId]).
+         */
+        data object TimedOut : StopResult
+    }
+
+    /** How an [updateFilter] call ended. */
+    enum class FilterUpdate {
+        /** The filter was pushed to the log window on the display. */
+        APPLIED,
+
+        /** The display runs without a log window: the filter is stored for the next launch. */
+        STORED_NO_WINDOW,
+
+        /** Nothing is running, so there is nothing to apply the filter to. */
+        NO_DISPLAY,
+
+        /**
+         * The privileged query of the window state failed (or its output could not be read), so
+         * nothing was changed: the filter was *not* stored and the caller must not be told that
+         * the window is hidden.
+         */
+        UNKNOWN,
+    }
+
+    /**
+     * One-shot snapshot of the display used by status answers.
+     *
+     * Asking [runningDisplayId], [runningDisplaySize] and [logWindowOnDisplay] one after another
+     * cost up to five privileged shell calls for one status line; this returns the same
+     * information from a single probe.
+     */
+    data class State(
+        val displayId: Int? = null,
+        val geometry: String? = null,
+        val logWindowVisible: Boolean = false,
+        /** False when the window state could not be queried (see [FilterUpdate.UNKNOWN]). */
+        val logWindowKnown: Boolean = false,
     )
 
     sealed interface Result {
@@ -132,14 +206,44 @@ interface VirtualDisplayUseCase {
     suspend fun logWindowOnDisplay(): Boolean = isLogWindowVisible()
 
     /**
+     * Snapshot of the running display for status answers.
+     *
+     * The default implementation falls back to the individual calls; the real one answers from a
+     * single privileged probe.
+     */
+    suspend fun state(): State {
+        val displayId = runningDisplayId() ?: return State()
+
+        val window = try {
+            logWindowOnDisplay()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            false
+        }
+
+        return State(
+            displayId = displayId,
+            geometry = runningDisplaySize(),
+            logWindowVisible = window,
+            logWindowKnown = true,
+        )
+    }
+
+    /**
      * Re-applies [filter] to the window that is already on the display.
      *
      * The window is started with the filter as intent extras, so mirroring a filter change is
      * the same `am start` again: the activity is `singleTask` and updates in place. Without
      * this, the remote view kept showing the filter that was active when it was created while
      * the main list moved on.
+     *
+     * Returns how the call ended instead of a plain boolean: `false` used to mean both "the
+     * filter was stored, the window is hidden" and "the privileged query of the window state
+     * failed", and the second one was reported to the user as the first.
      */
-    suspend fun updateFilter(filter: VirtualDisplayFilter): Boolean
+    suspend fun updateFilter(filter: VirtualDisplayFilter): FilterUpdate =
+        if (isLogWindowVisible()) FilterUpdate.APPLIED else FilterUpdate.STORED_NO_WINDOW
 
     /**
      * Filter most recently applied to the display (last [start] / [updateFilter]).
@@ -218,8 +322,15 @@ interface VirtualDisplayUseCase {
      */
     suspend fun hostLogTail(): String?
 
-    /** Releases the display. Safe to call when nothing is running. */
-    suspend fun stop()
+    /**
+     * Releases the display. Safe to call when nothing is running.
+     *
+     * The returned [StopResult] says whether the display was really torn down, whether an
+     * in-flight [start] took over the teardown, or whether the stop timed out and the display may
+     * still be there. Reporting "stopped" in the last case is what made an MCP client believe a
+     * display was gone while it was still being created.
+     */
+    suspend fun stop(): StopResult = StopResult.Released
 
     /**
      * Stops and starts again with the filter and geometry the last [start] used.

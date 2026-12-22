@@ -12,12 +12,13 @@ import androidx.hilt.navigation.fragment.hiltNavGraphViewModels
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
+import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureClearDialog
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureDeleteDialog
 import com.f0x1d.logfox.core.ui.view.density.dpToPx
-import com.f0x1d.logfox.core.ui.view.setClickListenerOn
+import com.f0x1d.logfox.core.ui.view.setThrottledClickListenerOn
 import com.f0x1d.logfox.feature.crashes.presentation.R
 import com.f0x1d.logfox.feature.crashes.presentation.common.adapter.CrashesAdapter
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.DialogSortingBinding
@@ -34,6 +35,7 @@ import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.google.android.material.divider.MaterialDividerItemDecoration
 import com.google.android.material.search.SearchView
+import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import dev.chrisbanes.insetter.applyInsetter
 
@@ -102,13 +104,16 @@ internal class CrashesFragment :
         }
 
         searchBar.menu.apply {
-            setClickListenerOn(R.id.sort_item) {
+            setThrottledClickListenerOn(R.id.sort_item) {
                 showSortDialog()
             }
-            setClickListenerOn(R.id.blacklist_item) {
+            setThrottledClickListenerOn(R.id.blacklist_item) {
                 send(CrashesCommand.OpenBlacklist)
             }
-            setClickListenerOn(R.id.clear_item) {
+            setThrottledClickListenerOn(R.id.dropbox_item) {
+                send(CrashesCommand.SyncDropbox)
+            }
+            setThrottledClickListenerOn(R.id.clear_item) {
                 showAreYouSureClearDialog { context ->
                     context.currentFragment<CrashesFragment>()?.submit(CrashesCommand.ClearCrashes)
                 }
@@ -129,6 +134,10 @@ internal class CrashesFragment :
         crashesRecycler.apply {
             layoutManager = LinearLayoutManager(requireContext())
 
+            // A whole new snapshot per query/sort: no layout pass per submission and no
+            // cross-fade of the rows whose count changed (see the helper's KDoc)
+            setupForWholeListUpdates()
+
             addItemDecoration(
                 MaterialDividerItemDecoration(
                     requireContext(),
@@ -145,6 +154,8 @@ internal class CrashesFragment :
 
         searchedCrashesRecycler.apply {
             layoutManager = LinearLayoutManager(requireContext())
+            setupForWholeListUpdates()
+
             adapter = searchedAdapter
         }
 
@@ -154,7 +165,11 @@ internal class CrashesFragment :
     }
 
     override fun render(state: CrashesViewState) {
-        binding.placeholderLayout.root.isVisible = state.crashes.isEmpty()
+        // Before the first snapshot the screen is "loading", not "no crashes": the empty-state
+        // placeholder was shown for the frames it takes the database to answer
+        binding.crashesLoading.isVisible = !state.loaded
+
+        binding.placeholderLayout.root.isVisible = state.loaded && state.crashes.isEmpty()
 
         adapter.submitList(state.crashes)
         searchedAdapter.submitList(state.searchedCrashes)
@@ -185,6 +200,10 @@ internal class CrashesFragment :
 
             is CrashesSideEffect.NavigateToBlacklist -> {
                 findNavController().navigate(Directions.action_crashesFragment_to_appsPickerFragment)
+            }
+
+            is CrashesSideEffect.ShowMessage -> {
+                Snackbar.make(binding.root, sideEffect.text, Snackbar.LENGTH_LONG).show()
             }
 
             // Business logic side effects are handled by EffectHandler

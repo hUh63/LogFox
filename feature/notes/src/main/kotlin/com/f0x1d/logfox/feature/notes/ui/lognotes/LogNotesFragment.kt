@@ -11,10 +11,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.f0x1d.logfox.core.copy.copyText
+import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
 import com.f0x1d.logfox.core.ui.dialog.showCallbackDialog
 import com.f0x1d.logfox.core.ui.dialog.showAreYouSureClearDialog
 import com.f0x1d.logfox.core.ui.dialog.showEditTextDialog
+import com.f0x1d.logfox.core.ui.view.setThrottledClickListener
 import com.f0x1d.logfox.core.ui.view.setupBackButtonForNavController
 import com.f0x1d.logfox.feature.notes.R
 import com.f0x1d.logfox.feature.notes.databinding.FragmentLogNotesBinding
@@ -39,6 +41,9 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
     private var _binding: FragmentLogNotesBinding? = null
     private val binding get() = requireNotNull(_binding)
 
+    /** Last count put into the toolbar title; reset with the view. */
+    private var renderedCount = -1
+
     private val adapter = LogNotesAdapter(
         onClick = { note -> copyToClipboard(note) },
         onLongClick = { note -> showActions(note) },
@@ -49,15 +54,14 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
 
         _binding = FragmentLogNotesBinding.bind(view)
 
+        renderedCount = -1
+
         binding.toolbar.setupBackButtonForNavController()
         binding.toolbar.inflateMenu(R.menu.log_notes_menu)
-        binding.toolbar.setOnMenuItemClickListener { item ->
-            if (item.itemId == R.id.clear_all_item) {
-                showAreYouSureClearDialog { viewModel.clearAll() }
-                true
-            } else {
-                false
-            }
+
+        // One dialog per tap: a fast double tap stacked a second "clear all" dialog
+        binding.toolbar.menu.findItem(R.id.clear_all_item)?.setThrottledClickListener {
+            showAreYouSureClearDialog { viewModel.clearAll() }
         }
 
         binding.searchInput.doAfterTextChanged { text ->
@@ -65,6 +69,8 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
         }
 
         binding.recycler.layoutManager = LinearLayoutManager(requireContext())
+        // Replaced as a whole per query: no layout pass per submission, no row cross-fade
+        binding.recycler.setupForWholeListUpdates()
         binding.recycler.adapter = adapter
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -75,7 +81,14 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
                     runCatching {
                         adapter.submitList(notes)
                         renderEmpty(notes.size)
-                        binding.toolbar.title = "${getString(Strings.log_notes)} (${notes.size})"
+
+                        // Only rebuilt when the count changed: the flow re-emits on every note
+                        // edit and each of those allocated the same title again
+                        if (notes.size != renderedCount) {
+                            renderedCount = notes.size
+                            binding.toolbar.title =
+                                "${getString(Strings.log_notes)} ($renderedCount)"
+                        }
                     }.onFailure { throwable ->
                         if (throwable is CancellationException) throw throwable
 

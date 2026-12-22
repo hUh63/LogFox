@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DEX 浏览器页面 -->
+    <string name="dex_browser_title">DEX 浏览器</string>
+    <string name="dex_browser_package_hint">包名，例如 com.example.app</string>
+    <string name="dex_browser_analyze">分析</string>
+    <string name="dex_browser_cancel">取消</string>
+    <string name="dex_browser_close">关闭</string>
+    <string name="dex_browser_hint">直接从 APK 里的 dex 文件读取类、字符串表和 API 引用，清单信息取自系统 PackageManager。不做反编译，不联网。</string>
+    <string name="dex_browser_tab_overview">概览</string>
+    <string name="dex_browser_tab_classes">类</string>
+    <string name="dex_browser_tab_strings">字符串</string>
+    <string name="dex_browser_tab_api">API</string>
+    <string name="dex_browser_status_idle">输入包名后点击「分析」</string>
+    <string name="dex_browser_status_parsing">正在解析 %1$s…</string>
+    <string name="dex_browser_status_progress">%1$d/%2$d %3$s · 已读取 %4$d KB</string>
+    <string name="dex_browser_status_done">完成，用时 %1$d 毫秒</string>
+    <string name="dex_browser_status_failed">无法分析 %1$s：%2$s</string>
+    <string name="dex_browser_status_not_installed">未安装包 %1$s</string>
+    <string name="dex_browser_query_classes_hint">筛选类名</string>
+    <string name="dex_browser_query_strings_hint">搜索字符串（至少 3 个字符）</string>
+    <string name="dex_browser_query_api_hint">API 类名、类#方法 或 *通配*</string>
+    <string name="dex_browser_empty_idle">尚未分析</string>
+    <string name="dex_browser_empty_classes">没有匹配的类</string>
+    <string name="dex_browser_empty_strings_short">请输入至少 3 个字符</string>
+    <string name="dex_browser_empty_strings">没有匹配的字符串</string>
+    <string name="dex_browser_empty_api">没有匹配的引用</string>
+    <string name="dex_browser_row_package">包名</string>
+    <string name="dex_browser_row_version">版本</string>
+    <string name="dex_browser_row_sdk">最低 / 目标 SDK</string>
+    <string name="dex_browser_row_dex">DEX 文件</string>
+    <string name="dex_browser_row_counts">类 / 方法 / 字段 / 字符串</string>
+    <string name="dex_browser_row_score">评分</string>
+    <string name="dex_browser_row_findings">发现项</string>
+    <string name="dex_browser_row_native">原生库</string>
+    <string name="dex_browser_row_state">状态</string>
+    <string name="dex_browser_value_debuggable">可调试</string>
+    <string name="dex_browser_value_release">正式版</string>
+    <string name="dex_browser_value_truncated">达到解析预算，已停止读取</string>
+    <string name="dex_browser_value_complete">已完整读取</string>
+    <string name="dex_browser_value_score">%1$d · %2$s</string>
+    <string name="dex_browser_value_finding">%1$s · %2$d · %3$s</string>
+    <string name="dex_browser_value_counts">%1$d / %2$d / %3$d / %4$d</string>
+    <string name="dex_browser_value_dex">%1$d · %2$d KB · %3$s</string>
+    <string name="dex_browser_class_subtitle">%1$s · %2$d 方法 · %3$d 字段</string>
+    <string name="dex_browser_api_subtitle">%1$d 个调用方：%2$s</string>
+    <string name="dex_browser_members_count">%1$d 个方法，%2$d 个字段</string>
+    <string name="dex_browser_members_empty">该类在 dex 中没有成员</string>
+    <string name="dex_browser_members_truncated">… 列表已截断</string>
+
+    <!-- 严重级别 -->
+    <string name="dex_severity_info">信息</string>
+    <string name="dex_severity_low">低</string>
+    <string name="dex_severity_medium">中</string>
+    <string name="dex_severity_high">高</string>
+
+    <!-- SuperAnalysis 维度：只说明发现了什么，不下结论 -->
+    <string name="dex_rule_exported_components">导出的组件（无权限保护）</string>
+    <string name="dex_rule_dangerous_permissions">申请的危险权限</string>
+    <string name="dex_rule_cleartext_allowed">允许明文流量</string>
+    <string name="dex_rule_cleartext_urls">字符串表中出现明文 URL</string>
+    <string name="dex_rule_webview_js">WebView 开启 JavaScript / 文件访问</string>
+    <string name="dex_rule_dynamic_loading">运行时加载代码</string>
+    <string name="dex_rule_reflection">反射调用</string>
+    <string name="dex_rule_weak_crypto">加密调用与弱算法名</string>
+    <string name="dex_rule_sensitive_api">引用敏感系统 API</string>
+    <string name="dex_rule_sql_raw">原始 SQL 语句</string>
+    <string name="dex_rule_external_storage">外部存储路径</string>
+    <string name="dex_rule_network">引用 Socket / HTTP 类</string>
+    <string name="dex_rule_anti_analysis">Root / Hook / 模拟器关键字</string>
+    <string name="dex_rule_native_libs">内置原生库</string>
+</resources>

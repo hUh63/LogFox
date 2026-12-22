@@ -2,6 +2,7 @@ package com.f0x1d.logfox.net.dns
 
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import androidx.core.view.isVisible
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.databinding.ItemDnsEventBinding
 import com.f0x1d.logfox.feature.strings.Strings
@@ -20,6 +21,12 @@ import java.util.Locale
  * list went through `DiffUtil`, which is O(n) but with a data class `equals`, a payload scan per
  * row and an allocation per comparison. At four emissions per second that is the "the list freezes
  * while it is capturing" bug.
+ *
+ * Rows are found again by [DnsEvent.id], not by instance: an owner that is resolved after the
+ * query was recorded (see [DnsEventStore.updateAttribution]) replaces the instance of its row
+ * without adding or removing one, and that row - and only that one - has to be rebound. A couple
+ * of plain loops over references, no allocation and no `equals` over the whole event (which
+ * would compare a list of addresses per row).
  */
 class DnsEventAdapter : RecyclerView.Adapter<DnsEventAdapter.EventViewHolder>() {
 
@@ -28,13 +35,12 @@ class DnsEventAdapter : RecyclerView.Adapter<DnsEventAdapter.EventViewHolder>() 
     fun submitList(list: List<DnsEvent>) {
         val oldSize = items.size
 
-        // Same size and the very same head instance: nothing was added, nothing fell out
-        if (oldSize == list.size && (oldSize == 0 || items.first() === list.first())) return
+        // The rows that are already on screen start at `added` in the new list. `oldSize == 0`
+        // is the first emission, which is just the whole list
+        val added = if (oldSize == 0) list.size else indexOfId(list, items[0].id)
 
-        val added = if (oldSize == 0) list.size else indexOfSame(list, items.first())
-
-        // `-1`: the row that was on screen is gone (the list was cleared, or the ring buffer
-        // wrapped past a paused collector). A full refresh is rare and always correct
+        // The row that was on screen is gone (the list was cleared, or the ring buffer wrapped
+        // past a paused collector). A full refresh is rare and always correct
         if (added < 0) {
             replaceAll(list)
 
@@ -43,8 +49,10 @@ class DnsEventAdapter : RecyclerView.Adapter<DnsEventAdapter.EventViewHolder>() 
 
         val kept = minOf(oldSize, list.size - added)
 
+        // Same ids in the same order: anything else means the window moved in a way this
+        // incremental path does not describe, so it falls back to a full refresh
         for (index in 0 until kept) {
-            if (items[index] !== list[added + index]) {
+            if (items[index].id != list[added + index].id) {
                 replaceAll(list)
 
                 return
@@ -53,8 +61,6 @@ class DnsEventAdapter : RecyclerView.Adapter<DnsEventAdapter.EventViewHolder>() 
 
         val removed = oldSize - kept
 
-        if (added == 0 && removed == 0) return
-
         if (added > 0) items.addAll(0, list.subList(0, added))
 
         if (removed > 0) items.subList(added + kept, items.size).clear()
@@ -62,12 +68,24 @@ class DnsEventAdapter : RecyclerView.Adapter<DnsEventAdapter.EventViewHolder>() 
         if (added > 0) notifyItemRangeInserted(0, added)
 
         if (removed > 0) notifyItemRangeRemoved(added + kept, removed)
+
+        // In-place changes: the owner of a row arrived after the row was shown. The instance
+        // differs, the id does not - take the new one over and rebind exactly those rows. The
+        // new instance has to be stored here: binding reads `items`, so keeping the old one
+        // would rebind the same stale row again on every tick
+        for (index in 0 until kept) {
+            if (items[added + index] !== list[added + index]) {
+                items[added + index] = list[added + index]
+
+                notifyItemChanged(added + index)
+            }
+        }
     }
 
-    /** Identity, not `equals`: two identical queries are still two different rows. */
-    private fun indexOfSame(list: List<DnsEvent>, reference: DnsEvent): Int {
+    /** Where [id] sits in [list], or -1. An id is unique, so the first match is the only one. */
+    private fun indexOfId(list: List<DnsEvent>, id: Long): Int {
         for (index in list.indices) {
-            if (list[index] === reference) return index
+            if (list[index].id == id) return index
         }
 
         return -1
@@ -95,6 +113,8 @@ class DnsEventAdapter : RecyclerView.Adapter<DnsEventAdapter.EventViewHolder>() 
             val context = binding.root.context
 
             binding.eventTime.text = formatEventTime(event.timestamp)
+
+            binding.eventWatched.isVisible = event.watched
 
             binding.eventCategory.text = buildString {
                 append(context.getString(categoryLabel(event.category)))

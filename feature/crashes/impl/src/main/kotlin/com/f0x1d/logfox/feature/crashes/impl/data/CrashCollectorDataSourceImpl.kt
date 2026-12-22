@@ -44,6 +44,7 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
         appCrash: AppCrash,
         logLines: List<LogLine>,
         backfill: Boolean,
+        notify: Boolean,
     ) {
         // The crash buffer is shared by every process on the device and a backfilled crash
         // whose header could not be read has no package at all: such rows would only add
@@ -129,8 +130,10 @@ internal class CrashCollectorDataSourceImpl @Inject constructor(
         }.onFailure { Timber.w(it, "Failed to read crash notification setting") }.getOrDefault(true)
 
         // A backfilled crash may be days old: notifying about it on every collection start
-        // would be an alarm for something that already happened while nobody was looking
-        if (showingNotifications && !backfill) {
+        // would be an alarm for something that already happened while nobody was looking.
+        // `notify` carries that decision (it defaults to !backfill) and is only true for a
+        // history crash the user asked for explicitly, such as a dropbox import
+        if (showingNotifications && notify) {
             // Notifications can fail (restricted channel, dead PendingIntent); that must
             // neither propagate into the log pipeline nor stop other pending crashes
             runCatching { notificationsLocalDataSource.sendErrorNotification(finalCrash, crashLog) }

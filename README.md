@@ -42,14 +42,26 @@ build into the current code base: LogFox can serve its logs, filters and query
 state to AI clients over SSE / JSON-RPC on port `8765` (configurable in
 Settings → Service → MCP Server).
 
-Endpoints: `/sse`, `/messages`, `/mcp`, `/logs`, `/query`, `/filters`,
-`/tools`, `/health`. Tools: `read_logs` (including the long-poll `wait_ms`),
-`search_logs`, `log_stats`, `log_timeline`, `query`, `notes`, `clear_logs`,
-`stored_logs`, `server_info` (which also reports the enabled filters).
+Endpoints: `GET /sse` + `POST /messages` (legacy SSE transport), `POST /mcp`
+(Streamable HTTP, `Mcp-Session-Id` from `initialize`) and `DELETE /mcp` (end a
+session), `GET /logs` (SSE log stream), `POST /logs/clear`, `GET /query`,
+`POST /query/set`, `GET /filters`, `GET /tools` (`?detail=names|brief|full`),
+`POST /tools/{name}/call`, `GET /exports/{name}` (download a file written by
+`export_logs`), `GET /health`, `GET /help` (also `GET /`). `GET /mcp` answers 405:
+the server to client streams are `GET /sse` and `GET /logs`.
+
+Tools (exactly what `tools/list` reports): `read_logs` (including the long-poll
+`wait_ms`), `search_logs`, `log_stats`, `log_timeline`, `search_and_stats`,
+`get_stored_logs`, `query`, `notes`, `clear_logs`, `crashes`, `process_info`,
+`server_info` (which also reports the enabled filters), `export_logs`,
+`dns_events`, `http_transactions`, `ui_dump`, `activity_chain`, `pcap`,
+`apk_scan`, `apk_review`, `dex_classes`, `dex_strings`, `dex_api`,
+`virtual_display`, `server_diagnostics`. `tools/list` and `GET /tools` accept
+`detail=names|brief|full` (default `full`) to trade detail for context.
 
 Read-only state is also exposed as MCP **resources** (`logfox://status`,
-`logfox://buffer`, `logfox://notes`), so a client can ask for the current buffer range or the
-enabled filters without spending a tool call.
+`logfox://buffer`, `logfox://notes`, `logfox://virtual_display`), so a client can
+ask for the current buffer range or the enabled filters without spending a tool call.
 See [docs/mcp.md](docs/mcp.md).
 
 ## ProGuard retrace

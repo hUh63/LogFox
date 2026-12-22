@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.hilt.navigation.fragment.hiltNavGraphViewModels
@@ -83,9 +84,22 @@ internal class EditFilterFragment :
     private lateinit var setTagText: (CharSequence?) -> Unit
     private lateinit var setContentText: (CharSequence?) -> Unit
 
+    /**
+     * The tag candidates the adapter was last built for.
+     *
+     * The list is computed off the main thread from the log buffer and arrives through the view
+     * state: rebuilding (and re-filtering) an adapter on every keystroke render would be waste,
+     * so it is only rebuilt when the candidates really changed.
+     */
+    private var lastTagSuggestions: List<String> = emptyList()
+
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = FragmentEditFilterBinding.inflate(inflater, container, false)
 
     override fun FragmentEditFilterBinding.onViewCreated(view: View, savedInstanceState: Bundle?) {
+        // A new view carries a new tag field: forget which candidates were attached last, so the
+        // first render (or the first focus) attaches them again
+        lastTagSuggestions = emptyList()
+
         scrollView.applyInsetter {
             type(
                 navigationBars = true,
@@ -146,6 +160,14 @@ internal class EditFilterFragment :
             send(EditFilterCommand.UpdatePackageName(it?.toString().orEmpty()))
         }
         setTagText = tagText.doAfterTextChanged(this@EditFilterFragment) { send(EditFilterCommand.UpdateTag(it?.toString().orEmpty())) }
+
+        // The candidates are computed from the log buffer and arrive with the view state, so
+        // they can show up while the user is already typing: re-attach them whenever the field
+        // gains focus
+        tagText.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) applyTagAdapter(lastTagSuggestions)
+        }
+
         setContentText = contentText.doAfterTextChanged(this@EditFilterFragment) {
             send(EditFilterCommand.UpdateContent(it?.toString().orEmpty()))
         }
@@ -174,6 +196,8 @@ internal class EditFilterFragment :
             tagLayout.error = regexError(state.tag, state.tagRegex)
             contentLayout.error = regexError(state.content, state.contentRegex)
 
+            updateTagSuggestions(state.tagSuggestions)
+
             toolbar.menu.findItem(R.id.export_item).isVisible = state.filter != null
             toolbar.menu.findItem(R.id.tag_regex_item).isChecked = state.tagRegex
             toolbar.menu.findItem(R.id.content_regex_item).isChecked = state.contentRegex
@@ -184,6 +208,35 @@ internal class EditFilterFragment :
         if (!regex || pattern.isNullOrBlank()) return null
 
         return runCatching { Regex(pattern) }.exceptionOrNull()?.let { getString(Strings.invalid_regex) }
+    }
+
+    /**
+     * Keeps the tag candidates of the field in sync with the state.
+     *
+     * New candidates are only handed to the view when they actually changed. The adapter is
+     * attached while the field has focus: rendering the screen (or a state update arriving while
+     * the user is elsewhere) must not pop a drop down on its own.
+     */
+    private fun FragmentEditFilterBinding.updateTagSuggestions(tags: List<String>) {
+        if (tags == lastTagSuggestions) return
+
+        lastTagSuggestions = tags
+
+        if (tagText.hasFocus()) applyTagAdapter(tags)
+    }
+
+    private fun FragmentEditFilterBinding.applyTagAdapter(tags: List<String>) {
+        // No candidates means no adapter at all: tapping the field then never opens an empty
+        // drop down (an adapter with zero items still shows the popup window on some devices)
+        tagText.setAdapter(
+            if (tags.isEmpty()) {
+                null
+            } else {
+                ArrayAdapter(requireContext(), android.R.layout.simple_dropdown_item_1line, tags)
+            },
+        )
+        // Suggest after the first typed character instead of the widget's default of two
+        tagText.threshold = 1
     }
 
     override fun handleSideEffect(sideEffect: EditFilterSideEffect) {

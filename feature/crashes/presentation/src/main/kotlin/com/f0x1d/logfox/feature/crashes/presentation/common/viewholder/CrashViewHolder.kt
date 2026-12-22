@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import com.bumptech.glide.Glide
 import com.f0x1d.logfox.core.recycler.viewholder.BaseViewHolder
 import com.f0x1d.logfox.core.ui.glide.loadIcon
+import com.f0x1d.logfox.core.ui.view.setThrottledClickListener
 import com.f0x1d.logfox.feature.crashes.presentation.common.model.AppCrashesCountItem
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.ItemCrashBinding
 import com.f0x1d.logfox.feature.strings.Strings
@@ -16,11 +17,13 @@ class CrashViewHolder(
 
     init {
         binding.apply {
-            root.setOnClickListener {
-                click(currentItem ?: return@setOnClickListener)
+            // A row opens the crash details and the trash opens a dialog: a fast double tap
+            // pushed the screen twice / stacked two dialogs on top of each other
+            root.setThrottledClickListener {
+                click(currentItem ?: return@setThrottledClickListener)
             }
-            deleteButton.setOnClickListener {
-                delete(currentItem ?: return@setOnClickListener)
+            deleteButton.setThrottledClickListener {
+                delete(currentItem ?: return@setThrottledClickListener)
             }
         }
     }

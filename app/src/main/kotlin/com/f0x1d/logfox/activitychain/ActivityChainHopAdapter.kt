@@ -53,6 +53,21 @@ class ActivityChainHopAdapter :
                 if (!hop.samePackage) {
                     append(" · ").append(context.getString(Strings.activity_chain_hop_other_package))
                 }
+
+                // The error and crash lines the package printed while this activity was on screen.
+                // A badge on the source line instead of a second row: the chain is a list of
+                // launches, and "which screen was open when it broke" is answered by this one mark
+                if (hop.errorCount > 0) {
+                    append(" · ").append(
+                        context.getString(Strings.activity_chain_hop_errors, hop.errorCount),
+                    )
+                }
+
+                if (hop.crashCount > 0) {
+                    append(" · ").append(
+                        context.getString(Strings.activity_chain_hop_crashes, hop.crashCount),
+                    )
+                }
             }
 
             binding.hopUid.text = hop.uid?.let { uid ->

@@ -29,6 +29,13 @@
         app:layout_behavior="@string/appbar_scrolling_view_behavior"
         tools:listitem="@layout/item_crash"/>
 
+    <ProgressBar
+        android:id="@+id/crashes_loading"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:visibility="gone" />
+
     <com.google.android.material.textview.MaterialTextView
         android:id="@+id/crashes_placeholder"
         android:layout_width="wrap_content"

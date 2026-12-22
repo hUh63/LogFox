@@ -32,7 +32,7 @@ class ActivityChainTracker(
      * Feeds one log line.
      *
      * @return the hop that was recorded, or `null` when the line is not an activity launch, or
-     *   when it is the `Displayed` / repeated line of the hop that is already the last one
+     *   when it is the `Displayed` line of the launch that is already the last hop
      */
     fun feed(
         tag: String,
@@ -60,12 +60,15 @@ class ActivityChainTracker(
             val previous = chain.lastOrNull()
 
             // AOSP logs `START u0 {cmp=pkg/.Act}` and, a few frames later, `Displayed pkg/.Act`.
-            // They are one launch: keeping both would render every screen twice. A repeated
-            // `START` (or a repeated `kfzzs=` breadcrumb) of the same activity is collapsed the
-            // same way, a *different* activity is always a new hop.
+            // They are one launch: keeping both would render every screen twice. Everything else
+            // is a launch of its own - a repeated `START` of the same activity is a real second
+            // launch (the app was brought up again while already showing that screen) and folding
+            // it away lost it. No time window is applied to the pair: a slow activity can take
+            // seconds to draw its first frame, and the two lines are still one launch.
             if (previous != null && previous.activity == launch.activity &&
                 (launch.source == ActivityLaunchSource.DISPLAYED ||
-                    previous.source == launch.source)
+                    (launch.source == ActivityLaunchSource.KFZZS &&
+                        previous.source == ActivityLaunchSource.KFZZS))
             ) {
                 return null
             }
@@ -86,6 +89,47 @@ class ActivityChainTracker(
             while (chain.size > maxHopsPerPackage) chain.removeFirst()
 
             return hop
+        }
+    }
+
+    /**
+     * Attaches one error log line to the last hop of the package it was printed by.
+     *
+     * A chain is a list of launches, so the only place a line that is not a launch has is the hop
+     * that was on screen when it was written: the screen shows the result as a badge on that hop
+     * ("⚠ 3"), which is what turns "which screen was open when it broke" into one look.
+     *
+     * The line has to come from a package that has a chain and it is expected to be a warning or
+     * worse - the caller filters on the level, which is a single enum comparison, before anything
+     * here runs (the string checks below are only reached for those few lines).
+     *
+     * @return true when the line was attached to a hop
+     */
+    fun observeError(
+        packageName: String?,
+        tag: String,
+        content: String,
+        timestampMs: Long,
+    ): Boolean {
+        val crash = isCrashLine(tag, content)
+
+        synchronized(lock) {
+            val chain = packageName?.let { name -> chains[name] } ?: return false
+
+            val last = chain.lastOrNull() ?: return false
+
+            // Replaced in place: the recency order of `chains` must not change because of an
+            // error line (the package was not launched, only its last screen logged something)
+            chain.removeLast()
+            chain.addLast(
+                last.copy(
+                    errorCount = last.errorCount + 1,
+                    crashCount = last.crashCount + if (crash) 1 else 0,
+                    lastErrorTimestampMs = timestampMs,
+                ),
+            )
+
+            return true
         }
     }
 
@@ -129,5 +173,18 @@ class ActivityChainTracker(
 
         /** Packages kept at all: an untracked package costs nothing, a tracked one costs a chain. */
         const val MAX_PACKAGES = 200
+
+        /** Log tag `AndroidRuntime` writes the crash of a process under. */
+        private const val CRASH_TAG = "AndroidRuntime"
+
+        /** Markers of a crash inside a log message; anything else is only an error. */
+        private const val FATAL_EXCEPTION = "FATAL EXCEPTION"
+        private const val ANR_IN = "ANR in"
+
+        /** True when the line is one of the crash signatures the chain marks separately. */
+        private fun isCrashLine(tag: String, content: String): Boolean =
+            tag == CRASH_TAG ||
+                content.contains(FATAL_EXCEPTION) ||
+                content.contains(ANR_IN)
     }
 }

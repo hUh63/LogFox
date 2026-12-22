@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 崩溃自检页面：把 Android 自己保存在 dropbox 里的崩溃导入崩溃列表 -->
+    <string name="crash_selfcheck_dropbox_import">从系统 dropbox 导入崩溃</string>
+    <string name="crash_selfcheck_dropbox_importing">正在把 dropbox 崩溃导入崩溃列表…</string>
+    <string name="crash_selfcheck_dropbox_import_summary">导入了 %1$d 条（共 %2$d 条 dropbox 条目）：%3$d 条已存在，%4$d 条跳过，%5$d 条失败</string>
+    <string name="crash_selfcheck_dropbox_no_permission">当前终端无法读取 dropbox。请到 设置 → 终端 选择 Root、Shizuku 或 ADB 后重试。</string>
+
+    <!-- 崩溃列表：把系统 dropbox 拉取到崩溃列表 -->
+    <string name="crashes_dropbox_sync">导入 dropbox 崩溃</string>
+    <string name="crashes_dropbox_sync_running">正在读取系统 dropbox…</string>
+    <string name="crashes_dropbox_sync_done">dropbox：发现 %1$d 条，导入 %2$d 条，%3$d 条已存在，%4$d 条跳过，%5$d 条失败</string>
+    <string name="crashes_dropbox_sync_failed">导入 dropbox 失败：%1$s</string>
+    <string name="crashes_dropbox_sync_no_permission">当前终端无法读取 dropbox。请到 设置 → 终端 选择 Root、Shizuku 或 ADB。</string>
+</resources>

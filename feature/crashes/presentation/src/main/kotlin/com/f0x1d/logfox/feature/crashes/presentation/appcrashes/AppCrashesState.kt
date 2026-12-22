@@ -6,4 +6,7 @@ internal data class AppCrashesState(
     val packageName: String,
     val appName: String?,
     val crashes: List<AppCrashesCount>,
+
+    /** False until the first snapshot arrives, so the empty state is not shown while loading. */
+    val loaded: Boolean = false,
 )

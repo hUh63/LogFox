@@ -16,7 +16,9 @@ import com.f0x1d.logfox.databinding.ActivityPcapImportBinding
 import com.f0x1d.logfox.feature.strings.Strings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -111,14 +113,29 @@ class PcapImportActivity : AppCompatActivity() {
     }
 
     private fun startImport(uri: Uri) {
+        // The display name and the size are metadata: a provider that refuses the query only
+        // costs the name in the progress line, not the import. The query itself is a binder call
+        // into the provider - it runs on the IO pool, never on the thread that just received the
+        // picker result (a slow provider, a cloud document, was a visible stall on the first frame)
+        lifecycleScope.launch {
+            val metadata = withContext(Dispatchers.IO) { queryMetadata(uri) }
+
+            val resolver = applicationContext.contentResolver
+
+            store.startImport(sourceName = metadata.first, fileSize = metadata.second) {
+                resolver.openInputStream(uri)
+            }
+        }
+    }
+
+    /** `DISPLAY_NAME` and `SIZE` of the picked document, `null` when the provider does not tell. */
+    private fun queryMetadata(uri: Uri): Pair<String?, Long?> {
         val resolver = applicationContext.contentResolver
 
         var name: String? = null
         var size: Long? = null
 
-        // The display name and the size are metadata: a provider that refuses the query only
-        // costs the name in the progress line, not the import
-        runCatching {
+        try {
             resolver.query(
                 uri,
                 arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
@@ -139,11 +156,11 @@ class PcapImportActivity : AppCompatActivity() {
                     }
                 }
             }
+        } catch (throwable: Throwable) {
+            Timber.d(throwable, "the document provider did not answer the metadata query")
         }
 
-        store.startImport(sourceName = name, fileSize = size) {
-            resolver.openInputStream(uri)
-        }
+        return name to size
     }
 
     private fun render() {

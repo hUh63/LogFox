@@ -27,7 +27,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetAddress
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * DNS-only VPN: the tunnel is routed for exactly one address (the virtual resolver), so business
@@ -36,6 +35,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Every packet read from the tun becomes one [DnsEvent] in [eventStore]. A query is always
  * answered - with the upstream response when a resolver replied, with SERVFAIL when we could not
  * resolve it - because a silent drop would leave the calling app waiting for its own timeout.
+ *
+ * The reader thread never waits for a binder call. "Which app asked" comes from the kernel
+ * (`getConnectionOwnerUid`), which is a round trip into system_server, so the row is recorded
+ * first - with the owner when the LRU cache already knows the socket, with -1/null otherwise -
+ * and the lookup runs on [DnsAttribution]'s own pool: when it comes back,
+ * [DnsEventStore.updateAttribution] patches the row by its id. The list and `dns_events` see the
+ * owner within one publish tick (<= 250 ms) of the record, typ. a few tens of ms after it, and
+ * a query whose socket can not be attributed stays unattributed forever instead of making the
+ * tun reader wait for a timeout.
  *
  * The service is `START_NOT_STICKY` on purpose: a capture restarted by the system after a kill
  * would run without the user knowing, and the tun descriptor is gone anyway.
@@ -56,8 +64,12 @@ class DnsVpnService : VpnService() {
 
     private var readerThread: Thread? = null
 
+    /** Written on the main thread, read on the tun reader and on the relay pool. */
+    @Volatile
     private var relay: DnsRelay? = null
 
+    /** Same: the relay callbacks hand their lookups to it. */
+    @Volatile
     private var attribution: DnsAttribution? = null
 
     private val writeLock = Any()
@@ -79,7 +91,7 @@ class DnsVpnService : VpnService() {
 
         if (intent?.action == ACTION_STOP) {
             // A stop that arrived while the tunnel was still being set up has to end it here
-            starting.set(false)
+            startingFlow.value = false
 
             stopCapture()
             stopSelf()
@@ -90,6 +102,10 @@ class DnsVpnService : VpnService() {
         if (!foregroundStarted) {
             Timber.e("DNS capture: no foreground notification, stopping")
 
+            // Otherwise the "starting" window would stay open forever: the screen would keep a
+            // stop button that leads to a service which is already gone
+            startingFlow.value = false
+
             stopSelf()
 
             return START_NOT_STICKY
@@ -99,7 +115,7 @@ class DnsVpnService : VpnService() {
 
         // The start is synchronous: from here on `running` reflects the real state, the
         // "starting" window `stop()` had to bridge is over
-        starting.set(false)
+        startingFlow.value = false
 
         return START_NOT_STICKY
     }
@@ -114,6 +130,9 @@ class DnsVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        // A service that is destroyed mid-start must not leave the "starting" window open
+        startingFlow.value = false
+
         stopCapture()
 
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
@@ -227,8 +246,20 @@ class DnsVpnService : VpnService() {
 
         val startedAtNs = System.nanoTime()
         val timestamp = System.currentTimeMillis()
-        val owner = resolveOwner(datagram)
         val classification = DomainVendorDb.classify(query.question.qname)
+
+        // Four bytes, but done once so the relay callback and the lookup share the instance
+        val clientAddress = runCatching { InetAddress.getByAddress(datagram.sourceAddress) }.getOrNull()
+
+        // A socket the cache already knows is attributed without a binder call. Anything else
+        // starts a lookup now - in parallel with the upstream round trip - instead of waiting
+        // for one here: this is the thread that reads the tunnel, it must never block on
+        // system_server
+        val knownOwner = clientAddress?.let { address -> cachedOwner(address, datagram.sourcePort) }
+
+        if (knownOwner == null && clientAddress != null) {
+            attribution?.prefetchOwner(clientAddress, datagram.sourcePort)
+        }
 
         activeRelay.submit(query.bytes, query.id) { response ->
             val elapsedMs = (System.nanoTime() - startedAtNs) / NANOS_PER_MS
@@ -242,7 +273,11 @@ class DnsVpnService : VpnService() {
 
             if (answer != null) writeToTun(answer, datagram)
 
-            eventStore.add(
+            // The lookup may have finished while the upstream was thinking: take whatever the
+            // cache holds now, so the row is born attributed whenever possible
+            val owner = knownOwner ?: clientAddress?.let { address -> cachedOwner(address, datagram.sourcePort) }
+
+            val eventId = eventStore.add(
                 DnsEvent(
                     timestamp = timestamp,
                     qname = query.question.qname,
@@ -258,14 +293,30 @@ class DnsVpnService : VpnService() {
                     category = classification.category,
                 ),
             )
+
+            if (owner != null || clientAddress == null) return@submit
+
+            // Still unknown: the row is in the buffer with -1/null and the answer to the lookup
+            // patches it by id (a row that is already gone - ring wrapped, list cleared - is
+            // ignored there). A request that can not be queued answers null at once, which is
+            // the ownership we already have, so nothing is retried in a loop
+            attribution?.requestOwner(clientAddress, datagram.sourcePort) { resolved ->
+                eventStore.updateAttribution(
+                    eventId,
+                    resolved?.uid ?: UNKNOWN_UID,
+                    resolved?.packageName,
+                )
+            }
         }
     }
 
-    /** Attribution is best effort: no owner means -1/null, never a guess. */
-    private fun resolveOwner(datagram: Ipv4.UdpDatagram): DnsAttribution.Owner? = runCatching {
-        val clientAddress = InetAddress.getByAddress(datagram.sourceAddress)
-
-        attribution?.ownerOf(clientAddress, datagram.sourcePort)
+    /**
+     * Attribution is best effort: no owner means -1/null, never a guess.
+     *
+     * A cache probe only - the binder call lives on [DnsAttribution]'s pool.
+     */
+    private fun cachedOwner(clientAddress: InetAddress, clientPort: Int): DnsAttribution.Owner? = runCatching {
+        attribution?.cachedOwner(clientAddress, clientPort)
     }.getOrNull()
 
     private fun answerWithServFail(datagram: Ipv4.UdpDatagram) {
@@ -321,7 +372,9 @@ class DnsVpnService : VpnService() {
         runCatching { relay?.close() }
         relay = null
 
-        attribution?.clear()
+        // Stops the resolver threads as well: a lookup that was still queued has nobody left to
+        // patch, and its row stays at -1/null - the capture it belonged to is over
+        attribution?.close()
         attribution = null
     }
 
@@ -388,8 +441,15 @@ class DnsVpnService : VpnService() {
          * `stop()` used to return early whenever [running] was still false, which is exactly the
          * window in which the tunnel is being built: tapping stop during it did nothing and the
          * capture came up anyway.
+         *
+         * Exposed as a flow (it was an `AtomicBoolean`): the screen needs the same window to
+         * keep its stop button usable while the tunnel comes up, and a `StateFlow` is a plain
+         * volatile value to the writers here - `value = true/false` is atomic and visible.
          */
-        private val starting = AtomicBoolean(false)
+        private val startingFlow = MutableStateFlow(false)
+
+        /** True while a start was requested and the tunnel is not up (or failed) yet. */
+        val starting: StateFlow<Boolean> = startingFlow.asStateFlow()
 
         private val runningFlow = MutableStateFlow(false)
 
@@ -398,12 +458,12 @@ class DnsVpnService : VpnService() {
 
         /** Called after `VpnService.prepare()` returned null, i.e. consent is already granted. */
         fun start(context: Context) {
-            starting.set(true)
+            startingFlow.value = true
 
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, DnsVpnService::class.java))
             }.onFailure {
-                starting.set(false)
+                startingFlow.value = false
 
                 throw it
             }
@@ -413,9 +473,9 @@ class DnsVpnService : VpnService() {
             // Nothing to stop: starting the service just to tell it to stop would flash the
             // notification for a capture that is not running. A capture that is still starting
             // counts as running - see [starting]
-            if (!runningFlow.value && !starting.get()) return
+            if (!runningFlow.value && !startingFlow.value) return
 
-            starting.set(false)
+            startingFlow.value = false
 
             runCatching {
                 context.startService(Intent(context, DnsVpnService::class.java).setAction(ACTION_STOP))

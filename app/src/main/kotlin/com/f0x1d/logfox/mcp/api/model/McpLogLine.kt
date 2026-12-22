@@ -175,24 +175,59 @@ data class McpLogLine(
             var bytes = 0
 
             for (index in value.indices) {
-                val char = value[index]
-
-                bytes += when {
-                    char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
-                        char == '\b' || char == '\u000C' -> 2
-
-                    // Gson is html-safe by default and escapes these five as \uXXXX (6 chars)
-                    char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' -> 6
-
-                    char < ' ' -> 6
-
-                    char.code < 0x80 -> 1
-                    char.code < 0x800 -> 2
-                    else -> 3
-                }
+                bytes += escapedUtf8Cost(value[index])
             }
 
             return bytes
+        }
+
+        /** Wire cost of one character once escaped, shared by the two length helpers. */
+        private fun escapedUtf8Cost(char: Char): Int = when {
+            char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
+                char == '\b' || char == '\u000C' -> 2
+
+            // Gson is html-safe by default and escapes these five as \uXXXX (6 chars)
+            char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' -> 6
+
+            char < ' ' -> 6
+
+            char.code < 0x80 -> 1
+            char.code < 0x800 -> 2
+            else -> 3
+        }
+
+        /**
+         * How many characters of [value] fit into [budget] escaped UTF-8 bytes.
+         *
+         * One forward pass that stops at the first character that does not fit. The truncation
+         * used to binary-search with `substring(0, mid)` and recount it on every step, which
+         * allocated O(n log n) characters for a single over-budget response.
+         *
+         * A surrogate pair is never split: half an emoji is not valid UTF-8 and Gson would write
+         * it as a lone escape.
+         */
+        fun prefixFittingEscapedUtf8Budget(value: String, budget: Int): Int {
+            if (budget <= 0) return 0
+
+            var bytes = 0
+            val length = value.length
+
+            for (index in 0 until length) {
+                val char = value[index]
+                val cost = escapedUtf8Cost(char)
+
+                if (bytes + cost > budget) {
+                    return if (index > 0 && char.isLowSurrogate() && value[index - 1].isHighSurrogate()) {
+                        index - 1
+                    } else {
+                        index
+                    }
+                }
+
+                bytes += cost
+            }
+
+            return length
         }
 
         fun appendJsonString(builder: StringBuilder, value: String) {

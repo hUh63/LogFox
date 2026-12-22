@@ -53,6 +53,7 @@ internal class CrashesViewStateMapper @Inject constructor(
             currentSort = state.currentSort,
             sortInReversedOrder = state.sortInReversedOrder,
             query = state.query,
+            loaded = state.loaded,
         )
     }
 

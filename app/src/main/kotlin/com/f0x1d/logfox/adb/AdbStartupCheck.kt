@@ -18,6 +18,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -97,6 +98,12 @@ sealed interface AdbStartupResult {
  * the same store the setup screen and the ADB terminal read from, so the terminal heals itself
  * on the next command.
  *
+ * That write-back is what has to stay narrow: `connect` stores the address it connected to, so a
+ * device that merely *advertises* a port must not be allowed to repoint the saved link. Only an
+ * address of the saved host (the same phone, on a port it picked after the toggle was flipped) or
+ * a device seen while nothing was ever paired is connected here; anything else is reported as
+ * found-but-not-ours.
+ *
  * Everything here is read-only towards the system except for that one write-back (and the
  * discovery listener, which is always stopped before returning).
  */
@@ -175,7 +182,21 @@ class AdbStartupCheck @Inject constructor(
 
         var lastFailure: String? = null
 
+        var otherHost: String? = null
+
         for (device in discovery.devices) {
+            // A device advertising a connect port on this network is not necessarily the one that
+            // was set up: `connect` writes the address it connected to back into the store (that
+            // is what makes a changed *port* of the saved phone heal itself), so a device with
+            // another host would silently repoint the saved link. Only the saved host - the phone
+            // the user configured, whose port moved - and a device seen while nothing was ever
+            // paired may replace it.
+            if (device.host != host && status.paired) {
+                otherHost = "${device.host}:${device.port}"
+
+                continue
+            }
+
             val result = try {
                 adbConnectionController.connect(device.host, device.port)
             } catch (throwable: Throwable) {
@@ -204,7 +225,7 @@ class AdbStartupCheck @Inject constructor(
 
         AdbStartupResult.NotReachable(
             reason = AdbStartupReason.CONNECT_FAILED,
-            detail = lastFailure,
+            detail = lastFailure ?: otherHost?.let { other -> "another address was found at $other" },
         )
     }
 
@@ -219,10 +240,27 @@ class AdbStartupCheck @Inject constructor(
         else -> AdbStartupResult.DebugOff
     }
 
-    /** `echo ok` over the saved address, bounded by a timeout on top of kadb's own socket ones. */
+    /**
+     * `echo ok` over the saved address, bounded by a timeout on top of kadb's own socket ones.
+     *
+     * The timeout is only half of the bound: kadb is a blocking client, so the probe cannot be
+     * interrupted in the middle of a socket read - the real bound is kadb's own 8 s
+     * `connectTimeout`/`socketTimeout`, and this window only makes sure a caller that gets here
+     * stops waiting even when the call behind it does not suspend yet.
+     */
     private suspend fun probe(): Boolean {
         val answered = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
-            runCatching { adbConnectionController.probe().isSuccess }.getOrDefault(false)
+            try {
+                adbConnectionController.probe().isSuccess
+            } catch (cancellation: CancellationException) {
+                // Cancellation is not a failed probe: swallowing it here would turn a cancelled
+                // check into a "the saved address does not answer" answer
+                throw cancellation
+            } catch (throwable: Throwable) {
+                Timber.d(throwable, "ADB probe failed")
+
+                false
+            }
         }
 
         return answered ?: false
@@ -276,7 +314,10 @@ class AdbStartupCheck @Inject constructor(
 
         val pending = LinkedBlockingQueue<NsdServiceInfo>()
 
-        var discoveryFailure: String? = null
+        // Written from the binder thread NsdManager delivers the failure on and read on the
+        // coroutine's thread: an atomic reference is what makes that hand-over safe (a plain `var`
+        // captured in the listener is not)
+        val discoveryFailure = AtomicReference<String?>(null)
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) = Unit
@@ -291,7 +332,7 @@ class AdbStartupCheck @Inject constructor(
             override fun onDiscoveryStopped(serviceType: String) = Unit
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                discoveryFailure = "discoverServices failed with error $errorCode"
+                discoveryFailure.set("discoverServices failed with error $errorCode")
 
                 runCatching { manager.stopServiceDiscovery(this) }
             }
@@ -315,7 +356,7 @@ class AdbStartupCheck @Inject constructor(
             runCatching { manager.stopServiceDiscovery(listener) }
         }
 
-        discoveryFailure?.let { return DiscoveryOutcome(emptyList(), it) }
+        discoveryFailure.get()?.let { return DiscoveryOutcome(emptyList(), it) }
 
         val devices = LinkedHashMap<String, AdbDiscoveredDevice>()
         val deadline = System.nanoTime() + RESOLVE_BUDGET_MS * 1_000_000

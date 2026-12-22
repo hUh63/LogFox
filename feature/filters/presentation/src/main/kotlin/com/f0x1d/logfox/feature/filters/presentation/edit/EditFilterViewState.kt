@@ -17,4 +17,5 @@ internal data class EditFilterViewState(
     val tagRegex: Boolean,
     val contentRegex: Boolean,
     val isDirty: Boolean,
+    val tagSuggestions: List<String> = emptyList(),
 )

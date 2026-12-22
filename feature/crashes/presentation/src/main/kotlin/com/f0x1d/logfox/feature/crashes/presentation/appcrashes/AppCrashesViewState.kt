@@ -6,4 +6,7 @@ internal data class AppCrashesViewState(
     val packageName: String,
     val appName: String?,
     val crashes: List<AppCrashesCountItem>,
+
+    /** False while the first snapshot is still on its way. */
+    val loaded: Boolean,
 )

@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.net.proxy
 
+import com.f0x1d.logfox.net.dns.DnsCategory
+import com.f0x1d.logfox.net.dns.DomainVendorDb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -68,7 +70,7 @@ class HttpTransactionStore @Inject constructor() {
      * means "not stored yet"). An oversized preview is cut to [MAX_PREVIEW_CHARS].
      */
     fun add(transaction: HttpTransaction): HttpTransaction {
-        val normalized = normalize(transaction)
+        val normalized = normalize(classify(transaction))
 
         val stored = synchronized(lock) {
             val withId = if (normalized.id > 0) normalized else normalized.copy(id = nextId.getAndIncrement())
@@ -89,6 +91,33 @@ class HttpTransactionStore @Inject constructor() {
         schedulePublish()
 
         return stored
+    }
+
+    /**
+     * Stamps the host's vendor classification onto the row, once, the moment it is stored.
+     *
+     * The lookup is a suffix match over a few dozen rules (no I/O), it runs on the thread that
+     * already parses the exchange, and it is guarded: a broken database must not lose a
+     * transaction. A row that already carries a classification - the caller set one, or it is a
+     * copy of a stored row - is never re-matched, and a host that matches nothing stays
+     * `NORMAL`/null, which is exactly the default.
+     */
+    private fun classify(transaction: HttpTransaction): HttpTransaction {
+        if (transaction.host.isEmpty()) return transaction
+
+        if (transaction.category != DnsCategory.NORMAL || transaction.vendor != null) return transaction
+
+        val classification = runCatching { DomainVendorDb.classify(transaction.host) }.getOrNull()
+            ?: return transaction
+
+        if (classification.category == DnsCategory.NORMAL && classification.vendor == null) {
+            return transaction
+        }
+
+        return transaction.copy(
+            category = classification.category,
+            vendor = classification.vendor,
+        )
     }
 
     /** Drops every captured transaction. The id counter keeps going, ids are never reused. */

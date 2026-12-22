@@ -14,14 +14,19 @@ interface ExportRepository {
      * meant ~40 MB of String plus the joined copy, and the peak landed right in the middle of
      * a UI-driven export. Streaming keeps the peak at one line and the first bytes hit disk
      * immediately.
+     *
+     * @return the number of bytes written, so the UI can report the size of what it produced
+     *   without re-reading the file (callers that do not care can ignore the result)
      */
-    suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>)
+    suspend fun writeLinesToUri(uri: Uri, lines: Sequence<String>): Long
 
     /**
      * Same as [writeLinesToUri], but the document is a single gzip member: the lines are
      * compressed while they are written, never buffered in memory.
+     *
+     * @return the number of bytes written; this is the compressed size
      */
-    suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>)
+    suspend fun writeLinesToGzipUri(uri: Uri, lines: Sequence<String>): Long
     suspend fun writeContentAndFileToUri(uri: Uri, content: String, file: File)
     suspend fun copyFileToUri(uri: Uri, file: File)
     suspend fun writeZipToUri(uri: Uri, block: ZipOutputStream.() -> Unit)

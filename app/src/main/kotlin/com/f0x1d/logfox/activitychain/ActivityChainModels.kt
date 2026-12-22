@@ -35,6 +35,17 @@ data class ActivityHop(
     val fromActivity: String?,
     val source: ActivityLaunchSource,
     val uid: Int?,
+    /**
+     * Log lines of level `WARNING` or worse that the package printed after this hop and before
+     * the next one - i.e. while this activity was the one on screen.
+     *
+     * Defaults to 0 so a hop built without them (the tests, an older reader) stays valid.
+     */
+    val errorCount: Int = 0,
+    /** How many of those lines carried a crash signature (`FATAL EXCEPTION` / ANR / `AndroidRuntime`). */
+    val crashCount: Int = 0,
+    /** Timestamp of the last error line attached to this hop, `null` while there is none. */
+    val lastErrorTimestampMs: Long? = null,
 ) {
     /** True when the activity belongs to the package this chain is for. */
     val samePackage: Boolean get() = activityPackage == packageName

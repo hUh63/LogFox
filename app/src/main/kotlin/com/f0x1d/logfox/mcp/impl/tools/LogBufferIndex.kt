@@ -41,6 +41,26 @@ internal fun List<LogLine>.firstIndexAfter(sinceId: Long): Int {
 }
 
 /**
+ * Index of the first line whose timestamp is `>= [timeMs]`, assuming non-decreasing timestamps.
+ *
+ * `from_ms` / `span_ms` used to be a per-line predicate: a whole-buffer scan rejected the older
+ * lines one by one even though the buffer is in time order, so the filter cost nothing less than
+ * no filter at all. Returns `size` when every line is older.
+ */
+internal fun List<LogLine>.firstIndexAtOrAfter(timeMs: Long): Int {
+    var low = 0
+    var high = size
+
+    while (low < high) {
+        val middle = (low + high) ushr 1
+
+        if (this[middle].dateAndTime < timeMs) low = middle + 1 else high = middle
+    }
+
+    return low
+}
+
+/**
  * Resolves a `since_id` cursor against this buffer.
  *
  * Returns the index of the first line newer than [sinceId] and whether the cursor is stale.

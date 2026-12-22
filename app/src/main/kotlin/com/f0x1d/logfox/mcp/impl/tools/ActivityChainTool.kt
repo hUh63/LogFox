@@ -269,6 +269,9 @@ class ActivityChainTool(
         addNullable("from", fromActivity)
         addProperty("source", source.name)
         add("uid", if (uid == null) JsonNull.INSTANCE else JsonPrimitive(uid))
+        addProperty("error_count", errorCount)
+        addProperty("crash_count", crashCount)
+        add("last_error_ts", if (lastErrorTimestampMs == null) JsonNull.INSTANCE else JsonPrimitive(lastErrorTimestampMs))
     }
 
     /**

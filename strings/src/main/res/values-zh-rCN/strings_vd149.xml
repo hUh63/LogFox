@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 虚拟显示 第八轮：停止 / 录制结果的诚实提示 -->
+    <string name="virtual_display_record_playback_busy">正在回放，回放结束前无法录制</string>
+    <string name="virtual_display_stop_timed_out">已请求停止：另一次启动或停止仍占用该显示</string>
+    <string name="virtual_display_stop_handed_off">虚拟显示已停止（正在进行的启动已收尾）</string>
+</resources>

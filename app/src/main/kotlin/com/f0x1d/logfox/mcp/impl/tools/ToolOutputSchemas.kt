@@ -60,6 +60,8 @@ internal val searchOutputSchema: JsonObject = objectSchema(
     "context" to prop("integer"),
     "since_id" to prop("integer"),
     "reset" to prop("boolean"),
+    // search_logs has always emitted this; the schema did not declare it
+    "truncated" to prop("boolean"),
 )
 
 internal val queryOutputSchema: JsonObject = objectSchema(
@@ -82,6 +84,8 @@ internal val statsOutputSchema: JsonObject = objectSchema(
     "top_tags" to arraySchema(),
     "top_packages" to arraySchema(),
     "recent_errors" to prop("string"),
+    // the scan stopped early (deadline / line cap): the numbers describe what it looked at
+    "truncated" to prop("boolean"),
 )
 
 internal val timelineOutputSchema: JsonObject = objectSchema(
@@ -92,6 +96,7 @@ internal val timelineOutputSchema: JsonObject = objectSchema(
     "scanned" to prop("integer"),
     "buckets" to arraySchema(),
     "reset" to prop("boolean"),
+    "truncated" to prop("boolean"),
 )
 
 internal val serverInfoOutputSchema: JsonObject = objectSchema(
@@ -131,6 +136,9 @@ internal val serverDiagnosticsOutputSchema: JsonObject = objectSchema(
     "free_request_slots" to prop("integer"),
     "free_client_slots" to prop("integer"),
     "io_parallelism" to prop("integer"),
+    "work_parallelism" to prop("integer"),
+    "connection_parallelism" to prop("integer"),
+    "queued_requests" to prop("integer"),
     "threads" to prop("integer"),
     "sessions" to prop("integer"),
     "sse_sessions" to prop("integer"),
@@ -139,6 +147,9 @@ internal val serverDiagnosticsOutputSchema: JsonObject = objectSchema(
     "stream_stalls" to prop("integer"),
     "rejected_busy" to prop("integer"),
     "rejected_streams" to prop("integer"),
+    "rejected_malformed" to prop("integer"),
+    "logs_stream_dropped" to prop("integer"),
+    "session_queue_rejects" to prop("integer"),
     "gzip" to prop("boolean"),
     "gzip_min_bytes" to prop("integer"),
     "sse_last_event_id" to prop("boolean"),

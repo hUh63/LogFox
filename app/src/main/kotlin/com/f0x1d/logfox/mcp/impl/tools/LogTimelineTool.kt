@@ -146,7 +146,7 @@ class LogTimelineTool(
         ToolResult.Error("Failed to build the timeline: ${e.message}")
     }
 
-    private fun aggregate(
+    private suspend fun aggregate(
         lines: List<LogLine>,
         start: Int,
         floorTime: Long?,
@@ -209,6 +209,8 @@ class LogTimelineTool(
             total = scan.matched,
             scanned = scan.scanned,
             buckets = bucketList,
+            // The scan stopped early: the buckets describe what it managed to look at
+            truncated = scan.truncated,
         )
     }
 
@@ -242,6 +244,7 @@ class LogTimelineTool(
         val total: Int,
         val scanned: Int,
         val buckets: List<Bucket>,
+        val truncated: Boolean = false,
     ) {
         fun render(describe: String): String {
             val format = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.US)
@@ -276,6 +279,7 @@ class LogTimelineTool(
             addProperty("bucket_ms", bucketMs)
             addProperty("total", total)
             addProperty("scanned", scanned)
+            if (truncated) addProperty("truncated", true)
 
             add(
                 "buckets",

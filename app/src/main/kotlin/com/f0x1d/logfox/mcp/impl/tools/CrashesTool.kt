@@ -4,7 +4,9 @@ import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashLogAnalyzer
 import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashReportFormatter
 import com.f0x1d.logfox.feature.crashes.api.domain.GetAllCrashesFlowUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.GetCrashAndLogByIdFlowUseCase
+import com.f0x1d.logfox.feature.crashes.api.domain.SyncDropboxCrashesUseCase
 import com.f0x1d.logfox.feature.crashes.api.model.CrashType
+import com.f0x1d.logfox.feature.crashes.api.model.DropboxSyncResult
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
@@ -38,6 +40,12 @@ class CrashesTool(
     private val getAllCrashesFlowUseCase: GetAllCrashesFlowUseCase,
     private val getCrashAndLogByIdFlowUseCase: GetCrashAndLogByIdFlowUseCase,
     private val getLogsSnapshotUseCase: GetLogsSnapshotUseCase,
+    /**
+     * Dropbox import. Nullable with a default so the tool table can be built without it: the
+     * importer lives in the app module (it needs a terminal), and `action=dropbox_refresh`
+     * answers with a clear message instead of failing to construct when it is not wired.
+     */
+    private val syncDropboxCrashesUseCase: SyncDropboxCrashesUseCase? = null,
 ) : McpTool {
 
     override val name: String = "crashes"
@@ -51,7 +59,12 @@ class CrashesTool(
             "severity, confidence, root cause, module, evidence, fix steps). Pass report=true " +
             "for the full Markdown report. action=context with id returns the crash plus the " +
             "log window around it (crash time +/- span_ms, default $DEFAULT_CONTEXT_SPAN_MS ms): " +
-            "level histogram, top tags and a sample of the buffered lines."
+            "level histogram, top tags and a sample of the buffered lines. " +
+            "action=dropbox_refresh pulls the crashes the system itself kept in its dropbox " +
+            "(dumpsys dropbox, through the terminal the user selected) and stores the ones that " +
+            "are not in the crash list yet: it WRITES to the crash database and may post a crash " +
+            "notification, and needs a Root/Shizuku/ADB terminal (with the unprivileged default " +
+            "terminal the call fails with a permission error)."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -62,7 +75,7 @@ class CrashesTool(
                     "action",
                     JsonObject().apply {
                         addProperty("type", "string")
-                        addProperty("description", "list (default), get, diagnose or context")
+                        addProperty("description", "list (default), get, diagnose, context or dropbox_refresh")
                         add(
                             "enum",
                             JsonArray().apply {
@@ -70,6 +83,7 @@ class CrashesTool(
                                 add("get")
                                 add("diagnose")
                                 add("context")
+                                add(ACTION_DROPBOX_REFRESH)
                             },
                         )
                     },
@@ -188,6 +202,14 @@ class CrashesTool(
         "levels" to prop("object"),
         "top_tags" to arraySchema("object"),
         "sample" to prop("string"),
+        // action=dropbox_refresh: what the system dropbox kept and what was imported
+        "found" to prop("integer"),
+        "imported" to prop("integer"),
+        "duplicates" to prop("integer"),
+        "skipped" to prop("integer"),
+        "failed" to prop("integer"),
+        "truncated" to prop("boolean"),
+        "failures" to arraySchema("string"),
     )
 
     override suspend fun call(params: JsonObject): ToolResult = try {
@@ -195,8 +217,9 @@ class CrashesTool(
             ACTION_LIST -> list(params)
             ACTION_GET, ACTION_DIAGNOSE -> get(params, report = params.booleanOrNull("report", false))
             ACTION_CONTEXT -> context(params)
+            ACTION_DROPBOX_REFRESH -> refreshDropbox()
             else -> ToolResult.Error(
-                "Unknown action '$action'. Use list, get, diagnose or context.",
+                "Unknown action '$action'. Use list, get, diagnose, context or $ACTION_DROPBOX_REFRESH.",
                 badRequest = true,
             )
         }
@@ -552,6 +575,76 @@ class CrashesTool(
         return ToolResult.text(text, structured)
     }
 
+    /**
+     * `action=dropbox_refresh`: import what the system dropbox kept.
+     *
+     * This is the one action of this tool that writes. It is idempotent (entries already in the
+     * crash list are counted as duplicates and not inserted again), so a client may retry it,
+     * but it does add rows and may post a crash notification - which is why `crashes` is not in
+     * the read-only tool set.
+     */
+    private suspend fun refreshDropbox(): ToolResult {
+        val useCase = syncDropboxCrashesUseCase
+            ?: return ToolResult.Error(
+                "dropbox_refresh is not available: the dropbox import is not wired to the MCP " +
+                    "server in this build.",
+            )
+
+        // The reader runs dumpsys through the terminal and the import writes rows: both are
+        // blocking / IO bound
+        return when (val result = withContext(Dispatchers.IO) { useCase() }) {
+            is DropboxSyncResult.Failure -> ToolResult.Error(
+                "Could not read the system dropbox (${result.reason}): ${result.message}",
+            )
+
+            is DropboxSyncResult.Success -> {
+                val summary = result.summary
+
+                val structured = JsonObject().apply {
+                    addProperty("action", ACTION_DROPBOX_REFRESH)
+                    addProperty("found", summary.found)
+                    addProperty("imported", summary.stored)
+                    addProperty("duplicates", summary.duplicates)
+                    addProperty("skipped", summary.skipped)
+                    addProperty("failed", summary.failed)
+                    addProperty("truncated", summary.truncated)
+                    add(
+                        "failures",
+                        JsonArray().apply { summary.failures.forEach { add(it) } },
+                    )
+                }
+
+                val text = buildString {
+                    append("System dropbox: ").append(summary.found).append(" crash entry(ies) read")
+                    append(", ").append(summary.stored).append(" imported")
+                    append(", ").append(summary.duplicates).append(" already stored")
+                    append(", ").append(summary.skipped).append(" skipped")
+                    append(", ").append(summary.failed).append(" failed\n")
+
+                    if (summary.truncated) {
+                        append("The dropbox output was capped; older entries were not read.\n")
+                    }
+
+                    if (summary.failures.isNotEmpty()) {
+                        append("Some tags failed: ")
+                        append(summary.failures.joinToString("; "))
+                        append('\n')
+                    }
+
+                    if (summary.found == 0) {
+                        append("The dropbox holds no crash LogFox can import.\n")
+                    }
+
+                    if (summary.stored == 0 && summary.duplicates > 0) {
+                        append("Nothing new: these crashes are already in the crash list.\n")
+                    }
+                }
+
+                ToolResult.text(text, structured)
+            }
+        }
+    }
+
     /** Level histogram + top tags + sample of the lines inside one crash window. */
     private class WindowStats(
         val matched: Int,
@@ -569,6 +662,7 @@ class CrashesTool(
         const val ACTION_GET = "get"
         const val ACTION_DIAGNOSE = "diagnose"
         const val ACTION_CONTEXT = "context"
+        const val ACTION_DROPBOX_REFRESH = "dropbox_refresh"
         const val DEFAULT_LIMIT = 10
         const val MAX_LIMIT = 50
         const val MAX_FRAMES = 60

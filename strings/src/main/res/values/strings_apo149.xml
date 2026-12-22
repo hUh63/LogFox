@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Export options dialog: format, range note, device info block (feature/logging/presentation) -->
+    <string name="export_options_title">Export options</string>
+    <string name="export_options_format">Format</string>
+    <string name="export_options_format_txt">TXT (plain text)</string>
+    <string name="export_options_format_csv">CSV (RFC 4180)</string>
+    <string name="export_options_format_json">JSON</string>
+    <string name="export_options_device_info">Include device info</string>
+    <string name="export_options_device_info_summary">Model, Android version, ABI, memory and storage. Needs no permission</string>
+    <string name="export_options_range_selected">Range: %1$d selected lines</string>
+    <string name="export_options_range_visible">Range: %1$d lines shown (search and filters applied)</string>
+    <string name="export_action">Export</string>
+    <string name="export_in_progress">Exporting…</string>
+    <string name="export_succeeded">Exported %1$d lines (%2$s) to %3$s</string>
+
+    <!-- Device info screen (app/devinfo) -->
+    <string name="devinfo_title">Device info</string>
+    <string name="devinfo_copy_all">Copy all</string>
+    <string name="devinfo_share">Share</string>
+    <string name="devinfo_copied">Device info copied</string>
+    <string name="devinfo_share_title">Device info</string>
+    <string name="devinfo_collecting">Collecting device info…</string>
+    <string name="devinfo_root_label">Root</string>
+    <string name="devinfo_root_detected">su found (%1$s)</string>
+    <string name="devinfo_root_not_detected">No su found</string>
+    <string name="devinfo_root_note">Only common su paths are checked: no shell, no permission, nothing is sent anywhere</string>
+
+    <!-- About / licenses screen (app/about) -->
+    <string name="about_version">Version %1$s (%2$d)</string>
+    <string name="about_upstream_title">Upstream project</string>
+    <string name="about_upstream_body">LogFox is developed by F0x1d (https://github.com/F0x1d/LogFox) and licensed under the GNU General Public License v3.0. This app is a fork of that project and is distributed under the same license.</string>
+    <string name="about_fork_title">This build</string>
+    <string name="about_fork_body">A modified fork of LogFox. On top of the upstream log reader it carries extra debugging tools: an on-device MCP server, an APK / DEX browser, DNS and HTTP capture, UI inspection, activity chain tracing, a PCAP importer, a sensitive-data scanner and crash self-checks. The fork keeps the upstream license: everyone who redistributes this build has to ship the source under the GPLv3 as well.</string>
+    <string name="about_source_title">Source code</string>
+    <string name="about_source_url">https://github.com/F0x1d/LogFox</string>
+    <string name="about_third_party_title">Third-party components</string>
+    <string name="about_third_party_body">AndroidX (AppCompat, Core, Lifecycle, Navigation, RecyclerView, Preference, Room, Fragment, Activity, ConstraintLayout, Collection, DocumentFile), Jetpack Compose, Material Components for Android, Kotlin and kotlinx.coroutines, Hilt / Dagger, Gson, Coil, Timber, libsu, Shizuku API, kadb, conscrypt, flow-preferences, Insetter, ViewPump — Apache License 2.0.\nGlide — BSD 2-Clause License (parts under MIT / Apache License 2.0).\nTest only: JUnit — Eclipse Public License 1.0; Robolectric — MIT License; Roborazzi — Apache License 2.0.</string>
+</resources>

@@ -137,6 +137,14 @@ class SensitiveActivity : AppCompatActivity() {
             append(getString(Strings.sensitive_detail_source)).append(": ").append(source)
             append("\n\n")
             append(getString(Strings.sensitive_detail_line)).append(":\n").append(event.rawLine)
+
+            // The store keeps a preview of the line, not the line: saying so is the difference
+            // between a copy that is complete and one that silently is not
+            if (event.rawLineTruncated) {
+                append('\n').append(
+                    getString(Strings.sensitive_line_preview, SENSITIVE_MAX_RAW_LINE_CHARS),
+                )
+            }
         }
 
         MaterialAlertDialogBuilder(this)

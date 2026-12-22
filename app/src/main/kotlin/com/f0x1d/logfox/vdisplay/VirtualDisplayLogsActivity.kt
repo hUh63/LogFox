@@ -39,10 +39,12 @@ import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsTextSizeFlowU
 import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -101,9 +103,16 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     /** True only after this instance reported the log window as visible to the use case. */
     private var reportedVisible = false
 
-    // Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter)
+    // Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter).
+    // @Volatile: the filtering runs on Dispatchers.Default (renderAsync) while these are written
+    // from the main thread, so the worker has to see the current filter.
+    @Volatile
     private var levelFilter: Set<LogLevel> = emptySet()
+
+    @Volatile
     private var query: String? = null
+
+    @Volatile
     private var caseSensitive = true
 
     /**
@@ -111,7 +120,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
      * hides (excluded tags/packages, include-only filters) still scrolled by on the display.
      * Compiled once per change, not per line.
      */
+    @Volatile
     private var enabledFilters: List<UserFilter> = emptyList()
+
+    @Volatile
     private var filterMatcher: LogFilterMatcher? = null
 
     /** Whether the display's own log recording is running, mirrored into the window's status line. */
@@ -354,6 +366,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // Cancelled explicitly: a pending render job would otherwise run its adapter update (and
+        // its scrollToPosition) against a destroyed page
+        pendingRenderJob?.cancel()
+        pendingRenderJob = null
+
         // Only clear the flag this instance set: an instance that finished during onCreate
         // (window landed on the main screen) must not clear another display's live window
         if (reportedVisible) runCatching { virtualDisplayUseCase.setLogWindowVisible(false) }
@@ -431,7 +448,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         if (since >= MIN_RENDER_INTERVAL_MS && pendingRenderJob?.isActive != true) {
             lastRenderAt = now
-            render(lines)
+            pendingRenderJob = lifecycleScope.launch { renderAsync() }
 
             return
         }
@@ -441,20 +458,28 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         pendingRenderJob = lifecycleScope.launch {
             delay((MIN_RENDER_INTERVAL_MS - since).coerceAtLeast(0L))
             lastRenderAt = SystemClock.uptimeMillis()
-            render(latestLines)
+            renderAsync()
         }
     }
 
-    private fun render(lines: List<LogLine>) {
-        val visible = if (levelFilter.isEmpty() && query == null && enabledFilters.isEmpty()) {
-            if (lines.size > MAX_ROWS) lines.subList(lines.size - MAX_ROWS, lines.size) else lines
-        } else {
-            matchingTail(lines)
-        }
+    /**
+     * Filters the newest lines and hands them to the adapter.
+     *
+     * The filtering runs on [Dispatchers.Default]: with a level/query filter active it scans up
+     * to [MAX_MATCH_SCAN_ROWS] lines, and that used to happen on the main thread on every log
+     * emission - 20 000 line matches every 200 ms is a visible stutter on the display nobody can
+     * scroll. The adapter work itself stays on the main thread.
+     */
+    private suspend fun renderAsync() {
+        val lines = latestLines
+
+        val visible = withContext(Dispatchers.Default) { visibleLines(lines) }
+
+        if (isFinishing || isDestroyed) return
 
         val result = linesAdapter.submit(visible)
 
-        // render() runs ~5x/s: setting the same text still triggers a measure/layout pass
+        // renderAsync() runs ~5x/s: setting the same text still triggers a measure/layout pass
         val status = describeFilter(result.count)
         if (status != lastStatusText) {
             lastStatusText = status
@@ -466,6 +491,14 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             listView.scrollToPosition(linesAdapter.itemCount - 1)
         }
     }
+
+    /** The rows to show for [lines] under the current filter. */
+    private fun visibleLines(lines: List<LogLine>): List<LogLine> =
+        if (levelFilter.isEmpty() && query == null && enabledFilters.isEmpty()) {
+            if (lines.size > MAX_ROWS) lines.subList(lines.size - MAX_ROWS, lines.size) else lines
+        } else {
+            matchingTail(lines)
+        }
 
     /**
      * The newest [MAX_ROWS] lines that pass the filter.
@@ -606,8 +639,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             }
 
             // A continuation line changes the text of the last record after it was already
-            // rendered; without this the newest (and often most interesting) line stayed stale
-            if (overlap > 0 && lines[overlap - 1] !== newLines[overlap - 1]) {
+            // rendered; without this the newest (and often most interesting) line stayed stale.
+            // Compared by value and not by identity: the buffer re-creates the LogLine objects
+            // when it reloads (a restart, a cleared buffer), and `!==` then missed the change
+            if (overlap > 0 && lines[overlap - 1] != newLines[overlap - 1]) {
                 lines[overlap - 1] = newLines[overlap - 1]
                 notifyItemChanged(overlap - 1)
             }

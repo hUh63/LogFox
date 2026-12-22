@@ -67,6 +67,16 @@ data class SensitiveMatch(
 )
 
 /**
+ * How much of the original log line a [SensitiveEvent] keeps.
+ *
+ * The store holds credentials in memory for the whole session, so what it keeps per event is what
+ * the process holds: a full (4 KB) raw line per event on top of the value itself was tens of
+ * megabytes of plain-text secrets. The detail sheet only ever shows a handful of lines at a time,
+ * so the first [SENSITIVE_MAX_RAW_LINE_CHARS] characters are what it gets.
+ */
+const val SENSITIVE_MAX_RAW_LINE_CHARS = 512
+
+/**
  * One row of the screen: a match plus where it came from.
  *
  * The event keeps the (capped) raw line so the detail sheet can show the original text without
@@ -82,4 +92,6 @@ data class SensitiveEvent(
     val packageName: String?,
     val rawLine: String,
     val truncated: Boolean,
+    /** True when [rawLine] is only the beginning of the line the value was found in. */
+    val rawLineTruncated: Boolean = false,
 )

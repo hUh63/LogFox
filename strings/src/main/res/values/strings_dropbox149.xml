@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Crash self-test screen: importing the crashes Android kept in its own dropbox -->
+    <string name="crash_selfcheck_dropbox_import">Import the system dropbox crashes</string>
+    <string name="crash_selfcheck_dropbox_importing">Importing the dropbox crashes into the crash list…</string>
+    <string name="crash_selfcheck_dropbox_import_summary">Imported %1$d of %2$d dropbox entries: %3$d already stored, %4$d skipped, %5$d failed</string>
+    <string name="crash_selfcheck_dropbox_no_permission">The selected terminal cannot read the dropbox. Pick Root, Shizuku or ADB in Settings → Terminals and try again.</string>
+
+    <!-- Crash list: pull the system dropbox into the crash list -->
+    <string name="crashes_dropbox_sync">Import dropbox crashes</string>
+    <string name="crashes_dropbox_sync_running">Reading the system dropbox…</string>
+    <string name="crashes_dropbox_sync_done">Dropbox: %1$d found, %2$d imported, %3$d already stored, %4$d skipped, %5$d failed</string>
+    <string name="crashes_dropbox_sync_failed">Dropbox import failed: %1$s</string>
+    <string name="crashes_dropbox_sync_no_permission">The selected terminal cannot read the dropbox. Pick Root, Shizuku or ADB in Settings → Terminals.</string>
+</resources>

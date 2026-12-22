@@ -18,4 +18,10 @@ internal data class EditFilterState(
     val contentRegex: Boolean,
     // Flipped to true by the reducer on any edit; used to confirm before discarding unsaved changes.
     val isDirty: Boolean = false,
+    /**
+     * Tag suggestions for the tag field: the most frequent tags of the current log buffer,
+     * computed off the main thread when the screen opens. Empty means "no candidates" and the
+     * field does not show a drop down at all.
+     */
+    val tagSuggestions: List<String> = emptyList(),
 )

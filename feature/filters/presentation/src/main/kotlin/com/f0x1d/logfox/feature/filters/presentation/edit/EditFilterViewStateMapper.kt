@@ -19,5 +19,6 @@ internal class EditFilterViewStateMapper @Inject constructor() : ViewStateMapper
         tagRegex = state.tagRegex,
         contentRegex = state.contentRegex,
         isDirty = state.isDirty,
+        tagSuggestions = state.tagSuggestions,
     )
 }

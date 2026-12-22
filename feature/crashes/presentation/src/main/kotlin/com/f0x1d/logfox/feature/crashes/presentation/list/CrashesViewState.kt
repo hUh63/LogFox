@@ -9,4 +9,7 @@ internal data class CrashesViewState(
     val currentSort: CrashesSort,
     val sortInReversedOrder: Boolean,
     val query: String?,
+
+    /** False while the first snapshot is still on its way: shows the progress, not the placeholder. */
+    val loaded: Boolean,
 )

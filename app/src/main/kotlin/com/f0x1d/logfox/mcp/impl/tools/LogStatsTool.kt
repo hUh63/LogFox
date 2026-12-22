@@ -164,6 +164,7 @@ class LogStatsTool(
                 tags = topEntries(scan.tags, top),
                 packages = topEntries(scan.packages, top),
                 errors = if (errors == 0) emptyList() else scan.errorLines.takeLast(errors),
+                truncated = scan.truncated,
             )
         }
 
@@ -172,6 +173,8 @@ class LogStatsTool(
         val json = JsonObject().apply {
             addProperty("total", stats.total)
             addProperty("buffered", stats.buffered)
+            // A partial scan says so: the caller must not read `total` as the whole window
+            if (stats.truncated) addProperty("truncated", true)
             sinceId?.let { addProperty("since_id", it) }
             if (cursorReset) addProperty("reset", true)
             levelText?.let { addProperty("level", it) }
@@ -280,6 +283,8 @@ class LogStatsTool(
         val tags: List<Map.Entry<String, Int>>,
         val packages: List<Map.Entry<String, Int>>,
         val errors: List<LogLine>,
+        /** The scan stopped early: the numbers describe the lines it managed to look at. */
+        val truncated: Boolean,
     )
 
     private companion object {

@@ -11,7 +11,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Inject
+import kotlin.concurrent.withLock
 
 internal class DatabaseDataSourceImpl @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -24,6 +26,9 @@ internal class DatabaseDataSourceImpl @Inject constructor(
         const val NULL_VALUE = "NULL"
 
         const val MAX_CELL_CHARS = 200
+
+        /** Rows one page may ask for. A page is rendered into a list, so the limit is bounded. */
+        const val MAX_PAGE_ROWS = 200
 
         const val TABLES_QUERY =
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -40,6 +45,9 @@ internal class DatabaseDataSourceImpl @Inject constructor(
     private class CachedCopy(val signature: String, val file: File) {
         var database: SQLiteDatabase? = null
 
+        /** Readers inside a query on [database]; guarded by [lock]. */
+        var users = 0
+
         fun close() {
             runCatching { database?.close() }
 
@@ -48,10 +56,17 @@ internal class DatabaseDataSourceImpl @Inject constructor(
     }
 
     /**
-     * Guards [cachedCopy] and its files: one database is copied, opened and read under this
-     * lock, so a second caller cannot delete the directory a first one is still reading from.
+     * Guards [cachedCopy] and its files: a copy is made, opened and replaced under this lock, and
+     * it is only replaced once the readers of the old one are out of their queries.
+     *
+     * A [ReentrantLock] rather than `synchronized` because the replacement has to *wait* for those
+     * readers with the lock released - a monitor cannot be waited on from inside the block that
+     * has to stay exclusive otherwise.
      */
-    private val lock = Any()
+    private val lock = ReentrantLock()
+
+    /** Signalled when the last reader of a copy leaves, so a waiting replacement can go on. */
+    private val noReaders = lock.newCondition()
 
     @Volatile
     private var cachedCopy: CachedCopy? = null
@@ -79,9 +94,7 @@ internal class DatabaseDataSourceImpl @Inject constructor(
      * its `-wal`/`-shm`/`-journal` companions, so a checkpoint or a new WAL frame still forces a
      * fresh copy.
      */
-    override fun copyForRead(databasePath: String): File = synchronized(lock) {
-        freshCopy(databasePath).file
-    }
+    override fun copyForRead(databasePath: String): File = lock.withLock { freshCopyLocked(databasePath).file }
 
     override suspend fun tables(databasePath: String): List<String> = withContext(ioDispatcher) {
         withDatabase(databasePath) { database ->
@@ -105,9 +118,14 @@ internal class DatabaseDataSourceImpl @Inject constructor(
     ): DatabaseTablePage = withContext(ioDispatcher) {
         withDatabase(databasePath) { database ->
             // One row more than requested tells whether the next page exists without a second
-            // (expensive) COUNT(*) query over the whole table
+            // (expensive) COUNT(*) query over the whole table. Both bounds are clamped: a limit
+            // came from the caller and a page is rendered into a list, so an unbounded one is a
+            // whole table in memory (and a negative offset would be a syntax error, or worse, a
+            // full scan)
+            val rowsWanted = limit.coerceIn(1, MAX_PAGE_ROWS)
+            val from = offset.coerceAtLeast(0)
             val tableName = table.replace("\"", "\"\"")
-            val query = "SELECT * FROM \"$tableName\" LIMIT ${limit + 1} OFFSET $offset"
+            val query = "SELECT * FROM \"$tableName\" LIMIT ${rowsWanted + 1} OFFSET $from"
 
             database.rawQuery(query, null).use { cursor ->
                 val columns = (0 until cursor.columnCount).map { index -> cursor.getColumnName(index) }
@@ -117,7 +135,7 @@ internal class DatabaseDataSourceImpl @Inject constructor(
                     rows.add((0 until cursor.columnCount).map { index -> cellValue(cursor, index) })
                 }
 
-                val hasMore = rows.size > limit
+                val hasMore = rows.size > rowsWanted
                 if (hasMore) rows.removeAt(rows.size - 1)
 
                 DatabaseTablePage(
@@ -129,15 +147,46 @@ internal class DatabaseDataSourceImpl @Inject constructor(
         }
     }
 
-    private fun <T> withDatabase(databasePath: String, block: (SQLiteDatabase) -> T): T = synchronized(lock) {
-        val copy = freshCopy(databasePath)
+    /**
+     * Runs [block] against the copy of [databasePath].
+     *
+     * The lock is only held to get (or make) the copy and to open its handle: the query itself
+     * runs outside it, so a page and an export - or two pages - no longer wait for each other.
+     * The handle is reference counted for that: a copy that has to be replaced while a query is
+     * still running on it is only replaced once that query is done (`freshCopyLocked` waits), so
+     * no reader ever sees files rewritten under a statement it is reading.
+     */
+    private fun <T> withDatabase(databasePath: String, block: (SQLiteDatabase) -> T): T {
+        val copy = acquire(databasePath)
+
+        try {
+            val database = copy.database ?: throw IllegalStateException("no database handle for $databasePath")
+
+            return block(database)
+        } finally {
+            release(copy)
+        }
+    }
+
+    /** The copy of [databasePath] with its handle open and a reference held; call [release]. */
+    private fun acquire(databasePath: String): CachedCopy = lock.withLock {
+        val copy = freshCopyLocked(databasePath)
 
         // The copy and its handle are reused as long as the source did not change: opening the
         // database (and parsing its schema) was paid once per page before
-        val database = copy.database?.takeIf { it.isOpen }
-            ?: openReadOnly(copy.file).also { copy.database = it }
+        if (copy.database?.isOpen != true) copy.database = openReadOnly(copy.file)
 
-        block(database)
+        copy.users++
+
+        copy
+    }
+
+    private fun release(copy: CachedCopy) {
+        lock.withLock {
+            copy.users = (copy.users - 1).coerceAtLeast(0)
+
+            if (copy.users == 0) noReaders.signalAll()
+        }
     }
 
     private fun openReadOnly(file: File): SQLiteDatabase = SQLiteDatabase.openDatabase(
@@ -146,20 +195,49 @@ internal class DatabaseDataSourceImpl @Inject constructor(
         SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
     )
 
-    /** The cached copy for [databasePath], replaced when the source files changed. */
-    private fun freshCopy(databasePath: String): CachedCopy = synchronized(lock) {
-        val signature = signatureOf(databasePath)
-        val current = cachedCopy
+    /**
+     * The cached copy for [databasePath], replaced when the source files changed. Runs with [lock]
+     * held.
+     */
+    private fun freshCopyLocked(databasePath: String): CachedCopy {
+        // Everything is re-read after a wait: another thread may have replaced the copy while this
+        // one waited, and the source may have changed again in the meantime
+        while (true) {
+            val signature = signatureOf(databasePath)
+            val current = cachedCopy
 
-        if (current != null && current.signature == signature && current.file.exists()) {
-            current
-        } else {
+            if (current != null && current.signature == signature && current.file.exists()) return current
+
+            if (current != null && current.users > 0) {
+                // A reader is inside a query on the copy that is about to be replaced: rewriting
+                // its files under it is how a page ends up with rows from two states of the
+                // database (or with an I/O error). Waiting for it costs the length of one query
+                awaitNoReaders()
+
+                continue
+            }
+
             // The handle of the old copy must be closed before its files are replaced: it would
             // otherwise keep reading the deleted inode (stale rows) instead of the new copy
             current?.close()
             cachedCopy = null
 
-            CachedCopy(signature, copyLocked(databasePath)).also { cachedCopy = it }
+            return CachedCopy(signature, copyLocked(databasePath)).also { cachedCopy = it }
+        }
+    }
+
+    /** Waits for the last reader to leave. Counts as [lock] with the lock released while waiting. */
+    private fun awaitNoReaders() {
+        try {
+            noReaders.await()
+        } catch (interruption: InterruptedException) {
+            // The caller is being torn down: keep the interrupt visible for whoever comes next
+            Thread.currentThread().interrupt()
+
+            throw IllegalStateException(
+                "interrupted while waiting for the reader of the database copy",
+                interruption,
+            )
         }
     }
 
