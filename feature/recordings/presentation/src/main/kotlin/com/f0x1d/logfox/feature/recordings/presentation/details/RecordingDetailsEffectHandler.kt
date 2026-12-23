@@ -8,13 +8,13 @@ import com.f0x1d.logfox.feature.recordings.api.domain.ExportRecordingZipUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.GetRecordingByIdFlowUseCase
 import com.f0x1d.logfox.feature.recordings.api.domain.UpdateRecordingTitleUseCase
 import com.f0x1d.logfox.feature.recordings.presentation.di.RecordingId
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.take
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
@@ -27,7 +27,8 @@ internal class RecordingDetailsEffectHandler @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
     private val getLogFileExtensionUseCase: GetLogFileExtensionUseCase,
 ) : EffectHandler<RecordingDetailsSideEffect, RecordingDetailsCommand> {
-    private val titleUpdateMutex = Mutex()
+    @Volatile
+    private var titleDebounceJob: Job? = null
 
     override suspend fun handle(
         effect: RecordingDetailsSideEffect,
@@ -84,26 +85,29 @@ internal class RecordingDetailsEffectHandler @Inject constructor(
             }
 
             is RecordingDetailsSideEffect.UpdateTitle -> {
-                // Coalesce keystrokes: typing a 30-character title used to run 30 serial Room
-                // writes. The newest title wins after a short delay.
-                pendingTitle = effect.title
-                pendingRecordingId = effect.recordingId
+                // One cancellable debounce job instead of N serial NonCancellable 300ms waits:
+                // typing 30 characters used to queue 30 writes lasting 9s after the last key,
+                // and closing the screen could not cancel any of them.
+                titleDebounceJob?.cancel()
 
-                // NonCancellable: closing the screen inside the debounce window cancelled the
-                // store scope and dropped the last title edit without saving it
-                withContext(NonCancellable) {
-                    titleUpdateMutex.withLock {
+                val debounceJob = Job()
+                titleDebounceJob = debounceJob
+
+                try {
+                    withContext(debounceJob) {
                         delay(TITLE_UPDATE_DEBOUNCE_MS)
 
-                        val title = pendingTitle
-                        val id = pendingRecordingId
-
-                        if (title != null && id != null) {
-                            pendingTitle = null
-                            pendingRecordingId = null
-                            updateRecordingTitleUseCase(id, title)
+                        // Only the final database write is NonCancellable: the debounce delay
+                        // itself is cancelled by the next keystroke or by closing the screen.
+                        withContext(NonCancellable) {
+                            updateRecordingTitleUseCase(effect.recordingId, effect.title)
                         }
                     }
+                } catch (cancellation: CancellationException) {
+                    // Superseded by a newer keystroke; a cancelled store scope still propagates
+                    if (titleDebounceJob === debounceJob) throw cancellation
+                } finally {
+                    if (titleDebounceJob === debounceJob) titleDebounceJob = null
                 }
             }
 
@@ -116,12 +120,6 @@ internal class RecordingDetailsEffectHandler @Inject constructor(
             is RecordingDetailsSideEffect.ExportSucceeded -> Unit
         }
     }
-
-    @Volatile
-    private var pendingTitle: String? = null
-
-    @Volatile
-    private var pendingRecordingId: Long? = null
 
     private companion object {
         const val TITLE_UPDATE_DEBOUNCE_MS = 300L

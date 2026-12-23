@@ -19,6 +19,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetShowLogValuesFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateSelectedLogLinesUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
+import com.f0x1d.logfox.feature.logging.api.model.LogsSnapshot
 import com.f0x1d.logfox.feature.logging.api.model.ShowLogValues
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetKeepScreenOnFlowUseCase
@@ -119,6 +120,9 @@ internal class LogsEffectHandler @Inject constructor(
                         // snapshot it belongs to: the "N new lines" chip is a difference of two
                         // of these samples, so it stays exact while old lines are evicted
                         appendedTotal = getLogsAppendedTotalUseCase(),
+                        // Carried by the snapshot itself, so clear + fast refill between two
+                        // ticks is still detected as a session switch
+                        sessionGeneration = (logs as? LogsSnapshot)?.sessionGeneration ?: 0L,
                     )
                 }
                     // A single failing upstream (a preferences listener that could not be

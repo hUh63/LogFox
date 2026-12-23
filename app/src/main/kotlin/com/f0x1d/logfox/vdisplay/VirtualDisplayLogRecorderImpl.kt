@@ -323,7 +323,11 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         // Buffered bytes reach the file here, and the file descriptor is fsynced before the
         // row below points at it: a crash right after stop() used to leave a recording the
         // database listed but with its tail (or all of it) still in the page cache
-        if (!flushAndClose()) lastWriteError = WRITE_FAILED_MESSAGE
+        //
+        // A failed final flush means the tail never reached the file: do not present a partial
+        // file as a successfully saved recording (lastWriteError stays set for every caller).
+        val flushed = flushAndClose()
+        if (!flushed) lastWriteError = WRITE_FAILED_MESSAGE
 
         return try {
             withContext(ioDispatcher) {
@@ -334,7 +338,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 
                 // Nothing reached the file (no matching line, or every flush failed): a row
                 // pointing at it used to show up in the Recordings list with a 0-byte file
-                if (lines <= 0 || writtenBytes <= 0L) {
+                if (!flushed || lines <= 0 || writtenBytes <= 0L) {
                     runCatching { target.delete() }
 
                     return@withContext null
@@ -391,7 +395,8 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     private suspend fun finalizeAfterFailureLocked() = withContext(NonCancellable + ioDispatcher) {
         // A session killed by a write failure may still have bytes in the buffer: one last
         // flush + fsync keeps what is already accepted instead of dropping it with the stream
-        runCatching { flushPendingWithRetry() }
+        val flushed = runCatching { flushPendingWithRetry() }.getOrDefault(false)
+        if (!flushed) lastWriteError = WRITE_FAILED_MESSAGE
 
         synchronized(writeLock) {
             syncLocked()
@@ -407,7 +412,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         val bytesOnDisk = writtenBytes
 
         if (target != null) {
-            if (lines > 0 && bytesOnDisk > 0L) {
+            if (flushed && lines > 0 && bytesOnDisk > 0L) {
                 val entity = LogRecordingEntity(
                     title = title,
                     dateAndTime = time,

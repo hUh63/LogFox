@@ -31,7 +31,9 @@ internal class LoggingRepositoryImpl @Inject constructor(
         startLogsTime: Long?,
         pid: Int?,
     ): Flow<LogLine> = flow {
-        val formattedTimestamp = startLogsTime?.let { formatTimestampForLogcat(effectiveStartTime(it)) }
+        val formattedTimestamp = startLogsTime?.let { effectiveStartTime(it) }
+            ?.takeIf { it > 0L }
+            ?.let { formatTimestampForLogcat(it) }
 
         val command = LoggingRepository.command(pid) + if (formattedTimestamp == null) {
             emptyArray()
@@ -280,11 +282,13 @@ internal class LoggingRepositoryImpl @Inject constructor(
     }
 
     private fun formatTimestampForLogcat(timeMillis: Long): String {
-        val seconds = timeMillis / 1000
+        val safeMillis = timeMillis.coerceAtLeast(0L)
+        val seconds = Math.floorDiv(safeMillis, 1000L)
 
-        // The fraction is interpreted by position: ".5" means 500 ms, not 5 ms, so a
-        // non-padded value silently started collection up to a second too late
-        val millis = (timeMillis % 1000).toString().padStart(3, '0')
+        // floorMod keeps the fraction non-negative; `%` on a negative timestamp produced an
+        // illegal "-T -500" argument that logcat rejected. The fraction is interpreted by
+        // position: ".5" means 500 ms, not 5 ms, so it must be zero-padded to three digits.
+        val millis = Math.floorMod(safeMillis, 1000L).toString().padStart(3, '0')
 
         return "$seconds.$millis"
     }
@@ -306,7 +310,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
         return if (age in 0 until MAX_BACKFILL_WINDOW_MS) {
             lastLogTime
         } else {
-            now - SHORT_BACKFILL_WINDOW_MS
+            (now - SHORT_BACKFILL_WINDOW_MS).coerceAtLeast(0L)
         }
     }
 

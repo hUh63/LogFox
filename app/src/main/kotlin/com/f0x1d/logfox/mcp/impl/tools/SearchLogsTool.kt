@@ -288,7 +288,9 @@ class SearchLogsTool(
                         matchIds?.add(line.id)
 
                         val from = (position - contextLines).coerceAtLeast(lower)
-                        val to = (position + contextLines).coerceAtMost(lines.lastIndex)
+                        // Context must stay inside the same to_ms window: upperExclusive is the
+                        // first index past it, not lines.lastIndex
+                        val to = (position + contextLines).coerceAtMost(upperExclusive - 1)
 
                         for (index in from..to) picked.add(index)
                     }
@@ -303,6 +305,9 @@ class SearchLogsTool(
 
             if (picked != null) {
                 for (position in picked) {
+                    // Belt and braces: no context line may ever escape the to_ms window
+                    if (position !in lower until upperExclusive) continue
+
                     val line = lines[position]
 
                     // The indent is the only difference between a match and its surroundings

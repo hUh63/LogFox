@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.export.api.data.ExportRepository
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetIncludeDeviceInfoInArchivesUseCase
 import com.f0x1d.logfox.feature.recordings.api.data.RecordingsRepository
 import com.f0x1d.logfox.feature.recordings.api.domain.ExportRecordingFileUseCase
+import kotlinx.coroutines.CancellationException
 import java.io.FileNotFoundException
 import javax.inject.Inject
 
@@ -15,7 +16,7 @@ internal class ExportRecordingFileUseCaseImpl @Inject constructor(
     private val getIncludeDeviceInfoInArchivesUseCase: GetIncludeDeviceInfoInArchivesUseCase,
 ) : ExportRecordingFileUseCase {
 
-    override suspend fun invoke(recordingId: Long, uri: Uri): Result<Unit> = runCatching {
+    override suspend fun invoke(recordingId: Long, uri: Uri): Result<Unit> = try {
         // A missing row must fail: returning success wrote nothing, yet SAF had already
         // created the target document, so the user got a 0-byte file and no message
         val recording = recordingsRepository.getById(recordingId)
@@ -35,5 +36,11 @@ internal class ExportRecordingFileUseCaseImpl @Inject constructor(
         } else {
             exportRepository.copyFileToUri(uri, recording.file)
         }
+
+        Result.success(Unit)
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Result.failure(throwable)
     }
 }

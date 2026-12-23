@@ -21,7 +21,8 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 command.filters != state.filters ||
                 command.caseSensitive != state.caseSensitive ||
                 command.searchMode != state.searchMode ||
-                command.showLogValues != state.showLogValues
+                command.showLogValues != state.showLogValues ||
+                command.sessionGeneration != state.sessionGeneration
 
             // The service pushes a buffer snapshot every few hundred milliseconds even
             // when nothing arrived. Re-filtering, re-formatting and re-diffing the whole list
@@ -62,6 +63,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                     expandedOverrides = emptyMap(),
                     // The buffer was emptied, so its session counter restarted as well
                     appendedTotal = command.appendedTotal,
+                    sessionGeneration = command.sessionGeneration,
                 )
 
                 return@reduce if (state.selectedIds.isNotEmpty() || state.selectAllRange != null) {
@@ -82,6 +84,10 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             // new session's ids 0..40 fall inside the old bounds just as well, so the old
             // selection, the old "select all" bounds and the old expansion flags stuck to
             // completely unrelated lines.
+            //
+            // The buffer's sessionGeneration is authoritative: clear + fast refill can leave
+            // the new snapshot with ids and an appendedTotal that no longer look "backwards",
+            // which defeated all three heuristics above.
             val previousHeadId = state.logs.firstOrNull()?.id ?: -1L
             val previousTailId = state.logs.lastOrNull()?.id ?: -1L
             val newHeadId = command.logs.firstOrNull()?.id ?: -1L
@@ -89,7 +95,8 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             val sessionRestarted = state.logs.isNotEmpty() &&
                 command.logs.isNotEmpty() &&
-                (newTailId < previousTailId ||
+                (command.sessionGeneration != state.sessionGeneration ||
+                    newTailId < previousTailId ||
                     newHeadId < previousHeadId ||
                     command.appendedTotal < state.appendedTotal)
 
@@ -105,6 +112,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                     selectAllRange = null,
                     expandedOverrides = emptyMap(),
                     appendedTotal = command.appendedTotal,
+                    sessionGeneration = command.sessionGeneration,
                 )
 
                 return@reduce if (state.hasSelection()) {
@@ -186,6 +194,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
                 selectedIds = selectedIds,
                 selectAllRange = selectAllRange,
                 appendedTotal = command.appendedTotal,
+                sessionGeneration = command.sessionGeneration,
             )
 
             if (selectedIds.size != state.selectedIds.size) {

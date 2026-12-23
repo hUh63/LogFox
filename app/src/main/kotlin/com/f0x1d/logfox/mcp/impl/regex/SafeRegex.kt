@@ -138,8 +138,8 @@ internal object RegexSafety {
     fun analyze(pattern: String): Verdict {
         var index = 0
 
-        /** Per open group: does it contain a quantifier / an alternation? */
-        val groupHasQuantifier = ArrayList<Boolean>()
+        /** Per open group: how many quantifiers appeared inside it (nested groups included). */
+        val groupQuantifiers = ArrayList<Int>()
         val groupHasAlternation = ArrayList<Boolean>()
 
         var reason: String? = null
@@ -147,13 +147,14 @@ internal object RegexSafety {
         var topLevelQuantifiers = 0
 
         fun markQuantifier() {
-            if (groupHasQuantifier.isEmpty()) {
+            if (groupQuantifiers.isEmpty()) {
                 // A single top-level quantifier is harmless, but several wide ones (.*a.*a...)
                 // cause polynomial backtracking in the JDK engine and the CPU cannot be
                 // interrupted by a coroutine timeout
                 topLevelQuantifiers++
             } else {
-                groupHasQuantifier[groupHasQuantifier.size - 1] = true
+                groupQuantifiers[groupQuantifiers.size - 1] =
+                    groupQuantifiers[groupQuantifiers.size - 1] + 1
             }
         }
 
@@ -204,35 +205,44 @@ internal object RegexSafety {
                         index += 1
                     }
 
-                    groupHasQuantifier.add(false)
+                    groupQuantifiers.add(0)
                     groupHasAlternation.add(false)
                     lastWasQuantifier = false
                 }
 
                 char == ')' -> {
                     index++
+                    val quantified = isQuantifierAt(pattern, index)
 
-                    val hadQuantifier = popLast(groupHasQuantifier)
+                    val innerQuantifiers = popGroupQuantifiers(groupQuantifiers)
                     val hadAlternation = popLast(groupHasAlternation)
+
+                    // Several quantifiers in one group (e.g. (a+b+), (\w+\d+), ((a+)(b+)))
+                    // let the backtracker split the same input in many ways. A single quantifier
+                    // per group ((\d{4})-(\d{2})) is fine and stays on the fast JDK engine.
+                    if (innerQuantifiers >= 2) reason = "multiple quantifiers inside one group"
 
                     // A quantifier applied to this group: exponential when the group itself can
                     // match variable-length text or alternates
-                    if (isQuantifierAt(pattern, index)) {
-                        if (hadQuantifier) reason = "a quantified group that contains a quantifier"
+                    if (quantified) {
+                        if (innerQuantifiers > 0) reason = "a quantified group that contains a quantifier"
                         else if (hadAlternation) reason = "a quantified group that alternates"
                     }
 
                     // Propagate the flags to the enclosing group: marking only the innermost
                     // group let one extra pair of parentheses hide the shape ((a+))+ was
-                    // reported Safe and handed to the backtracking engine
-                    val parent = groupHasQuantifier.size - 1
+                    // reported Safe and handed to the backtracking engine. The quantifier
+                    // applied to this group (if any) also belongs to the parent's count.
+                    val parent = groupQuantifiers.size - 1
 
-                    if (parent >= 0 && (hadQuantifier || hadAlternation)) {
-                        if (hadQuantifier) groupHasQuantifier[parent] = true
+                    if (parent >= 0) {
+                        val contributed = innerQuantifiers + if (quantified) 1 else 0
+
+                        if (contributed > 0) groupQuantifiers[parent] += contributed
                         if (hadAlternation) groupHasAlternation[parent] = true
                     }
 
-                    lastWasQuantifier = isQuantifierAt(pattern, index)
+                    lastWasQuantifier = quantified
                 }
 
                 char == '|' -> {
@@ -277,6 +287,9 @@ internal object RegexSafety {
     /** `MutableList.removeLastOrNull` is shadowed by the API 35 `List` method on some builds. */
     private fun popLast(values: ArrayList<Boolean>): Boolean =
         if (values.isEmpty()) false else values.removeAt(values.size - 1)
+
+    private fun popGroupQuantifiers(values: ArrayList<Int>): Int =
+        if (values.isEmpty()) 0 else values.removeAt(values.size - 1)
 
     private fun isQuantifierAt(pattern: String, index: Int): Boolean {
         val char = pattern.getOrNull(index) ?: return false

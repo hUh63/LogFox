@@ -15,7 +15,9 @@ internal class SearchLogsViewStateMapper @Inject constructor() : ViewStateMapper
         val queryError = state.searchMode == LogSearchMode.REGEX &&
             query != null &&
             query.isNotEmpty() &&
-            (runCatching { Regex(query) }.isFailure || isExpensiveRegex(query))
+            // Guard with the structural check *before* compiling: a pathological pattern must
+            // never reach Regex.compile() at all (same order as CompiledLogQuery.of)
+            (isExpensiveRegex(query) || runCatching { Regex(query) }.isFailure)
 
         // The chips follow the field: while something is typed only the searches that start with
         // it are offered, so typing "And" leaves "Android" (and not the whole history) one tap

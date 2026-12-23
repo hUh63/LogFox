@@ -13,16 +13,14 @@ fun ZipOutputStream.putZipEntry(name: String, content: ByteArray) {
 }
 
 fun ZipOutputStream.putZipEntry(name: String, file: File) {
-    // Fail before creating the entry: otherwise a deleted source left a half-written zip
-    // at the user's chosen destination
-    require(file.exists()) { "Missing file for zip entry $name" }
+    // Fail before creating the entry: a deleted source or a directory would otherwise leave a
+    // half-written zip at the user's chosen destination. isFile() (not exists()) rejects
+    // directories as well; opening the stream before putNextEntry also surfaces IO errors early.
+    require(file.isFile) { "Missing file for zip entry $name" }
 
-    val entry = ZipEntry(name)
-    putNextEntry(entry)
-
-    file.inputStream().use {
-        it.copyTo(this)
+    file.inputStream().use { input ->
+        putNextEntry(ZipEntry(name))
+        input.copyTo(this)
+        closeEntry()
     }
-
-    closeEntry()
 }

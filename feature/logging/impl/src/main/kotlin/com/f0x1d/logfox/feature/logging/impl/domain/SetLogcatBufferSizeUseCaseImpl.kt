@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatBufferSizesUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.SetLogcatBufferSizeUseCase
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
 import com.f0x1d.logfox.feature.terminals.api.model.TerminalResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -56,7 +57,10 @@ internal class SetLogcatBufferSizeUseCaseImpl @Inject constructor(
                     "${sizeKiB} KiB did not stick (${mismatched.joinToString(", ")})",
                 )
             }
-        }.onFailure { Timber.w(it, "Setting the logcat buffer size to %d KiB failed", sizeKiB) }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            Timber.w(it, "Setting the logcat buffer size to %d KiB failed", sizeKiB)
+        }
     }
 
     private fun TerminalResult.readableError(): String = errorOutput.trim()

@@ -37,4 +37,6 @@ internal data class LogsViewState(
      * never ran - so the chip stayed on its old count for as long as the filter hid new lines.
      */
     val appendedTotal: Long = 0L,
+    /** Generation of the buffer session this view state was built from. */
+    val sessionGeneration: Long = 0L,
 )

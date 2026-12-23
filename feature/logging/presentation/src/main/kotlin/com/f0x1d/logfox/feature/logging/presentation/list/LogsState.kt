@@ -72,6 +72,9 @@ internal data class LogsState(
      * Defaults to 0 so a state built without it (tests, initial state) is still valid.
      */
     val appendedTotal: Long = 0L,
+
+    /** Generation of the buffer session [logs] came from; bumped on every clear. */
+    val sessionGeneration: Long = 0L,
 ) {
 
     /** Whether anything is selected, in either representation. */
@@ -126,7 +129,8 @@ internal data class LogsState(
             // comparing/hashing them by content walked up to 10k lines per state write
             pendingExportLines === other.pendingExportLines &&
             pendingSaveCurrentLines === other.pendingSaveCurrentLines &&
-            appendedTotal == other.appendedTotal
+            appendedTotal == other.appendedTotal &&
+            sessionGeneration == other.sessionGeneration
     }
 
     override fun hashCode(): Int {
@@ -154,6 +158,7 @@ internal data class LogsState(
         result = 31 * result + System.identityHashCode(pendingExportLines)
         result = 31 * result + System.identityHashCode(pendingSaveCurrentLines)
         result = 31 * result + appendedTotal.hashCode()
+        result = 31 * result + sessionGeneration.hashCode()
 
         return result
     }

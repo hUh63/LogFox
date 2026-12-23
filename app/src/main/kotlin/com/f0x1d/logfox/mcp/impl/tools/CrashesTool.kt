@@ -17,11 +17,15 @@ import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.lowerBound
 import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.f0x1d.logfox.mcp.impl.upperBound
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -473,13 +477,25 @@ class CrashesTool(
         val window = withContext(Dispatchers.Default) {
             val lines = getLogsSnapshotUseCase()
 
+            // The time window is a contiguous range in the time-ordered buffer: two binary
+            // searches bound the walk instead of linearly scanning all 60k buffered lines
+            val lower = spec.lowerBound(lines, 0)
+            val upperExclusive = spec.upperBound(lines)
+
             val levelCounts = IntArray(LogLevel.entries.size)
             val tags = HashMap<String, Int>()
-            val sample = ArrayList<LogLine>()
+            // Ring buffer: keep only the last MAX_SAMPLE_LINES matches (the part closest to
+            // the crash) instead of collecting the entire window and slicing afterwards
+            val sample = ArrayDeque<LogLine>(
+                minOf(MAX_SAMPLE_LINES, (upperExclusive - lower).coerceAtLeast(0)),
+            )
 
             var matched = 0
 
-            for (line in lines) {
+            for (position in lower until upperExclusive) {
+                if ((position and 0x3F) == 0) currentCoroutineContext().ensureActive()
+
+                val line = lines[position]
                 if (!spec.matches(line)) continue
 
                 matched++
@@ -490,19 +506,17 @@ class CrashesTool(
 
                 tags[line.tag] = (tags[line.tag] ?: 0) + 1
 
-                sample.add(line)
+                if (sample.size >= MAX_SAMPLE_LINES) sample.removeFirst()
+                sample.addLast(line)
             }
 
             WindowStats(
                 matched = matched,
                 buffered = lines.size,
                 levelCounts = levelCounts,
-                tags = tags.entries
-                    .sortedByDescending { it.value }
-                    .take(TOP_TAGS)
-                    .map { it.key to it.value },
-                // The tail is the part closest to the crash: the last lines before/after it
-                sample = if (sample.size > MAX_SAMPLE_LINES) sample.subList(sample.size - MAX_SAMPLE_LINES, sample.size) else sample,
+                // O(K log TOP_TAGS) selection instead of sorting every distinct tag
+                tags = topEntries(tags, TOP_TAGS).map { it.key to it.value },
+                sample = sample.toList(),
             )
         }
 

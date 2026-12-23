@@ -2,6 +2,8 @@ package com.f0x1d.logfox.feature.notes.ui.notes
 
 import android.content.ClipboardManager
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import androidx.core.content.getSystemService
 import androidx.fragment.app.Fragment
@@ -19,6 +21,11 @@ import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 
+private const val MAX_BODY_CHARS = 1_000_000
+private const val MAX_SAVED_DRAFT_CHARS = 64_000
+private const val STATE_KEY_TITLE = "note_edit_title"
+private const val STATE_KEY_BODY = "note_edit_body"
+
 @AndroidEntryPoint
 internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
 
@@ -29,15 +36,38 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
 
     // Guards against the async load overwriting what the user already typed
     private var prefilled = false
+    private var userEdited = false
+    private var isPrefilling = false
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
         _binding = FragmentNoteEditBinding.bind(view)
 
-        // After a rotation (or process death) the EditTexts restore what the user typed; loading
-        // the database copy over it threw the unsaved edits away. Prefill only on a fresh view.
-        if (savedInstanceState != null) prefilled = true
+        // EditText turns freezesText on by default, so a multi-MB crash log pasted here (or
+        // loaded from "Save as note") went into the saved-instance Bundle and triggered
+        // TransactionTooLargeException on rotation. Only the bounded draft in
+        // onSaveInstanceState may travel through the Bundle.
+        binding.bodyInput.freezesText = false
+
+        // Restore only a bounded draft; a very long note is reloaded from the database instead.
+        val hasSavedDraft = savedInstanceState?.containsKey(STATE_KEY_BODY) == true
+        prefilled = hasSavedDraft
+
+        if (hasSavedDraft) {
+            binding.titleInput.setText(savedInstanceState?.getString(STATE_KEY_TITLE).orEmpty())
+            binding.bodyInput.setText(savedInstanceState?.getString(STATE_KEY_BODY).orEmpty())
+        }
+
+        val editWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!isPrefilling) userEdited = true
+            }
+        }
+        binding.titleInput.addTextChangedListener(editWatcher)
+        binding.bodyInput.addTextChangedListener(editWatcher)
 
         binding.toolbar.setupBackButtonForNavController()
         binding.toolbar.setTitle(if (viewModel.isNew) Strings.note_new else Strings.note_edit)
@@ -57,6 +87,14 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
 
             val body = binding.bodyInput.text?.toString().orEmpty()
             val needsNewline = body.isNotEmpty() && !body.endsWith("\n")
+            val separatorLength = if (needsNewline) 1 else 0
+
+            // Never truncate the user's existing text: refuse a paste that would exceed the
+            // generous cap and tell the user explicitly why nothing was added.
+            if (body.length + separatorLength + text.length > MAX_BODY_CHARS) {
+                showMessage(getString(R.string.note_paste_too_large, MAX_BODY_CHARS))
+                return@setOnClickListener
+            }
 
             binding.bodyInput.setText(
                 buildString {
@@ -66,6 +104,10 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
                 },
             )
             binding.bodyInput.setSelection(binding.bodyInput.text?.length ?: 0)
+
+            if ((binding.bodyInput.text?.length ?: 0) > MAX_SAVED_DRAFT_CHARS) {
+                showMessage(R.string.note_very_large_warning)
+            }
         }
 
         binding.saveButton.setOnClickListener {
@@ -104,20 +146,52 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
                 viewModel.existing.collect { note ->
                     if (note == null || prefilled) return@collect
 
-                    prefilled = true
+                    val hasUserContent = userEdited ||
+                        !binding.titleInput.text.isNullOrBlank() ||
+                        !binding.bodyInput.text.isNullOrBlank()
 
-                    binding.titleInput.setText(note.title)
-                    binding.bodyInput.setText(note.body)
+                    if (hasUserContent) {
+                        // The asynchronous load must never clobber text the user already typed
+                        prefilled = true
+                        return@collect
+                    }
+
+                    prefilled = true
+                    isPrefilling = true
+                    try {
+                        binding.titleInput.setText(note.title)
+                        binding.bodyInput.setText(note.body)
+                    } finally {
+                        isPrefilling = false
+                    }
+                    userEdited = false
+
+                    if (note.body.length > MAX_SAVED_DRAFT_CHARS) {
+                        showMessage(R.string.note_very_large_warning)
+                    }
                 }
             }
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+
+        // Only a bounded draft goes into the Bundle (never a multi-MB crash log).
+        val body = _binding?.bodyInput?.text?.toString().orEmpty()
+        if (body.length <= MAX_SAVED_DRAFT_CHARS) {
+            outState.putString(STATE_KEY_TITLE, _binding?.titleInput?.text?.toString().orEmpty())
+            outState.putString(STATE_KEY_BODY, body)
+        }
+    }
+
     /** A snackbar instead of a toast: it can be read slowly and does not block the editor. */
-    private fun showMessage(messageRes: Int) {
+    private fun showMessage(messageRes: Int) = showMessage(getString(messageRes))
+
+    private fun showMessage(message: CharSequence) {
         val root = _binding?.root ?: return
 
-        Snackbar.make(root, messageRes, Snackbar.LENGTH_LONG).show()
+        Snackbar.make(root, message, Snackbar.LENGTH_LONG).show()
     }
 
     override fun onDestroyView() {

@@ -214,13 +214,18 @@ internal class RecordingsRepositoryImpl @Inject constructor(
     }
 
     override suspend fun delete(item: LogRecording) = withContext(ioDispatcher) {
-        item.deleteFile()
+        // Rows first, files second: deleting the file first left a database row pointing at a
+        // log that no longer existed when the DB delete failed (same order as CrashesRepositoryImpl)
         logRecordingDataSource.delete(item.toEntity())
+        item.deleteFile()
     }
 
     override suspend fun clear() = withContext(ioDispatcher) {
-        getAll().forEach { it.deleteFile() }
+        val recordings = getAll()
+
+        // Snapshot before deleting the rows, then remove all rows before touching the files
         logRecordingDataSource.deleteAll()
+        recordings.forEach { it.deleteFile() }
     }
 
     private companion object {

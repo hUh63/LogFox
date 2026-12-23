@@ -97,12 +97,18 @@ abstract class BaseStoreFragment<
         container: ViewGroup?,
         savedInstanceState: Bundle?,
     ): View {
+        // A previous inflation may have failed; a later onCreateView must start clean, with
+        // no stale binding and no stale failure flag blocking state/effect collection.
+        inflateFailed = false
+        _binding = null
+
         return try {
             _binding = inflateBinding(inflater, container)
             binding.root
         } catch (t: Throwable) {
             // One broken layout must not take the rest of the app down with it
             inflateFailed = true
+            _binding = null
             Log.e(TAG, "failed to inflate the view of ${this::class.java.simpleName}", t)
 
             fallbackView(inflater, container, t)

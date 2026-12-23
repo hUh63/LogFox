@@ -3,6 +3,7 @@ package com.f0x1d.logfox.feature.logging.impl.domain
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatBufferSizesUseCase
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -61,6 +62,9 @@ internal class GetLogcatBufferSizesUseCaseImpl @Inject constructor(
             }
 
             sizes
-        }.onFailure { Timber.w(it, "Reading logcat buffer sizes failed") }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            Timber.w(it, "Reading logcat buffer sizes failed")
+        }
     }
 }

@@ -24,6 +24,10 @@ class DialogHostViewModel : ViewModel() {
 
     fun get(key: String): DialogSpec? = specs[key]
 
+    fun remove(key: String) {
+        specs.remove(key)
+    }
+
     override fun onCleared() {
         specs.clear()
     }

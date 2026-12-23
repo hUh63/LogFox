@@ -20,11 +20,15 @@
 
         <TextView
             android:id="@+id/level"
-            android:layout_width="24dp"
-            android:layout_height="24dp"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="24dp"
+            android:minHeight="24dp"
+            android:paddingHorizontal="4dp"
             android:background="?attr/colorSurfaceVariant"
             android:fontFamily="monospace"
             android:gravity="center"
+            android:textColor="?attr/colorOnSurfaceVariant"
             android:textSize="12sp"
             android:textStyle="bold"
             tools:text="E" />
@@ -51,9 +55,10 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:background="#1A4C8DF6"
+                android:background="@color/log_note_highlight_background"
                 android:paddingHorizontal="8dp"
                 android:paddingVertical="6dp"
+                android:textColor="@color/log_note_highlight_text"
                 android:textSize="13sp"
                 android:textStyle="bold"
                 tools:text="This is the retry storm we saw on 11/30" />

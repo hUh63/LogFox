@@ -1,7 +1,9 @@
 package com.f0x1d.logfox.feature.logging.impl.data
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -84,5 +86,53 @@ class LogLineFastParserTest {
     @Test
     fun `rejects the legacy threadtime format so the regex fallback can handle it`() {
         assertNull(LogLineFastParser.parse("01-01 12:34:56.789  1234  5678 I Tag     : message"))
+    }
+
+    @Test
+    fun `native parser agrees with kotlin on ordinary and unusual lines`() {
+        if (!LogFoxNative.available) return
+
+        val samples = listOf(
+            "1701850000.123456789 10234 1234 5678 I Tag: message",
+            "1701850000 1 1 1 I T:",
+            "1701850000.5 1 1 1 I T: x",
+            "1701850000 u0_a123 1000 1000 D ActivityManager: x",
+            "  1701850000 1 2 3 E Tag: boom\r",
+            "\t1701850000 1 2 3 E Tag: boom  ",
+            "1701850000  1   2    3   A  Tag  :  spaced  ",
+            "1701850000 1 1 1 W Tag:With:Colons: 中文 🚀",
+            "1701850000 1 1 1 V Tag\u00A0  : non-ascii trailing blank",
+            "1701850000.000000001 9999999999 9999999999 S T: long numbers",
+            "--------- beginning of main",
+            "    at com.example.Thing.run(Thing.kt:12)",
+            "01-01 12:34:56.789  1234  5678 I Tag     : message",
+            "",
+            "1701850000 1 1 1 ? Tag: bad level",
+            "\u00A01701850000 1 1 1 I T: leading nbsp",
+        )
+
+        val nativeBatch = LogFoxNative.parseLines(samples.joinToString("\n"))
+        assertNotNull(nativeBatch)
+        assertEquals(samples.size, nativeBatch.size)
+
+        samples.forEachIndexed { index, line ->
+            val kotlin = LogLineFastParser.parse(line.trim())
+            val single = LogFoxNative.parseLine(line)
+            val batch = nativeBatch[index]
+
+            assertEquals("single vs batch at $index", single, batch)
+
+            if (kotlin == null) {
+                assertNull("native should reject $line", batch)
+            } else {
+                requireNotNull(batch)
+                assertEquals(kotlin.dateAndTime, batch.dateAndTime)
+                assertEquals(kotlin.uid, batch.uid(line))
+                assertEquals(kotlin.pid, batch.pid(line))
+                assertEquals(kotlin.tid, batch.tid(line))
+                assertEquals(kotlin.tag, batch.tag(line))
+                assertEquals(kotlin.content, batch.content(line))
+            }
+        }
     }
 }

@@ -11,6 +11,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 private const val DRAFTS_FILE_NAME = "dialog_drafts"
 private const val DRAFT_KEY_PREFIX = "draft_"
+private const val IME_SHOW_DELAY_MS = 100L
 
 /**
  * A text dialog that keeps the typed text across process death.
@@ -20,7 +21,7 @@ private const val DRAFT_KEY_PREFIX = "draft_"
  * is gone. The typed text is therefore mirrored into a one-shot draft while the dialog is
  * open: any normal exit (save/close) deletes it, so a leftover draft can only be the result
  * of the process being killed — and it is consumed (read + deleted) the next time this
- * dialog is opened.
+ * dialog is actually shown.
  */
 fun Context.showEditTextDialog(
     title: CharSequence?,
@@ -33,13 +34,16 @@ fun Context.showEditTextDialog(
     val drafts = getSharedPreferences(DRAFTS_FILE_NAME, Context.MODE_PRIVATE)
     val draftKey = DRAFT_KEY_PREFIX + tag
 
-    val draft = drafts.getString(draftKey, null)?.also {
-        drafts.edit().remove(draftKey).apply()
-    }
+    // Read only here. Deleting the draft must wait for configure(), because showCallbackDialog
+    // can early-return (no FragmentActivity, a dialog with this tag is already showing) and
+    // deleting before that would lose the text without ever showing the dialog.
+    val draft = drafts.getString(draftKey, null)
 
     showCallbackDialog(
         tag = tag,
         configure = { context, _, builder ->
+            drafts.edit().remove(draftKey).apply()
+
             // Inflate with the CURRENT context: an Activity-owned dialog recreated after a
             // rotation must not hold on to the destroyed Activity's inflater/theme.
             val dialogBinding = DialogTextBinding.inflate(LayoutInflater.from(context))
@@ -53,6 +57,10 @@ fun Context.showEditTextDialog(
                     drafts.edit().putString(draftKey, text.toString()).apply()
                 }
             }
+
+            var dismissed = false
+            var focusRunnable: Runnable? = null
+            var imeRunnable: Runnable? = null
 
             builder
                 .setTitle(title)
@@ -68,23 +76,36 @@ fun Context.showEditTextDialog(
                 // skipped the two buttons: the cancelled text stayed in the draft file and
                 // came back the next time the same dialog was opened.
                 .setOnDismissListener {
+                    dismissed = true
+                    focusRunnable?.let { dialogBinding.root.removeCallbacks(it) }
+                    imeRunnable?.let { dialogBinding.text.removeCallbacks(it) }
+                    focusRunnable = null
+                    imeRunnable = null
                     drafts.edit().remove(draftKey).apply()
                 }
                 .apply(setupDialog)
 
-            dialogBinding.root.post {
-                dialogBinding.text.apply {
-                    requestFocus()
-                    setSelection(text?.length ?: 0)
+            val requestFocus = Runnable {
+                if (!dismissed && dialogBinding.root.isAttachedToWindow) {
+                    dialogBinding.text.apply {
+                        requestFocus()
+                        setSelection(text?.length ?: 0)
 
-                    postDelayed({
-                        context.getSystemService<InputMethodManager>()?.showSoftInput(
-                            this,
-                            InputMethodManager.SHOW_IMPLICIT,
-                        )
-                    }, 100)
+                        imeRunnable = Runnable {
+                            if (!dismissed && isAttachedToWindow) {
+                                context.getSystemService<InputMethodManager>()?.showSoftInput(
+                                    this,
+                                    InputMethodManager.SHOW_IMPLICIT,
+                                )
+                            }
+                        }.also { delayed ->
+                            postDelayed(delayed, IME_SHOW_DELAY_MS)
+                        }
+                    }
                 }
             }
+            focusRunnable = requestFocus
+            dialogBinding.root.post(requestFocus)
         },
     )
 }

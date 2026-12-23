@@ -63,7 +63,23 @@ class VirtualDisplayTool(
      * (and get cut by a client timeout, which cancels the coroutine mid-round). Started with
      * `background: true`, polled with `record_play_status`, stopped with `record_play_stop`.
      */
-    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /**
+     * Rebuildable scope for background/foreground replays: a single MCP server instance lives
+     * across start/stop cycles, and cancelling a permanently-held scope here used to make every
+     * replay after the first server restart silently do nothing. [close] cancels and nulls it;
+     * [ensureBackgroundScope] creates a fresh one on demand.
+     */
+    @Volatile
+    private var backgroundScope: CoroutineScope? = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun ensureBackgroundScope(): CoroutineScope = synchronized(backgroundLock) {
+        val current = backgroundScope
+        if (current != null && current.isActive) {
+            current
+        } else {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).also { backgroundScope = it }
+        }
+    }
 
     @Volatile
     private var backgroundPlay: BackgroundPlay? = null
@@ -90,8 +106,12 @@ class VirtualDisplayTool(
 
         // The scope itself too: a job that was cancelled before it started, or a replay that
         // is currently suspended inside a privileged call, would otherwise keep its threads and
-        // its display work alive after the server is gone
-        backgroundScope.cancel()
+        // its display work alive after the server is gone. Dropping the reference lets the next
+        // server start create a fresh scope instead of launching onto a cancelled one.
+        synchronized(backgroundLock) {
+            backgroundScope?.cancel()
+            backgroundScope = null
+        }
     }
 
     private class BackgroundPlay(val id: String, val background: Boolean = true) {
@@ -693,11 +713,17 @@ class VirtualDisplayTool(
             "stop" -> {
                 val recording = runCatchingCancellable { logRecorder.stop() }.getOrNull()
                 // The recorder returns null both for "nothing matched" and for "the file could not
-                // be written": an agent that only reads the recording loses the difference
+                // be written": an agent that only reads the recording loses the difference.
+                // A partial recording alongside a write error must report the failure first.
                 val writeError = logRecorder.lastWriteError
 
-                if (recording == null && writeError != null) {
-                    return ToolResult.Error("the log recording stopped: $writeError")
+                if (writeError != null) {
+                    val partial = recording?.let {
+                        " (partial: ${it.title}, ${it.lines} lines" +
+                            droppedBytesSuffix(it.droppedBytes) + ")"
+                    }.orEmpty()
+
+                    return ToolResult.Error("the log recording stopped: $writeError$partial")
                 }
 
                 if (recording != null) {
@@ -846,11 +872,16 @@ class VirtualDisplayTool(
         // failed to write its file
         val writeError = logRecorder.lastWriteError
         val suffix = when {
+            // A write failure wins even when a partial recording object was produced: the
+            // saved lines are not the whole session and must not be reported as success
+            writeError != null -> ", log recording failed: $writeError" +
+                (saved?.let { " (partial: ${it.title}, ${it.lines} lines" +
+                    droppedBytesSuffix(it.droppedBytes) + ")" }.orEmpty())
+
             saved != null ->
                 ", log recording saved: ${saved.title} (${saved.lines} lines" +
                     droppedBytesSuffix(saved.droppedBytes) + ")"
 
-            writeError != null -> ", log recording failed: $writeError"
             wasRecording -> ", log recording had no matching lines (nothing saved)"
             else -> ""
         }
@@ -875,7 +906,7 @@ class VirtualDisplayTool(
             text,
             JsonObject().apply {
                 addProperty("action", "stop")
-                addProperty("ok", result != VirtualDisplayUseCase.StopResult.TimedOut)
+                addProperty("ok", result != VirtualDisplayUseCase.StopResult.TimedOut && writeError == null)
                 addProperty(
                     "outcome",
                     when (result) {
@@ -884,11 +915,18 @@ class VirtualDisplayTool(
                         VirtualDisplayUseCase.StopResult.TimedOut -> "timed_out"
                     },
                 )
+                writeError?.let { addProperty("log_recording_write_error", it) }
                 if (saved != null) {
-                    addProperty("log_recording_saved", true)
-                    addProperty("log_recording_title", saved.title)
-                    addProperty("log_recording_lines", saved.lines)
-                    if (saved.droppedBytes > 0L) addProperty("dropped_bytes", saved.droppedBytes)
+                    if (writeError == null) {
+                        addProperty("log_recording_saved", true)
+                        addProperty("log_recording_title", saved.title)
+                        addProperty("log_recording_lines", saved.lines)
+                        if (saved.droppedBytes > 0L) addProperty("dropped_bytes", saved.droppedBytes)
+                    } else {
+                        addProperty("log_recording_partial", true)
+                        addProperty("log_recording_partial_lines", saved.lines)
+                        if (saved.droppedBytes > 0L) addProperty("dropped_bytes", saved.droppedBytes)
+                    }
                 }
             },
         )
@@ -1363,7 +1401,7 @@ class VirtualDisplayTool(
                 return ToolResult.Error("a replay is already running: ${current.id}")
             }
 
-            play.job = backgroundScope.launch {
+            play.job = ensureBackgroundScope().launch {
                 val outcome = runCatching {
                     // Same total budget as the background path: a foreground replay must not
                     // keep one MCP request (and the display) busy for hours either
@@ -1451,7 +1489,7 @@ class VirtualDisplayTool(
     ): ToolResult {
         val play = BackgroundPlay("play-" + System.currentTimeMillis())
 
-        play.job = backgroundScope.launch {
+        play.job = ensureBackgroundScope().launch {
             val outcome = runCatching {
                 // Total budget of a background replay: the per-round caps say nothing about how
                 // many rounds run, so repeat=100 with long gaps kept driving the display for

@@ -590,6 +590,7 @@ internal class LogsViewStateMapper @Inject constructor(
         // not change at all, so without it `stateIn` considered the view state unchanged and the
         // "N new lines" chip was never updated again
         appendedTotal = state.appendedTotal,
+        sessionGeneration = state.sessionGeneration,
     )
 
     /** Lines are stored in time order, so their ids strictly increase inside one buffer. */

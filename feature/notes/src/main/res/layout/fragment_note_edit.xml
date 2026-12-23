@@ -45,6 +45,7 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:fontFamily="monospace"
+            android:freezesText="false"
             android:gravity="top|start"
             android:inputType="textMultiLine|textCapSentences"
             android:scrollbars="vertical"

@@ -8,6 +8,7 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.impl.dmesg.DmesgParser
 import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -27,14 +28,17 @@ internal class DmesgRepositoryImpl @Inject constructor(
     override suspend fun load(): List<LogLine> = withContext(ioDispatcher) {
         val terminal = getSelectedTerminalUseCase()
 
-        val result = runCatching { terminal.executeNow(COMMAND) }
-            .getOrElse { throwable ->
-                Timber.w(throwable, "dmesg execution failed")
-                throw DmesgUnavailableException(
-                    DmesgUnavailableReason.OTHER,
-                    throwable.localizedMessage,
-                )
-            }
+        val result = try {
+            terminal.executeNow(COMMAND)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "dmesg execution failed")
+            throw DmesgUnavailableException(
+                DmesgUnavailableReason.OTHER,
+                throwable.localizedMessage,
+            )
+        }
 
         // Some shells return exit code 0 while printing "Permission denied" into stderr, so the
         // error output is checked as well instead of trusting the exit code alone.

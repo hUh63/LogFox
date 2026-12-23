@@ -119,7 +119,9 @@ internal class CrashExportRepositoryImpl @Inject constructor(
                 )
             }
 
-            appCrash.logDumpFile?.let { file ->
+            // pruneDumps may have removed this dump while the crash row still referenced it;
+            // filtering exists() here matches exportToFile() and avoids leaving a half-written ZIP
+            appCrash.logDumpFile?.takeIf { it.exists() }?.let { file ->
                 // Copied as-is: formatting a 50k line dump allocated far more than the file
                 // itself. The dump is raw logcat, it already carries level/time/pid
                 putZipEntry(
@@ -166,7 +168,7 @@ internal class CrashExportRepositoryImpl @Inject constructor(
 
         val lines = runCatching { file.readLines() }.getOrElse { return "" }
 
-        val parsed = lines.mapIndexed { index, line -> line to logLineParser.parse(index.toLong(), line) }
+        val parsed = lines.zip(logLineParser.parseAll(0L, lines))
         // One settings snapshot for the whole log instead of 8 preference reads per line
         val formatted = logLineFormatterRepository.formatForExport(parsed.mapNotNull { it.second }).iterator()
 

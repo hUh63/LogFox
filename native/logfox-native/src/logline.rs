@@ -59,15 +59,16 @@ fn is_digit(unit: u16) -> bool {
     (b'0' as u16..=b'9' as u16).contains(&unit)
 }
 
+/// Kotlin's `String.trim()` strips every code unit `<= U+0020` (ASCII control + space).
+/// Using `char::is_whitespace` here would disagree on U+00A0 and other non-ASCII blanks.
+#[inline]
+fn is_trim_unit(unit: u16) -> bool {
+    unit <= 0x20
+}
+
 #[inline]
 fn is_whitespace(unit: u16) -> bool {
-    if unit < 128 {
-        (unit as u8).is_ascii_whitespace()
-    } else {
-        char::from_u32(unit as u32)
-            .map(|c| c.is_whitespace())
-            .unwrap_or(false)
-    }
+    is_trim_unit(unit)
 }
 
 /// Skips one or more spaces; `None` when there is no space or the line ends - the same
@@ -135,7 +136,24 @@ fn level_of(unit: u16) -> Option<u8> {
 
 /// Parses one line (UTF-16 code units). `None` means "not this format" and the caller keeps its
 /// own fallback, exactly like the Kotlin object.
-pub fn parse_line(line: &[u16]) -> Option<ParsedLine> {
+///
+/// `LogLineParserImpl.parse()` calls `line.trim()` before `LogLineFastParser.parse()`, where
+/// Kotlin's `trim()` strips code units `<= U+0020` from both ends. The Kotlin caller of this
+/// native parser passes the *untrimmed* line (or a whole `\n`-joined buffer), so trim here and
+/// return slices into the original input. That makes native and Kotlin results identical for
+/// CRLF files, indented lines and trailing spaces.
+pub fn parse_line(original: &[u16]) -> Option<ParsedLine> {
+    let length = original.len();
+
+    let mut start = 0usize;
+    while start < length && is_trim_unit(original[start]) {
+        start += 1;
+    }
+    let mut end = length;
+    while end > start && is_trim_unit(original[end - 1]) {
+        end -= 1;
+    }
+    let line = &original[start..end];
     let length = line.len();
 
     if length < MIN_LINE_LENGTH {
@@ -265,14 +283,16 @@ pub fn parse_line(line: &[u16]) -> Option<ParsedLine> {
         (length as u32, 0)
     };
 
+    let offset = start as u32;
+
     Some(ParsedLine {
         date_and_time: seconds * 1000 + millis,
-        uid,
-        pid,
-        tid,
+        uid: (uid.0 + offset, uid.1),
+        pid: (pid.0 + offset, pid.1),
+        tid: (tid.0 + offset, tid.1),
         level,
-        tag,
-        content,
+        tag: (tag.0 + offset, tag.1),
+        content: (content.0 + offset, content.1),
     })
 }
 
@@ -490,5 +510,67 @@ mod tests {
         assert!(records[0] > 0);
         assert_eq!(records[RECORD_STRIDE], -1);
         assert!(records[2 * RECORD_STRIDE] > 0);
+    }
+
+    #[test]
+    fn trims_like_kotlin_string_trim() {
+        // Kotlin's trim() strips <= U+0020 on both ends; CRLF files and indented lines are
+        // common in exported logs. Slices must point into the ORIGINAL line.
+        for raw in [
+            "  1701850000 1 2 3 E Tag: boom\r\n",
+            "\t1701850000 1 2 3 E Tag: boom  ",
+            "\r1701850000 1 2 3 E Tag: boom\r",
+        ] {
+            let parsed = parse(raw).expect("trims and parses");
+            assert_eq!(parsed.date_and_time, 1701850000000);
+            assert_eq!(slice(raw, parsed.uid), "1");
+            assert_eq!(slice(raw, parsed.pid), "2");
+            assert_eq!(slice(raw, parsed.tid), "3");
+            assert_eq!(parsed.level, LEVEL_ERROR);
+            assert_eq!(slice(raw, parsed.tag), "Tag");
+            assert_eq!(slice(raw, parsed.content), "boom");
+        }
+
+        // U+00A0 is NOT stripped by Kotlin's trim(); the epoch check must reject it.
+        assert!(parse("\u{00A0}1701850000 1 2 3 E Tag: boom").is_none());
+    }
+
+    #[test]
+    fn tag_trailing_non_ascii_blank_is_kept_like_kotlin_trim_end() {
+        let line = "1701850000 1 2 3 I Tag\u{00A0}  : msg";
+        let parsed = parse(line).expect("parses");
+        assert_eq!(slice(line, parsed.tag), "Tag\u{00A0}");
+    }
+
+    /// Host-side throughput measurement (run with `cargo test --release -- --ignored --nocapture`).
+    /// Used to decide where a JNI crossing pays off: a single-line call costs an extra JNI
+    /// round-trip, while one batch call amortises it over thousands of lines.
+    #[test]
+    #[ignore]
+    fn bench_parse_buffer() {
+        let mut text = String::with_capacity(50_000 * 64);
+        for i in 0..50_000u32 {
+            text.push_str("1701850000.123456789 10234 1234 5678 I ActivityManager: ");
+            text.push_str(&i.to_string());
+            text.push_str(" foreground\n");
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut records = Vec::new();
+        let rounds = 5u32;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            parse_lines_into(&units, &mut records);
+        }
+        let elapsed = start.elapsed();
+        let per_round = elapsed / rounds;
+        let lines = 50_000.0;
+        println!(
+            "Rust parse_lines_into: {:.2} ms / 50k lines ({:.3} us/line, {:.1} MB/s UTF-16)",
+            per_round.as_secs_f64() * 1000.0,
+            per_round.as_secs_f64() * 1_000_000.0 / lines,
+            (units.len() * 2) as f64 / per_round.as_secs_f64() / 1_000_000.0,
+        );
+        assert_eq!(records.len(), 50_000 * RECORD_STRIDE);
+        assert!(records[0] > 0);
     }
 }

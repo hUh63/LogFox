@@ -176,4 +176,8 @@
 
     <color name="ic_launcher_background">#FFFFFFFF</color>
     <color name="ic_launcher_foreground">#F78D1E</color>
+
+    <!-- Note highlight inside log-note items; overridden for dark theme in values-night. -->
+    <color name="log_note_highlight_background">#1A4C8DF6</color>
+    <color name="log_note_highlight_text">#202124</color>
 </resources>

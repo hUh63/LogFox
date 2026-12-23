@@ -29,6 +29,7 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.BufferedWriter
 import java.io.File
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -376,21 +377,24 @@ class ExportLogsTool(
     ): WriteOutcome {
         val formatDate = isoDateFormatter()
 
-        // The metadata block announces the number of rows, and this tool filters while it
-        // writes: one counting pass over the in-memory snapshot is cheaper than a file whose
-        // header lies about its own size
-        val expected = countRows(lines, start, count, spec)
+        // Reserve a fixed-width slot for the row count instead of pre-counting with a second
+        // regex pass: writeRecords below counts the rows it actually wrote (including any
+        // MAX_FILE_BYTES truncation), then backfill patches that exact number into the header.
+        val headerRows = ExportLogsMeta.lines(generated, 0, includeDeviceInfo, deviceInfo)
+            .map { withCountPlaceholder(it, "# lines: ") }
+        val slotOffset = writeHeaderWithCount(writer, headerRows, "# lines: ")
 
-        ExportLogsMeta.lines(generated, expected, includeDeviceInfo, deviceInfo).forEach { row ->
-            writer.write(row)
-            writer.newLine()
-        }
         writer.write(ExportLogsCsv.HEADER)
         writer.newLine()
 
-        return writeRecords(writer, file, lines, start, count, spec) { builder, line ->
+        val outcome = writeRecords(writer, file, lines, start, count, spec) { builder, line ->
             builder.append(ExportLogsCsv.line(line, formatDate))
         }
+
+        writer.flush()
+        backfillCount(file, slotOffset, outcome.written)
+
+        return outcome
     }
 
     /** The app's JSON export: a `meta` object then one record per line, comma-separated. */
@@ -406,12 +410,10 @@ class ExportLogsTool(
         deviceInfo: List<Pair<String, String>>,
     ): WriteOutcome {
         val formatDate = isoDateFormatter()
-        val expected = countRows(lines, start, count, spec)
 
-        ExportLogsJson.header(generated, expected, includeDeviceInfo, deviceInfo).forEach { row ->
-            writer.write(row)
-            writer.newLine()
-        }
+        val headerRows = ExportLogsJson.header(generated, 0, includeDeviceInfo, deviceInfo)
+            .map { withCountPlaceholder(it, "\"lineCount\":") }
+        val slotOffset = writeHeaderWithCount(writer, headerRows, "\"lineCount\":")
 
         // The comma belongs to the *previous* record, so one record is always held back: the
         // first one writes nothing and the last one is written after the walk (same shape as
@@ -434,7 +436,64 @@ class ExportLogsTool(
         writer.write(ExportLogsJson.CLOSE)
         writer.newLine()
 
+        writer.flush()
+        backfillCount(file, slotOffset, outcome.written)
+
         return outcome
+    }
+
+    /** Replaces the numeric value right after [marker] with a fixed-width placeholder. */
+    private fun withCountPlaceholder(row: String, marker: String): String {
+        val markerAt = row.indexOf(marker)
+
+        if (markerAt < 0) return row
+
+        val valueStart = markerAt + marker.length
+        var valueEnd = valueStart
+
+        while (valueEnd < row.length && row[valueEnd] in '0'..'9') valueEnd++
+
+        return row.substring(0, valueStart) + "0".padStart(COUNT_PLACEHOLDER_DIGITS, ' ') +
+            row.substring(valueEnd)
+    }
+
+    /**
+     * Writes [rows] with LF endings and returns the byte offset of the fixed-width count slot
+     * after [countMarker], so [backfillCount] can patch it in place with RandomAccessFile.
+     */
+    private fun writeHeaderWithCount(writer: BufferedWriter, rows: List<String>, countMarker: String): Long {
+        var offset = 0L
+        var slotOffset = -1L
+
+        for (row in rows) {
+            val markerAt = row.indexOf(countMarker)
+
+            if (markerAt >= 0 && slotOffset < 0) {
+                slotOffset = offset + row.substring(0, markerAt + countMarker.length)
+                    .toByteArray(Charsets.UTF_8).size.toLong()
+            }
+
+            val bytes = row.toByteArray(Charsets.UTF_8)
+            writer.write(row)
+            writer.write('\n')
+            offset += bytes.size + 1
+        }
+
+        check(slotOffset >= 0) { "missing count marker $countMarker in export header" }
+
+        return slotOffset
+    }
+
+    /** Patches the reserved header slot with the number of rows actually written. */
+    private fun backfillCount(file: File, slotOffset: Long, written: Int) {
+        val digits = written.toString().padStart(COUNT_PLACEHOLDER_DIGITS, ' ')
+
+        check(digits.length <= COUNT_PLACEHOLDER_DIGITS) { "export row count exceeds header slot" }
+
+        RandomAccessFile(file, "rw").use { randomAccess ->
+            randomAccess.seek(slotOffset)
+            randomAccess.write(digits.toByteArray(Charsets.US_ASCII))
+        }
     }
 
     /**
@@ -460,8 +519,8 @@ class ExportLogsTool(
         var lastId: Long? = null
 
         // A time range is a window in a time-ordered buffer: binary-search it instead of
-        // rejecting every older line one at a time (the counter below uses the same bounds, so
-        // the rows announced in the CSV/JSON header still match the rows written)
+        // rejecting every older line one at a time (the header backfill uses the same bounds, so
+        // the rows announced in the CSV/JSON header always match the rows actually written)
         val lower = spec.lowerBound(lines, start)
         val upperExclusive = spec.upperBound(lines)
 
@@ -499,25 +558,6 @@ class ExportLogsTool(
         }
 
         return WriteOutcome(written, scanned, truncated, lastId)
-    }
-
-    /** Rows that will be written, counted without formatting: what the metadata header announces. */
-    private fun countRows(lines: List<LogLine>, start: Int, count: Int, spec: LogQuerySpec): Int {
-        var total = 0
-
-        // Same bounds as [writeRecords]: the header must announce exactly the rows written
-        val lower = spec.lowerBound(lines, start)
-        val upperExclusive = spec.upperBound(lines)
-
-        for (position in lower until upperExclusive) {
-            if (!spec.matches(lines[position])) continue
-
-            if (total >= count) break
-
-            total++
-        }
-
-        return total
     }
 
     /** ISO-8601 with milliseconds and offset, exactly like the app's CSV/JSON export. */
@@ -613,6 +653,9 @@ class ExportLogsTool(
         const val MAX_COUNT = 50_000
         const val MAX_FILE_BYTES = 16L * 1024 * 1024
         const val MAX_NAME_ATTEMPTS = 1_000
+
+        /** Digits reserved for the metadata row count that is backfilled after the single pass. */
+        const val COUNT_PLACEHOLDER_DIGITS = 10
 
         /** Newest exports that are never deleted. */
         const val ALWAYS_KEPT_EXPORTS = 10

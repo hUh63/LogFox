@@ -25,4 +25,9 @@ internal interface LogsBufferDataSource {
      * lines" forever). O(1).
      */
     suspend fun appendedTotal(): Long
+
+    /**
+     * Current collecting session generation, bumped on every [clear]. Defaults to 0 for fakes.
+     */
+    suspend fun sessionGeneration(): Long = 0L
 }

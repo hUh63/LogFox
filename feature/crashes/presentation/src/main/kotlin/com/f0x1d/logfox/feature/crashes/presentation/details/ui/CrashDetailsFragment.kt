@@ -148,6 +148,37 @@ internal class CrashDetailsFragment :
 
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = FragmentCrashDetailsBinding.inflate(inflater, container, false)
 
+    /**
+     * All render caches describe the *current* view hierarchy. `render` only re-applies text,
+     * spans, icon requests, text size and flags when their cached value differs, so keeping them
+     * across onDestroyView made the recreated view after a rotation show a completely blank
+     * log/diagnosis/exit-reasons card (the caches still said "already rendered").
+     */
+    private fun resetViewCaches() {
+        highlightsApplied = false
+        lastHighlightKey = null
+        iconPackageLoaded = null
+        shownLog = null
+        shownDiagnosis = null
+        shownExitReasons = emptyList()
+        appliedTextSize = -1f
+        appliedBlacklisted = null
+        crashMissingHandled = false
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        // Reset before super.onViewCreated(): it starts the state collectors.
+        resetViewCaches()
+        super.onViewCreated(view, savedInstanceState)
+    }
+
+    override fun onDestroyView() {
+        searchDebounceJob?.cancel()
+        searchDebounceJob = null
+        resetViewCaches()
+        super.onDestroyView()
+    }
+
     override fun FragmentCrashDetailsBinding.onViewCreated(
         view: View,
         savedInstanceState: Bundle?,
@@ -661,7 +692,7 @@ internal class CrashDetailsFragment :
                     // coroutine: a failing insert (no space left, a locked database) used to take
                     // the whole app down instead of showing that the note was not saved
                     val saved = try {
-                        saveNoteUseCase(id = null, title = finalTitle, body = log)
+                        host.saveNoteUseCase(id = null, title = finalTitle, body = log)
 
                         true
                     } catch (cancellation: CancellationException) {
@@ -673,8 +704,10 @@ internal class CrashDetailsFragment :
                     }
 
                     if (!saved) {
+                        // Always through the current host: `this` may be the pre-rotation
+                        // Fragment whose view is already destroyed
                         if (host.isAdded && host.view != null) {
-                            snackbar(Strings.note_save_failed)
+                            host.snackbar(Strings.note_save_failed)
                         }
 
                         return@launch

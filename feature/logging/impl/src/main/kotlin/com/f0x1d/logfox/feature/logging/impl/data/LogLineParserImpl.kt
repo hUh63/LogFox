@@ -8,6 +8,7 @@ import androidx.collection.LruCache
 import com.f0x1d.logfox.feature.logging.api.data.LogLineParser
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import dagger.hilt.android.qualifiers.ApplicationContext
 import timber.log.Timber
 import javax.inject.Inject
@@ -67,6 +68,70 @@ internal class LogLineParserImpl @Inject constructor(
 
             null
         }
+    }
+
+    /**
+     * Batch path backed by the Rust `logfox-native` parser: one JNI crossing and one UTF-16
+     * copy per [NATIVE_BATCH_LINES] lines instead of a Kotlin scan + two regexes per line.
+     * Strict-format lines are sliced out of the original line; anything the native parser
+     * rejects falls back to [parse], so unusual formats keep working identically.
+     *
+     * Single-line collection deliberately keeps [parse]: a JNI round-trip for one short line
+     * costs more than the Kotlin hand-written scanner (see the host benchmark in
+     * `native/logfox-native/src/logline.rs`), so only multi-line blocks are offloaded.
+     */
+    override fun parseAll(startId: Long, lines: List<String>): List<LogLine?> {
+        if (lines.isEmpty()) return emptyList()
+
+        val result = ArrayList<LogLine?>(lines.size)
+
+        var index = 0
+        while (index < lines.size) {
+            val end = minOf(index + NATIVE_BATCH_LINES, lines.size)
+            val block = if (end - index >= NATIVE_MIN_LINES && LogFoxNative.available) {
+                lines.subList(index, end).joinToString("\n")
+            } else {
+                null
+            }
+            val parsed = block?.let { LogFoxNative.parseLines(it) }
+
+            if (parsed != null && parsed.size == end - index) {
+                for (offset in index until end) {
+                    val line = lines[offset]
+                    val native = parsed[offset - index]
+                    result.add(
+                        native?.let { toLogLine(startId + offset, line, it) }
+                            ?: parse(startId + offset, line),
+                    )
+                }
+            } else {
+                for (offset in index until end) {
+                    result.add(parse(startId + offset, lines[offset]))
+                }
+            }
+
+            index = end
+        }
+
+        return result
+    }
+
+    private fun toLogLine(id: Long, line: String, native: LogFoxNative.ParsedLine): LogLine? {
+        val level = NATIVE_LEVELS.getOrNull(native.level) ?: return null
+        val uid = native.uid(line)
+
+        return LogLine(
+            id = id,
+            dateAndTime = native.dateAndTime,
+            uid = uid,
+            pid = native.pid(line),
+            tid = native.tid(line),
+            packageName = resolvePackageName(uid),
+            level = level,
+            tag = native.tag(line),
+            content = native.content(line),
+            originalContent = line.trim(),
+        )
     }
 
     /**
@@ -209,6 +274,13 @@ internal class LogLineParserImpl @Inject constructor(
     }
 
     private companion object {
+        /** Rust batch size: amortises JNI without a huge temporary joined string. */
+        const val NATIVE_BATCH_LINES = 4096
+        /** Below this many lines the Kotlin scanner is cheaper than one JNI crossing. */
+        const val NATIVE_MIN_LINES = 16
+        /** Index into this array is the level number returned by the Rust bridge. */
+        val NATIVE_LEVELS: Array<LogLevel> = LogLevel.entries.toTypedArray()
+
         // Format: time, uid, pid, tid, level, tag, message
         const val LOG_REGEX = "(.{14}) (.{5,}?) (.{1,5}) (.{1,5}) (.) (.+?): (.+)"
 

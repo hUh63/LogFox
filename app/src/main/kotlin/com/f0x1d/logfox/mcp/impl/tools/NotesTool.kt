@@ -155,8 +155,6 @@ class NotesTool(
                 )
             },
         )
-
-        add("required", JsonArray().apply { add("action") })
     }
 
     override suspend fun call(params: JsonObject): ToolResult = try {

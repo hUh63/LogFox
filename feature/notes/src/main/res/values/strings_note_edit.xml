@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="note_paste_too_large">Pasted text would exceed the %1$d-character note limit. Your existing text was not changed.</string>
+    <string name="note_very_large_warning">This note is very large. Save before rotating the screen: unsaved edits of very long notes are not kept across rotation.</string>
+</resources>

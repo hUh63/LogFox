@@ -408,16 +408,113 @@ private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boole
 private const val MAX_REGEX_LENGTH = 256
 
 /**
- * A group that contains a quantifier or an alternation and is itself quantified (`(a+)+`,
- * `(x|xx)+`, `(a*)*`) is the classic exponential backtracking shape of `java.util.regex`.
- * Checked structurally, before the engine ever sees the pattern.
+ * A group that contains an unbounded quantifier (`?`, `+`, `*`, `{m,}`, `{m,n}`) or an
+ * alternation (`|`) and is itself quantified (`(a+)+`, `(a?)*`, `(a{2,}){3,5}`,
+ * `(x|xx)+`, `(a+)?`) is the classic exponential-backtracking shape of `java.util.regex`.
+ * Character classes are skipped: `[a+]+` has only literal characters inside the class.
+ *
+ * Checked structurally, before the engine ever sees the pattern, so common bounded patterns
+ * like `(\d{4})-(\d{2})` or `(?:android|com\.example)\.permission` stay usable.
  */
-private val EXPENSIVE_GROUP_QUANTIFIER =
-    Regex("""\((?:[^()\\]|\\.)*(?:[+*|])(?:[^()\\]|\\.)*\)\s*[+*{]""")
+fun isExpensiveRegex(pattern: String): Boolean {
+    if (pattern.length > MAX_REGEX_LENGTH) return true
 
-/** True for patterns that must not reach the backtracking engine ([Regex]) at all. */
-fun isExpensiveRegex(pattern: String): Boolean =
-    pattern.length > MAX_REGEX_LENGTH || EXPENSIVE_GROUP_QUANTIFIER.containsMatchIn(pattern)
+    // One flag per open group: whether it already contains an unbounded quantifier or bar
+    val groupRisky = java.util.ArrayDeque<Boolean>()
+    var index = 0
+
+    while (index < pattern.length) {
+        when (pattern[index]) {
+            '\\' -> index += 2
+
+            '[' -> {
+                // A ']' immediately after '[' or '[^' is a literal member of the class
+                index++
+                if (index < pattern.length && pattern[index] == '^') index++
+                if (index < pattern.length && pattern[index] == ']') index++
+                while (index < pattern.length && pattern[index] != ']') {
+                    index += if (pattern[index] == '\\') 2 else 1
+                }
+                index++
+            }
+
+            '(' -> {
+                groupRisky.push(false)
+                index++
+            }
+
+            '|' -> {
+                markGroupRisky(groupRisky)
+                index++
+            }
+
+            ')' -> {
+                val innerRisky = if (groupRisky.isEmpty()) false else groupRisky.pop()
+                val outerQuantifier = quantifierLengthAt(pattern, index + 1, requireComma = false)
+
+                if (innerRisky && outerQuantifier > 0) return true
+
+                // A quantified group nested inside another group makes that group risky too
+                if (!groupRisky.isEmpty() && (innerRisky || outerQuantifier > 0)) {
+                    markGroupRisky(groupRisky)
+                }
+
+                index += 1 + outerQuantifier
+            }
+
+            '?', '*', '+' -> {
+                markGroupRisky(groupRisky)
+                index++
+            }
+
+            '{' -> {
+                val length = quantifierLengthAt(pattern, index, requireComma = true)
+                if (length > 0) {
+                    markGroupRisky(groupRisky)
+                    index += length
+                } else {
+                    index++
+                }
+            }
+
+            else -> index++
+        }
+    }
+
+    return false
+}
+
+private fun markGroupRisky(groupRisky: java.util.ArrayDeque<Boolean>) {
+    if (!groupRisky.isEmpty()) {
+        groupRisky.pop()
+        groupRisky.push(true)
+    }
+}
+
+/** Length of the quantifier at [index], or 0 when there is none. */
+private fun quantifierLengthAt(pattern: String, index: Int, requireComma: Boolean): Int {
+    if (index >= pattern.length) return 0
+
+    return when (pattern[index]) {
+        '?', '*', '+' -> 1
+        '{' -> {
+            var pos = index + 1
+            while (pos < pattern.length && pattern[pos] in '0'..'9') pos++
+            if (pos == index + 1) return 0
+
+            var hasComma = false
+            if (pos < pattern.length && pattern[pos] == ',') {
+                hasComma = true
+                pos++
+                while (pos < pattern.length && pattern[pos] in '0'..'9') pos++
+            }
+
+            if (requireComma && !hasComma) return 0
+            if (pos < pattern.length && pattern[pos] == '}') pos - index + 1 else 0
+        }
+        else -> 0
+    }
+}
 
 /**
  * Compilation is cached by pattern: inside a list pass each pattern was compiled once, but the

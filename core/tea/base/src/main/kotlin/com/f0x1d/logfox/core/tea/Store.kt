@@ -49,16 +49,23 @@ class Store<State, Command, SideEffect>(
     private var persistedRestored = false
 
     init {
-        runCatching {
-            val now = System.currentTimeMillis()
+        if (persistence != null) {
+            runCatching {
+                val now = System.currentTimeMillis()
+                val loaded = persistence.loadAll()
+                val fresh = loaded
+                    .filter { now - it.savedAt <= MAX_PERSISTED_AGE_MS }
+                    .takeLast(MAX_PERSISTED_EFFECTS)
 
-            persistence?.loadAll()
-                ?.filter { now - it.savedAt <= MAX_PERSISTED_AGE_MS }
-                ?.takeLast(MAX_PERSISTED_EFFECTS)
-                ?.let { persisted.addAll(it) }
-        }.onFailure(onError)
+                persisted.addAll(fresh)
 
-        persistLocked()
+                // Only rewrite when trimming actually dropped something. A failed load must
+                // never call replaceAll() with an empty list, or the disk queue is wiped.
+                if (fresh.size != loaded.size) {
+                    persistLocked()
+                }
+            }.onFailure(onError)
+        }
     }
 
     val sideEffects: Flow<SideEffect> = flow {
@@ -130,7 +137,18 @@ class Store<State, Command, SideEffect>(
 
     private val sendLock = Any()
 
+    /** Set by [cancel]; after that no command or UI/persisted side effect may be emitted. */
+    @Volatile
+    private var cancelled: Boolean = false
+
+    /** Routes a failure through this Store's configured error handler. */
+    fun reportError(throwable: Throwable) {
+        onError(throwable)
+    }
+
     fun send(command: Command) {
+        if (cancelled) return
+
         // send() runs from the UI and from effect handlers that may resume on another
         // dispatcher. Reading _state.value, reducing and writing it back is not atomic, so
         // two concurrent commands could both start from the same state and the later write
@@ -192,9 +210,13 @@ class Store<State, Command, SideEffect>(
     }
 
     private fun enqueueUiEffect(sideEffect: SideEffect) {
+        if (cancelled) return
+
         val reliable = sideEffect is ReliableSideEffect
 
         synchronized(uiLock) {
+            if (cancelled) return
+
             // A volatile effect with no listener is stale by definition
             if (!reliable && activeCollectors == 0) return
 
@@ -236,6 +258,7 @@ class Store<State, Command, SideEffect>(
     }
 
     private fun forgetPersisted(effect: SideEffect) {
+        if (cancelled) return
         if (persistence == null) return
         if (effect !is PersistableSideEffect) return
 
@@ -260,6 +283,12 @@ class Store<State, Command, SideEffect>(
     }
 
     fun cancel() {
+        cancelled = true
+
+        synchronized(uiLock) {
+            pendingEffects.clear()
+        }
+
         jobs.values.forEach { it.cancel() }
         jobs.clear()
 

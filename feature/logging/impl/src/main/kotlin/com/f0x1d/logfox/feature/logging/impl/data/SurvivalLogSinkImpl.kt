@@ -57,12 +57,20 @@ internal class SurvivalLogSinkImpl @Inject constructor(
         // the same one avoids probing again (and keeps a root-hosted sink readable)
         activeHost?.let { return it }
 
-        if (runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)) {
-            return shizukuTerminal
+        try {
+            if (shizukuTerminal.isSupported()) return shizukuTerminal
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Shizuku terminal is unavailable")
         }
 
-        if (runCatching { rootTerminal.isSupported() }.getOrDefault(false)) {
-            return rootTerminal
+        try {
+            if (rootTerminal.isSupported()) return rootTerminal
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Root terminal is unavailable")
         }
 
         return null
@@ -74,10 +82,14 @@ internal class SurvivalLogSinkImpl @Inject constructor(
         // Always ask the pid file: checking is one cheap shell call at collection start, and
         // it also heals a writer that died meanwhile (lmkd, Shizuku restart) instead of
         // trusting a flag from a previous start
-        val output = runCatching {
+        val output = try {
             host.executeNow("sh", "-c", START_SCRIPT).output
-        }.onFailure { Timber.w(it, "Starting the survival log sink failed") }
-            .getOrDefault("")
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Starting the survival log sink failed")
+            ""
+        }
 
         val running = output.contains(MARKER_STARTED) || output.contains(MARKER_RUNNING)
 
@@ -104,15 +116,20 @@ internal class SurvivalLogSinkImpl @Inject constructor(
     }
 
     private suspend fun stopInternal(terminal: Terminal) {
-        runCatching {
+        try {
             terminal.executeNow("sh", "-c", STOP_SCRIPT)
-        }.onFailure { Timber.w(it, "Stopping the survival log sink failed") }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Stopping the survival log sink failed")
+        }
     }
 
     override fun recentLines(
         terminal: Terminal,
         startingId: Long,
         afterTime: Long?,
+        afterLine: LogLine?,
     ): Flow<LogLine> = flow {
         val host = hostFor(terminal) ?: return@flow
 
@@ -124,7 +141,12 @@ internal class SurvivalLogSinkImpl @Inject constructor(
                 command = arrayOf("sh", "-c", READ_SCRIPT),
                 startingId = 0L,
             ).collect { line ->
-                if (afterTime != null && line.dateAndTime <= afterTime) return@collect
+                if (afterTime != null) {
+                    if (line.dateAndTime < afterTime) return@collect
+                    // Same millisecond: only the exact line already collected is a duplicate;
+                    // any other record written in that millisecond is new and must be kept.
+                    if (afterLine != null && line.sameRecordAs(afterLine)) return@collect
+                }
 
                 // parseDump numbered from 0 (filtered records would leave gaps); the live
                 // buffer expects the ids of a session to be contiguous
@@ -145,15 +167,32 @@ internal class SurvivalLogSinkImpl @Inject constructor(
         const val MARKER_RUNNING = "VD_SINK_RUNNING"
 
         /**
-         * One line of shell: reuse a live writer (pid file + kill -0), otherwise start a new
-         * one detached with nohup. The subshell lowers the OOM score where permitted (root)
-         * and `exec`s logcat so the pid recorded in the file is logcat's own. stdout/stderr
-         * are redirected so `executeNow` does not wait on the pipe and the command returns.
+         * Shell function body that verifies the pid in `$d/pid` still belongs to *our*
+         * writer: a numeric pid, still alive, whose NUL-separated `/proc/$p/cmdline`
+         * starts with the exact `logcat -v uid -v epoch -f $d/logcat` invocation.
+         *
+         * A pid alone is not enough: after the writer dies the kernel can reuse that pid for
+         * an unrelated process, which made START_SCRIPT declare a dead writer "running" and
+         * made STOP_SCRIPT kill an innocent process. Covers START_SCRIPT and STOP_SCRIPT.
+         */
+        const val WRITER_ALIVE_CHECK =
+            "p=\$(cat \"\$d/pid\" 2>/dev/null) || return 1; " +
+                "case \"\$p\" in ''|*[!0-9]*) return 1;; esac; " +
+                "kill -0 \"\$p\" 2>/dev/null || return 1; " +
+                "cmd=\$(tr '\\000' ' ' < \"/proc/\$p/cmdline\" 2>/dev/null) || return 1; " +
+                "case \"\$cmd\" in \"logcat -v uid -v epoch -f \$d/logcat \"*) return 0;; *) return 1;; esac"
+
+        /**
+         * One line of shell: reuse a live writer (pid file verified against `/proc/<pid>/cmdline`),
+         * otherwise clear the stale pid file and start a new one detached. The subshell lowers
+         * the OOM score where permitted (root) and `exec`s logcat so the pid recorded in the
+         * file is logcat's own. stdout/stderr are redirected so `executeNow` does not wait on
+         * the pipe and the command returns.
          */
         const val START_SCRIPT =
             "d=$SINK_DIR; mkdir -p \$d || exit 1; " +
-                "if [ -f \$d/pid ] && kill -0 \$(cat \$d/pid) 2>/dev/null; then " +
-                "echo $MARKER_RUNNING; exit 0; fi; " +
+                "is_our_writer() { $WRITER_ALIVE_CHECK; }; " +
+                "if is_our_writer; then echo $MARKER_RUNNING; exit 0; fi; " +
                 "rm -f \$d/pid; " +
                 "(echo -1000 > /proc/self/oom_score_adj 2>/dev/null; " +
                 "exec logcat -v uid -v epoch -f \$d/logcat -r 1024 -n 2) >/dev/null 2>&1 & " +
@@ -161,7 +200,10 @@ internal class SurvivalLogSinkImpl @Inject constructor(
 
         const val STOP_SCRIPT =
             "d=$SINK_DIR; " +
-                "if [ -f \$d/pid ]; then kill \$(cat \$d/pid) 2>/dev/null; fi; " +
+                "if [ -f \$d/pid ]; then " +
+                "is_our_writer() { $WRITER_ALIVE_CHECK; }; " +
+                "if is_our_writer; then kill \"\$(cat \$d/pid)\" 2>/dev/null; fi; " +
+                "fi; " +
                 "rm -f \$d/pid \$d/logcat \$d/logcat.1 \$d/logcat.2 2>/dev/null; " +
                 "echo VD_SINK_STOPPED"
 

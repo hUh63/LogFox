@@ -27,6 +27,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -121,6 +122,7 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
     private companion object {
         const val TAG = "RecordingLocalDataSource"
         const val MAX_WRITE_RETRIES = 3
+        const val WRITE_RETRY_DELAY_MS = 50L
         const val LIMIT_CACHE_MS = 5_000L
         const val MIN_DUMP_BATCH = 200
         const val MAX_NAME_ATTEMPTS = 1000
@@ -213,6 +215,10 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
         try {
             stopFiltersCollection()
             dumpLines()
+            // dumpLines() leaves the failed batch in the buffer while there are retries left,
+            // so the final flush at end() must drain whatever tail is still pending. Otherwise
+            // the last lines of a recording vanished silently when the final disk write failed.
+            flushPendingLines()
             notificationsLocalDataSource.cancelRecordingNotification()
 
             val file = recordingFile ?: return@withContext null
@@ -325,6 +331,36 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
             } else {
                 recordedLines.clear()
             }
+        }
+    }
+
+    /**
+     * Final bounded retry of the lines still buffered when the recording ends.
+     *
+     * [dumpLines] keeps a failed batch for the next dump, but nothing calls it again after
+     * `end()`. Retrying a few times covers transient disk failures; anything that still cannot
+     * be written is counted in [droppedLinesCount] so `endLocked` shows the "partially saved"
+     * toast instead of reporting a silently truncated recording.
+     */
+    private suspend fun flushPendingLines() {
+        repeat(MAX_WRITE_RETRIES) { attempt ->
+            val pending = linesMutex.withLock { recordedLines.isNotEmpty() }
+            if (!pending) return
+
+            if (attempt > 0) delay(WRITE_RETRY_DELAY_MS)
+
+            dumpLines()
+        }
+
+        val leftover = linesMutex.withLock {
+            val count = recordedLines.size
+            recordedLines.clear()
+            count
+        }
+
+        if (leftover > 0) {
+            Log.e(TAG, "Giving up on $leftover trailing recorded lines at end of recording")
+            droppedLinesCount += leftover
         }
     }
 

@@ -137,6 +137,23 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     @Volatile
     private var displayState = DISPLAY_UNKNOWN
 
+    /**
+     * Bumped by [onDisplayStarted], [onDisplayStopped] and [onDestroy]. Every async lifecycle
+     * operation (sync, start, stop, geometry refresh) captures the generation at launch and
+     * re-checks it after each suspension, so a stop can never be undone by a probe or start
+     * that was already in flight and brings the capture stream back to life.
+     */
+    @Volatile
+    private var sessionGeneration = 0
+
+    private var syncJob: Job? = null
+    private var startJob: Job? = null
+    private var stopJob: Job? = null
+    private var geometryJob: Job? = null
+
+    private fun isSessionCurrent(generation: Int): Boolean =
+        generation == sessionGeneration && !isFinishing && !isDestroyed
+
     /** True only while the display is known to be running. */
     private val displayRunning: Boolean
         get() = displayState == DISPLAY_RUNNING
@@ -237,37 +254,55 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
      * produced a frame) until it was reopened from scratch.
      */
     private fun syncDisplayState() {
-        lifecycleScope.launch {
-            var displayId = withContext(Dispatchers.IO) {
-                runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-            }
-
-            // One failed probe (a Shizuku binder blip) is not proof that the display is gone:
-            // confirm a null answer before flipping the page to "not running" and stopping capture
-            if (displayId == null) {
-                delay(DISPLAY_STOP_CONFIRM_DELAY_MS)
-
-                if (isFinishing || isDestroyed) return@launch
-
-                displayId = withContext(Dispatchers.IO) {
+        syncJob?.cancel()
+        val generation = sessionGeneration
+        syncJob = lifecycleScope.launch {
+            try {
+                var displayId = withContext(Dispatchers.IO) {
                     runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                 }
-            }
 
-            if (isFinishing || isDestroyed) return@launch
+                if (!isSessionCurrent(generation)) return@launch
 
-            // The probe is asynchronous: the page may have gone to the background meanwhile,
-            // and starting a capture loop there would keep streaming until the next start
-            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+                // One failed probe (a Shizuku binder blip) is not proof that the display is gone:
+                // confirm a null answer before flipping the page to "not running" and stopping capture
+                if (displayId == null) {
+                    delay(DISPLAY_STOP_CONFIRM_DELAY_MS)
 
-            when {
-                // A confirmed "no display" must leave the page on "not running", also from the
-                // UNKNOWN state, so the placeholder button starts a new one
-                displayId == null -> if (displayState != DISPLAY_STOPPED) onDisplayStopped()
+                    if (!isSessionCurrent(generation)) return@launch
 
-                displayState != DISPLAY_RUNNING -> onDisplayStarted(displayId)
+                    displayId = withContext(Dispatchers.IO) {
+                        runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                    }
+                }
 
-                captureJob?.isActive != true -> startCaptureLoop()
+                if (!isSessionCurrent(generation)) return@launch
+
+                // The probe is asynchronous: the page may have gone to the background meanwhile,
+                // and starting a capture loop there would keep streaming until the next start
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+
+                when {
+                    // A confirmed "no display" must leave the page on "not running", also from the
+                    // UNKNOWN state, so the placeholder button starts a new one
+                    displayId == null -> if (displayState != DISPLAY_STOPPED) onDisplayStopped()
+
+                    displayState != DISPLAY_RUNNING -> {
+                        // Re-verify with runningDisplayId() right before onDisplayStarted(): a
+                        // display that vanished during the probe must not resurrect the page
+                        val confirmed = withContext(Dispatchers.IO) {
+                            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                        }
+
+                        if (!isSessionCurrent(generation) || confirmed == null) return@launch
+
+                        onDisplayStarted(confirmed)
+                    }
+
+                    captureJob?.isActive != true -> startCaptureLoop()
+                }
+            } finally {
+                if (generation == sessionGeneration) syncJob = null
             }
         }
     }
@@ -299,6 +334,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        // Invalidate in-flight sync/start/geometry work before cancelling: a probe that was
+        // already suspended must not finish after onStop and start a capture loop in background.
+        sessionGeneration++
+        syncJob?.cancel()
+        startJob?.cancel()
+        geometryJob?.cancel()
+
         // Keep the reference: startCaptureLoop() joins the previous job so its stream cleanup
         // (rm vdisplay.stream over Shizuku) finishes before a new stream is opened. Nulling it
         // here let a quick stop/start race the cleanup and orphan two FIFO readers.
@@ -309,6 +351,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        sessionGeneration++
+        syncJob?.cancel()
+        startJob?.cancel()
+        stopJob?.cancel()
+        geometryJob?.cancel()
+
         // Cancelled explicitly instead of waiting for lifecycleScope to do it in onDestroy: the
         // capture loop's finally block removes the stream request file over Shizuku, and it has
         // to run before the next page opens its own stream (with a longer window than the
@@ -769,18 +817,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         val now = SystemClock.elapsedRealtime()
 
+        // Geometry/display-id probing needs two privileged calls; running them synchronously on
+        // the main thread blocked the preview stream and caused FIFO back-pressure frame drops.
+        // Refresh them in a low-frequency background job and display only the local cache here.
         if (lastGeometryRefreshAt == 0L || now - lastGeometryRefreshAt >= GEOMETRY_REFRESH_MS) {
             lastGeometryRefreshAt = now
-            cachedDisplayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-
-            parseVirtualDisplayGeometry(
-                runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull(),
-            )?.let { (width, height) ->
-                displayWidth = width
-                displayHeight = height
-            }
-
-            updateResolutionText()
+            scheduleGeometryRefresh()
         }
 
         val displayId = cachedDisplayId
@@ -815,6 +857,32 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             } else {
                 getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
             }) + fpsSuffix + recSuffix
+        }
+    }
+
+    /**
+     * Refreshes the cached display id and geometry from one `state()` snapshot on IO, at most
+     * once per [GEOMETRY_REFRESH_MS] and never overlapping. The frame path reads only these
+     * local cached values, so a slow privileged query cannot stall the preview stream.
+     */
+    private fun scheduleGeometryRefresh() {
+        if (geometryJob?.isActive == true) return
+
+        val generation = sessionGeneration
+        geometryJob = lifecycleScope.launch {
+            val snapshot = withContext(Dispatchers.IO) {
+                runCatching { virtualDisplayUseCase.state() }.getOrNull()
+            }
+
+            if (!isSessionCurrent(generation)) return@launch
+
+            cachedDisplayId = snapshot?.displayId
+            snapshot?.geometry?.let { parseVirtualDisplayGeometry(it) }?.let { (width, height) ->
+                displayWidth = width
+                displayHeight = height
+            }
+            updateResolutionText()
+            lastStatusSignature = ""
         }
     }
 
@@ -885,25 +953,46 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         binding.placeholderButton.isEnabled = false
         binding.statusText.text = getString(Strings.virtual_display_starting)
 
-        lifecycleScope.launch {
+        val generation = sessionGeneration
+        startJob?.cancel()
+        startJob = lifecycleScope.launch {
             try {
                 val filter = safely { virtualDisplayUseCase.currentFilter() }
                     .getOrDefault(VirtualDisplayFilter.NONE)
 
+                if (!isSessionCurrent(generation)) return@launch
+
                 when (val result = safely { virtualDisplayUseCase.start(filter) }.getOrNull()) {
-                    is VirtualDisplayUseCase.Result.Ready -> onDisplayStarted(result.displayId)
+                    is VirtualDisplayUseCase.Result.Ready -> {
+                        // Confirm the display is still there before switching the page to RUNNING
+                        // and starting a capture loop (a concurrent stop may have released it)
+                        val confirmed = withContext(Dispatchers.IO) {
+                            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                        }
+
+                        if (!isSessionCurrent(generation)) return@launch
+
+                        if (confirmed != null) {
+                            onDisplayStarted(confirmed)
+                        } else {
+                            restoreNotRunningStatus()
+                        }
+                    }
 
                     is VirtualDisplayUseCase.Result.Failed -> {
+                        if (!isSessionCurrent(generation)) return@launch
                         restoreNotRunningStatus()
                         toast(getString(Strings.virtual_display_failed, result.message))
                     }
 
                     is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
+                        if (!isSessionCurrent(generation)) return@launch
                         restoreNotRunningStatus()
                         toast(getString(Strings.virtual_display_shizuku_unavailable))
                     }
 
                     null -> {
+                        if (!isSessionCurrent(generation)) return@launch
                         restoreNotRunningStatus()
                         toast(getString(Strings.virtual_display_failed, "unknown"))
                     }
@@ -911,6 +1000,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             } finally {
                 starting = false
                 binding.placeholderButton.isEnabled = true
+                if (startJob?.isActive != true) startJob = null
             }
         }
     }
@@ -923,6 +1013,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun onDisplayStarted(displayId: Int) {
+        sessionGeneration++
+        geometryJob?.cancel()
         displayState = DISPLAY_RUNNING
         cachedDisplayId = displayId
         streamUnsupported = false
@@ -945,6 +1037,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun onDisplayStopped(fromLoop: Boolean = false) {
+        sessionGeneration++
+        syncJob = null
+        startJob = null
+        stopJob = null
+        geometryJob?.cancel()
         displayState = DISPLAY_STOPPED
         streamActive = false
         streamUnsupported = false
@@ -984,6 +1081,16 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private fun stopDisplay() {
         binding.statusText.text = getString(Strings.virtual_display_stopping)
 
+        // Bump the generation and cancel in-flight sync/start jobs FIRST: a probe or start that
+        // was already suspended must not call onDisplayStarted() and restart the capture stream
+        // after this stop.
+        sessionGeneration++
+        syncJob?.cancel()
+        startJob?.cancel()
+        geometryJob?.cancel()
+        starting = false
+        binding.placeholderButton.isEnabled = true
+
         // An in-progress step recording belongs to this display session (restartDisplay does
         // the same): leaving it open kept the recorder in RECORDING after the display was gone,
         // so taps on the next session were appended to the orphaned recording.
@@ -992,51 +1099,77 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         captureJob?.cancel()
         streamActive = false
 
-        lifecycleScope.launch {
-            // stop() reports how it ended: a stop that could not take the lifecycle lock in time
-            // used to return silently, so the page said "stopped" for a display a start was still
-            // creating
-            val result = safely { virtualDisplayUseCase.stop() }.getOrNull()
+        val generation = sessionGeneration
+        stopJob?.cancel()
+        stopJob = lifecycleScope.launch {
+            try {
+                // stop() reports how it ended: a stop that could not take the lifecycle lock in time
+                // used to return silently, so the page said "stopped" for a display a start was still
+                // creating
+                val result = safely { virtualDisplayUseCase.stop() }.getOrNull()
 
-            onDisplayStopped()
-            toast(
-                getString(
-                    when (result) {
-                        VirtualDisplayUseCase.StopResult.TimedOut ->
-                            Strings.virtual_display_stop_timed_out
+                if (!isSessionCurrent(generation)) return@launch
 
-                        VirtualDisplayUseCase.StopResult.HandedOff ->
-                            Strings.virtual_display_stop_handed_off
+                onDisplayStopped()
+                toast(
+                    getString(
+                        when (result) {
+                            VirtualDisplayUseCase.StopResult.TimedOut ->
+                                Strings.virtual_display_stop_timed_out
 
-                        else -> Strings.virtual_display_stopped
-                    },
-                ),
-            )
+                            VirtualDisplayUseCase.StopResult.HandedOff ->
+                                Strings.virtual_display_stop_handed_off
+
+                            else -> Strings.virtual_display_stopped
+                        },
+                    ),
+                )
+            } finally {
+                if (generation == sessionGeneration) stopJob = null
+            }
         }
     }
 
     private fun restartDisplay() {
         binding.statusText.text = getString(Strings.virtual_display_restarting)
+
+        sessionGeneration++
+        syncJob?.cancel()
+        startJob?.cancel()
+        geometryJob?.cancel()
+        starting = false
+        binding.placeholderButton.isEnabled = true
         runCatching { recorder.cancel() }
 
         captureJob?.cancel()
         streamActive = false
 
+        val generation = sessionGeneration
         lifecycleScope.launch {
             when (val result = safely { virtualDisplayUseCase.restart() }.getOrNull()) {
-                is VirtualDisplayUseCase.Result.Ready -> onDisplayStarted(result.displayId)
+                is VirtualDisplayUseCase.Result.Ready -> {
+                    if (!isSessionCurrent(generation)) return@launch
+                    val confirmed = withContext(Dispatchers.IO) {
+                        runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                    }
+                    if (!isSessionCurrent(generation)) return@launch
+                    if (confirmed != null) onDisplayStarted(confirmed) else onDisplayStopped()
+                }
 
                 is VirtualDisplayUseCase.Result.Failed -> {
+                    if (!isSessionCurrent(generation)) return@launch
                     onDisplayStopped()
                     toast(getString(Strings.virtual_display_failed, result.message))
                 }
 
                 is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
+                    if (!isSessionCurrent(generation)) return@launch
                     onDisplayStopped()
                     toast(getString(Strings.virtual_display_shizuku_unavailable))
                 }
 
                 null -> {
+                    if (!isSessionCurrent(generation)) return@launch
                     onDisplayStopped()
                     toast(getString(Strings.virtual_display_failed, "unknown"))
                 }
@@ -1384,11 +1517,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                 toast(
                     when {
+                        // A failed final flush wins over a partial recording object
+                        writeError != null ->
+                            getString(Strings.virtual_display_log_record_write_failed) +
+                                (recording?.let { " (${it.lines} lines saved)" }.orEmpty())
+
                         recording != null ->
                             getString(Strings.virtual_display_log_record_saved, recording.title)
-
-                        writeError != null ->
-                            getString(Strings.virtual_display_log_record_write_failed)
 
                         else -> getString(Strings.virtual_display_log_record_empty)
                     },

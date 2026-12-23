@@ -3,6 +3,7 @@ package com.f0x1d.logfox.core.ui.dialog
 import android.app.Dialog
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.DialogInterface
 import android.os.Bundle
 import android.util.Log
 import android.view.View
@@ -57,10 +58,24 @@ class CallbackDialogFragment : DialogFragment() {
         saveWidgetState(dialog?.window?.decorView, outState)
     }
 
+    override fun onDismiss(dialog: DialogInterface) {
+        super.onDismiss(dialog)
+
+        // On a configuration change DialogFragment.onDestroyView() detaches the dialog's
+        // OnDismissListener before dismissing its internal dialog, so reaching here means the
+        // dialog is finally gone (not being recreated). Dropping the spec releases the captured
+        // lambdas, which may hold ViewModels or large data.
+        arguments?.getString(KEY_TAG)?.let { key -> dialogHostViewModel()?.remove(key) }
+    }
+
+    private fun dialogHostViewModel(): DialogHostViewModel? {
+        val activity = activity ?: return null
+        return ViewModelProvider(activity).get(DIALOG_VM_KEY, DialogHostViewModel::class.java)
+    }
+
     private fun spec(): DialogSpec? {
         val key = arguments?.getString(KEY_TAG) ?: return null
-        val activity = activity ?: return null
-        return ViewModelProvider(activity).get(DIALOG_VM_KEY, DialogHostViewModel::class.java).get(key)
+        return dialogHostViewModel()?.get(key)
     }
 
     companion object {
@@ -91,10 +106,6 @@ fun Context.showCallbackDialog(
         return
     }
 
-    ViewModelProvider(activity)
-        .get(DIALOG_VM_KEY, DialogHostViewModel::class.java)
-        .put(tag, DialogSpec(configure))
-
     val existing = activity.supportFragmentManager.findFragmentByTag(tag)
 
     if (existing is CallbackDialogFragment) {
@@ -116,9 +127,20 @@ fun Context.showCallbackDialog(
         return
     }
 
-    CallbackDialogFragment()
-        .apply { arguments = bundleOf(CallbackDialogFragment.KEY_TAG to tag) }
-        .show(activity.supportFragmentManager, tag)
+    // Put the spec only after every early-return check: an aborted show must not replace the
+    // spec of the dialog already on screen (or leak a large captured lambda).
+    val host = ViewModelProvider(activity)
+        .get(DIALOG_VM_KEY, DialogHostViewModel::class.java)
+    host.put(tag, DialogSpec(configure))
+
+    runCatching {
+        CallbackDialogFragment()
+            .apply { arguments = bundleOf(CallbackDialogFragment.KEY_TAG to tag) }
+            .show(activity.supportFragmentManager, tag)
+    }.onFailure { error ->
+        host.remove(tag)
+        throw error
+    }
 }
 
 /**

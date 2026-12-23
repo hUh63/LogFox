@@ -93,22 +93,26 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
     val sideEffects: Flow<SideEffect> = store.sideEffects
 
     init {
-        initialSideEffects.forEach { effect ->
-            effectHandlers.forEach { handler ->
-                viewModelScope.launch {
-                    try {
-                        handler.handle(effect) { cmd ->
-                            withContext(Dispatchers.Main.immediate) {
-                                send(cmd)
+        // Initial side effects used to get one coroutine per (effect, handler) pair, so their
+        // handlers raced and broke the ordered startup pipeline (e.g. stop collection -> cancel
+        // updates -> exit terminal). A single coroutine keeps the documented order.
+        if (initialSideEffects.isNotEmpty() && effectHandlers.isNotEmpty()) {
+            viewModelScope.launch {
+                for (effect in initialSideEffects) {
+                    for (handler in effectHandlers) {
+                        try {
+                            handler.handle(effect) { cmd ->
+                                withContext(Dispatchers.Main.immediate) {
+                                    send(cmd)
+                                }
                             }
-                        }
-                    } catch (throwable: Throwable) {
-                        if (throwable is CancellationException) throw throwable
+                        } catch (throwable: Throwable) {
+                            if (throwable is CancellationException) throw throwable
 
-                        // These run outside Store.send, so a failure here (e.g.
-                        // ForegroundServiceStartNotAllowedException when the app is in
-                        // background) escaped viewModelScope and crashed the process
-                        throwable.printStackTrace()
+                            // Route through the Store's error handler instead of letting a
+                            // startup failure escape viewModelScope and crash the process.
+                            store.reportError(throwable)
+                        }
                     }
                 }
             }

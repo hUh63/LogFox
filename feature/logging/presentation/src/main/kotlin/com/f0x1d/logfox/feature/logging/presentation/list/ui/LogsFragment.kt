@@ -122,6 +122,9 @@ internal class LogsFragment :
      */
     private var followedAppendedTotal: Long = 0L
 
+    /** Buffer session generation that [followedAppendedTotal] belongs to. */
+    private var followedSessionGeneration: Long = 0L
+
     /**
      * Newest rendered line id of the previous frame.
      *
@@ -315,6 +318,7 @@ internal class LogsFragment :
         lastSummaryCount = -1
         lastNewLogsCount = -1L
         followedAppendedTotal = 0L
+        followedSessionGeneration = viewModel.domainState.value.sessionGeneration
         lastSubtitleQuery = null
         lastSubtitleFilters = null
         lastSubtitleSearchMode = null
@@ -582,6 +586,8 @@ internal class LogsFragment :
         // line (and must not drop a user who was following it into the middle of the list).
         followTail = savedInstanceState?.getBoolean(KEY_FOLLOW_TAIL, true) ?: true
         followedAppendedTotal = savedInstanceState?.getLong(KEY_FOLLOWED_APPENDED_TOTAL, 0L) ?: 0L
+        followedSessionGeneration = savedInstanceState?.getLong(KEY_FOLLOWED_SESSION_GENERATION, 0L)
+            ?: viewModel.domainState.value.sessionGeneration
 
         // The adapter survives a view recreation (it is a field of the fragment), so a
         // recreated RecyclerView starts at position 0 of a list that may hold thousands of
@@ -593,7 +599,7 @@ internal class LogsFragment :
             logsRecycler.scrollToPosition(adapter.itemCount - 1)
             // Anchored at the tail means "everything rendered is read": the counter sample
             // belongs to this moment, not to the one before the view was re-created
-            followedAppendedTotal = viewModel.domainState.value.appendedTotal
+            anchorFollowedCounter()
         }
         logsRecycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
@@ -636,7 +642,7 @@ internal class LogsFragment :
                         lastNewLogsCount = 0L
                         // Read from the store: the mapped state lags behind and the anchor must
                         // not be a stale counter
-                        followedAppendedTotal = viewModel.domainState.value.appendedTotal
+                        anchorFollowedCounter()
                     }
                 }
             },
@@ -812,6 +818,7 @@ internal class LogsFragment :
         // Without the anchor a recreated view reported "0 new lines" forever after the user had
         // scrolled up: the difference to a counter sample of 0 would look like a new session
         outState.putLong(KEY_FOLLOWED_APPENDED_TOTAL, followedAppendedTotal)
+        outState.putLong(KEY_FOLLOWED_SESSION_GENERATION, followedSessionGeneration)
 
         runCatching {
             val levels = viewModel.domainState.value.levelFilters
@@ -853,7 +860,7 @@ internal class LogsFragment :
             lastNewLogsCount = 0L
             // Read from the store: the mapped state lags behind and the anchor must not be a
             // stale counter
-            followedAppendedTotal = viewModel.domainState.value.appendedTotal
+            anchorFollowedCounter()
         }
     }
 
@@ -871,8 +878,15 @@ internal class LogsFragment :
         followTail = true
         // The scroll button is the same "take me to the newest lines" gesture as the chip, so
         // it must re-anchor the counter too instead of leaving a stale "N new lines" behind
-        followedAppendedTotal = viewModel.domainState.value.appendedTotal
+        anchorFollowedCounter()
         binding.scrollLogToBottom()
+    }
+
+    /** Re-anchors the unread counter to the current buffer session. */
+    private fun anchorFollowedCounter() {
+        val domain = viewModel.domainState.value
+        followedAppendedTotal = domain.appendedTotal
+        followedSessionGeneration = domain.sessionGeneration
     }
 
     /**
@@ -1262,6 +1276,7 @@ internal class LogsFragment :
                 // state, so a tick whose rows all got filtered out still reaches this render and
                 // the "N new lines" chip keeps counting
                 appendedTotal = state.appendedTotal,
+                sessionGeneration = state.sessionGeneration,
             )
         }
         step("query_and_filters") {
@@ -1712,6 +1727,7 @@ internal class LogsFragment :
         paused: Boolean,
         levelsChanged: Boolean,
         appendedTotal: Long,
+        sessionGeneration: Long,
     ) {
         try {
             placeholderLayout.root.apply {
@@ -1779,9 +1795,10 @@ internal class LogsFragment :
                 if (wasAtBottom) {
                     // Followed sample: everything appended so far has been seen
                     followedAppendedTotal = appendedTotal
+                    followedSessionGeneration = sessionGeneration
                     updateNewLogsChip(0L)
                 } else {
-                    updateNewLogsChip(newLinesSinceFollowed(appendedTotal))
+                    updateNewLogsChip(newLinesSinceFollowed(appendedTotal, sessionGeneration))
                 }
             } catch (throwable: Throwable) {
                 Log.w(LOGS_LOG_TAG, "unread counter update failed", throwable)
@@ -1799,7 +1816,15 @@ internal class LogsFragment :
      * rendered rows instead (a binary search by the followed id) capped the answer at the buffer
      * size, which is why a full buffer showed "40000 new lines" forever.
      */
-    private fun newLinesSinceFollowed(appendedTotal: Long): Long {
+    private fun newLinesSinceFollowed(appendedTotal: Long, sessionGeneration: Long): Long {
+        // A cleared buffer starts a new session: the sample belongs to the previous one, even
+        // if a fast refill already pushed appendedTotal back above it
+        if (sessionGeneration != followedSessionGeneration) {
+            followedSessionGeneration = sessionGeneration
+            followedAppendedTotal = appendedTotal
+            return 0L
+        }
+
         // A cleared buffer restarts its counter: the anchor belongs to the previous session
         if (appendedTotal < followedAppendedTotal) {
             followedAppendedTotal = appendedTotal
@@ -2018,6 +2043,7 @@ private const val LOGS_LOG_TAG = "LogFoxLogs"
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"
 private const val KEY_FOLLOW_TAIL = "logfox_follow_tail"
 private const val KEY_FOLLOWED_APPENDED_TOTAL = "logfox_followed_appended_total"
+private const val KEY_FOLLOWED_SESSION_GENERATION = "logfox_followed_session_generation"
 
 /**
  * How long the buffer may stay silent before returning to the screen restarts collection.

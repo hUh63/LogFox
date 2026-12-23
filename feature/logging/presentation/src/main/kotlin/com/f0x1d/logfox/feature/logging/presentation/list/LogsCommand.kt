@@ -19,6 +19,8 @@ internal sealed interface LogsCommand {
         val searchMode: LogSearchMode = LogSearchMode.NORMAL,
         /** Buffer session counter, used for the exact "N new lines" chip. */
         val appendedTotal: Long = 0L,
+        /** Generation of the buffer session [logs] came from; bumped on every clear. */
+        val sessionGeneration: Long = 0L,
     ) : LogsCommand
 
     data class PreferencesUpdated(

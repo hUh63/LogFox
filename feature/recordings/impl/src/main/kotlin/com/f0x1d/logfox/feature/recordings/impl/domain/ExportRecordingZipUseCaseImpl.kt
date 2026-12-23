@@ -9,6 +9,7 @@ import com.f0x1d.logfox.feature.preferences.api.domain.service.GetIncludeDeviceI
 import com.f0x1d.logfox.feature.preferences.api.domain.service.GetLogFileExtensionUseCase
 import com.f0x1d.logfox.feature.recordings.api.data.RecordingsRepository
 import com.f0x1d.logfox.feature.recordings.api.domain.ExportRecordingZipUseCase
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 
 internal class ExportRecordingZipUseCaseImpl @Inject constructor(
@@ -19,7 +20,7 @@ internal class ExportRecordingZipUseCaseImpl @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
 ) : ExportRecordingZipUseCase {
 
-    override suspend fun invoke(recordingId: Long, uri: Uri) = runCatching {
+    override suspend fun invoke(recordingId: Long, uri: Uri) = try {
         // Same as the single-file export: a deleted recording must surface as a failure
         val recording = recordingsRepository.getById(recordingId)
             ?: error("Recording $recordingId no longer exists")
@@ -40,5 +41,11 @@ internal class ExportRecordingZipUseCaseImpl @Inject constructor(
                 file = recording.file,
             )
         }
+
+        Result.success(Unit)
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Result.failure(throwable)
     }
 }

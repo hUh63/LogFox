@@ -20,11 +20,15 @@ import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Surface;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.lang.reflect.Method;
@@ -164,6 +168,12 @@ public class VdMain {
     static volatile boolean fifoOpening = false;
     static volatile OutputStream pendingFifo = null;
 
+    /** Smallest interval between two scaler enqueues (target ~15 fps for the live preview). */
+    static final long STREAM_MIN_FRAME_INTERVAL_MS = 66L;
+    /** Short sleep when the scaler drops a frame because of back-pressure. */
+    static final long STREAM_BACKOFF_SLEEP_MS = 8L;
+    static volatile long lastStreamEnqueuedAt = 0L;
+
     /**
      * The FIFO write runs on its own thread and the encoder only hands it the newest JPEG.
      *
@@ -175,7 +185,7 @@ public class VdMain {
      * thread; the scaler notices the stall, drops the FIFO and keeps draining frames.
      */
     static final Object FIFO_WRITE_LOCK = new Object();
-    static byte[] pendingFifoJpeg = null;
+    static volatile byte[] pendingFifoJpeg = null;
     static volatile long fifoWriteStartedAt = 0L;
     static final java.util.concurrent.atomic.AtomicInteger fifoWriterGen =
             new java.util.concurrent.atomic.AtomicInteger(0);
@@ -581,32 +591,77 @@ public class VdMain {
         }
     }
 
+    /** OutputStream over a raw fd opened with O_NONBLOCK; owns the fd. */
+    static final class FdOutputStream extends OutputStream {
+        private final int fd;
+        private boolean closed = false;
+
+        FdOutputStream(int fd) {
+            this.fd = fd;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            write(new byte[]{(byte) b}, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (closed) throw new IOException("fifo fd closed");
+            try {
+                Os.write(fd, b, off, len);
+            } catch (ErrnoException e) {
+                // EPIPE when the reader (cat) went away; the writer loop closes the FIFO
+                throw new IOException("Os.write failed: " + e);
+            }
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                try {
+                    Os.close(fd);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     /**
-     * Opens the FIFO for writing on a helper thread: the blocking `open` waits for a reader,
-     * and blocking the frame loop on that would stall the display when no preview is attached.
+     * Opens the FIFO for writing without blocking.
+     *
+     * A blocking `new FileOutputStream(FIFO_FILE)` parked its helper thread forever when no
+     * reader ever attached (a stale `vdisplay.stream` marker, a `cat` that died before opening
+     * the FIFO), so `fifoOpening` was never reset and live preview could never recover.
+     * O_WRONLY|O_NONBLOCK fails immediately with ENXIO while no reader is attached and succeeds
+     * the moment one is; [streamLoop] retries every few milliseconds. O_RDWR is deliberately not
+     * used: it would keep the writer's own read end open, so a dead reader would never produce
+     * EPIPE and a full pipe would stall the writer with no way to detect it. The wire protocol
+     * (4-byte big-endian length prefix + JPEG bytes) is unchanged.
      */
     static void ensureFifoOpened() {
         if (fifoOut != null || fifoOpening) return;
 
         fifoOpening = true;
-        Thread t = new Thread(new Runnable() {
-            public void run() {
-                try {
-                    pendingFifo = new FileOutputStream(FIFO_FILE);
-                } catch (Throwable ignored) {
-                    // the next loop iteration starts another attempt
-                } finally {
-                    fifoOpening = false;
-                }
-            }
-        }, "fifo-open");
-        t.setDaemon(true);
-        t.start();
+        try {
+            int fd = Os.open(FIFO_FILE, OsConstants.O_WRONLY | OsConstants.O_NONBLOCK, 0);
+            pendingFifo = new FdOutputStream(fd);
+        } catch (Throwable ignored) {
+            // ENXIO (no reader yet) or a missing FIFO: the next streamLoop tick retries
+        } finally {
+            fifoOpening = false;
+        }
     }
 
     static void closeFifo() {
         OutputStream out = fifoOut;
         fifoOut = null;
+        pendingFifo = null;
         fifoWriterGen.incrementAndGet();
         synchronized (FIFO_WRITE_LOCK) {
             pendingFifoJpeg = null;
@@ -830,6 +885,25 @@ public class VdMain {
                     continue;
                 }
 
+                // Frame pacing / back-pressure: with no throttle the scaler decoded and scaled
+                // every frame the display produced (~60 fps at 1080x2400), while the JPEG encoder
+                // and the FIFO could only take a fraction of that, so the loop spun continuously
+                // and burned CPU/battery on frames that were immediately discarded. When the
+                // writer still has a frame queued or the minimum interval has not elapsed, drop
+                // the newest frame (keeping the frame cache fresh) and sleep briefly instead.
+                long now = SystemClock.uptimeMillis();
+                boolean backpressured = pendingFifoJpeg != null ||
+                        now - lastStreamEnqueuedAt < STREAM_MIN_FRAME_INTERVAL_MS;
+                if (backpressured) {
+                    Image drop = acquire(reader);
+                    if (drop != null) {
+                        if (now - lastFrameAt >= CACHE_INTERVAL_MS) cacheFrame(drop);
+                        drop.close();
+                    }
+                    Thread.sleep(STREAM_BACKOFF_SLEEP_MS);
+                    continue;
+                }
+
                 StreamJob job = STREAM_FREE.poll();
                 if (job == null) {
                     // Both slots are in flight (slow encoder): drop the newest frame so the
@@ -837,7 +911,7 @@ public class VdMain {
                     // spinning at 1 ms
                     Image drop = acquire(reader);
                     if (drop != null) drop.close();
-                    Thread.sleep(5);
+                    Thread.sleep(STREAM_BACKOFF_SLEEP_MS);
                     continue;
                 }
 
@@ -876,13 +950,14 @@ public class VdMain {
                             }
 
                             STREAM_READY.offer(job);
+                            lastStreamEnqueuedAt = SystemClock.uptimeMillis();
                             handed = true;
                         }
                     } else {
                         // Static screen (no new frame): replay the last streamed frame - or the
                         // cached one when the stream has not sent anything yet - as a heartbeat,
                         // so an idle display still opens the preview instead of timing out
-                        long now = SystemClock.uptimeMillis();
+                        now = SystemClock.uptimeMillis();
                         if (fifoOut != null && now - lastStreamPushAt >= STREAM_HEARTBEAT_MS) {
                             byte[] heartbeat = lastStreamJpeg;
                             if (heartbeat == null) heartbeat = encodeFromCache();

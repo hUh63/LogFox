@@ -83,6 +83,12 @@ internal class DmesgFragment :
         FragmentDmesgBinding.inflate(inflater, container, false)
 
     override fun FragmentDmesgBinding.onViewCreated(view: View, savedInstanceState: Bundle?) {
+        // The TextView is new, so its text is empty even when renderedPreview still holds
+        // the string applied to the previous view; without this reset the equality check in
+        // render() skipped the first frame and the recreated page stayed blank.
+        renderedPreview = null
+        renderedLevels = null
+
         scrollView.applyInsetter {
             type(navigationBars = true) {
                 padding(vertical = true)
@@ -205,8 +211,9 @@ internal class DmesgFragment :
     override fun onDestroyView() {
         // Both fields describe views that are about to be destroyed. Without the reset a
         // recreated view (rotation, theme change) hit the "already rendered" short circuit and
-        // the level chips silently lost their dimmed state.
+        // the level chips silently lost their dimmed state / the dmesg page stayed blank.
         renderedLevels = null
+        renderedPreview = null
         fullText = null
 
         autoRefreshJob?.cancel()

@@ -11,6 +11,8 @@ import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
@@ -301,7 +303,7 @@ class StoredLogsTool(
         )
     }
 
-    private fun readOne(
+    private suspend fun readOne(
         path: String,
         maxChars: Int,
         startLine: Int,
@@ -373,7 +375,7 @@ class StoredLogsTool(
      * are *returned*. `start_line`/`line_count` keep counting file lines, so a caller pages
      * exactly as it does without a query and no page can be skipped or repeated.
      */
-    private fun readLineRange(
+    private suspend fun readLineRange(
         file: File,
         startLine: Int,
         lineCount: Int,
@@ -390,6 +392,7 @@ class StoredLogsTool(
         var consumed = 0
         var chars = 0
         var bytes = 0L
+        var nextCancelCheckBytes = CANCEL_CHECK_BYTES
         var truncated = false
         var more = false
         var scanned = 0
@@ -407,6 +410,13 @@ class StoredLogsTool(
             file.bufferedReader().use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
+
+                    // A huge stored recording or a regex filter must not pin an IO thread after
+                    // the client cancelled: check every 64 lines or 32 KB, like search_logs
+                    if ((scanned and 63) == 0 || bytes >= nextCancelCheckBytes) {
+                        currentCoroutineContext().ensureActive()
+                        nextCancelCheckBytes = bytes + CANCEL_CHECK_BYTES
+                    }
 
                     bytes += line.length + 1
                     scanned++
@@ -536,7 +546,7 @@ class StoredLogsTool(
         }
     }
 
-    private fun readAll(maxChars: Int, filter: LineFilter? = null): ToolResult {
+    private suspend fun readAll(maxChars: Int, filter: LineFilter? = null): ToolResult {
         val builder = StringBuilder()
         val files = JsonArray()
 
@@ -557,7 +567,7 @@ class StoredLogsTool(
         return ToolResult.text(builder.toString(), structured)
     }
 
-    private fun appendDir(
+    private suspend fun appendDir(
         builder: StringBuilder,
         dir: File,
         title: String,
@@ -669,6 +679,9 @@ class StoredLogsTool(
 
         /** Hard cap on the input bytes one line-window read may touch (skip included). */
         const val MAX_READ_BYTES = 4L * 1024 * 1024
+
+        /** Bytes read between cancellation checks in [readLineRange] (alongside 64 lines). */
+        const val CANCEL_CHECK_BYTES = 32L * 1024
 
         /** Cap on the number of filesystem entries one listing walks through. */
         const val MAX_WALK_ENTRIES = 4_000

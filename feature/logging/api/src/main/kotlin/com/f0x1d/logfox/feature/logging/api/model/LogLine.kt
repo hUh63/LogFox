@@ -16,6 +16,15 @@ data class LogLine(
     val originalContent: String,
 ) : Identifiable {
 
+    /**
+     * The (timestamp, content) compound resume cursor key: two records are the same only when
+     * they happened in the same millisecond and carry the exact same logcat content.
+     */
+    fun sameRecordAs(other: LogLine): Boolean =
+        dateAndTime == other.dateAndTime &&
+            content == other.content &&
+            originalContent == other.originalContent
+
     fun formatOriginal(
         values: ShowLogValues,
         formatDate: (Long) -> String = { Date(it).toLocaleString() },

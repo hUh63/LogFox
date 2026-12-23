@@ -167,8 +167,13 @@ class LoggingService : LifecycleService() {
             // The exit is explicit: stop the detached survival writer too (bounded so the
             // exit never waits on a dead binder)
             withTimeoutOrNull(KILL_SINK_TIMEOUT_MS) {
-                runCatching { survivalLogSink.stopActive() }
-                    .onFailure { Timber.w(it, "Failed to stop the survival log sink on exit") }
+                try {
+                    survivalLogSink.stopActive()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (throwable: Throwable) {
+                    Timber.w(throwable, "Failed to stop the survival log sink on exit")
+                }
             }
 
             // Every step is isolated and the store is cancelled last. Cancelling it first

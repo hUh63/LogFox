@@ -162,8 +162,14 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
         // Read-modify-write serialised by [ioLock] (the lock every write of this file takes):
         // two concurrent persist() calls used to read the same old list and the later write
-        // dropped the earlier recording
-        val existing = listLocked()
+        // dropped the earlier recording. If the existing file cannot be read, refuse to overwrite
+        // it: treating an unreadable file as an empty list wiped all prior recordings with one
+        // save (and cached the empty list so every later save kept them gone).
+        val existing = readExistingLocked()
+            ?: run {
+                writeFailed = true
+                return null
+            }
 
         val stored = write(
             (existing + recording)
@@ -217,10 +223,20 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     override fun list(): List<VirtualDisplayRecording> = synchronized(ioLock) { listLocked() }
 
     /** Caller must hold [ioLock] (it may read `recordings.json`). */
-    private fun listLocked(): List<VirtualDisplayRecording> {
+    private fun listLocked(): List<VirtualDisplayRecording> = readExistingLocked() ?: emptyList()
+
+    /**
+     * Returns the authoritative list of stored recordings, or null when the file exists but
+     * could not be read/parsed. Caller must hold [ioLock].
+     *
+     * Only a missing file and a well-formed (including empty) array are authoritative answers.
+     * A transient read failure or a corrupt/truncated file must never be cached as "no
+     * recordings" and must never be the base of a read-modify-write.
+     */
+    private fun readExistingLocked(): List<VirtualDisplayRecording>? {
         cached?.let { return it }
 
-        val parsed = read()
+        val parsed = read() ?: return null
 
         cached = parsed
 
@@ -231,7 +247,12 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         list().firstOrNull { recording -> recording.id == id }
 
     override fun delete(id: String): Boolean = synchronized(ioLock) {
-        val existing = listLocked()
+        val existing = readExistingLocked()
+            ?: run {
+                // Cannot confirm what is on disk: never overwrite the file from a guess
+                writeFailed = true
+                return false
+            }
         val remaining = existing.filterNot { it.id == id }
 
         if (remaining.size == existing.size) {
@@ -254,7 +275,8 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     // the UI (dialog) as well as from MCP tool threads (record_stop / record_save)
     private fun defaultName(): String = SimpleDateFormat(NAME_FORMAT_PATTERN, Locale.getDefault()).format(Date())
 
-    private fun read(): List<VirtualDisplayRecording> = runCatching {
+    /** Null means "could not confirm the contents", never "empty". Caller holds [ioLock]. */
+    private fun read(): List<VirtualDisplayRecording>? = runCatching {
         val source = file
 
         // A `.tmp` left behind by a write that was interrupted (process killed mid-write) is
@@ -262,18 +284,27 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         // [ioLock] the writes take so it can never be the temporary of a write in progress
         runCatching { File(source.parentFile, "${source.name}.tmp").takeIf { it.exists() }?.delete() }
 
-        if (!source.isFile) return emptyList()
+        // A missing file is the one authoritative empty answer.
+        if (!source.isFile) return@runCatching emptyList()
 
-        val root = JSONObject(source.readText())
-        val array = root.optJSONArray(KEY_RECORDINGS) ?: return emptyList()
+        val text = source.readText()
+        if (text.isBlank()) {
+            Timber.w("Virtual display recordings file is empty/truncated: %s", source.absolutePath)
+            return@runCatching null
+        }
+
+        val root = JSONObject(text)
+        val array = root.optJSONArray(KEY_RECORDINGS)
+            ?: run {
+                Timber.w("Virtual display recordings file has no recordings array: %s", source.absolutePath)
+                return@runCatching null
+            }
 
         (0 until array.length()).mapNotNull { index -> parseRecording(array.optJSONObject(index)) }
     }.getOrElse { throwable ->
-        // A corrupt file must not take the screen down: the recordings are a convenience, and
-        // the next [write] replaces the file anyway
         Timber.w(throwable, "Reading virtual display recordings failed")
 
-        emptyList()
+        null
     }
 
     private fun parseRecording(json: JSONObject?): VirtualDisplayRecording? {

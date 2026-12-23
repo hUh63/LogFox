@@ -37,13 +37,17 @@ interface SurvivalLogSink {
     suspend fun stopActive()
 
     /**
-     * Reads the tail of the ring file as parsed lines, dropping records at or before
+     * Reads the tail of the ring file as parsed lines, dropping records strictly older than
      * [afterTime] (epoch millis, null = keep everything) and renumbering ids from
-     * [startingId]. Best effort: yields nothing on failure.
+     * [startingId]. When [afterLine] is given, a record with the *same* timestamp is dropped
+     * only if its content is identical to [afterLine]: logcat emits many lines per millisecond,
+     * so a timestamp-only cursor lost every new line written in the same millisecond as the
+     * last buffered one. Best effort: yields nothing on failure.
      */
     fun recentLines(
         terminal: Terminal,
         startingId: Long,
         afterTime: Long?,
+        afterLine: LogLine? = null,
     ): Flow<LogLine>
 }

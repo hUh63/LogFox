@@ -8,6 +8,7 @@ import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 
 internal class ImportFiltersFromUriUseCaseImpl @Inject constructor(
@@ -16,7 +17,7 @@ internal class ImportFiltersFromUriUseCaseImpl @Inject constructor(
     private val gson: Gson,
 ) : ImportFiltersFromUriUseCase {
 
-    override suspend fun invoke(uri: Uri): Result<Unit> = runCatching {
+    override suspend fun invoke(uri: Uri): Result<Unit> = try {
         // A null here means the URI could not be read at all. Treating it as success hid
         // the failure: the user saw "nothing happened" and had no way to tell it apart
         // from an empty file
@@ -43,5 +44,10 @@ internal class ImportFiltersFromUriUseCaseImpl @Inject constructor(
         if (filters.isEmpty()) error("No filters in $uri")
 
         createAllFiltersUseCase(filters)
+        Result.success(Unit)
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Result.failure(throwable)
     }
 }

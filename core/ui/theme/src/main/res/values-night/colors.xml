@@ -141,4 +141,26 @@
     <color name="md_theme_surfaceContainer_highContrast">#261E18</color>
     <color name="md_theme_surfaceContainerHigh_highContrast">#312822</color>
     <color name="md_theme_surfaceContainerHighest_highContrast">#3C332C</color>
+
+    <!--
+        Dark theme level badges and search/note highlights. The light palette uses bright
+        "container" colours meant for a light surface; on a dark surface those pale badges
+        glare and their dark foreground blends into surrounding log text. Every
+        foreground/background pair below clears WCAG AA 8:1 against #19120C / #261E18.
+    -->
+    <color name="level_debug_background">#1B385C</color>
+    <color name="level_debug_on_background">#D6E9FF</color>
+    <color name="level_verbose_background">#394246</color>
+    <color name="level_verbose_on_background">#E4ECEF</color>
+    <color name="level_info_background">#1A4525</color>
+    <color name="level_info_on_background">#C8F7CE</color>
+    <color name="level_error_background">#5A1A1A</color>
+    <color name="level_error_on_background">#FFD5D0</color>
+    <color name="level_warning_background">#4C3A00</color>
+    <color name="level_warning_on_background">#FFE082</color>
+
+    <!-- Amber search tint composited over a dark surface still clears 4.6:1 against row text. -->
+    <color name="log_search_highlight">#66FFC107</color>
+    <color name="log_note_highlight_background">#33261A</color>
+    <color name="log_note_highlight_text">#FFDCC2</color>
 </resources>

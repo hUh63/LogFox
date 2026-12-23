@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.logging.impl.data
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.logging.api.model.LogsSnapshot
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -42,6 +43,12 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
      * when the buffer is full (and therefore evicts as many lines as it appends).
      */
     private var sessionAppendedTotal = 0L
+
+    /**
+     * Incremented on every [clear] and carried by every [Snapshot]. Unlike the id range or
+     * [sessionAppendedTotal], it still signals a new session after a clear + fast refill.
+     */
+    private var sessionGeneration = 0L
 
     /**
      * Bumped on every mutation. A cached snapshot is only reusable when this did not move: the
@@ -114,7 +121,9 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         if (cached != null && cached.revision == revision) return@withLock cached
 
         // O(blocks): the lines themselves are not touched
-        Snapshot(blocks.toTypedArray(), headSkip, total, revision).also { snapshot = it }
+        Snapshot(blocks.toTypedArray(), headSkip, total, revision, sessionGeneration).also {
+            snapshot = it
+        }
     }
 
     override suspend fun size(): Int = mutex.withLock {
@@ -131,6 +140,7 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             // A cleared buffer starts a new session: the "N new lines" counter has to start
             // over as well, otherwise everything counted before the clear would look "new"
             sessionAppendedTotal = 0L
+            sessionGeneration++
             revision++
             snapshot = null
         }
@@ -141,6 +151,8 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         sessionAppendedTotal
     }
 
+    override suspend fun sessionGeneration(): Long = mutex.withLock { sessionGeneration }
+
     override suspend fun lastLog(): LogLine? = mutex.withLock {
         if (total == 0) null else blocks[blocks.size - 1][tailFill - 1]
     }
@@ -150,7 +162,8 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         private val headSkip: Int,
         override val size: Int,
         val revision: Long,
-    ) : AbstractList<LogLine>() {
+        override val sessionGeneration: Long,
+    ) : AbstractList<LogLine>(), LogsSnapshot {
 
         /**
          * Whether this snapshot still reads [block] anywhere (used for copy-on-write).

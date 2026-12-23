@@ -709,9 +709,14 @@ class OverlayLogService : LifecycleService() {
             // the next update tick, which took as long as the configured interval - and never
             // filled at all when logging was paused at that moment, which read as "the
             // floating window is blank".
-            runCatching { getLogsSnapshotUseCase() }
-                .getOrNull()
-                ?.let { snapshot -> safelyRender(snapshot) }
+            try {
+                getLogsSnapshotUseCase()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                Timber.w(throwable, "Reading the initial floating log snapshot failed")
+                null
+            }?.let { snapshot -> safelyRender(snapshot) }
 
             getLogsFlowUseCase().collect { lines -> safelyRender(lines) }
         }

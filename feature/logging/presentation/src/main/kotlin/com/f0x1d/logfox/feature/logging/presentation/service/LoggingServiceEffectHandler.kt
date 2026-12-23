@@ -115,7 +115,14 @@ internal class LoggingServiceEffectHandler @Inject constructor(
             is LoggingServiceSideEffect.StartLogCollection -> {
                 Timber.d("Starting log collection with terminal: ${effect.terminal}")
 
-                val lastLog = runCatching { getLastLogUseCase() }.getOrNull()
+                val lastLog = try {
+                    getLastLogUseCase()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (throwable: Throwable) {
+                    Timber.w(throwable, "Reading the last buffered log line failed")
+                    null
+                }
                 val startingId = lastLog?.id?.plus(1) ?: 0L
 
                 // The push loop is independent of the collector: a collector restart must
@@ -147,15 +154,24 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
                     var collectionId = startingId
                     var resumeTime = lastLog?.dateAndTime
+                    // Compound (timestamp + content) resume cursor: many lines share one
+                    // millisecond, so the last line's content is needed to tell a duplicate
+                    // replay from a genuinely new line written in that same millisecond
+                    var resumeLine = lastLog
 
                     // Survival sink: a shell/root-hosted logcat ring that keeps writing when
                     // the system kills LogFox under memory pressure. Start/reuse it and feed
                     // what arrived while nobody was reading through the same pipeline before
                     // the live collector starts, so ids stay contiguous and crashes from the
                     // gap are detected and stored.
-                    val sinkUp = runCatching {
+                    val sinkUp = try {
                         survivalLogSink.ensureStarted(effect.terminal)
-                    }.getOrDefault(false)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        Timber.w(throwable, "Starting the survival log sink failed")
+                        false
+                    }
 
                     if (sinkUp) {
                         // Lines recovered from the sink are a gap, not a live stream: they are
@@ -168,9 +184,15 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                                 terminal = effect.terminal,
                                 startingId = collectionId,
                                 afterTime = lastLog?.dateAndTime,
+                                afterLine = lastLog,
                             ).collect { line ->
-                                val currentResume = resumeTime
-                                if (currentResume == null || line.dateAndTime > currentResume) {
+                                val current = resumeLine
+                                if (current == null ||
+                                    line.dateAndTime > current.dateAndTime ||
+                                    (line.dateAndTime == current.dateAndTime &&
+                                        !line.sameRecordAs(current))
+                                ) {
+                                    resumeLine = line
                                     resumeTime = line.dateAndTime
                                 }
 
@@ -301,8 +323,13 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 ensureLogUpdates()
 
                 effect.previous?.let { previous ->
-                    runCatching { exitTerminalUseCase(previous) }
-                        .onFailure { Timber.w(it, "Failed to exit the previous terminal") }
+                    try {
+                        exitTerminalUseCase(previous)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        Timber.w(throwable, "Failed to exit the previous terminal")
+                    }
                 }
 
                 val terminal = safeSelectedTerminal()
@@ -328,8 +355,13 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 ensureLogUpdates()
 
                 effect.previous?.let { previous ->
-                    runCatching { exitTerminalUseCase(previous) }
-                        .onFailure { Timber.w(it, "Failed to exit the previous terminal") }
+                    try {
+                        exitTerminalUseCase(previous)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        Timber.w(throwable, "Failed to exit the previous terminal")
+                    }
                 }
 
                 onCommand(LoggingServiceCommand.TerminalSelected(effect.new))
@@ -343,8 +375,13 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 // Explicit stop (stop logging / exit): the detached writer must not keep
                 // running behind the user's back. A system kill never comes through here,
                 // which is exactly why the writer survives it.
-                runCatching { survivalLogSink.stopActive() }
-                    .onFailure { Timber.w(it, "Failed to stop the survival log sink") }
+                try {
+                    survivalLogSink.stopActive()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (throwable: Throwable) {
+                    Timber.w(throwable, "Failed to stop the survival log sink")
+                }
             }
 
             is LoggingServiceSideEffect.EnsureLogCollection -> {
@@ -405,10 +442,23 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                     error is TerminalNotSupportedException -> {
                         // Both lookups can throw (unknown preference key, terminal map without
                         // the default); an uncaught one used to end the whole handler command
-                        val shouldFallback = runCatching { shouldFallbackToDefaultTerminalUseCase() }
-                            .getOrDefault(false)
+                        val shouldFallback = try {
+                            shouldFallbackToDefaultTerminalUseCase()
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (throwable: Throwable) {
+                            Timber.w(throwable, "Reading the terminal fallback preference failed")
+                            false
+                        }
                         val fallback = if (shouldFallback) {
-                            runCatching { getDefaultTerminalUseCase() }.getOrNull()
+                            try {
+                                getDefaultTerminalUseCase()
+                            } catch (cancellation: CancellationException) {
+                                throw cancellation
+                            } catch (throwable: Throwable) {
+                                Timber.w(throwable, "Resolving the default terminal failed")
+                                null
+                            }
                         } else {
                             null
                         }
@@ -552,15 +602,25 @@ internal class LoggingServiceEffectHandler @Inject constructor(
      * that command - so the whole switch silently did nothing.
      */
     private fun safeSelectedTerminal(): Terminal? {
-        val selected = runCatching { getSelectedTerminalUseCase() }
-            .onFailure { Timber.e(it, "Selected terminal is unavailable") }
-            .getOrNull()
+        val selected = try {
+            getSelectedTerminalUseCase()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.e(throwable, "Selected terminal is unavailable")
+            null
+        }
 
         if (selected != null) return selected
 
-        return runCatching { getDefaultTerminalUseCase() }
-            .onFailure { Timber.e(it, "Default terminal is unavailable") }
-            .getOrNull()
+        return try {
+            getDefaultTerminalUseCase()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.e(throwable, "Default terminal is unavailable")
+            null
+        }
     }
 
     companion object {

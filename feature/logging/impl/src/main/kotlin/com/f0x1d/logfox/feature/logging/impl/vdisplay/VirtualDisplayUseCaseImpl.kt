@@ -83,15 +83,18 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * Last `screencap` fallback frame and when/for which display it was taken, so the next poll
      * within [SCREENCAP_CACHE_MS] does not pay another privileged process + PNG write.
      *
-     * Written and read under [captureMutex] only; @Volatile because the value is handed to
-     * other threads as a frame buffer.
+     * One immutable snapshot in a @Volatile reference: the three separate fields could be
+     * observed half-updated across threads, and [stopLocked] clearing them without
+     * [captureMutex] let an in-flight capture publish its stale frame into the next session.
      */
     @Volatile
-    private var lastScreencapAt = 0L
-    @Volatile
-    private var lastScreencapDisplayId = -1
-    @Volatile
-    private var lastScreencapBytes: ByteArray? = null
+    private var lastScreencap: ScreencapCache? = null
+
+    private data class ScreencapCache(
+        val at: Long,
+        val displayId: Int,
+        val bytes: ByteArray,
+    )
 
     // Start/stop are user-driven and each spawns/parks a privileged process; a double tap used
     // to run two hosts and leave the first display unknown to the state file
@@ -312,12 +315,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             }
 
             return@withContext when (val probe = probeState()) {
-                is StateProbe.Running -> {
-                    knownDisplayId = probe.displayId
-                    knownDisplayIdVerifiedAt = now
-                    knownSize = probe.size
-                    probe.displayId
-                }
+                is StateProbe.Running -> confirmRunningProbe(probe, now)
 
                 StateProbe.None -> {
                     lastEmptyStateAt = now
@@ -332,12 +330,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // drawing fine and the log window had just been started on it. Retry once: a
                 // single binder blip must not make callers stop their capture loop.
                 StateProbe.Unknown -> when (val retry = probeState()) {
-                    is StateProbe.Running -> {
-                        knownDisplayId = retry.displayId
-                        knownDisplayIdVerifiedAt = now
-                        knownSize = retry.size
-                        retry.displayId
-                    }
+                    is StateProbe.Running -> confirmRunningProbe(retry, now)
 
                     StateProbe.None -> {
                         lastEmptyStateAt = now
@@ -390,6 +383,35 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /**
+     * Promotes a state-file reading only after confirming the host process still exists.
+     *
+     * A residual `vdisplay.state` outlives a killed host. Trusting it refreshed
+     * [knownDisplayIdVerifiedAt] for [KNOWN_DISPLAY_TTL_MS] (15 s), so status reported the
+     * display as running and `input -d <id>` (which exits 0 for a nonexistent display) kept
+     * reporting success on a dead id.
+     */
+    private suspend fun confirmRunningProbe(probe: StateProbe.Running, now: Long): Int? {
+        return when (probeHostAlive()) {
+            HostProbe.Alive -> {
+                knownDisplayId = probe.displayId
+                knownDisplayIdVerifiedAt = now
+                knownSize = probe.size
+                probe.displayId
+            }
+
+            HostProbe.Gone -> {
+                val id = handleGoneHost(now)
+                finishLogRecordingIfActive()
+                id
+            }
+
+            // Could not check: report the id without promoting it into the verified cache,
+            // so the next call probes the host again instead of trusting a stale file.
+            HostProbe.Unknown -> probe.displayId
+        }
+    }
+
+    /**
      * Tears down a host that is provably gone, or hands the teardown over to whoever holds
      * [lifecycleMutex]. Returns null: a display that is not running has no id.
      */
@@ -402,6 +424,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         if (tornDown) {
             try {
                 runCatching { stopHost() }
+                // stopHost() already removes the state file in its normal path; do it
+                // explicitly as well so a stale state file never survives a confirmed Gone
+                runCatching {
+                    shizukuTerminal.executeNow("sh", "-c", "rm -f $STATE_PATH")
+                }
             } finally {
                 lifecycleMutex.unlock()
             }
@@ -491,7 +518,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun state(): VirtualDisplayUseCase.State = withContext(ioDispatcher) {
         val probe = probeStateWithRetry()
 
+        val now = SystemClock.elapsedRealtime()
+
         if (probe !is StateProbe.Running) {
+            if (probe == StateProbe.None) {
+                lastEmptyStateAt = now
+                finishLogRecordingIfActive()
+            }
+
             return@withContext VirtualDisplayUseCase.State(
                 logWindowKnown = probe == StateProbe.None,
                 hostFailure = lastHostFailure,
@@ -499,9 +533,26 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         val displayId = probe.displayId
-        knownDisplayId = displayId
-        knownDisplayIdVerifiedAt = SystemClock.elapsedRealtime()
-        if (probe.size != null) knownSize = probe.size
+        // A residual state file alone is not proof of a running host: check the host process
+        // before refreshing knownDisplayIdVerifiedAt (which input/taps rely on for 15 s).
+        when (probeHostAlive()) {
+            HostProbe.Gone -> {
+                handleGoneHost(now)
+                finishLogRecordingIfActive()
+                return@withContext VirtualDisplayUseCase.State(
+                    logWindowKnown = true,
+                    hostFailure = lastHostFailure,
+                )
+            }
+
+            HostProbe.Alive -> {
+                knownDisplayId = displayId
+                knownDisplayIdVerifiedAt = now
+                if (probe.size != null) knownSize = probe.size
+            }
+
+            HostProbe.Unknown -> Unit
+        }
 
         val window = if (logWindowVisible) LogWindowProbe.VISIBLE else detectLogWindow(displayId)
 
@@ -556,9 +607,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // carry on and report Ready.
             val entryGeneration = stopGeneration.get()
 
-            // A recording still being finalized by the maintenance scope has to be closed before
-            // a new session claims the recorder
-            withContext(ioDispatcher) { awaitRecordingFinished() }
+            // Whether this start passed the point where no healthy host existed and it took
+            // ownership of spawning one. Set only after adopting/failing an existing host is
+            // ruled out, so cancelling a start that merely reused a running display never
+            // tears that display down.
+            var ownsNewHost = false
+            var adoptedExistingHost = false
+
+            try {
+                // A recording still being finalized by the maintenance scope has to be closed before
+                // a new session claims the recorder
+                withContext(ioDispatcher) { awaitRecordingFinished() }
 
             val result = withContext(ioDispatcher) {
                 // A stop() arrived while this start was waiting for the lock: nothing may be left
@@ -605,6 +664,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                         }
 
                         clearStaleStreamMarker()
+                        adoptedExistingHost = true
 
                         return@withContext launchOn(
                             existing,
@@ -621,6 +681,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     knownDisplayId = null
                     knownDisplayIdVerifiedAt = 0L
                 }
+
+                // From here on no healthy host existed: this start owns whatever it spawns,
+                // including a host that appeared right before its cancellation.
+                ownsNewHost = true
 
                 // A stop() that arrived while the state was being probed ends the start here,
                 // before the expensive jar deploy
@@ -747,7 +811,59 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             } else {
                 result
             }
+            } catch (cancellation: CancellationException) {
+                // A cancelled start (preview closed, MCP request aborted) used to leave the host
+                // it had already spawned detached: no stopHost(), a residual vdisplay.state and a
+                // stale stream marker, plus a verified display id that pointed at nothing. Clean
+                // up under NonCancellable while still holding lifecycleMutex, but only when this
+                // start owned a new host (or a host pid appeared) - never when it merely adopted
+                // an already-running display.
+                withContext(NonCancellable + ioDispatcher) {
+                    if (!adoptedExistingHost && (ownsNewHost || probeHostPid() != null)) {
+                        cleanupCancelledStart()
+                    }
+                }
+
+                throw cancellation
+            }
         }
+    }
+
+    /** Reads the host pid from the state file or `pgrep`, or null when no host exists. */
+    private suspend fun probeHostPid(): String? {
+        val result = executeNowCatching(
+            "sh",
+            "-c",
+            "sed -n 's/^pid=//p' $STATE_PATH 2>/dev/null; pgrep -f 'vd[.]VdMai[n]' 2>/dev/null | head -n 1",
+            what = "Probing the virtual display host pid failed",
+        ) ?: return null
+
+        return result.output.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
+    }
+
+    /** NonCancellable teardown of a host whose [start] was cancelled. Caller holds lifecycleMutex. */
+    private suspend fun cleanupCancelledStart() {
+        runCatching { stopHost() }
+        runCatching { clearStaleStreamMarker() }
+
+        knownDisplayId = null
+        knownDisplayIdVerifiedAt = 0L
+        lastHostFailure = null
+        sizeProbedFor = null
+        knownSize = null
+        logWindowVisible = false
+        lastLogWindowProbe = null
+        logWindowNonce = ""
+        hostSuspectDead = false
+        hostCaptureBlockedUntil = 0L
+        captureFailures = 0
+        lastEmptyStateAt = SystemClock.elapsedRealtime()
+        captureMutex.withLock { lastScreencap = null }
+        // Invalidate scripts built against the display this start may have brought up
+        sessionEpoch.incrementAndGet()
+        finishLogRecordingIfActive()
     }
 
     override suspend fun restart(): VirtualDisplayUseCase.Result {
@@ -894,6 +1010,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      */
     override suspend fun logWindowOnDisplay(): Boolean = withContext(ioDispatcher) {
         val displayId = activeDisplayId() ?: return@withContext false
+
+        // The window activity reports its own visibility directly: prefer that fresh
+        // information over a cached probe result (which may still be a stale ABSENT).
+        if (logWindowVisible) return@withContext true
 
         when (detectLogWindow(displayId)) {
             LogWindowProbe.VISIBLE -> true
@@ -1188,6 +1308,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         val generation = synchronized(streamGenerationLock) { ++streamGeneration }
 
+        // Counted BEFORE the script starts: start()'s clearStaleStreamMarker() checks this
+        // counter, and if the script had written vdisplay.stream before the increment it could
+        // delete the marker of the stream that is starting right now.
+        activeStreams.incrementAndGet()
+
         // One long-lived shell reader on the FIFO; the host sees vdisplay.stream and starts
         // encoding frames into it. `exec cat` replaces the shell so destroying the process
         // closes the only reader.
@@ -1198,10 +1323,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val process = withContext(ioDispatcher) {
             runCatching { shizukuTerminal.execute("sh", "-c", script) }.getOrNull()
         }
-
-        // Counted before the process exists: [clearStaleStreamMarker] must not delete the request
-        // file of a stream that is being opened right now
-        activeStreams.incrementAndGet()
 
         if (process == null) {
             activeStreams.decrementAndGet()
@@ -1269,14 +1390,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // NonCancellable: when the caller cancels the flow the finally block runs in a
             // cancelled context, where a plain withContext would throw before telling the host
             // to stop streaming. Only the latest generation may remove the marker - a stale
-            // flow finishing late must not cancel its successor's stream.
+            // flow finishing late must not cancel its successor's stream. Decrement first so
+            // [clearStaleStreamMarker] never races with our own marker removal.
+            activeStreams.decrementAndGet()
             withContext(NonCancellable + ioDispatcher) {
                 val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
 
                 if (isLatest) runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
             }
-
-            activeStreams.decrementAndGet()
         }
     }
 
@@ -1369,25 +1490,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // /data/local/tmp, while the preview asks for frames several times a second: the same
         // unchanged screen was captured, written and read back over and over. A capture younger
         // than [SCREENCAP_CACHE_MS] is reused instead.
-        val cached = lastScreencapBytes
+        val cached = lastScreencap
 
         if (cached != null &&
-            lastScreencapDisplayId == displayId &&
-            SystemClock.elapsedRealtime() - lastScreencapAt < SCREENCAP_CACHE_MS
+            cached.displayId == displayId &&
+            SystemClock.elapsedRealtime() - cached.at < SCREENCAP_CACHE_MS
         ) {
-            return cached
+            return cached.bytes
         }
 
         val script =
             "rm -f $PREVIEW_PATH; screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; " +
                 "[ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
 
+        val epoch = sessionEpoch.get()
         val bytes = streamCommand(script, SCREENCAP_TIMEOUT_MS)
 
-        if (bytes != null) {
-            lastScreencapAt = SystemClock.elapsedRealtime()
-            lastScreencapDisplayId = displayId
-            lastScreencapBytes = bytes
+        if (bytes != null && sessionEpoch.get() == epoch) {
+            lastScreencap = ScreencapCache(SystemClock.elapsedRealtime(), displayId, bytes)
         }
 
         return bytes
@@ -2141,10 +2261,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         // The cached screencap frame belongs to the display that is being torn down: a
         // multi-megabyte PNG kept alive, and (worse) a frame that a new session's first
-        // poll could still be served from if the display id happened to be reused
-        lastScreencapBytes = null
-        lastScreencapAt = 0L
-        lastScreencapDisplayId = -1
+        // poll could still be served from if the display id happened to be reused. Under
+        // [captureMutex] so an in-flight capture cannot re-publish a pre-stop frame.
+        captureMutex.withLock {
+            lastScreencap = null
+        }
 
         // Apps left open on the display would be reparented onto the phone's screen when
         // the display is released: finish them first so nothing jumps in front of the user
@@ -2402,6 +2523,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         if (started) {
             logWindowVisible = true
+            // A cached ABSENT from before the launch would make logWindowOnDisplay() answer
+            // "hidden" for up to LOG_WINDOW_PROBE_CACHE_MS after a successful show
+            lastLogWindowProbe = null
         } else {
             // The window did not come up: the nonce of whatever is still on the display stays
             // valid, so a configuration change does not make that window finish itself

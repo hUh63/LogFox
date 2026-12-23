@@ -10,10 +10,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStreamReader
 import java.io.Writer
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipOutputStream
@@ -122,35 +122,43 @@ internal class ExportLocalDataSourceImpl @Inject constructor(
 
     override suspend fun readContentFromUri(uri: Uri): String? = withContext(ioDispatcher) {
         openInputStreamOrThrow(uri).use { input ->
-            // Streamed with a cap: readBytes() + decodeToString() held up to 3x the file
-            // size in memory at once
-            val output = ByteArrayOutputStream()
-            val chunk = ByteArray(64 * 1024)
-            var total = 0
+            // Stream-decode UTF-8 straight into a character-capped StringBuilder. The old
+            // ByteArrayOutputStream + toByteArray() + decodeToString() kept up to three full
+            // copies of the file in memory at once; this keeps only the decoded characters.
+            val result = StringBuilder()
+            val buffer = CharArray(CHAR_BUFFER_SIZE)
+            var totalChars = 0
 
-            while (true) {
-                val read = input.read(chunk)
+            InputStreamReader(input, Charsets.UTF_8).use { reader ->
+                while (true) {
+                    val read = reader.read(buffer)
 
-                if (read < 0) break
+                    if (read < 0) break
 
-                total += read
+                    if (totalChars + read > MAX_IMPORT_CHARS) {
+                        throw IOException(
+                            "File is too large to import (limit is $MAX_IMPORT_CHARS characters)",
+                        )
+                    }
 
-                if (total > MAX_IMPORT_BYTES) {
-                    throw IOException("File is too large to import ($total bytes)")
+                    result.append(buffer, 0, read)
+                    totalChars += read
+
+                    // A single read is at most 64 KB, so checking per chunk is cheap and still
+                    // stops a cancelled import promptly.
+                    currentCoroutineContext().ensureActive()
                 }
-
-                output.write(chunk, 0, read)
             }
 
-            output.toByteArray().decodeToString()
+            result.toString()
         }
     }
 
     private companion object {
-        // Importing a backup/filters file used to fail above 64 MB. The stream is still read
-        // chunk by chunk, only the resulting String is held, and 256 MB of *source bytes* is
-        // far beyond any real filter set while still bounded.
-        const val MAX_IMPORT_BYTES = 256 * 1024 * 1024
+        // A capped character buffer avoids materialising a 256 MB import (and its byte/string
+        // copies) on Android. 64M characters is far beyond any real backup or filter set.
+        const val MAX_IMPORT_CHARS = 64 * 1024 * 1024
+        const val CHAR_BUFFER_SIZE = 64 * 1024
 
         /** Checks for cancellation once every 4096 lines (0xFFF set). */
         const val CHECK_ACTIVE_MASK = 0xFFF

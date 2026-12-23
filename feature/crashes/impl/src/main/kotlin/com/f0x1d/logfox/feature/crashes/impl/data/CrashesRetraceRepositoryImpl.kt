@@ -10,11 +10,16 @@ import com.f0x1d.logfox.feature.crashes.impl.retrace.NotAMappingException
 import com.f0x1d.logfox.feature.crashes.impl.retrace.ProguardRetrace
 import com.f0x1d.logfox.feature.crashes.impl.retrace.TooManyMethodsException
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -123,25 +128,39 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
             }
         }
 
-        // Step 3: replace atomically so a crash in between never leaves a half file.
-        runCatching {
-            mappingFile.delete()
-
-            if (!temporaryFile.renameTo(mappingFile)) {
-                temporaryFile.copyTo(mappingFile, overwrite = true)
-                temporaryFile.delete()
+        // Step 3: replace atomically so a crash in between never deletes the old mapping
+        // before the new one is in place. On failure the old mapping file is preserved and all
+        // caches are invalidated so the next retrace re-reads whatever is actually on disk.
+        try {
+            try {
+                Files.move(
+                    temporaryFile.toPath(),
+                    mappingFile.toPath(),
+                    ATOMIC_MOVE,
+                    REPLACE_EXISTING,
+                )
+            } catch (unsupported: AtomicMoveNotSupportedException) {
+                Timber.w(unsupported, "Atomic mapping replace unsupported; falling back")
+                Files.move(temporaryFile.toPath(), mappingFile.toPath(), REPLACE_EXISTING)
             }
-        }.onFailure { throwable ->
+
+            cached = retrace
+            failureRemembered = false
+            failedStamp = -1L
+
+            MappingImportResult.Success
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
             Timber.e(throwable, "Failed to store ProGuard mapping")
             temporaryFile.delete()
-            return@withContext MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
+
+            cached = null
+            failureRemembered = false
+            failedStamp = -1L
+
+            MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
         }
-
-        cached = retrace
-        failureRemembered = false
-        failedStamp = -1L
-
-        MappingImportResult.Success
     }
 
     private class TooLargeException : java.io.IOException("Mapping file is larger than the limit")
