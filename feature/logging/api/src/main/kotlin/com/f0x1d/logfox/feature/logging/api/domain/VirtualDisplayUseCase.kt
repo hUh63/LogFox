@@ -124,6 +124,14 @@ interface VirtualDisplayUseCase {
         val logWindowVisible: Boolean = false,
         /** False when the window state could not be queried (see [FilterUpdate.UNKNOWN]). */
         val logWindowKnown: Boolean = false,
+        /**
+         * Why the last attempt to bring the host up failed, or null when nothing failed.
+         *
+         * [Result.Failed] carries this text to whoever asked for the start; a client polling
+         * [state] afterwards (a second client, a retry that only reads status) had no way to
+         * learn it without starting the display again.
+         */
+        val hostFailure: String? = null,
     )
 
     sealed interface Result {

@@ -51,6 +51,12 @@ class LinksActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // The chip group restores its checked chip from the view state on a rotation, but this
+        // field did not: the chip showed "media" while the list was rendered unfiltered (or the
+        // other way round). The screen only ever had this one bit of state, so it is saved like
+        // the sibling chain screen does
+        mediaOnly = savedInstanceState?.getBoolean(KEY_MEDIA_ONLY) ?: false
+
         binding = ActivityLinksBinding.inflate(layoutInflater)
         setContentView(binding.root)
 

@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
@@ -170,6 +171,7 @@ class ReadLogsTool(
             },
         )
         addTimeRangeSchema()
+        addSourceFilterSchema()
     }
 
     override val outputSchema: JsonObject = logWindowOutputSchema

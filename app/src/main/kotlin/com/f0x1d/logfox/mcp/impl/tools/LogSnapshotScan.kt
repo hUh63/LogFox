@@ -75,7 +75,12 @@ internal class LogSnapshotScan private constructor(
         val floorTime: Long?,
         val fromTime: Long?,
         val toTime: Long?,
-        val sampleLimit: Int,
+        // Source filters: without them in the key a cached prefix scanned for
+        // `package=a.b` would answer a call that asked for `package=c.d`
+        val packageName: String?,
+        val pid: String?,
+        val tid: String?,
+        val uid: String?,
     ) {
         // Value comparison: an identity check on the snapshot made the key miss on every single
         // tick while the app was logging (the buffer produces a new list per update)
@@ -92,7 +97,10 @@ internal class LogSnapshotScan private constructor(
                 regexSource == other.regexSource &&
                 fromTime == other.fromTime &&
                 toTime == other.toTime &&
-                sampleLimit == other.sampleLimit
+                packageName == other.packageName &&
+                pid == other.pid &&
+                tid == other.tid &&
+                uid == other.uid
         }
 
         override fun hashCode(): Int {
@@ -106,7 +114,10 @@ internal class LogSnapshotScan private constructor(
             result = 31 * result + (regexSource?.hashCode() ?: 0)
             result = 31 * result + (fromTime?.hashCode() ?: 0)
             result = 31 * result + (toTime?.hashCode() ?: 0)
-            result = 31 * result + sampleLimit
+            result = 31 * result + (packageName?.hashCode() ?: 0)
+            result = 31 * result + (pid?.hashCode() ?: 0)
+            result = 31 * result + (tid?.hashCode() ?: 0)
+            result = 31 * result + (uid?.hashCode() ?: 0)
             return result
         }
     }
@@ -131,7 +142,6 @@ internal class LogSnapshotScan private constructor(
     ) {
         @Volatile var scanned: Int = 0
         @Volatile var matched: Int = 0
-        @Volatile var sampled: Int = 0
         @Volatile var truncated: Boolean = false
 
         val levelCounts = IntArray(LogLevel.entries.size)
@@ -142,7 +152,6 @@ internal class LogSnapshotScan private constructor(
         @Volatile var times = LongArray(INITIAL_CAPACITY)
         @Volatile var levels = ByteArray(INITIAL_CAPACITY)
         @Volatile var ids = LongArray(INITIAL_CAPACITY)
-        @Volatile var sampleIds = LongArray(0)
     }
 
     private class Entry(val key: Key) {
@@ -175,6 +184,8 @@ internal class LogSnapshotScan private constructor(
         private const val MAX_ERROR_LINES = 100
 
         private const val INITIAL_CAPACITY = 1024
+
+        private val EMPTY_IDS = LongArray(0)
 
         private val lock = Any()
 
@@ -221,7 +232,10 @@ internal class LogSnapshotScan private constructor(
          * `FutureTask` and blocked a thread in `get(5s)`, then *repeated the whole build* when the
          * wait expired.
          *
-         * @param sampleLimit how many matching line ids to collect (0 = none)
+         * @param sampleLimit how many matching line ids to collect (0 = none). Not part of the
+         * cache key: the ids are already in [ids], so a prefix scanned for `log_stats` (which
+         * wants none) answers a later `search_and_stats` that wants some, instead of the two
+         * tools keeping two prefixes over the same window and scanning it twice.
          */
         suspend fun of(
             lines: List<LogLine>,
@@ -258,7 +272,10 @@ internal class LogSnapshotScan private constructor(
                 floorTime = floorTime,
                 fromTime = spec.fromTime,
                 toTime = spec.toTime,
-                sampleLimit = sampleLimit,
+                packageName = spec.packageName,
+                pid = spec.pid,
+                tid = spec.tid,
+                uid = spec.uid,
             )
 
             val entry = synchronized(lock) { entries.getOrPut(key) { Entry(key) } }
@@ -267,15 +284,15 @@ internal class LogSnapshotScan private constructor(
                 val cached = entry.prefix
 
                 if (cached != null && canExtend(cached, lines)) {
-                    if (extend(cached, lines, spec, floorTime, sampleLimit)) {
-                        return@withLock cached.snapshot(lines.size, from)
+                    if (extend(cached, lines, spec, floorTime)) {
+                        return@withLock cached.snapshot(lines.size, from, sampleLimit)
                     }
 
                     // The prefix stopped early: what it holds is *not* the whole window, so it
                     // must not be extended again (the next call would silently skip the rest)
                     entry.prefix = null
 
-                    return@withLock cached.snapshot(lines.size, from)
+                    return@withLock cached.snapshot(lines.size, from, sampleLimit)
                 }
 
                 val fresh = Prefix(
@@ -286,11 +303,11 @@ internal class LogSnapshotScan private constructor(
                     firstTime = if (lines.isEmpty()) -1L else lines.first().dateAndTime,
                 )
 
-                val complete = extend(fresh, lines, spec, floorTime, sampleLimit)
+                val complete = extend(fresh, lines, spec, floorTime)
 
                 entry.prefix = if (complete) fresh else null
 
-                fresh.snapshot(lines.size, from)
+                fresh.snapshot(lines.size, from, sampleLimit)
             }
         }
 
@@ -328,25 +345,8 @@ internal class LogSnapshotScan private constructor(
             lines: List<LogLine>,
             spec: LogQuerySpec,
             floorTime: Long?,
-            sampleLimit: Int,
         ): Boolean {
             val startedAtNs = System.nanoTime()
-
-            if (sampleLimit > 0 && prefix.sampleIds.size < sampleLimit) {
-                val grown = LongArray(minOf(maxOf(sampleLimit, 16), MAX_MATCHED_ARRAY))
-
-                // A prefix that was created without a sample (log_stats) can be extended by a
-                // later call that wants one (search_and_stats): keep what was already collected
-                System.arraycopy(
-                    prefix.sampleIds,
-                    0,
-                    grown,
-                    0,
-                    minOf(prefix.sampled, prefix.sampleIds.size),
-                )
-
-                prefix.sampleIds = grown
-            }
 
             var position = prefix.upTo
 
@@ -391,11 +391,6 @@ internal class LogSnapshotScan private constructor(
                 prefix.ids[index] = line.id
                 prefix.matched = index + 1
 
-                if (sampleLimit > 0 && prefix.sampled < sampleLimit && prefix.sampled < prefix.sampleIds.size) {
-                    prefix.sampleIds[prefix.sampled] = line.id
-                    prefix.sampled++
-                }
-
                 prefix.levelCounts[line.level.ordinal]++
 
                 if (line.tag.isNotEmpty()) prefix.tags.merge(line.tag, 1) { a, b -> a + b }
@@ -421,7 +416,7 @@ internal class LogSnapshotScan private constructor(
             prefix.ids = prefix.ids.copyOf(size)
         }
 
-        private fun Prefix.snapshot(buffered: Int, start: Int): LogSnapshotScan = LogSnapshotScan(
+        private fun Prefix.snapshot(buffered: Int, start: Int, sampleLimit: Int): LogSnapshotScan = LogSnapshotScan(
             buffered = buffered,
             start = start,
             scanned = scanned,
@@ -437,7 +432,9 @@ internal class LogSnapshotScan private constructor(
             times = times,
             levels = levels,
             ids = ids,
-            sampleIds = sampleIds.copyOf(sampled),
+            // A prefix of `ids`: the matched ids are already collected in buffer order, so a
+            // separate sample array was a second copy of the same numbers plus a write per match
+            sampleIds = if (sampleLimit <= 0) EMPTY_IDS else ids.copyOfRange(0, minOf(sampleLimit, matched)),
             truncated = truncated,
         )
     }
@@ -445,3 +442,40 @@ internal class LogSnapshotScan private constructor(
 
 /** Levels that deserve to be surfaced by default: errors and fatals. */
 internal fun LogLevel.isProblem(): Boolean = this == LogLevel.ERROR || this == LogLevel.FATAL
+
+/**
+ * O(K log N) top-N selection over a histogram, shared by `log_stats` and `search_and_stats`.
+ *
+ * `search_and_stats` sorted every distinct tag it had seen (`sortedByDescending` over the whole
+ * map, twice per call); on a busy device that is tens of thousands of entries ordered to keep
+ * five.
+ */
+internal fun topEntries(map: Map<String, Int>, n: Int): List<Map.Entry<String, Int>> {
+    if (n <= 0 || map.isEmpty()) return emptyList()
+    if (map.size <= n) return map.entries.sortedByDescending { it.value }
+
+    val heap = java.util.PriorityQueue<Map.Entry<String, Int>>(n + 1, compareBy { it.value })
+
+    for (entry in map.entries) {
+        if (heap.size < n) {
+            heap.add(entry)
+        } else if (entry.value > heap.peek().value) {
+            heap.poll()
+            heap.add(entry)
+        }
+    }
+
+    return heap.toList().sortedByDescending { it.value }
+}
+
+/** The per-level histogram as `letter -> count`, only for the levels that were seen. */
+internal fun buildLevelCounts(counts: IntArray): Map<String, Int> {
+    val levels = LinkedHashMap<String, Int>(LogLevel.entries.size)
+
+    for (level in LogLevel.entries) {
+        val count = counts[level.ordinal]
+        if (count > 0) levels[level.letter] = count
+    }
+
+    return levels
+}

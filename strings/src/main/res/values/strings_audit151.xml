@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Accessibility names for the one-letter log level selectors (V/D/I/W/E/F/S) -->
+    <string name="log_level_verbose_name">Verbose level</string>
+    <string name="log_level_debug_name">Debug level</string>
+    <string name="log_level_info_name">Info level</string>
+    <string name="log_level_warning_name">Warning level</string>
+    <string name="log_level_error_name">Error level</string>
+    <string name="log_level_fatal_name">Fatal level</string>
+    <string name="log_level_silent_name">Silent level</string>
+</resources>

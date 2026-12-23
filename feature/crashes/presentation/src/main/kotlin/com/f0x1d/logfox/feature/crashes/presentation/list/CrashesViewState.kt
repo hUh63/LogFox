@@ -12,4 +12,19 @@ internal data class CrashesViewState(
 
     /** False while the first snapshot is still on its way: shows the progress, not the placeholder. */
     val loaded: Boolean,
+
+    /** The database answered with packages past the loaded window: the list can still grow. */
+    val hasMore: Boolean = false,
+
+    /** The next page of the crash list is on its way. */
+    val loadingMore: Boolean = false,
+
+    /** [hasMore] of the search results. */
+    val searchedHasMore: Boolean = false,
+
+    /** [loadingMore] of the search results. */
+    val searchedLoadingMore: Boolean = false,
+
+    /** [loaded] of the search results. */
+    val searchedLoaded: Boolean = false,
 )

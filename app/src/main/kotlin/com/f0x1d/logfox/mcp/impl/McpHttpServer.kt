@@ -3818,7 +3818,7 @@ internal class McpHttpServer(
         return estimate.coerceIn(512, MAX_JSON_PREALLOC_BYTES)
     }
 
-    /** Sum of the `content[].text` (and `structuredContent` text) sizes of one response envelope. */
+    /** Sum of the `content[].text` (and `structuredContent`) sizes of one response envelope. */
     private fun payloadBytesOf(envelope: JsonObject): Int {
         var estimate = 0
 
@@ -3839,7 +3839,59 @@ internal class McpHttpServer(
             }
         }
 
+        // structuredContent is a JSON *tree*, so its size is the sum of its scalars - not a
+        // string length. Ignoring it here is why every `/mcp` answer with a large structured
+        // payload (which is most of them) still started its buffer at 512 bytes and doubled its
+        // way up to half a megabyte, copying the whole response ~10 times. Measuring it exactly
+        // would mean serialising it twice; a node walk costs no allocation and this value only
+        // decides the buffer's initial capacity, so being a few bytes off is free.
+        envelope.get("structuredContent")?.let { structured ->
+            estimate += jsonTreeBytes(structured)
+        }
+
         return estimate
+    }
+
+    /**
+     * Rough serialised size of a JSON tree, without building a single string.
+     *
+     * Iterative on purpose: a response tree can be a few hundred thousand nodes deep in the worst
+     * case (`read_logs` with a big count) and recursion would put that on the stack.
+     */
+    private fun jsonTreeBytes(root: JsonElement): Int {
+        var total = 0
+
+        val stack = java.util.ArrayDeque<JsonElement>()
+        stack.addLast(root)
+
+        while (stack.isNotEmpty()) {
+            when (val element = stack.removeLast()) {
+                is JsonObject -> {
+                    total += 3 // { }
+
+                    for ((key, value) in element.entrySet()) {
+                        // "key": value,
+                        total += key.length + 5
+                        stack.addLast(value)
+                    }
+                }
+
+                is JsonArray -> {
+                    total += 3 // [ ]
+
+                    for (value in element) {
+                        total += 1 // ,
+                        stack.addLast(value)
+                    }
+                }
+
+                is JsonPrimitive -> total += if (element.isString) element.asString.length + 3 else 6
+                // JsonNull (and any future element type)
+                else -> total += 4
+            }
+        }
+
+        return total
     }
 
     private fun writeRawJson(
@@ -4444,6 +4496,7 @@ internal class McpHttpServer(
             "server_diagnostics",
             "dns_stats",
             "apk_review",
+            "apk_scan",
             "dex_classes",
             "dex_strings",
             "dex_api",

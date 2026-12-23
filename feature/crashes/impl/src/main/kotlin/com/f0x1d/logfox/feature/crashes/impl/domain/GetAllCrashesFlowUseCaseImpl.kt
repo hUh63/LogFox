@@ -22,6 +22,9 @@ internal class GetAllCrashesFlowUseCaseImpl @Inject constructor(
     override fun searchAsFlow(query: String, limit: Int): Flow<AppCrashesWindow> =
         crashesRepository.searchWindowAsFlow(query = query, limit = limit)
 
+    override fun byPackageAsFlow(packageName: String, limit: Int): Flow<AppCrashesWindow> =
+        crashesRepository.getByPackageWindowAsFlow(packageName = packageName, limit = limit)
+
     override suspend fun query(query: AppCrashesQuery): AppCrashesQueryResult =
         crashesRepository.query(query)
 }

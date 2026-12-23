@@ -251,6 +251,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/level_verbose_button"
+                        android:contentDescription="@string/log_level_verbose_name"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -266,6 +267,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/level_debug_button"
+                        android:contentDescription="@string/log_level_debug_name"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -281,6 +283,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/level_info_button"
+                        android:contentDescription="@string/log_level_info_name"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -296,6 +299,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/level_warning_button"
+                        android:contentDescription="@string/log_level_warning_name"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -311,6 +315,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/level_error_button"
+                        android:contentDescription="@string/log_level_error_name"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -326,6 +331,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/level_fatal_button"
+                        android:contentDescription="@string/log_level_fatal_name"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
@@ -341,6 +347,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/level_silent_button"
+                        android:contentDescription="@string/log_level_silent_name"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"

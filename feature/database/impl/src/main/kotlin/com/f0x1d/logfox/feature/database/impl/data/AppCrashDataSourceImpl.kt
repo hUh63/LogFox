@@ -30,6 +30,17 @@ internal class AppCrashDataSourceImpl @Inject constructor(
     override fun getAllByPackageAsFlow(packageName: String, deleted: Boolean): Flow<List<AppCrashEntity>> =
         dao.getAllByPackageAsFlow(packageName, deleted).map { list -> list.map { it.toData() } }
 
+    override fun getByPackageWindowAsFlow(
+        packageName: String,
+        limit: Int,
+        deleted: Boolean,
+    ): Flow<List<AppCrashEntity>> =
+        dao.getByPackageWindowAsFlow(
+            packageName = packageName,
+            limit = limit.coerceAtLeast(1),
+            deleted = deleted,
+        ).map { list -> list.map { it.toData() } }
+
     override fun getGroupsAsFlow(deleted: Boolean): Flow<List<AppCrashGroupEntity>> =
         dao.getGroupsAsFlow(deleted).map { rows -> rows.map { AppCrashGroupEntity(it.crash.toData(), it.crashCount) } }
 

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Virtual display, round 9: the log window says when app filters are narrowing it -->
+    <string name="virtual_display_logs_filters_count">%1$d filters</string>
+</resources>

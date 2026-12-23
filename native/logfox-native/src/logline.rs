@@ -1,0 +1,494 @@
+//! Port of `feature/logging/impl/.../data/LogLineFastParser.kt`.
+//!
+//! The Kotlin parser walks one line of `logcat -v uid -v epoch` output once and cuts the fields
+//! it needs:
+//!
+//! ```text
+//! 1701850000.123456789 10234 1234 5678 I Tag: message
+//! ```
+//!
+//! It is deliberately strict - exactly ten epoch digits, one-or-more spaces, `\S+` uid, numeric
+//! pid/tid, a level letter and a `tag: content` tail - and returns null for anything else so the
+//! caller falls back to the regex parsers. That contract is reproduced here unit for unit: the
+//! same `MIN_LINE_LENGTH`, the same `MAX_UID_LENGTH` / `MAX_NUMBER_LENGTH` / fraction rules, the
+//! same "trim the logcat padding off the tag" rule and the same level letters.
+//!
+//! Instead of building six `String`s per line this returns the *slices* of the fields, so one
+//! JNI call can parse a whole buffer and the caller only materialises the substrings it needs.
+
+/// Ten epoch digits, a fraction of at most nine digits, `\S+` uid, numeric pid/tid.
+const EPOCH_DIGITS: usize = 10;
+const MAX_FRACTION_DIGITS: usize = 9;
+const MAX_UID_LENGTH: usize = 32;
+const MAX_NUMBER_LENGTH: usize = 10;
+const MIN_LINE_LENGTH: usize = 20;
+
+/// Levels, as the index of `LogLevel` in the Kotlin enum order used by the bridge:
+/// `VERBOSE, DEBUG, INFO, WARNING, ERROR, FATAL, SILENT`.
+/// `A` (ASSERT) has no enum entry and is reported as FATAL, exactly like the Kotlin parser.
+pub const LEVEL_VERBOSE: u8 = 0;
+pub const LEVEL_DEBUG: u8 = 1;
+pub const LEVEL_INFO: u8 = 2;
+pub const LEVEL_WARNING: u8 = 3;
+pub const LEVEL_ERROR: u8 = 4;
+pub const LEVEL_FATAL: u8 = 5;
+pub const LEVEL_SILENT: u8 = 6;
+
+/// A field of the line: `(start, len)` code units into the line that was parsed.
+pub type Slice = (u32, u32);
+
+/// The fields of one parsed line. Everything is a slice of the input: no allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedLine {
+    pub date_and_time: i64,
+    pub uid: Slice,
+    pub pid: Slice,
+    pub tid: Slice,
+    pub level: u8,
+    pub tag: Slice,
+    pub content: Slice,
+}
+
+#[inline]
+fn is_space(unit: u16) -> bool {
+    unit == b' ' as u16
+}
+
+#[inline]
+fn is_digit(unit: u16) -> bool {
+    (b'0' as u16..=b'9' as u16).contains(&unit)
+}
+
+#[inline]
+fn is_whitespace(unit: u16) -> bool {
+    if unit < 128 {
+        (unit as u8).is_ascii_whitespace()
+    } else {
+        char::from_u32(unit as u32)
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false)
+    }
+}
+
+/// Skips one or more spaces; `None` when there is no space or the line ends - the same
+/// `indexAfterSpaces` the Kotlin parser uses (a single space is required, more are eaten, the
+/// end of the line is a rejection rather than a valid position).
+fn index_after_spaces(line: &[u16], from: usize) -> Option<usize> {
+    if from >= line.len() || !is_space(line[from]) {
+        return None;
+    }
+
+    let mut index = from;
+
+    while index < line.len() && is_space(line[index]) {
+        index += 1;
+    }
+
+    if index < line.len() {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Index right after a run of 1..10 digits, or `None` when there is none.
+fn number_end(line: &[u16], from: usize) -> Option<usize> {
+    if from >= line.len() {
+        return None;
+    }
+
+    let mut index = from;
+
+    while index < line.len() && is_digit(line[index]) {
+        index += 1;
+
+        if index - from > MAX_NUMBER_LENGTH {
+            return None;
+        }
+    }
+
+    if index == from {
+        None
+    } else {
+        Some(index)
+    }
+}
+
+fn level_of(unit: u16) -> Option<u8> {
+    if unit >= 128 {
+        return None;
+    }
+
+    match unit as u8 as char {
+        'V' => Some(LEVEL_VERBOSE),
+        'D' => Some(LEVEL_DEBUG),
+        'I' => Some(LEVEL_INFO),
+        'W' => Some(LEVEL_WARNING),
+        'E' => Some(LEVEL_ERROR),
+        'F' => Some(LEVEL_FATAL),
+        'S' => Some(LEVEL_SILENT),
+        // ASSERT has no enum entry; it is at least as severe as FATAL
+        'A' => Some(LEVEL_FATAL),
+        _ => None,
+    }
+}
+
+/// Parses one line (UTF-16 code units). `None` means "not this format" and the caller keeps its
+/// own fallback, exactly like the Kotlin object.
+pub fn parse_line(line: &[u16]) -> Option<ParsedLine> {
+    let length = line.len();
+
+    if length < MIN_LINE_LENGTH {
+        return None;
+    }
+
+    let mut index = 0usize;
+
+    // ---- epoch seconds: exactly ten digits ------------------------------------------
+    let mut seconds: i64 = 0;
+
+    for _ in 0..EPOCH_DIGITS {
+        if index >= length {
+            return None;
+        }
+
+        if !is_digit(line[index]) {
+            return None;
+        }
+
+        seconds = seconds * 10 + (line[index] - b'0' as u16) as i64;
+        index += 1;
+    }
+
+    // ---- optional fraction, first three digits are milliseconds ----------------------
+    let mut millis: i64 = 0;
+
+    if index < length && line[index] == b'.' as u16 {
+        index += 1;
+
+        let mut fraction_digits = 0usize;
+
+        while fraction_digits < MAX_FRACTION_DIGITS && index < length {
+            if !is_digit(line[index]) {
+                break;
+            }
+
+            if fraction_digits < 3 {
+                millis = millis * 10 + (line[index] - b'0' as u16) as i64;
+            }
+
+            fraction_digits += 1;
+            index += 1;
+        }
+
+        if fraction_digits == 0 {
+            return None;
+        }
+
+        // ".5" is 500 ms, not 5 ms
+        for _ in 0..3usize.saturating_sub(fraction_digits.min(3)) {
+            millis *= 10;
+        }
+    }
+
+    // ---- uid -------------------------------------------------------------------------
+    index = index_after_spaces(line, index)?;
+
+    let uid_start = index;
+
+    while index < length && !is_space(line[index]) {
+        index += 1;
+
+        if index - uid_start > MAX_UID_LENGTH {
+            return None;
+        }
+    }
+
+    if index == uid_start {
+        return None;
+    }
+
+    let uid = (uid_start as u32, (index - uid_start) as u32);
+
+    // ---- pid / tid -------------------------------------------------------------------
+    index = index_after_spaces(line, index)?;
+
+    let pid_end = number_end(line, index)?;
+    let pid = (index as u32, (pid_end - index) as u32);
+    index = pid_end;
+
+    index = index_after_spaces(line, index)?;
+
+    let tid_end = number_end(line, index)?;
+    let tid = (index as u32, (tid_end - index) as u32);
+    index = tid_end;
+
+    // ---- level -----------------------------------------------------------------------
+    index = index_after_spaces(line, index)?;
+
+    if index >= length {
+        return None;
+    }
+
+    let level = level_of(line[index])?;
+    index += 1;
+
+    // ---- tag: content ----------------------------------------------------------------
+    index = index_after_spaces(line, index)?;
+
+    let colon = line[index..].iter().position(|unit| *unit == b':' as u16)? + index;
+
+    // `(.+?)` needs at least one character before the colon
+    if colon <= index {
+        return None;
+    }
+
+    // logcat pads the tag to 8 characters ("Tag     : ..."), and the regex path trims it
+    let mut tag_len = colon - index;
+
+    while tag_len > 0 && is_whitespace(line[index + tag_len - 1]) {
+        tag_len -= 1;
+    }
+
+    let tag = (index as u32, tag_len as u32);
+
+    let mut content_start = colon + 1;
+
+    // The spec has `: ` with a single optional space
+    if content_start < length && is_space(line[content_start]) {
+        content_start += 1;
+    }
+
+    let content = if content_start < length {
+        (content_start as u32, (length - content_start) as u32)
+    } else {
+        (length as u32, 0)
+    };
+
+    Some(ParsedLine {
+        date_and_time: seconds * 1000 + millis,
+        uid,
+        pid,
+        tid,
+        level,
+        tag,
+        content,
+    })
+}
+
+/// Number of `i64` slots one line occupies in the flat array the JNI entry point returns.
+pub const RECORD_STRIDE: usize = 12;
+
+/// Writes one parsed line into a flat record, or a single `-1` marker when the line is not this
+/// format. A flat array keeps the JNI side to one allocation for the whole buffer.
+pub fn write_record(line: &[u16], out: &mut Vec<i64>) {
+    match parse_line(line) {
+        Some(parsed) => {
+            out.push(parsed.date_and_time);
+            out.push(parsed.uid.0 as i64);
+            out.push(parsed.uid.1 as i64);
+            out.push(parsed.pid.0 as i64);
+            out.push(parsed.pid.1 as i64);
+            out.push(parsed.tid.0 as i64);
+            out.push(parsed.tid.1 as i64);
+            out.push(parsed.level as i64);
+            out.push(parsed.tag.0 as i64);
+            out.push(parsed.tag.1 as i64);
+            out.push(parsed.content.0 as i64);
+            out.push(parsed.content.1 as i64);
+        }
+
+        None => {
+            out.push(-1);
+            out.resize(out.len() + RECORD_STRIDE - 1, 0);
+        }
+    }
+}
+
+/// Parses every line of a `\n`-joined buffer into flat records (see [`RECORD_STRIDE`]).
+pub fn parse_lines(units: &[u16]) -> Vec<i64> {
+    let mut out = Vec::new();
+
+    parse_lines_into(units, &mut out);
+
+    out
+}
+
+/// Same as [`parse_lines`], appending into a reusable buffer.
+pub fn parse_lines_into(units: &[u16], out: &mut Vec<i64>) {
+    out.clear();
+    out.reserve(units.len() / 16 * RECORD_STRIDE + RECORD_STRIDE);
+
+    for line in lines(units) {
+        write_record(line, out);
+    }
+}
+
+/// Iterates the lines of a buffer split on `\n`; a trailing newline does not produce an extra
+/// line. Borrowing the slices instead of collecting them keeps a whole-buffer scan allocation
+/// free (a `Vec` of 60 000 line slices would be ~1 MB of garbage per call).
+pub fn lines(units: &[u16]) -> Lines<'_> {
+    Lines {
+        units,
+        start: 0,
+        done: false,
+    }
+}
+
+pub struct Lines<'a> {
+    units: &'a [u16],
+    start: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a [u16];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+
+        let units = self.units;
+
+        if self.start > units.len() {
+            self.done = true;
+            return None;
+        }
+
+        match units[self.start..].iter().position(|unit| *unit == b'\n' as u16) {
+            Some(offset) => {
+                let line = &units[self.start..self.start + offset];
+
+                self.start += offset + 1;
+
+                Some(line)
+            }
+
+            None => {
+                self.done = true;
+
+                if self.start < units.len() {
+                    Some(&units[self.start..])
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Splits on `\n`; a trailing newline does not produce an extra line.
+pub fn split(units: &[u16]) -> Vec<&[u16]> {
+    lines(units).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Option<ParsedLine> {
+        let units: Vec<u16> = line.encode_utf16().collect();
+
+        parse_line(&units)
+    }
+
+    fn slice(line: &str, field: Slice) -> String {
+        let units: Vec<u16> = line.encode_utf16().collect();
+
+        String::from_utf16(&units[field.0 as usize..(field.0 + field.1) as usize]).unwrap()
+    }
+
+    #[test]
+    fn parses_a_standard_epoch_line() {
+        let line = "1701850000.123456789 10234 1234 5678 I Tag: message";
+        let parsed = parse(line).expect("parses");
+
+        assert_eq!(parsed.date_and_time, 1701850000123);
+        assert_eq!(slice(line, parsed.uid), "10234");
+        assert_eq!(slice(line, parsed.pid), "1234");
+        assert_eq!(slice(line, parsed.tid), "5678");
+        assert_eq!(parsed.level, LEVEL_INFO);
+        assert_eq!(slice(line, parsed.tag), "Tag");
+        assert_eq!(slice(line, parsed.content), "message");
+    }
+
+    #[test]
+    fn parses_a_line_without_a_fraction() {
+        let parsed = parse("1701850000 10234 1234 5678 E Foo: crash").expect("parses");
+
+        assert_eq!(parsed.date_and_time, 1701850000000);
+        assert_eq!(parsed.level, LEVEL_ERROR);
+    }
+
+    #[test]
+    fn fraction_is_right_padded_to_milliseconds() {
+        let at = |line: &str| parse(line).map(|parsed| parsed.date_and_time);
+
+        assert_eq!(at("1701850000.5 1 1 1 I T: x"), Some(1701850000500));
+        assert_eq!(at("1701850000.05 1 1 1 I T: x"), Some(1701850000050));
+        assert_eq!(at("1701850000.123456789 1 1 1 I T: x"), Some(1701850000123));
+        assert_eq!(at("1701850000. 1 1 1 I T: x"), None);
+    }
+
+    #[test]
+    fn tag_keeps_inner_spaces_and_drops_the_padding() {
+        let line = "1701850000.1 1 1 1 W My Tag: boom";
+
+        assert_eq!(slice(line, parse(line).unwrap().tag), "My Tag");
+
+        let padded = "1701850000.1 1 1 1 W Tag     : message";
+
+        assert_eq!(slice(padded, parse(padded).unwrap().tag), "Tag");
+        assert_eq!(slice(padded, parse(padded).unwrap().content), "message");
+    }
+
+    #[test]
+    fn empty_content_is_allowed() {
+        let line = "1701850000 1 1 1 I T:";
+        let parsed = parse(line).expect("parses");
+
+        assert_eq!(slice(line, parsed.content), "");
+    }
+
+    #[test]
+    fn named_uid_is_parsed() {
+        let line = "1701850000.1 u0_a123 1000 1000 D ActivityManager: x";
+        let parsed = parse(line).expect("parses");
+
+        assert_eq!(slice(line, parsed.uid), "u0_a123");
+        assert_eq!(slice(line, parsed.pid), "1000");
+    }
+
+    #[test]
+    fn assert_level_maps_to_fatal() {
+        assert_eq!(
+            parse("1701850000 1 1 1 A T: x").unwrap().level,
+            LEVEL_FATAL
+        );
+    }
+
+    #[test]
+    fn rejects_non_log_lines() {
+        assert!(parse("--------- beginning of main").is_none());
+        assert!(parse("    at com.example.Thing.run(Thing.kt:12)").is_none());
+        assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn rejects_the_legacy_threadtime_format() {
+        assert!(parse("01-01 12:34:56.789  1234  5678 I Tag     : message").is_none());
+    }
+
+    #[test]
+    fn batch_records_mark_the_lines_it_cannot_parse() {
+        let text = "1701850000 1 1 1 I T: x\n--------- beginning of main\n1701850000 1 1 1 E T: y";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let records = parse_lines(&units);
+
+        assert_eq!(records.len(), 3 * RECORD_STRIDE);
+        assert!(records[0] > 0);
+        assert_eq!(records[RECORD_STRIDE], -1);
+        assert!(records[2 * RECORD_STRIDE] > 0);
+    }
+}

@@ -1,11 +1,11 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
-import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
@@ -13,8 +13,6 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.util.Locale
@@ -134,6 +132,8 @@ class SearchAndStatsTool(
                 )
             },
         )
+
+        addSourceFilterSchema()
     }
 
     override val outputSchema: JsonObject = objectSchema(
@@ -187,70 +187,40 @@ class SearchAndStatsTool(
             val start = resolved.first
             cursorReset = resolved.second
 
-            val levelCounts = IntArray(LogLevel.entries.size)
-            val tags = HashMap<String, Int>()
-            val packages = HashMap<String, Int>()
-            val errors = ArrayDeque<LogLine>(maxOf(1, errorLimit))
+            // The same incremental scan log_stats and log_timeline share. This tool used to run a
+            // private full-buffer pass of its own, so the usual triage chain (search_and_stats ->
+            // log_stats -> log_timeline) walked 60 000 lines three times per question and no tool
+            // could reuse another's result. One prefix now serves all three.
+            val scan = LogSnapshotScan.of(lines, start, spec, sampleLimit = sampleLimit)
 
             val sample = StringBuilder(minOf(sampleLimit * 120, 8 * 1024))
 
-            var scanned = 0
-            var matched = 0
-            var sampled = 0
-            var newestId: Long? = null
-            var oldestId: Long? = null
+            // The sample ids are a prefix of the scan's matched ids, so each sample line is looked
+            // up with one binary search instead of being collected during the scan
+            for (id in scan.sampleIds) {
+                val line = lines.getOrNull(lines.indexOfLogId(id)) ?: continue
 
-            for (position in start until lines.size) {
-                // Cancellation is checked between batches: this scan runs a regex per line over
-                // up to 60 000 lines and used to ignore a cancelled call to the very end
-                if ((position and CANCEL_CHECK_MASK) == 0) currentCoroutineContext().ensureActive()
+                if (sample.isNotEmpty()) sample.append('\n')
 
-                val line = lines[position]
-
-                scanned++
-
-                if (!spec.matches(line)) continue
-
-                matched++
-
-                if (newestId == null) oldestId = line.id
-                newestId = line.id
-
-                levelCounts[line.level.ordinal]++
-
-                if (line.tag.isNotEmpty()) tags.merge(line.tag, 1) { a, b -> a + b }
-
-                val packageName = line.packageName
-                if (!packageName.isNullOrEmpty()) packages.merge(packageName, 1) { a, b -> a + b }
-
-                if (line.level == LogLevel.ERROR || line.level == LogLevel.FATAL) {
-                    if (errorLimit > 0) {
-                        errors.addLast(line)
-                        if (errors.size > errorLimit) errors.removeFirst()
-                    }
-                }
-
-                if (sampled < sampleLimit) {
-                    McpLogLine.appendId(sample, line.id)
-                    sample.append('[').append(line.level.letter).append("] ")
-                    if (line.tag.isNotEmpty()) sample.append(line.tag).append(": ")
-                    sample.append(line.content).append('\n')
-                    sampled++
-                }
+                McpLogLine.appendId(sample, line.id)
+                sample.append('[').append(line.level.letter).append("] ")
+                if (line.tag.isNotEmpty()) sample.append(line.tag).append(": ")
+                sample.append(line.content)
             }
 
             ScanResult(
-                buffered = lines.size,
-                scanned = scanned,
-                matched = matched,
-                newestId = newestId,
-                oldestId = oldestId,
-                levels = buildLevelCounts(levelCounts),
-                tags = topEntries(tags, topLimit),
-                packages = topEntries(packages, topLimit),
-                errors = errors.toList(),
-                sample = sample.toString().trimEnd('\n'),
-                sampleTruncated = matched > sampled,
+                buffered = scan.buffered,
+                scanned = scan.scanned,
+                matched = scan.matched,
+                newestId = scan.newestId,
+                oldestId = scan.oldestId,
+                levels = buildLevelCounts(scan.levelCounts),
+                tags = topEntries(scan.tags, topLimit),
+                packages = topEntries(scan.packages, topLimit),
+                errors = if (errorLimit == 0) emptyList() else scan.errorLines.takeLast(errorLimit),
+                sample = sample.toString(),
+                sampleTruncated = scan.matched > scan.sampleIds.size,
+                truncated = scan.truncated,
             )
         }
 
@@ -266,6 +236,8 @@ class SearchAndStatsTool(
             result.newestId?.let { addProperty("newest_id", it) }
             result.oldestId?.let { addProperty("oldest_id", it) }
             addProperty("sample_truncated", result.sampleTruncated)
+            // The shared scan has a hard cap on rows it will look at; a partial answer must say so
+            if (result.truncated) addProperty("truncated", true)
 
             add(
                 "levels",
@@ -317,17 +289,19 @@ class SearchAndStatsTool(
             append("scanned=").append(result.scanned)
             append(" matched=").append(result.matched)
             append(" buffered=").append(result.buffered)
-            append(" (").append(spec.describe()).append(")\n")
+            append(" (").append(spec.describe()).append(')')
+            if (result.truncated) append(" truncated=true (only part of the window was scanned)")
+            append('\n')
 
             val levels = result.levels.filterValues { it > 0 }.entries.joinToString(" ") { "${it.key}=${it.value}" }
             if (levels.isNotEmpty()) append("levels: ").append(levels).append('\n')
 
             if (result.tags.isNotEmpty()) {
-                append("top_tags: ").append(result.tags.joinToString(", ") { "${it.first}(${it.second})" }).append('\n')
+                append("top_tags: ").append(result.tags.joinToString(", ") { "${it.key}(${it.value})" }).append('\n')
             }
 
             if (result.packages.isNotEmpty()) {
-                append("top_packages: ").append(result.packages.joinToString(", ") { "${it.first}(${it.second})" }).append('\n')
+                append("top_packages: ").append(result.packages.joinToString(", ") { "${it.key}(${it.value})" }).append('\n')
             }
 
             if (result.errors.isNotEmpty()) {
@@ -356,36 +330,16 @@ class SearchAndStatsTool(
         val newestId: Long?,
         val oldestId: Long?,
         val levels: Map<String, Int>,
-        val tags: List<Pair<String, Int>>,
-        val packages: List<Pair<String, Int>>,
+        val tags: List<Map.Entry<String, Int>>,
+        val packages: List<Map.Entry<String, Int>>,
         val errors: List<LogLine>,
         val sample: String,
         val sampleTruncated: Boolean,
+        /** The shared scan stopped early; the numbers describe what it managed to look at. */
+        val truncated: Boolean,
     )
 
-    private fun topEntries(map: Map<String, Int>, n: Int): List<Pair<String, Int>> =
-        map.entries
-            .asSequence()
-            .sortedByDescending { it.value }
-            .take(n)
-            .map { it.key to it.value }
-            .toList()
-
-    private fun buildLevelCounts(counts: IntArray): Map<String, Int> {
-        val levels = LinkedHashMap<String, Int>(LogLevel.entries.size)
-
-        for (level in LogLevel.entries) {
-            val count = counts[level.ordinal]
-            if (count > 0) levels[level.letter] = count
-        }
-
-        return levels
-    }
-
     private companion object {
-        /** Lines between two cancellation checks (a mask: 2048). */
-        const val CANCEL_CHECK_MASK = 2047
-
         const val DEFAULT_SAMPLE = 20
         const val MAX_SAMPLE = 100
         const val DEFAULT_ERRORS = 5

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Crash list paging footer: the end of the list asks the database for the next page -->
+    <string name="crashes_load_more">Load more</string>
+    <string name="crashes_loading_more">Loading…</string>
+</resources>

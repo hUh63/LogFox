@@ -316,6 +316,8 @@ class VirtualDisplayTool(
         "message" to prop("string"),
         "log_window" to prop("boolean"),
         "log_window_unknown" to prop("boolean"),
+        // why the last start attempt failed (status only answers it while nothing is running)
+        "host_failure" to prop("string"),
         "log_recording" to prop("boolean"),
         "step_recording" to prop("boolean"),
         "outcome" to prop("string"),
@@ -466,10 +468,16 @@ class VirtualDisplayTool(
         val logRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
         val stepRecording = runCatching { recorder.isRecording() }.getOrDefault(false)
 
+        // Why the last start failed, so a client polling status can report it without trying
+        // another start. Only meaningful while nothing is running: a start that succeeded cleared
+        // it, but a stale value must never be shown next to a live display.
+        val hostFailure = if (displayId == null) state.hostFailure else null
+
         return ToolResult.text(
             "virtual display: $stateText (log window $windowState, Shizuku $shizuku" +
                 (if (logRecording) ", log recording on" else "") +
-                (if (stepRecording) ", step recording on" else "") + ")",
+                (if (stepRecording) ", step recording on" else "") +
+                (hostFailure?.let { ", last start failed: $it" } ?: "") + ")",
             JsonObject().apply {
                 addProperty("action", "status")
                 addProperty("supported", supported)
@@ -479,6 +487,7 @@ class VirtualDisplayTool(
                 if (windowUnknown) addProperty("log_window_unknown", true)
                 addProperty("log_recording", logRecording)
                 addProperty("step_recording", stepRecording)
+                hostFailure?.let { addProperty("host_failure", it) }
             },
         )
     }

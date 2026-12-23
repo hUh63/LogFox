@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 虚拟显示 第九轮：日志窗口说明当前被过滤 -->
+    <string name="virtual_display_logs_filters_count">%1$d 个过滤器</string>
+</resources>

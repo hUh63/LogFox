@@ -61,6 +61,27 @@ internal fun List<LogLine>.firstIndexAtOrAfter(timeMs: Long): Int {
 }
 
 /**
+ * Index of the first line whose timestamp is `> [timeMs]` (the exclusive twin of
+ * [firstIndexAtOrAfter]), assuming non-decreasing timestamps.
+ *
+ * `to_ms` used to be a per-line predicate only, so a "what happened between T1 and T2" read
+ * still walked every newer line in the buffer to reject it one at a time. Returns `size` when
+ * every line is at or before [timeMs].
+ */
+internal fun List<LogLine>.firstIndexAfterTime(timeMs: Long): Int {
+    var low = 0
+    var high = size
+
+    while (low < high) {
+        val middle = (low + high) ushr 1
+
+        if (this[middle].dateAndTime <= timeMs) low = middle + 1 else high = middle
+    }
+
+    return low
+}
+
+/**
  * Resolves a `since_id` cursor against this buffer.
  *
  * Returns the index of the first line newer than [sinceId] and whether the cursor is stale.

@@ -38,6 +38,33 @@ internal class CrashesRepositoryImpl @Inject constructor(
         .distinctUntilChanged()
         .flowOn(ioDispatcher)
 
+    /**
+     * Windowed read of one package's crashes.
+     *
+     * Same contract as [getGroupsWindowAsFlow]: one row more than asked for is what turns
+     * `LIMIT` into "page + has more", so the per-app screen never counts the package's crashes
+     * to find out whether the list can grow. No `distinctUntilChanged` on purpose - an emission
+     * is what clears the screen's "loading more" flag.
+     */
+    override fun getByPackageWindowAsFlow(packageName: String, limit: Int): Flow<AppCrashesWindow> {
+        val wanted = limit.coerceAtLeast(1)
+
+        return appCrashDataSource.getByPackageWindowAsFlow(packageName = packageName, limit = wanted + 1)
+            .map { rows ->
+                val hasMore = rows.size > wanted
+
+                AppCrashesWindow(
+                    // A window snapshot is never merged with an older one: every emission is
+                    // one query over a primary key, so the same crash cannot appear twice
+                    crashes = (if (hasMore) rows.take(wanted) else rows)
+                        .distinctBy { row -> row.id }
+                        .map { it.toDomainModel() },
+                    hasMore = hasMore,
+                )
+            }
+            .flowOn(ioDispatcher)
+    }
+
     override fun getGroupsAsFlow(): Flow<List<AppCrashesCount>> =
         appCrashDataSource.getGroupsAsFlow()
             .map { groups ->

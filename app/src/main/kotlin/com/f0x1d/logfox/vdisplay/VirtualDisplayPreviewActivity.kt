@@ -320,6 +320,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         binding.previewImage.setImageDrawable(null)
 
         synchronized(decodeLock) {
+            // The view no longer draws them: release the decoded frames now instead of leaving
+            // two full-size bitmaps (several MB each) for the GC to find later.
+            decodeBuffers.forEach { bitmap -> bitmap?.recycle() }
             decodeBuffers.fill(null)
             decodeBufferIndex = 0
         }
@@ -752,6 +755,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private suspend fun displayFrame(bitmap: Bitmap) {
+        // A frame decoded on Dispatchers.Default can arrive after onDestroy already released the
+        // decode buffers: handing a recycled bitmap to the ImageView would crash on the next draw.
+        if (isFinishing || isDestroyed || bitmap.isRecycled) return
+
         frameWidth = bitmap.width
         frameHeight = bitmap.height
         hasFrame = true

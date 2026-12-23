@@ -54,6 +54,13 @@ internal class CrashesViewStateMapper @Inject constructor(
             sortInReversedOrder = state.sortInReversedOrder,
             query = state.query,
             loaded = state.loaded,
+            // Paging flags are scalars: they cost nothing to pass through, and the list caches
+            // above stay valid for them (a new page is a new source list, which invalidates it)
+            hasMore = state.hasMore,
+            loadingMore = state.loadingMore,
+            searchedHasMore = state.searchedHasMore,
+            searchedLoadingMore = state.searchedLoadingMore,
+            searchedLoaded = state.searchedLoaded,
         )
     }
 

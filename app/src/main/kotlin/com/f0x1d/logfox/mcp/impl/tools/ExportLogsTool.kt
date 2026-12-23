@@ -14,8 +14,11 @@ import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.lowerBound
 import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
+import com.f0x1d.logfox.mcp.impl.upperBound
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
@@ -178,6 +181,8 @@ class ExportLogsTool(
                 )
             },
         )
+
+        addSourceFilterSchema()
     }
 
     override val outputSchema: JsonObject = objectSchema(
@@ -454,7 +459,13 @@ class ExportLogsTool(
         var truncated = false
         var lastId: Long? = null
 
-        for (position in start until lines.size) {
+        // A time range is a window in a time-ordered buffer: binary-search it instead of
+        // rejecting every older line one at a time (the counter below uses the same bounds, so
+        // the rows announced in the CSV/JSON header still match the rows written)
+        val lower = spec.lowerBound(lines, start)
+        val upperExclusive = spec.upperBound(lines)
+
+        for (position in lower until upperExclusive) {
             val line = lines[position]
 
             scanned++
@@ -494,7 +505,11 @@ class ExportLogsTool(
     private fun countRows(lines: List<LogLine>, start: Int, count: Int, spec: LogQuerySpec): Int {
         var total = 0
 
-        for (position in start until lines.size) {
+        // Same bounds as [writeRecords]: the header must announce exactly the rows written
+        val lower = spec.lowerBound(lines, start)
+        val upperExclusive = spec.upperBound(lines)
+
+        for (position in lower until upperExclusive) {
             if (!spec.matches(lines[position])) continue
 
             if (total >= count) break

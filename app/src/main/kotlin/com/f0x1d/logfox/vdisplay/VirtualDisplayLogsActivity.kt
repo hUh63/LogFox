@@ -97,6 +97,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
      */
     private var latestLines: List<LogLine> = emptyList()
     private var pendingRenderJob: Job? = null
+
+    /** Set when lines arrived while a render was in flight, so that render must run once more. */
+    private var renderDirty = false
     private var lastRenderAt = 0L
     private var lastStatusText: String? = null
 
@@ -453,7 +456,15 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             return
         }
 
-        if (pendingRenderJob?.isActive == true) return
+        if (pendingRenderJob?.isActive == true) {
+            // A render is already running and has read its snapshot: the lines that just arrived
+            // stay unrendered until some later emission happens to schedule another render - a
+            // producer that goes quiet (logcat idle, recording stopped) left the window frozen
+            // one update behind. Remember that the picture on screen is stale.
+            renderDirty = true
+
+            return
+        }
 
         pendingRenderJob = lifecycleScope.launch {
             delay((MIN_RENDER_INTERVAL_MS - since).coerceAtLeast(0L))
@@ -471,24 +482,40 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
      * scroll. The adapter work itself stays on the main thread.
      */
     private suspend fun renderAsync() {
-        val lines = latestLines
+        var round = 0
 
-        val visible = withContext(Dispatchers.Default) { visibleLines(lines) }
+        while (true) {
+            renderDirty = false
+            val lines = latestLines
 
-        if (isFinishing || isDestroyed) return
+            val visible = withContext(Dispatchers.Default) { visibleLines(lines) }
 
-        val result = linesAdapter.submit(visible)
+            if (isFinishing || isDestroyed) return
 
-        // renderAsync() runs ~5x/s: setting the same text still triggers a measure/layout pass
-        val status = describeFilter(result.count)
-        if (status != lastStatusText) {
-            lastStatusText = status
-            statusView.text = status
-        }
+            val result = linesAdapter.submit(visible)
 
-        if (result.appended) {
-            // Following the tail is the only useful behaviour on a display nobody can scroll
-            listView.scrollToPosition(linesAdapter.itemCount - 1)
+            // renderAsync() runs ~5x/s: setting the same text still triggers a measure/layout pass
+            val status = describeFilter(result.count)
+            if (status != lastStatusText) {
+                lastStatusText = status
+                statusView.text = status
+            }
+
+            if (result.appended) {
+                // Following the tail is the only useful behaviour on a display nobody can scroll
+                listView.scrollToPosition(linesAdapter.itemCount - 1)
+            }
+
+            round++
+
+            // Lines arrived while this render was in flight, so its snapshot is already stale: one
+            // more pass shows them now instead of waiting for the producer to emit again. Bounded
+            // - a producer faster than the renderer must not keep this loop spinning; the next
+            // emission schedules the following render anyway.
+            if (!renderDirty || round >= MAX_CATCH_UP_ROUNDS) return
+
+            delay(MIN_RENDER_INTERVAL_MS)
+            lastRenderAt = SystemClock.uptimeMillis()
         }
     }
 
@@ -553,6 +580,13 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         }
 
         query?.let { append(" · ").append('"').append(it).append('"') }
+
+        // The window can hide most of the buffer (excluded tags/packages, include-only filters)
+        // without saying so; a filtered view with no indication looks like "logcat stopped".
+        if (enabledFilters.isNotEmpty()) {
+            append(" · ")
+            append(getString(Strings.virtual_display_logs_filters_count, enabledFilters.size))
+        }
 
         if (recordingActive) append(" · ● REC")
     }
@@ -766,6 +800,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         /** At most five list refreshes a second, whatever logcat's rate is. */
         const val MIN_RENDER_INTERVAL_MS = 200L
+
+        /** Extra passes one render may make to show lines that arrived while it was in flight. */
+        const val MAX_CATCH_UP_ROUNDS = 2
 
         /** Pause before re-subscribing a failed flow, so a hard failure cannot spin. */
         const val RESUBSCRIBE_DELAY_MS = 1_000L

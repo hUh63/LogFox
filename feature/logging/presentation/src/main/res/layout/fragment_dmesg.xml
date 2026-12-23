@@ -30,9 +30,9 @@
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingLeft="15dp"
+            android:paddingStart="15dp"
             android:paddingTop="8dp"
-            android:paddingRight="15dp">
+            android:paddingEnd="15dp">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/refresh_button"
@@ -70,8 +70,8 @@
         <HorizontalScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingLeft="15dp"
-            android:paddingRight="15dp"
+            android:paddingStart="15dp"
+            android:paddingEnd="15dp"
             android:scrollbars="none">
 
             <LinearLayout
@@ -81,6 +81,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/level_v"
+                    android:contentDescription="@string/log_level_verbose_name"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -89,6 +90,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/level_d"
+                    android:contentDescription="@string/log_level_debug_name"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -97,6 +99,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/level_i"
+                    android:contentDescription="@string/log_level_info_name"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -105,6 +108,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/level_w"
+                    android:contentDescription="@string/log_level_warning_name"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -113,6 +117,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/level_e"
+                    android:contentDescription="@string/log_level_error_name"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -121,6 +126,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/level_f"
+                    android:contentDescription="@string/log_level_fatal_name"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -133,10 +139,10 @@
             android:id="@+id/error_text"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingLeft="15dp"
+            android:paddingStart="15dp"
             android:paddingTop="8dp"
-            android:paddingRight="15dp"
-            android:textColor="#FFFF6B6B"
+            android:paddingEnd="15dp"
+            android:textColor="?attr/colorError"
             android:textSize="13sp"
             android:visibility="gone"
             tools:text="Permission denied: kernel logs require root or Shizuku" />

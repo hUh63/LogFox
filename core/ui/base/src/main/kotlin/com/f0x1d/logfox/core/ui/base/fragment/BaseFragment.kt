@@ -21,6 +21,9 @@ abstract class BaseFragment<T : ViewBinding> : Fragment() {
     private var mutableBinding: T? = null
     protected val binding: T get() = mutableBinding!!
 
+    /** The binding while this view exists, null after `onDestroyView` (see BaseStoreFragment). */
+    protected val bindingOrNull: T? get() = mutableBinding
+
     abstract fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?): T?
     protected open fun T.onViewCreated(view: View, savedInstanceState: Bundle?) = Unit
 

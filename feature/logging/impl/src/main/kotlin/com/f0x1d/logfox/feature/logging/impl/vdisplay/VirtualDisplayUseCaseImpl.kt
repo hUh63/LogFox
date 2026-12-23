@@ -66,6 +66,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 ) : VirtualDisplayUseCase {
 
     /** Why the last host start failed, so [start] can say it instead of "it did not start". */
+    @Volatile
     private var lastHostFailure: String? = null
 
     /**
@@ -493,6 +494,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         if (probe !is StateProbe.Running) {
             return@withContext VirtualDisplayUseCase.State(
                 logWindowKnown = probe == StateProbe.None,
+                hostFailure = lastHostFailure,
             )
         }
 

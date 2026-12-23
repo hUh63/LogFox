@@ -47,6 +47,16 @@ abstract class BaseStoreFragment<
     protected val binding: VB get() = _binding!!
 
     /**
+     * The binding while this view exists, null between `onDestroyView` and the next `onCreateView`.
+     *
+     * Code that runs after a suspension (a coroutine resuming after its view was destroyed by a
+     * rotation or a navigation) must test this instead of using [binding]:
+     * `isAdded` is still true in that window while `_binding` is already null, and the `!!` in
+     * [binding] then threw a NullPointerException (as a synthetic `getClass()` cast check).
+     */
+    protected val bindingOrNull: VB? get() = _binding
+
+    /**
      * Set when [inflateBinding] threw. A layout mistake (`You must supply a layout_width
      * attribute` and friends) used to propagate through FragmentManager on the main thread and
      * close the whole app right after launch; now only this screen is replaced by an error view.

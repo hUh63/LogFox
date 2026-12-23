@@ -20,6 +20,21 @@
 -keep,allowobfuscation,allowshrinking class kotlin.coroutines.Continuation
 -keepattributes Signature
 
+# ---- Native hot paths (core/nativelib, crate native/logfox-native) ---------------------------
+# The JNI symbol a Java method resolves to is derived from its *class* and *method* name
+# (Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeScan). Renaming either one - or letting
+# R8 drop a method it thinks nobody calls, since the caller is in native code - turns the lookup
+# into a NoSuchMethodError at the first call, so both names and the object itself are kept. The
+# high level members stay visible as well: they are the api every Kotlin caller uses.
+-keep class com.f0x1d.logfox.nativebridge.LogFoxNative {
+    <methods>;
+    <fields>;
+}
+-keep class com.f0x1d.logfox.nativebridge.LogFoxNative$* { <methods>; <fields>; }
+# The library is loaded through System.loadLibrary("logfox_native"); nothing to keep for it, but
+# the JNI glue in the crate looks the class up by name only when it needs to, so no warnings.
+-dontwarn com.f0x1d.logfox.nativebridge.**
+
 -keep,allowobfuscation,allowshrinking class com.google.gson.reflect.TypeToken
 -keep,allowobfuscation,allowshrinking class * extends com.google.gson.reflect.TypeToken
 

@@ -15,6 +15,12 @@ interface CrashesRepository {
     fun getAllByPackageAsFlow(packageName: String): Flow<List<AppCrash>>
 
     /**
+     * Live window of one package's crashes: at most [limit] rows, newest first, plus whether
+     * the package has crashes past the window. Filtered and capped in SQLite.
+     */
+    fun getByPackageWindowAsFlow(packageName: String, limit: Int): Flow<AppCrashesWindow>
+
+    /**
      * One entry per package: its newest crash and the number of crashes it has.
      *
      * Aggregated in SQL, so the crashes list no longer reads and groups the whole table.

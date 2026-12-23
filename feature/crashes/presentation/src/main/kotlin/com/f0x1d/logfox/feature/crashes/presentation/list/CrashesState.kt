@@ -35,6 +35,13 @@ internal data class CrashesState(
 
     /** [hasMore] of the search results. */
     val searchedHasMore: Boolean = false,
+
+    /**
+     * Same meaning as [loaded] for the search results: false from the keystroke that changed the
+     * query until the database answered it, so the search panel did not flash "no crashes" for
+     * every query that happens to match nothing.
+     */
+    val searchedLoaded: Boolean = false,
 ) {
 
     companion object {

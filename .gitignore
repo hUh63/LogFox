@@ -12,3 +12,7 @@ build
 local.properties
 *.jks
 !app/keystore/main.jks
+# Built by the release workflow from native/logfox-native (cargo ndk), never committed
+/app/src/main/jniLibs
+# Rust build output (cargo target)
+/native/logfox-native/target

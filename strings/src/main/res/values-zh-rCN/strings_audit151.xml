@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 单字母日志级别选择器（V/D/I/W/E/F/S）的无障碍名称 -->
+    <string name="log_level_verbose_name">详细级别</string>
+    <string name="log_level_debug_name">调试级别</string>
+    <string name="log_level_info_name">信息级别</string>
+    <string name="log_level_warning_name">警告级别</string>
+    <string name="log_level_error_name">错误级别</string>
+    <string name="log_level_fatal_name">致命级别</string>
+    <string name="log_level_silent_name">静默级别</string>
+</resources>

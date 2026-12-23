@@ -67,6 +67,16 @@ internal class PreferencesServiceFragment :
     @Inject
     lateinit var setLogcatBufferSizeUseCase: SetLogcatBufferSizeUseCase
 
+    /**
+     * The delayed MCP refreshes that are still waiting on the view.
+     *
+     * They used to be posted and forgotten: after leaving the screen the queued runnables kept
+     * the fragment view reachable for up to [MCP_REFRESH_DELAY_MS] * 6 ms, and opening the
+     * screen again within that window stacked yet another three of them. They are tracked so
+     * [onDestroyView] can take them back.
+     */
+    private val pendingMcpRefreshes = mutableListOf<Runnable>()
+
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(requireContext())
 
@@ -467,12 +477,15 @@ internal class PreferencesServiceFragment :
         secretPreferences().edit().putString(PREF_MCP_SERVER_TOKEN, token).apply()
     }
 
-    private fun maskToken(token: String): String =
-        if (token.length <= 12) {
-            token.first() + "•".repeat(token.length - 1)
-        } else {
-            token.take(4) + "…" + token.takeLast(4)
-        }
+    private fun maskToken(token: String): String = when {
+        // `first()` and `repeat(-1)` both throw: a blank token (a hand-edited or restored
+        // preferences file) crashed the settings screen instead of showing an empty value
+        token.isEmpty() -> ""
+
+        token.length <= 12 -> token.first() + "•".repeat(token.length - 1)
+
+        else -> token.take(4) + "…" + token.takeLast(4)
+    }
 
     private fun copyMcpText(value: String) {
         val context = requireContext()
@@ -553,12 +566,24 @@ internal class PreferencesServiceFragment :
         val view = view ?: return
 
         listOf(MCP_REFRESH_DELAY_MS, MCP_REFRESH_DELAY_MS * 3, MCP_REFRESH_DELAY_MS * 6).forEach { delayMs ->
-            runCatching {
-                view.postDelayed({
-                    if (isAdded && this.view === view) refreshMcpPreferences()
-                }, delayMs)
+            val refresh = Runnable {
+                if (isAdded && this.view === view) refreshMcpPreferences()
             }
+
+            pendingMcpRefreshes.add(refresh)
+
+            runCatching { view.postDelayed(refresh, delayMs) }
         }
+    }
+
+    override fun onDestroyView() {
+        val view = view
+
+        if (view != null) pendingMcpRefreshes.forEach { refresh -> view.removeCallbacks(refresh) }
+
+        pendingMcpRefreshes.clear()
+
+        super.onDestroyView()
     }
 
     /**

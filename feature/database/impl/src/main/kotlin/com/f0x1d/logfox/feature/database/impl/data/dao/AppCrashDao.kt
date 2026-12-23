@@ -160,6 +160,31 @@ internal interface AppCrashDao {
     ): Flow<List<AppCrashRoomEntity>>
 
     /**
+     * Windowed read of one package's crashes: at most [limit] rows, newest first
+     * (`date_and_time DESC, id DESC` - `id` is the primary key, so the order is total and
+     * consecutive windows neither repeat nor skip a row).
+     *
+     * [getAllByPackageAsFlow] stays the unbounded per-package read; the per-app screen now
+     * asks for a window like the crash list does, so opening an app that crashed a thousand
+     * times no longer transfers a thousand metadata rows for the first frame.
+     */
+    @Query(
+        """
+        SELECT id, app_name, package_name, crash_type, date_and_time, '' AS log,
+               log_file, log_dump_file, is_deleted, deleted_time
+        FROM AppCrash
+        WHERE is_deleted = :deleted AND package_name = :packageName
+        ORDER BY date_and_time DESC, id DESC
+        LIMIT :limit
+        """,
+    )
+    fun getByPackageWindowAsFlow(
+        packageName: String,
+        limit: Int,
+        deleted: Boolean = false,
+    ): Flow<List<AppCrashRoomEntity>>
+
+    /**
      * One row per package: the newest crash (`MAX(id)` is the newest insert) plus the count.
      *
      * The homepage used to read every crash metadata row and group it in memory, so a long

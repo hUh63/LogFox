@@ -45,6 +45,10 @@ internal class AppCrashesViewStateMapper @Inject constructor(
             appName = state.appName,
             crashes = cachedCrashes.orEmpty(),
             loaded = state.loaded,
+            // Scalars, not lists: they cost nothing to pass through and the list cache above
+            // stays valid for them (a page grows the source list, which invalidates it)
+            hasMore = state.hasMore,
+            loadingMore = state.loadingMore,
         )
     }
 

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Bottom row of a paged crash list: either "loading the next page" (spinner + text) or a hint
+  that can be tapped to ask for it. It is a list row and not an overlay, so it scrolls with the
+  content and never covers the last crash.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="?selectableItemBackground"
+    android:clickable="true"
+    android:focusable="true"
+    android:gravity="center"
+    android:minHeight="56dp"
+    android:orientation="horizontal">
+
+    <ProgressBar
+        android:id="@+id/paging_progress"
+        style="?android:attr/progressBarStyleSmall"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:visibility="gone"
+        tools:visibility="visible" />
+
+    <TextView
+        android:id="@+id/paging_text"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:textColor="?android:textColorSecondary"
+        android:textSize="15sp"
+        tools:text="@string/crashes_load_more" />
+
+</LinearLayout>

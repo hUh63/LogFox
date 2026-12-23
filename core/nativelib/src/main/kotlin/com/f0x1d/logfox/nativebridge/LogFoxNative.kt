@@ -1,0 +1,267 @@
+package com.f0x1d.logfox.nativebridge
+
+/**
+ * The JNI bridge to `liblogfox_native.so` (crate `native/logfox-native`).
+ *
+ * Two hot paths live in Rust:
+ *
+ * * the linear-time (Thompson NFA + Pike VM) regular expression engine that [com.f0x1d.logfox.mcp]
+ *   uses for patterns a backtracking engine cannot run in bounded time, able to scan a whole
+ *   buffer of lines in one call;
+ * * the strict fast path of the logcat line parser, able to parse a whole buffer in one call.
+ *
+ * ## Everything here is optional
+ *
+ * The library is built by the release workflow into `app/src/main/jniLibs/<abi>/`; a build that
+ * has no `.so` for the device ABI (a local debug build, an unsupported ABI, a failed build step)
+ * simply gets [available] == false and every high level function answering "not available", so
+ * the Kotlin implementations stay in charge. Nothing here ever throws into a caller because the
+ * native side is missing or refused a pattern: a pattern the Rust engine cannot compile
+ * (`available == true` but `compile` answers 0) is the same "fall back" case.
+ *
+ * The `external` declarations are what R8 must not rename - see the `-keep` rule for this class
+ * in `app/proguard-rules.pro` (a renamed class or method changes the JNI symbol name and the
+ * lookup fails at the first call).
+ */
+object LogFoxNative {
+
+    /**
+     * True when the shared library loaded. `System.loadLibrary` throws `UnsatisfiedLinkError`
+     * for a missing library and `SecurityException` when the app is not allowed to load it, so
+     * both are caught here: a device without the native library must keep working, only slower.
+     */
+    val available: Boolean = try {
+        System.loadLibrary("logfox_native")
+
+        true
+    } catch (error: UnsatisfiedLinkError) {
+        false
+    } catch (error: SecurityException) {
+        false
+    }
+
+    /** Result of one containment test: [UNAVAILABLE] means "use the Kotlin engine". */
+    enum class MatchResult {
+        MATCHED,
+        NO_MATCH,
+        /** The pattern is too expensive for the line: the caller reports it, never waits. */
+        BUDGET_EXCEEDED,
+        /** Native engine missing, handle invalid, or the call failed. */
+        UNAVAILABLE,
+    }
+
+    /** One batch scan: the line indices that matched, and where the work budget ran out. */
+    class ScanResult(
+        /** NFA states of the compiled pattern (0 when the handle is unknown). */
+        val stateCount: Int,
+        /** Indices into the lines of the scanned text. */
+        val matchedLines: IntArray,
+        /** Line that exceeded the work budget, or -1 when the scan finished. */
+        val budgetExceededLine: Int,
+    ) {
+        val budgetExceeded: Boolean get() = budgetExceededLine >= 0
+
+        override fun toString(): String =
+            "ScanResult(stateCount=$stateCount, matched=${matchedLines.size}, " +
+                "budgetExceededLine=$budgetExceededLine)"
+    }
+
+    /** One parsed logcat line: slices of the line that was parsed, plus the derived fields. */
+    class ParsedLine(
+        val dateAndTime: Long,
+        val uidStart: Int,
+        val uidLength: Int,
+        val pidStart: Int,
+        val pidLength: Int,
+        val tidStart: Int,
+        val tidLength: Int,
+        /** Index of `LogLevel` (`VERBOSE, DEBUG, INFO, WARNING, ERROR, FATAL, SILENT`). */
+        val level: Int,
+        val tagStart: Int,
+        val tagLength: Int,
+        val contentStart: Int,
+        val contentLength: Int,
+    ) {
+        fun uid(line: String): String = line.substring(uidStart, uidStart + uidLength)
+
+        fun pid(line: String): String = line.substring(pidStart, pidStart + pidLength)
+
+        fun tid(line: String): String = line.substring(tidStart, tidStart + tidLength)
+
+        fun tag(line: String): String = line.substring(tagStart, tagStart + tagLength)
+
+        fun content(line: String): String =
+            if (contentLength == 0) "" else line.substring(contentStart, contentStart + contentLength)
+    }
+
+    // ---- raw JNI ---------------------------------------------------------------------------
+
+    /** Compiles [pattern]; 0 means "this engine cannot handle that pattern". */
+    private external fun nativeCompile(pattern: String, ignoreCase: Boolean): Long
+
+    private external fun nativeFree(handle: Long)
+
+    private external fun nativeStateCount(handle: Long): Int
+
+    /** 1 = match, 0 = no match, -1 = unknown handle, -2 = work budget exceeded. */
+    private external fun nativeMatches(handle: Long, text: String): Int
+
+    /** `[status, stateCount, matchCount, problemLine, ...indices]`, or null for a bad handle. */
+    private external fun nativeScan(handle: Long, text: String): IntArray?
+
+    /** Flat records of [PARSE_STRIDE] longs per line, or null when the call failed. */
+    private external fun nativeParseLines(text: String): LongArray?
+
+    // ---- high level ------------------------------------------------------------------------
+
+    /** Number of `long`s one parsed line occupies in the array [nativeParseLines] returns. */
+    const val PARSE_STRIDE: Int = 12
+
+    /**
+     * Compiles [pattern] with the native engine. Returns the handle, or 0 when unavailable or
+     * when the pattern needs a construct the linear engine cannot express - both mean "keep
+     * using the Kotlin engine", so callers only have to test for 0.
+     */
+    fun compile(pattern: String, ignoreCase: Boolean): Long {
+        if (!available) return 0L
+
+        return try {
+            nativeCompile(pattern, ignoreCase)
+        } catch (error: Throwable) {
+            0L
+        }
+    }
+
+    /** Releases a handle from [compile]. Safe with 0, an unknown handle, or twice. */
+    fun free(handle: Long) {
+        if (!available || handle == 0L) return
+
+        try {
+            nativeFree(handle)
+        } catch (error: Throwable) {
+            // Nothing to recover: the handle is gone either way
+        }
+    }
+
+    fun stateCount(handle: Long): Int {
+        if (!available || handle == 0L) return 0
+
+        return try {
+            nativeStateCount(handle)
+        } catch (error: Throwable) {
+            0
+        }
+    }
+
+    /** `containsMatchIn` for one text, with the budget reported instead of waited out. */
+    fun containsMatchIn(handle: Long, text: String): MatchResult {
+        if (!available || handle == 0L) return MatchResult.UNAVAILABLE
+
+        val result = try {
+            nativeMatches(handle, text)
+        } catch (error: Throwable) {
+            return MatchResult.UNAVAILABLE
+        }
+
+        return when (result) {
+            1 -> MatchResult.MATCHED
+            0 -> MatchResult.NO_MATCH
+            -2 -> MatchResult.BUDGET_EXCEEDED
+            else -> MatchResult.UNAVAILABLE
+        }
+    }
+
+    /**
+     * Scans every `\n`-separated line of [text] (lines joined with `\n`, no trailing newline of
+     * its own) and returns the lines that matched, in one call.
+     *
+     * null means the handle is unknown or the engine is unavailable.
+     */
+    fun scanLines(handle: Long, text: String): ScanResult? {
+        if (!available || handle == 0L) return null
+
+        val packed = try {
+            nativeScan(handle, text)
+        } catch (error: Throwable) {
+            null
+        } ?: return null
+
+        if (packed.size < 4) return null
+
+        val status = packed[0]
+
+        if (status == STATUS_INVALID_HANDLE) return null
+
+        val count = packed[2].coerceAtLeast(0).coerceAtMost(packed.size - 4)
+        val matched = IntArray(count) { index -> packed[4 + index] }
+
+        return ScanResult(
+            stateCount = packed[1],
+            matchedLines = matched,
+            budgetExceededLine = packed[3],
+        )
+    }
+
+    /**
+     * Parses every `\n`-separated line of [text] with the strict logcat fast path.
+     *
+     * Returns one entry per line (see [ParsedLine]) or null per line when the line is not in
+     * that format; null overall when the engine is unavailable.
+     */
+    fun parseLines(text: String): Array<ParsedLine?>? {
+        if (!available) return null
+
+        val records = try {
+            nativeParseLines(text)
+        } catch (error: Throwable) {
+            null
+        } ?: return null
+
+        val lines = records.size / PARSE_STRIDE
+
+        return Array(lines) { index -> recordAt(records, index) }
+    }
+
+    /** Parses one line; null when the line is not in the strict format or native is missing. */
+    fun parseLine(line: String): ParsedLine? {
+        if (!available) return null
+
+        val records = try {
+            nativeParseLines(line)
+        } catch (error: Throwable) {
+            null
+        } ?: return null
+
+        if (records.size < PARSE_STRIDE) return null
+
+        return recordAt(records, 0)
+    }
+
+    private fun recordAt(records: LongArray, index: Int): ParsedLine? {
+        val base = index * PARSE_STRIDE
+
+        if (base + PARSE_STRIDE > records.size) return null
+
+        val dateAndTime = records[base]
+
+        // -1 marks a line the strict parser does not recognise
+        if (dateAndTime < 0L) return null
+
+        return ParsedLine(
+            dateAndTime = dateAndTime,
+            uidStart = records[base + 1].toInt(),
+            uidLength = records[base + 2].toInt(),
+            pidStart = records[base + 3].toInt(),
+            pidLength = records[base + 4].toInt(),
+            tidStart = records[base + 5].toInt(),
+            tidLength = records[base + 6].toInt(),
+            level = records[base + 7].toInt(),
+            tagStart = records[base + 8].toInt(),
+            tagLength = records[base + 9].toInt(),
+            contentStart = records[base + 10].toInt(),
+            contentLength = records[base + 11].toInt(),
+        )
+    }
+
+    private const val STATUS_INVALID_HANDLE = 2
+}

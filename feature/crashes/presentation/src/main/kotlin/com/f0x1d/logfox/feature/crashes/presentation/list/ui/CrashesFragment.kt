@@ -10,6 +10,7 @@ import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
 import androidx.hilt.navigation.fragment.hiltNavGraphViewModels
 import androidx.navigation.fragment.findNavController
+import androidx.recyclerview.widget.ConcatAdapter
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.core.context.isHorizontalOrientation
@@ -22,6 +23,8 @@ import com.f0x1d.logfox.core.ui.view.density.dpToPx
 import com.f0x1d.logfox.core.ui.view.setThrottledClickListenerOn
 import com.f0x1d.logfox.feature.crashes.presentation.R
 import com.f0x1d.logfox.feature.crashes.presentation.common.adapter.CrashesAdapter
+import com.f0x1d.logfox.feature.crashes.presentation.common.adapter.CrashesPagingFooter
+import com.f0x1d.logfox.feature.crashes.presentation.common.adapter.CrashesPagingFooterAdapter
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.DialogSortingBinding
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.FragmentCrashesBinding
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.ItemSortBinding
@@ -80,6 +83,15 @@ internal class CrashesFragment :
             }
         },
     )
+
+    // The paging footers are rows of their own instead of extra items of CrashesAdapter, so the
+    // diffing of the crash rows is untouched by them
+    private val footerAdapter = CrashesPagingFooterAdapter {
+        send(CrashesCommand.LoadMoreCrashes)
+    }
+    private val searchedFooterAdapter = CrashesPagingFooterAdapter {
+        send(CrashesCommand.LoadMoreSearchedCrashes)
+    }
 
     private val closeSearchOnBackPressedCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -150,20 +162,24 @@ internal class CrashesFragment :
                 },
             )
 
-            adapter = this@CrashesFragment.adapter
+            adapter = ConcatAdapter(this@CrashesFragment.adapter, footerAdapter)
 
             // The list is paged: one page is on screen and the next one is only read when the
             // user reaches the end of what is loaded
-            addOnScrollListener(loadMoreListener { send(CrashesCommand.LoadMoreCrashes) })
+            addOnScrollListener(loadMoreListener { requestNextPage(footerAdapter.footer, CrashesCommand.LoadMoreCrashes) })
         }
 
         searchedCrashesRecycler.apply {
             layoutManager = LinearLayoutManager(requireContext())
             setupForWholeListUpdates()
 
-            adapter = searchedAdapter
+            adapter = ConcatAdapter(searchedAdapter, searchedFooterAdapter)
 
-            addOnScrollListener(loadMoreListener { send(CrashesCommand.LoadMoreSearchedCrashes) })
+            addOnScrollListener(
+                loadMoreListener {
+                    requestNextPage(searchedFooterAdapter.footer, CrashesCommand.LoadMoreSearchedCrashes)
+                },
+            )
         }
 
         requireActivity().onBackPressedDispatcher.apply {
@@ -181,9 +197,26 @@ internal class CrashesFragment :
         adapter.submitList(state.crashes)
         searchedAdapter.submitList(state.searchedCrashes)
 
+        footerAdapter.submit(
+            CrashesPagingFooter.of(
+                rows = state.crashes.size,
+                hasMore = state.hasMore,
+                loading = state.loadingMore,
+            ),
+        )
+        searchedFooterAdapter.submit(
+            CrashesPagingFooter.of(
+                rows = state.searchedCrashes.size,
+                hasMore = state.searchedHasMore,
+                loading = state.searchedLoadingMore,
+            ),
+        )
+
         // Without this the search panel was simply blank, indistinguishable from "loading"
+        // ...and with it the placeholder used to show for every query that had not been answered
+        // yet, so it now waits for the database like the main list does
         binding.searchedCrashesPlaceholder.isVisible =
-            state.searchedCrashes.isEmpty() && !state.query.isNullOrBlank()
+            state.searchedLoaded && state.searchedCrashes.isEmpty() && !state.query.isNullOrBlank()
     }
 
     override fun handleSideEffect(sideEffect: CrashesSideEffect) {
@@ -265,6 +298,16 @@ internal class CrashesFragment :
                     }
             },
         )
+    }
+
+    /**
+     * Asks for the next page only when the list says there is one and none is on its way.
+     *
+     * The reducer drops a request in both cases anyway; checking here keeps a fling - the scroll
+     * callback fires for every frame it moves - from pushing a command into the store per frame.
+     */
+    private fun requestNextPage(footer: CrashesPagingFooter, command: CrashesCommand) {
+        if (footer.canLoadMore) send(command)
     }
 
     /**

@@ -759,7 +759,15 @@ internal class LogsFragment :
      */
     private fun refreshVirtualDisplayState() {
         viewLifecycleOwner.lifecycleScope.launch {
-            val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+            val displayId =
+                runCatchingCancellable { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+            // The privileged call suspends, and the view can be gone when it returns (a
+            // rotation or a dark-mode change re-creates the activity and cancels this scope):
+            // reading the non-null `binding` there threw the NPE whose stack pointed at the
+            // getClass() cast of the binding. A missing view simply means there is no menu
+            // entry left to retitle.
+            val binding = bindingOrNull ?: return@launch
 
             val title = if (displayId != null) {
                 getString(Strings.virtual_display_running, displayId)
@@ -787,9 +795,11 @@ internal class LogsFragment :
         mirrorFilterJob = viewLifecycleOwner.lifecycleScope.launch {
             delay(MIRROR_FILTER_DEBOUNCE_MS)
 
-            if (virtualDisplayUseCase.runningDisplayId() == null) return@launch
+            if (runCatchingCancellable { virtualDisplayUseCase.runningDisplayId() }.getOrNull() == null) {
+                return@launch
+            }
 
-            runCatching { virtualDisplayUseCase.updateFilter(filter) }
+            runCatchingCancellable { virtualDisplayUseCase.updateFilter(filter) }
                 .onFailure { Log.w(LOGS_LOG_TAG, "mirroring the filter to the display failed", it) }
         }
     }
@@ -892,13 +902,8 @@ internal class LogsFragment :
                 if (!note.isNullOrEmpty()) viewLifecycleOwner.lifecycleScope.launch {
                     addLogNoteUseCase(source, note)
 
-                    if (isAdded) {
-                        Snackbar.make(
-                            binding.root,
-                            Strings.note_added,
-                            Snackbar.LENGTH_SHORT,
-                        ).show()
-                    }
+                    // The view may be gone by now; snackbar() is a no-op without one
+                    snackbar(Strings.note_added)
                 }
             },
         )
@@ -914,7 +919,13 @@ internal class LogsFragment :
      */
     private fun toggleVirtualDisplay() {
         viewLifecycleOwner.lifecycleScope.launch {
-            val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+            val displayId =
+                runCatchingCancellable { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+
+            // The fragment can still be added while its view is gone (the activity is being
+            // re-created by a configuration change). isAdded used to pass there and the next
+            // binding access threw; a dead view has nothing to show, so stop here.
+            if (view == null) return@launch
 
             if (displayId != null) {
                 // Running: open the full-screen preview page; stopping lives in its toolbar
@@ -924,7 +935,7 @@ internal class LogsFragment :
                 return@launch
             }
 
-            if (isAdded) snackbar(Strings.virtual_display_starting)
+            snackbar(Strings.virtual_display_starting)
 
             // The window on the virtual display mirrors what is on this screen: same level
             // chips, same query. Otherwise the remote view shows lines the user filtered out.
@@ -935,8 +946,14 @@ internal class LogsFragment :
                 caseSensitive = domain.caseSensitive,
             )
 
-            when (val result = runCatching { virtualDisplayUseCase.start(filter) }.getOrNull()) {
-                is VirtualDisplayUseCase.Result.Ready -> if (isAdded) {
+            // Cancellation is rethrown, not turned into a "failed" result: a cancelled scope
+            // used to fall through to the UI below with a dead view (see runCatchingCancellable)
+            val result = runCatchingCancellable { virtualDisplayUseCase.start(filter) }.getOrNull()
+
+            if (view == null) return@launch
+
+            when (result) {
+                is VirtualDisplayUseCase.Result.Ready -> {
                     snackbar(Strings.virtual_display_started, result.displayId)
                     refreshVirtualDisplayState()
 
@@ -945,19 +962,13 @@ internal class LogsFragment :
                     openVirtualDisplayPreview()
                 }
 
-                VirtualDisplayUseCase.Result.ShizukuUnavailable -> if (isAdded) {
-                    Snackbar.make(
-                        binding.root,
-                        Strings.virtual_display_shizuku_unavailable,
-                        Snackbar.LENGTH_LONG,
-                    ).show()
-                }
+                VirtualDisplayUseCase.Result.ShizukuUnavailable ->
+                    snackbar(Strings.virtual_display_shizuku_unavailable)
 
-                is VirtualDisplayUseCase.Result.Failed -> if (isAdded) {
+                is VirtualDisplayUseCase.Result.Failed ->
                     snackbar(Strings.virtual_display_failed, result.message)
-                }
 
-                null -> if (isAdded) snackbar(Strings.virtual_display_failed, "unknown")
+                null -> snackbar(Strings.virtual_display_failed, "unknown")
             }
         }
     }
@@ -1969,12 +1980,34 @@ internal class LogsFragment :
     }
 
     private fun snackbar(messageRes: Int) {
-        Snackbar.make(binding.root, messageRes, Snackbar.LENGTH_SHORT).show()
+        // `view` is null between onDestroyView and the next onCreateView: the binding is gone
+        // then, and several callers run after a suspension, so this is the one place that has
+        // to answer "nothing to show" instead of throwing
+        val root = view ?: return
+        Snackbar.make(root, messageRes, Snackbar.LENGTH_SHORT).show()
     }
 
     private fun snackbar(messageRes: Int, vararg args: Any) {
-        Snackbar.make(binding.root, getString(messageRes, *args), Snackbar.LENGTH_LONG).show()
+        val root = view ?: return
+        Snackbar.make(root, getString(messageRes, *args), Snackbar.LENGTH_LONG).show()
     }
+}
+
+/**
+ * [runCatching] that does not swallow coroutine cancellation.
+ *
+ * `runCatching { suspendCall() }` catches [CancellationException] as well: when the view's
+ * lifecycle scope is cancelled (rotation, navigation, a re-created activity) the coroutine kept
+ * running after the suspension point, reached the UI with a destroyed binding and crashed with
+ * a NullPointerException. Rethrowing keeps cancellation a cancellation, so the sibling
+ * coroutines that were cancelled midway stop where they are.
+ */
+private suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> = try {
+    Result.success(block())
+} catch (cancellation: CancellationException) {
+    throw cancellation
+} catch (throwable: Throwable) {
+    Result.failure(throwable)
 }
 
 // Diagnostics: visible in logcat (and in LogFox itself) for release builds too

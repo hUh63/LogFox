@@ -3,7 +3,10 @@ package com.f0x1d.logfox.mcp.impl
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
+import com.f0x1d.logfox.mcp.impl.tools.firstIndexAfterTime
+import com.f0x1d.logfox.mcp.impl.tools.firstIndexAtOrAfter
 import com.f0x1d.logfox.mcp.impl.tools.resolveSince
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import java.util.Locale
 
@@ -30,11 +33,18 @@ internal class LogQuerySpec(
     val fromTime: Long? = null,
     /** Lines newer than this epoch-ms are rejected. */
     val toTime: Long? = null,
+    /** Only lines emitted by this exact package (a null package line never matches). */
+    val packageName: String? = null,
+    /** Only lines with this pid / tid / uid, compared as the text the log line carries. */
+    val pid: String? = null,
+    val tid: String? = null,
+    val uid: String? = null,
 ) {
 
     /** True when [matches] can reject a line for a reason other than its level. */
     val hasContentPredicate: Boolean
-        get() = tag != null || contains != null || regex != null
+        get() = tag != null || contains != null || regex != null ||
+            packageName != null || pid != null || tid != null || uid != null
 
     val isEmpty: Boolean
         get() = level == null && !hasContentPredicate && fromTime == null && toTime == null && minLevel == null
@@ -42,6 +52,14 @@ internal class LogQuerySpec(
     fun matches(line: LogLine): Boolean {
         if (level != null && line.level != level) return false
         if (minLevel != null && line.level.severity() < minLevel.severity()) return false
+
+        // Source filters first: these are exact string comparisons that reject a whole buffer in
+        // a few nanoseconds, while `contains`/`regex` below have to look at every character. The
+        // answer is the same either way, the work is not.
+        if (packageName != null && line.packageName != packageName) return false
+        if (pid != null && line.pid != pid) return false
+        if (tid != null && line.tid != tid) return false
+        if (uid != null && line.uid != uid) return false
 
         // Time range: lets every filter tool answer "what happened in the last minute" without
         // the client pulling the whole buffer and filtering it itself
@@ -61,10 +79,14 @@ internal class LogQuerySpec(
     fun describe(): String {
         if (isEmpty) return "all lines"
 
-        val parts = ArrayList<String>(7)
+        val parts = ArrayList<String>(11)
 
         level?.let { parts.add("level=${it.letter}") }
         minLevel?.let { parts.add("min_level=${it.letter}") }
+        packageName?.let { parts.add("package=$it") }
+        pid?.let { parts.add("pid=$it") }
+        tid?.let { parts.add("tid=$it") }
+        uid?.let { parts.add("uid=$it") }
         tag?.let { parts.add("tag~\"$it\"") }
         contains?.let { parts.add("contains~\"$it\"") }
         regex?.let { parts.add("regex~/${it.source}/") }
@@ -113,40 +135,88 @@ internal fun JsonObject.toLogQuerySpec(): LogQuerySpec {
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
 
-    val regex = pattern?.let {
-        require(it.length <= MAX_REGEX_LENGTH) { "regex is limited to $MAX_REGEX_LENGTH characters" }
-        // SafeRegex picks a linear engine for shapes that would make the JDK engine backtrack
-        // exponentially, so no line count or line length has to be capped
-        SafeRegex.compile(it, ignoreCase = true)
-    }
+    val (fromMs, toMs) = parseTimeRange()
+    val source = parseSourceFilters()
 
+    return LogQuerySpec(
+        // An unparsable level used to be dropped silently, so `level=nonsense` returned every line
+        // (the caller reads that as "there are no errors"). Validating here means every tool that
+        // builds a spec rejects it the same way - the check used to exist in some tools only.
+        level = parseLevelField("level"),
+        tag = stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() },
+        contains = stringOrNull("contains")?.takeIf { it.isNotEmpty() },
+        regex = pattern?.let { compileRegexPattern(it) },
+        minLevel = parseLevelField("min_level"),
+        fromTime = fromMs,
+        toTime = toMs,
+        packageName = source.packageName,
+        pid = source.pid,
+        tid = source.tid,
+        uid = source.uid,
+    )
+}
+
+/**
+ * One shared regex compilation for every tool.
+ *
+ * SafeRegex picks a linear engine for the shapes that would make the JDK engine backtrack
+ * exponentially, so no line count or line length has to be capped; the pattern itself is capped
+ * here because a 100 KB pattern is a request problem, not a matching one.
+ */
+internal fun compileRegexPattern(pattern: String): SafeRegex {
+    require(pattern.length <= MAX_REGEX_LENGTH) { "regex is limited to $MAX_REGEX_LENGTH characters" }
+
+    return SafeRegex.compile(pattern, ignoreCase = true)
+}
+
+/**
+ * `level` / `min_level` from the call: accepts `V`/`VERBOSE`/`verbose` and rejects anything else
+ * with a readable message instead of silently returning every line.
+ */
+internal fun JsonObject.parseLevelField(name: String): LogLevel? {
+    val text = stringOrNull(name)
+
+    return parseLogLevel(text).also { parsed -> if (parsed == null) requireKnownLevel(name, text) }
+}
+
+/**
+ * `from_ms` / `span_ms` / `to_ms`, shared by every filtering tool.
+ *
+ * `span_ms` is turned into an absolute `from_ms` once, here: reading the clock in each tool made
+ * two tools in the same chain disagree about the window by a few milliseconds.
+ */
+internal fun JsonObject.parseTimeRange(): Pair<Long?, Long?> {
     val fromMs = get("from_ms")?.let { runCatching { it.asLong }.getOrNull() }
         ?: get("span_ms")?.let { runCatching { it.asLong }.getOrNull() }
             ?.takeIf { it > 0 }
             ?.let { System.currentTimeMillis() - it }
     val toMs = get("to_ms")?.let { runCatching { it.asLong }.getOrNull() }
 
-    // An unparsable level used to be dropped silently, so `level=nonsense` returned every line
-    // (the caller reads that as "there are no errors"). Validating here means every tool that
-    // builds a spec rejects it the same way - the check used to exist in some tools only.
-    val level = parseLogLevel(stringOrNull("level")).also { parsed ->
-        if (parsed == null) requireKnownLevel("level", stringOrNull("level"))
-    }
-
-    val minLevel = parseLogLevel(stringOrNull("min_level")).also { parsed ->
-        if (parsed == null) requireKnownLevel("min_level", stringOrNull("min_level"))
-    }
-
-    return LogQuerySpec(
-        level = level,
-        tag = stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() },
-        contains = stringOrNull("contains")?.takeIf { it.isNotEmpty() },
-        regex = regex,
-        minLevel = minLevel,
-        fromTime = fromMs,
-        toTime = toMs,
-    )
+    return fromMs to toMs
 }
+
+/** `package` / `pid` / `tid` / `uid` exactly as the log line carries them. */
+internal class SourceFilters(
+    val packageName: String?,
+    val pid: String?,
+    val tid: String?,
+    val uid: String?,
+)
+
+/**
+ * Reads the source filters.
+ *
+ * `stringOrNull` also accepts a JSON number, so `pid: 1234` works just as well as `"1234"` -
+ * the log line stores uid/pid/tid as text but a client that has them as numbers should not have
+ * to convert them.
+ */
+internal fun JsonObject.parseSourceFilters(): SourceFilters = SourceFilters(
+    packageName = stringOrNull("package")?.trim()?.takeIf { it.isNotEmpty() },
+    pid = stringOrNull("pid")?.trim()?.takeIf { it.isNotEmpty() },
+    tid = stringOrNull("tid")?.trim()?.takeIf { it.isNotEmpty() },
+    uid = stringOrNull("uid")?.trim()?.takeIf { it.isNotEmpty() },
+)
+
 
 /** Throws when [text] names a level we do not know; a blank value means "not set". */
 private fun requireKnownLevel(field: String, text: String?) {
@@ -154,6 +224,23 @@ private fun requireKnownLevel(field: String, text: String?) {
 
     throw IllegalArgumentException("Unknown $field: $trimmed (use V/D/I/W/E/F/S or the level name)")
 }
+
+/**
+ * First index [spec] can possibly match, at or after [start].
+ *
+ * The buffer is in time order, so `from_ms` is a *range*, not a per-line predicate: a
+ * "last 100 errors of the last minute" read used to walk every older line backwards rejecting it
+ * one at a time (60k rows for a handful of results). One binary search bounds the walk.
+ *
+ * Returns [start] unchanged when the spec has no lower time bound, so a caller that walks the
+ * buffer itself keeps the exact behaviour it had.
+ */
+internal fun LogQuerySpec.lowerBound(lines: List<LogLine>, start: Int): Int =
+    maxOf(start, fromTime?.let { lines.firstIndexAtOrAfter(it) } ?: 0)
+
+/** One past the last index [spec] can match (`to_ms` upper bound), or `lines.size`. */
+internal fun LogQuerySpec.upperBound(lines: List<LogLine>): Int =
+    toTime?.let { lines.firstIndexAfterTime(it) } ?: lines.size
 
 /**
  * The newest [count] lines that match [spec], in buffer order.
@@ -167,9 +254,17 @@ internal fun List<LogLine>.takeLastMatching(count: Int, spec: LogQuerySpec): Lis
 
     if (spec.isEmpty) return takeLast(count)
 
+    // The buffer is in time order, so `from_ms`/`to_ms` are a *range*, not a per-line predicate:
+    // a "last 100 errors of the last minute" read used to walk every older line backwards one at
+    // a time (60k rejected rows for a handful of results). Two binary searches bound the walk.
+    val lower = spec.lowerBound(this, 0)
+    val upperExclusive = spec.upperBound(this)
+
+    if (lower >= upperExclusive) return emptyList()
+
     val result = ArrayList<LogLine>(minOf(count, 64))
 
-    for (index in lastIndex downTo 0) {
+    for (index in upperExclusive - 1 downTo lower) {
         val line = this[index]
 
         if (!spec.matches(line)) continue
@@ -219,9 +314,17 @@ internal fun List<LogLine>.takeMatchingFrom(
         return subList(start, minOf(start + count, size))
     }
 
+    // Same range narrowing as [takeLastMatching], in the other direction: a polled read with a
+    // time filter starts at the first line inside the window instead of walking the ones before
+    // it one by one.
+    val lower = spec.lowerBound(this, start)
+    val upperExclusive = spec.upperBound(this)
+
+    if (lower >= upperExclusive) return emptyList()
+
     val result = ArrayList<LogLine>(minOf(count, 64))
 
-    for (position in start until size) {
+    for (position in lower until upperExclusive) {
         val line = this[position]
 
         if (!spec.matches(line)) continue
@@ -279,3 +382,52 @@ internal fun JsonObject.addTimeRangeSchema() {
         },
     )
 }
+
+/**
+ * Adds the shared source filters (`package` / `pid` / `tid` / `uid`) to a tool input schema.
+ *
+ * Every filtering tool reads them through [parseSourceFilters], so a schema that lists them and a
+ * schema that does not still behave the same - the listing is what makes them discoverable
+ * ("only my app's lines" is the first thing a log reader wants to narrow down).
+ */
+internal fun JsonObject.addSourceFilterSchema() {
+    val properties = get("properties") as? JsonObject ?: return
+
+    if (!properties.has("package")) properties.add(
+        "package",
+        JsonObject().apply {
+            addProperty("type", "string")
+            addProperty(
+                "description",
+                "Only lines emitted by this exact package name (as shown in the log line; " +
+                    "use log_stats top_packages to find it)",
+            )
+        },
+    )
+
+    for ((name, what) in SOURCE_IDS) {
+        if (properties.has(name)) continue
+
+        properties.add(
+            name,
+            JsonObject().apply {
+                // The log line carries uid/pid/tid as text, but a client that has them as a
+                // number should not have to stringify them
+                add(
+                    "oneOf",
+                    JsonArray().apply {
+                        add(JsonObject().apply { addProperty("type", "integer") })
+                        add(JsonObject().apply { addProperty("type", "string") })
+                    },
+                )
+                addProperty("description", "Only lines with this $what")
+            },
+        )
+    }
+}
+
+private val SOURCE_IDS = listOf(
+    "pid" to "process id",
+    "tid" to "thread id",
+    "uid" to "user id",
+)

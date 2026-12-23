@@ -1,15 +1,23 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
-import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.LogQuerySpec
+import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
+import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
+import com.f0x1d.logfox.mcp.impl.compileRegexPattern
 import com.f0x1d.logfox.mcp.impl.intOrNull
-import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
+import com.f0x1d.logfox.mcp.impl.lowerBound
+import com.f0x1d.logfox.mcp.impl.parseLevelField
+import com.f0x1d.logfox.mcp.impl.parseLogLevel
+import com.f0x1d.logfox.mcp.impl.parseSourceFilters
+import com.f0x1d.logfox.mcp.impl.parseTimeRange
 import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.f0x1d.logfox.mcp.impl.upperBound
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +42,9 @@ class SearchLogsTool(
 
     override val description: String =
         "Search the buffered logs. Filters by case-insensitive substring (or regex when regex=true), " +
-            "optionally by exact level (V/D/I/W/E/F/S) and by tag substring. " +
+            "optionally by exact level (V/D/I/W/E/F/S), tag substring, min_level, time range " +
+            "(from_ms / to_ms / span_ms) and source (package / pid / tid / uid) - the same " +
+            "filters read_logs and log_stats accept. " +
             "Pass since_id to search only lines newer than what you have already seen. " +
             "Pass context=1..3 to include the lines surrounding each match (indented, so a " +
             "single call is enough to see what led up to an error instead of reading line by line). " +
@@ -145,6 +155,8 @@ class SearchLogsTool(
         )
 
         // query is not required: level and/or tag alone are a valid search
+        addTimeRangeSchema()
+        addSourceFilterSchema()
     }
 
     override val outputSchema: JsonObject = searchOutputSchema
@@ -174,39 +186,58 @@ class SearchLogsTool(
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val contextLines = (params.intOrNull("context") ?: 0).coerceIn(0, MAX_CONTEXT)
 
-        if (pattern.isBlank() && levelText == null && tagQuery == null) {
+        // A search with no filter at all is a mistake, not a request for the whole buffer. The
+        // guard counts the filters added with the shared spec (time range, source) so asking
+        // "only com.example.app" is a valid search on its own.
+        if (pattern.isBlank() && levelText == null && tagQuery == null &&
+            params.stringOrNull("min_level") == null &&
+            params.get("from_ms") == null && params.get("to_ms") == null && params.get("span_ms") == null &&
+            params.get("package") == null && params.get("pid") == null &&
+            params.get("tid") == null && params.get("uid") == null
+        ) {
             return ToolResult.Error("Provide at least one of query, level or tag")
         }
 
         val level = levelText?.let { text ->
-            LogLevel.entries.firstOrNull { it.letter.equals(text, ignoreCase = true) || it.name == text }
-                ?: return ToolResult.Error("Unknown level: $levelText")
+            parseLogLevel(text) ?: return ToolResult.Error("Unknown level: $levelText", badRequest = true)
         }
 
-        val matcher: (String) -> Boolean
+        val minLevel = try {
+            params.parseLevelField("min_level")
+        } catch (e: IllegalArgumentException) {
+            return ToolResult.Error(e.message ?: "Invalid min_level", badRequest = true)
+        }
 
-        if (useRegex) {
-            // A pathological pattern (nested quantifiers) can take minutes on a 60k-line
-            // buffer and pins a request permit the whole time. Cap the pattern length and
-            // keep the compile failure readable.
-            if (pattern.length > MAX_REGEX_LENGTH) {
-                return ToolResult.Error("Regex too long (max $MAX_REGEX_LENGTH characters)")
+        // One pattern compiler for every tool: the length cap and the linear-engine choice live
+        // in LogQuerySpec, so search_logs cannot drift from read_logs / log_stats.
+        val compiledRegex = if (useRegex) {
+            runCatching { compileRegexPattern(pattern) }.getOrElse { error ->
+                return ToolResult.Error("Invalid regex: ${error.message }")
             }
-
-            // compile() throws on a bad pattern: turn a broken request into a readable error
-            // instead of a failed tool call
-            val compiled = runCatching { SafeRegex.compile(pattern, ignoreCase = true) }.getOrElse { error ->
-                return ToolResult.Error("Invalid regex: ${error.message}")
-            }
-
-            matcher = { content -> compiled.containsMatchIn(content) }
         } else {
-            val needle = pattern.lowercase(Locale.ROOT)
-
-            // contains(ignoreCase = true) does not allocate a lower-cased copy per line,
-            // which matters when scanning 60k buffered lines
-            matcher = { content -> needle.isEmpty() || content.contains(needle, ignoreCase = true) }
+            null
         }
+
+        // The same predicate every other filtering tool uses. search_logs re-implemented the
+        // level/tag/text rules inside its own scan loop, so the two drifted apart (and it could
+        // not be given the time range / source filters at all).
+        val (fromMs, toMs) = params.parseTimeRange()
+        val source = params.parseSourceFilters()
+
+        val spec = LogQuerySpec(
+            level = level,
+            tag = tagQuery,
+            // A blank query with level/tag set is a valid search: no content predicate at all
+            contains = if (useRegex) null else pattern.takeIf { it.isNotEmpty() },
+            regex = compiledRegex,
+            minLevel = minLevel,
+            fromTime = fromMs,
+            toTime = toMs,
+            packageName = source.packageName,
+            pid = source.pid,
+            tid = source.tid,
+            uid = source.uid,
+        )
 
         var cursorReset = false
 
@@ -233,7 +264,12 @@ class SearchLogsTool(
             val picked: TreeSet<Int>? = if (contextLines > 0) TreeSet() else null
             val matchIds: HashSet<Long>? = if (contextLines > 0) HashSet() else null
 
-            for (position in start until lines.size) {
+            // A time range is a *range* in a time-ordered buffer: two binary searches bound the
+            // walk instead of rejecting every older/newer line one at a time
+            val lower = spec.lowerBound(lines, start)
+            val upperExclusive = spec.upperBound(lines)
+
+            for (position in lower until upperExclusive) {
                 // A cancelled call must stop burning a core: this is one pass over up to 60 000
                 // lines with a regex per line, and nothing here used to look at the coroutine -
                 // a client that timed out left the scan running to its end
@@ -241,9 +277,7 @@ class SearchLogsTool(
 
                 val line = lines[position]
 
-                if (level != null && line.level != level) continue
-                if (tagQuery != null && !line.tag.contains(tagQuery, ignoreCase = true)) continue
-                if (!matcher(line.content)) continue
+                if (!spec.matches(line)) continue
 
                 matched++
 
@@ -253,7 +287,7 @@ class SearchLogsTool(
                     } else {
                         matchIds?.add(line.id)
 
-                        val from = (position - contextLines).coerceAtLeast(start)
+                        val from = (position - contextLines).coerceAtLeast(lower)
                         val to = (position + contextLines).coerceAtMost(lines.lastIndex)
 
                         for (index in from..to) picked.add(index)
@@ -359,7 +393,7 @@ class SearchLogsTool(
 
         const val DEFAULT_COUNT = 100
         const val MAX_COUNT = 2_000
-        const val MAX_REGEX_LENGTH = 512
+
         const val MAX_CONTEXT = 3
         const val CONTEXT_INDENT = "  "
 

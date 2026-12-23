@@ -22,7 +22,7 @@
             android:id="@+id/level"
             android:layout_width="24dp"
             android:layout_height="24dp"
-            android:background="#22FFFFFF"
+            android:background="?attr/colorSurfaceVariant"
             android:fontFamily="monospace"
             android:gravity="center"
             android:textSize="12sp"
@@ -63,7 +63,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:textColor="#99FFFFFF"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="10sp"
                 tools:text="2 hours ago" />
         </LinearLayout>

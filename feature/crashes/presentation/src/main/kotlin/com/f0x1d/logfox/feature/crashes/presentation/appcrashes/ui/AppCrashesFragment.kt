@@ -8,7 +8,9 @@ import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
 import androidx.fragment.app.viewModels
 import androidx.navigation.fragment.findNavController
+import androidx.recyclerview.widget.ConcatAdapter
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.tea.BaseStoreFragment
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
@@ -21,6 +23,8 @@ import com.f0x1d.logfox.feature.crashes.presentation.appcrashes.AppCrashesState
 import com.f0x1d.logfox.feature.crashes.presentation.appcrashes.AppCrashesViewModel
 import com.f0x1d.logfox.feature.crashes.presentation.appcrashes.AppCrashesViewState
 import com.f0x1d.logfox.feature.crashes.presentation.common.adapter.CrashesAdapter
+import com.f0x1d.logfox.feature.crashes.presentation.common.adapter.CrashesPagingFooter
+import com.f0x1d.logfox.feature.crashes.presentation.common.adapter.CrashesPagingFooterAdapter
 import com.f0x1d.logfox.feature.crashes.presentation.databinding.FragmentAppCrashesBinding
 import com.f0x1d.logfox.feature.navigation.api.Directions
 import com.google.android.material.divider.MaterialDividerItemDecoration
@@ -51,6 +55,12 @@ internal class AppCrashesFragment :
         },
     )
 
+    // A row of its own instead of an extra item of CrashesAdapter, so the diffing of the crash
+    // rows is untouched by it
+    private val footerAdapter = CrashesPagingFooterAdapter {
+        send(AppCrashesCommand.LoadMore)
+    }
+
     override fun inflateBinding(inflater: LayoutInflater, container: ViewGroup?) = FragmentAppCrashesBinding.inflate(inflater, container, false)
 
     override fun FragmentAppCrashesBinding.onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -79,7 +89,11 @@ internal class AppCrashesFragment :
                 },
             )
 
-            adapter = this@AppCrashesFragment.adapter
+            adapter = ConcatAdapter(this@AppCrashesFragment.adapter, footerAdapter)
+
+            // The list is paged like the crash list: the first frame reads one page of this
+            // package's crashes and the next one only when the user reaches the end
+            addOnScrollListener(loadMoreListener { requestNextPage() })
         }
     }
 
@@ -93,6 +107,14 @@ internal class AppCrashesFragment :
         binding.crashesPlaceholder.isVisible = state.loaded && state.crashes.isEmpty()
 
         adapter.submitList(state.crashes)
+
+        footerAdapter.submit(
+            CrashesPagingFooter.of(
+                rows = state.crashes.size,
+                hasMore = state.hasMore,
+                loading = state.loadingMore,
+            ),
+        )
     }
 
     override fun handleSideEffect(sideEffect: AppCrashesSideEffect) {
@@ -107,5 +129,41 @@ internal class AppCrashesFragment :
             // Business logic side effects are handled by EffectHandler
             else -> Unit
         }
+    }
+
+    /**
+     * Asks for the next page only when the list says there is one and none is on its way.
+     *
+     * The reducer drops a request in both cases anyway; checking here keeps a fling - the scroll
+     * callback fires for every frame it moves - from pushing a command into the store per frame.
+     */
+    private fun requestNextPage() {
+        if (footerAdapter.footer.canLoadMore) send(AppCrashesCommand.LoadMore)
+    }
+
+    /**
+     * Asks for the next page when the last visible row is within [LOAD_MORE_DISTANCE] rows of
+     * the end of the list.
+     *
+     * Same hint as the crash list uses: no paging library takes part, the list grows by widening
+     * its read window, and the state drops a request while one is on its way (`loadingMore`) or
+     * when the package has nothing left (`hasMore`).
+     */
+    private fun loadMoreListener(onEndReached: () -> Unit) = object : RecyclerView.OnScrollListener() {
+        override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+            val layoutManager = recyclerView.layoutManager as? LinearLayoutManager ?: return
+            val items = recyclerView.adapter?.itemCount ?: 0
+
+            if (items == 0) return
+
+            if (layoutManager.findLastVisibleItemPosition() >= items - LOAD_MORE_DISTANCE) {
+                onEndReached()
+            }
+        }
+    }
+
+    private companion object {
+        /** Rows still ahead of the viewport that make the list ask for its next page. */
+        const val LOAD_MORE_DISTANCE = 5
     }
 }

@@ -21,6 +21,16 @@ interface AppCrashDataSource {
 
     fun getAllByPackageAsFlow(packageName: String, deleted: Boolean = false): Flow<List<AppCrashEntity>>
 
+    /**
+     * Live window of one package's crashes: at most [limit] rows, newest first, filtered and
+     * capped in SQLite.
+     */
+    fun getByPackageWindowAsFlow(
+        packageName: String,
+        limit: Int,
+        deleted: Boolean = false,
+    ): Flow<List<AppCrashEntity>>
+
     /** One row per package: its newest crash plus that package's total count, aggregated in SQL. */
     fun getGroupsAsFlow(deleted: Boolean = false): Flow<List<AppCrashGroupEntity>>
 

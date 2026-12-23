@@ -50,6 +50,19 @@ class RotationController @Inject constructor() : Application.ActivityLifecycleCa
         }
     }
 
+    /**
+     * API 29+ calls this before the activity's `onCreate`, so the orientation can be requested
+     * before the first view is inflated. Applied only in [onActivityCreated] (after `onCreate`)
+     * an activity that was launched in the "other" orientation - the prefixed mode is portrait
+     * but the phone was held sideways, or the reverse - drew one full frame, then was torn down
+     * and re-created by the configuration change. That re-creation is what cancelled the view
+     * lifecycle scopes in the middle of their first privileged calls (and the previously
+     * swallowed cancellation crashed the logs screen). Older releases only get the fallback.
+     */
+    override fun onActivityPreCreated(activity: Activity, savedInstanceState: Bundle?) {
+        applyTo(activity)
+    }
+
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
         synchronized(lock) {
             activities.removeAll { ref -> ref.get().let { it == null || it === activity } }

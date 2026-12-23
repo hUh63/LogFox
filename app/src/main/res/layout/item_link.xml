@@ -28,6 +28,7 @@
 
         <TextView
             android:id="@+id/link_kind"
+            android:ellipsize="end"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"

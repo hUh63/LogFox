@@ -31,7 +31,7 @@ env:
   # workflow_dispatch with empty inputs that stale default took precedence over the tag - a
   # 1.61 build shipped as "1.15" (versionCode 95, lower than the installed one). The default
   # inputs are empty now, and the tag is checked first regardless of how the run started.
-  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.150' }}
+  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.151' }}
   # Derived from the version name below when not passed explicitly (…-1.16 → 96). It used to
   # be a hard-coded literal, which was forgotten on every bump - the release then shipped with
   # the previous build's code and could not be installed over it
@@ -75,6 +75,20 @@ jobs:
           sdkmanager --install "platforms;android-36" "build-tools;36.1.0" > /dev/null 2>&1 || true
           sdkmanager --list_installed | head -20 || true
 
+      - name: Build native library (Rust)
+        run: |
+          set -e
+          # native/logfox-native -> app/src/main/jniLibs/arm64-v8a/liblogfox_native.so
+          # The app loads it optionally (core/nativelib): a build without the library keeps the
+          # Kotlin engines. The release gate below requires the library to actually be packed.
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "ndk;27.2.12479018" > /dev/null 2>&1 || true
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          cargo ndk -t arm64-v8a -o app/src/main/jniLibs build --release --manifest-path native/logfox-native/Cargo.toml
+          ls -l app/src/main/jniLibs/arm64-v8a/
+
       - name: Build release APK
         run: |
           chmod +x ./gradlew
@@ -91,7 +105,11 @@ jobs:
           set -e
           APK=$(ls apk-out/*.apk | head -1)
           ls -l "$APK"
-          python3 scripts/apk_breakdown.py "$APK"
+          # Breakdown + the release gate: size budgets (APK / dex / lib) and required entries
+          python3 scripts/apk_breakdown.py "$APK" --gate \
+            --max-apk-mb 12 --max-dex-mb 7 --max-lib-mb 4 \
+            --require lib/arm64-v8a/liblogfox_native.so \
+            --require assets/vdisplay/vd-adaptive.jar
 
           AAPT="$ANDROID_HOME/build-tools/36.1.0/aapt2"
           "$AAPT" dump badging "$APK" | head -5 || true

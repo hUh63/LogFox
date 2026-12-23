@@ -8,6 +8,7 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
@@ -105,6 +106,7 @@ class LogStatsTool(
             },
         )
         addTimeRangeSchema()
+        addSourceFilterSchema()
     }
 
     override val outputSchema: JsonObject = statsOutputSchema
@@ -242,36 +244,6 @@ class LogStatsTool(
     } catch (e: Exception) {
         Timber.e(e, "MCP log_stats failed")
         ToolResult.Error("Failed to build log stats: ${e.message}")
-    }
-
-    /** O(K log N) top-N selection: a full sort over tens of thousands of tags was wasteful. */
-    private fun topEntries(map: Map<String, Int>, n: Int): List<Map.Entry<String, Int>> {
-        if (n <= 0 || map.isEmpty()) return emptyList()
-        if (map.size <= n) return map.entries.sortedByDescending { it.value }
-
-        val heap = java.util.PriorityQueue<Map.Entry<String, Int>>(n + 1, compareBy { it.value })
-
-        for (entry in map.entries) {
-            if (heap.size < n) {
-                heap.add(entry)
-            } else if (entry.value > heap.peek().value) {
-                heap.poll()
-                heap.add(entry)
-            }
-        }
-
-        return heap.toList().sortedByDescending { it.value }
-    }
-
-    private fun buildLevelCounts(counts: IntArray): Map<String, Int> {
-        val levels = LinkedHashMap<String, Int>(LogLevel.entries.size)
-
-        for (level in LogLevel.entries) {
-            val count = counts[level.ordinal]
-            if (count > 0) levels[level.letter] = count
-        }
-
-        return levels
     }
 
     private class Stats(

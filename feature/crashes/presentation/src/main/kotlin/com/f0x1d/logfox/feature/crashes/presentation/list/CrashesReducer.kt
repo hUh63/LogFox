@@ -39,6 +39,7 @@ internal class CrashesReducer @Inject constructor() : Reducer<CrashesState, Cras
             searchedCrashes = command.searchedCrashes,
             searchedLoadingMore = false,
             searchedHasMore = command.hasMore,
+            searchedLoaded = true,
         ).noSideEffects()
 
         is CrashesCommand.LoadMoreSearchedCrashes -> if (state.searchedLoadingMore || !state.searchedHasMore) {
@@ -49,8 +50,11 @@ internal class CrashesReducer @Inject constructor() : Reducer<CrashesState, Cras
             ).withSideEffects(CrashesSideEffect.LoadMoreSearchedCrashes)
         }
 
+        // A new query has no answer yet: the rows on screen (and the "no crashes" placeholder an
+        // empty result showed) belong to the query the user just replaced
         is CrashesCommand.UpdateQuery -> state.copy(
             query = command.query,
+            searchedLoaded = false,
         ).withSideEffects(
             CrashesSideEffect.UpdateSearchQuery(command.query),
         )

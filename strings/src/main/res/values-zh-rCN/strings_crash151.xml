@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 崩溃列表分页页脚：列表到底后向数据库请求下一页 -->
+    <string name="crashes_load_more">加载更多</string>
+    <string name="crashes_loading_more">加载中…</string>
+</resources>

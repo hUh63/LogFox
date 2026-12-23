@@ -538,10 +538,19 @@ public class VdMain {
                 }
 
                 File dst = new File(PREVIEW_FILE);
-                if (!compressed || !tmp.renameTo(dst)) {
+                // A failed compress must not delete the previous good frame: the app would read
+                // nothing at all instead of the last picture it already had. Only a real rename
+                // problem falls through to the delete-and-retry below.
+                if (!compressed) {
+                    tmp.delete();
+                    System.out.println("CAPTURE_FAIL encode");
+                    return false;
+                }
+
+                if (!tmp.renameTo(dst)) {
                     // renameTo is a no-op when dst exists on some runtimes: replace explicitly
                     dst.delete();
-                    if (!compressed || !tmp.renameTo(dst)) {
+                    if (!tmp.renameTo(dst)) {
                         tmp.delete();
                         System.out.println("CAPTURE_FAIL write");
                         return false;
@@ -1197,8 +1206,13 @@ public class VdMain {
             stop.delete();
             streamingRequested = false;
             try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+
+            // The display is the producer of the ImageReader's surface: releasing it first stops
+            // the frame flow, so the reader is never closed while the display still writes into
+            // its buffer queue (which surfaces as a native "abandoned BufferQueue" failure on
+            // some devices and can take the host down after it already printed VD_STOPPED).
+            try { vd.release(); } catch (Throwable ignored) {}
             try { reader.close(); } catch (Throwable ignored) {}
-            vd.release();
             ht.quitSafely();
 
             File st = new File(BASE + "/vdisplay.state");
@@ -1212,11 +1226,19 @@ public class VdMain {
         for (String arg : args) {
             if (arg == null || !arg.contains("/")) continue;
 
+            // A malformed component (`pkg/`, `pkg/a/b`) used to throw outside the try below and
+            // took the whole host - and with it the live display - down with it.
             String[] component = arg.split("/");
-            Intent i = new Intent(Intent.ACTION_MAIN).setClassName(component[0], component[1])
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-            Bundle b = ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle();
+            if (component.length != 2) {
+                System.out.println("LAUNCH_FAIL bad component " + arg);
+                break;
+            }
+
             try {
+                Intent i = new Intent(Intent.ACTION_MAIN)
+                        .setClassName(component[0], component[1])
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+                Bundle b = ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle();
                 ctx.startActivity(i, b);
                 System.out.println("LAUNCH_OK " + component[0] + "/" + component[1]);
             } catch (Throwable e) {

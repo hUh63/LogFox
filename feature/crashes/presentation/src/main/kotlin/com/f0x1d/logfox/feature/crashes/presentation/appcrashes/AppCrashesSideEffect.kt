@@ -7,6 +7,9 @@ internal sealed interface AppCrashesSideEffect : ReliableSideEffect {
     // Business logic side effects
     data object LoadCrashes : AppCrashesSideEffect
 
+    /** Widen the read window by one page. */
+    data object LoadMore : AppCrashesSideEffect
+
     data class DeleteCrash(val crashId: Long) : AppCrashesSideEffect
 
     // UI side effects
