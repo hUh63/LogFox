@@ -475,7 +475,7 @@ class ExportLogsTool(
 
             val bytes = row.toByteArray(Charsets.UTF_8)
             writer.write(row)
-            writer.write('\n')
+            writer.write("\n")
             offset += bytes.size + 1
         }
 
