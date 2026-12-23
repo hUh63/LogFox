@@ -49,10 +49,11 @@ class Store<State, Command, SideEffect>(
     private var persistedRestored = false
 
     init {
-        if (persistence != null) {
+        val storage = persistence
+        if (storage != null) {
             runCatching {
                 val now = System.currentTimeMillis()
-                val loaded = persistence.loadAll()
+                val loaded = storage.loadAll()
                 val fresh = loaded
                     .filter { now - it.savedAt <= MAX_PERSISTED_AGE_MS }
                     .takeLast(MAX_PERSISTED_EFFECTS)

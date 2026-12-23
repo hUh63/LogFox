@@ -111,8 +111,7 @@ class LogLineFastParserTest {
             "\u00A01701850000 1 1 1 I T: leading nbsp",
         )
 
-        val nativeBatch = LogFoxNative.parseLines(samples.joinToString("\n"))
-        assertNotNull(nativeBatch)
+        val nativeBatch = requireNotNull(LogFoxNative.parseLines(samples.joinToString("\n")))
         assertEquals(samples.size, nativeBatch.size)
 
         samples.forEachIndexed { index, line ->
