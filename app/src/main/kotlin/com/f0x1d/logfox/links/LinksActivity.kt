@@ -140,4 +140,15 @@ class LinksActivity : AppCompatActivity() {
 
         toast(if (copied) getString(Strings.links_copied) else getString(Strings.error, "clipboard"))
     }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+
+        outState.putBoolean(KEY_MEDIA_ONLY, mediaOnly)
+    }
+
+    private companion object {
+        /** [mediaOnly] across a re-created activity (see onCreate). */
+        private const val KEY_MEDIA_ONLY = "logfox_links_media_only"
+    }
 }
