@@ -83,10 +83,14 @@ jobs:
           # Kotlin engines. The release gate below requires the library to actually be packed.
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install "ndk;27.2.12479018" > /dev/null 2>&1 || true
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          ls -d "$ANDROID_NDK_HOME" || true
+          # The runner image ships an NDK (ANDROID_NDK_ROOT); install one only if it does not
+          if [ -z "$ANDROID_NDK_ROOT" ] || [ ! -d "$ANDROID_NDK_ROOT" ]; then
+            yes | sdkmanager --licenses > /dev/null 2>&1 || true
+            sdkmanager --install "ndk;27.3.13750724" > /dev/null 2>&1 || true
+            export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.3.13750724"
+          fi
+          export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+          echo "NDK: $ANDROID_NDK_HOME"
           # cargo-ndk 4.x reads `cargo metadata` from the current directory: run it inside the crate
           cd native/logfox-native
           cargo ndk -t arm64-v8a -o ../../app/src/main/jniLibs build --release
