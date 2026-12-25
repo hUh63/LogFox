@@ -149,6 +149,8 @@ class DnsRelay(
             // The socket has to be excluded from the tunnel before the first send
             if (!runCatching { protect(datagramSocket) }.getOrDefault(false)) {
                 Timber.w("could not protect the upstream socket, skipping %s", upstream)
+
+                return null
             }
 
             datagramSocket.send(DatagramPacket(query, query.size, upstream))

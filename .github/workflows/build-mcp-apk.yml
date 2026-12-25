@@ -31,7 +31,7 @@ env:
   # workflow_dispatch with empty inputs that stale default took precedence over the tag - a
   # 1.61 build shipped as "1.15" (versionCode 95, lower than the installed one). The default
   # inputs are empty now, and the tag is checked first regardless of how the run started.
-  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.152' }}
+  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.153' }}
   # Derived from the version name below when not passed explicitly (…-1.16 → 96). It used to
   # be a hard-coded literal, which was forgotten on every bump - the release then shipped with
   # the previous build's code and could not be installed over it
@@ -98,6 +98,34 @@ jobs:
           cargo ndk -t arm64-v8a -o ../../app/src/main/jniLibs build --release
           ls -l ../../app/src/main/jniLibs/arm64-v8a/
 
+      - name: Build virtual display host jar
+        run: |
+          set -e
+          # The host process the shell launches inside the virtual display runs the dex in
+          # assets/vdisplay/vd-adaptive.jar. Rebuild it from tools/vd/VdMain.java on every build:
+          # editing the Java source without regenerating the jar silently shipped the old host
+          # code twice (source and APK were out of sync).
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.1.0"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          WORK="$(mktemp -d)"
+          mkdir -p "$WORK/classes" "$WORK/dex"
+          javac --release 8 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$WORK/classes" tools/vd/VdMain.java
+          "$BUILD_TOOLS/d8" --min-api 26 --lib "$ANDROID_JAR" --output "$WORK/dex" \
+            $(find "$WORK/classes" -name '*.class')
+          test -f "$WORK/dex/classes.dex"
+          python3 - "$WORK/dex/classes.dex" feature/logging/impl/src/main/assets/vdisplay/vd-adaptive.jar <<'PY'
+          import sys, zipfile
+          dex_path, jar_path = sys.argv[1], sys.argv[2]
+          with open(dex_path, 'rb') as handle:
+              dex = handle.read()
+          for needle in (b'Lvd/VdMain;', b'Landroid/system/Os;'):
+              assert needle in dex, f'{needle!r} missing from compiled classes.dex'
+          with zipfile.ZipFile(jar_path, 'w', zipfile.ZIP_DEFLATED) as archive:
+              archive.writestr('classes.dex', dex)
+          print(f'vd-adaptive.jar rebuilt: {len(dex)} bytes of classes.dex')
+          PY
+          unzip -l feature/logging/impl/src/main/assets/vdisplay/vd-adaptive.jar
+
       - name: Build release APK
         run: |
           chmod +x ./gradlew
@@ -132,6 +160,13 @@ jobs:
             fi
           done
           test "$found" = "1"
+
+          # The virtual display host jar in the APK must be the freshly compiled one
+          unzip -p "$APK" assets/vdisplay/vd-adaptive.jar > /tmp/vd-adaptive.jar
+          unzip -p /tmp/vd-adaptive.jar classes.dex > /tmp/vd-adaptive.dex
+          grep -qa "Lvd/VdMain;" /tmp/vd-adaptive.dex
+          grep -qa "Landroid/system/Os;" /tmp/vd-adaptive.dex
+          echo "vd-adaptive.jar contains the compiled VdMain"
 
           # .log files must be openable from other apps again (issue #235)
           MANIFEST_DUMP=$("$AAPT" dump xmltree --file AndroidManifest.xml "$APK")

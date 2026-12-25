@@ -12,6 +12,9 @@ object CrashDiagnoser {
     /** native 帧里指向应用自带 so 的模式（原实现 `matches(".*#\\d+\\s+pc\\s+\\S+\\s+/data/(app|data)/.*")`）。 */
     private val nativeAppSoRegex = Regex(""".*#\d+\s+pc\s+\S+\s+/data/(app|data)/.*""")
 
+    /** 预编译：堆栈帧里的顶层异常类名（inferModule 每次调用都要用）。 */
+    private val topFrameClassRegex = Regex("""^at\s+([\p{L}\p{N}_$.]+)""")
+
     /**
      * 诊断一个崩溃事件。
      *
@@ -241,7 +244,7 @@ object CrashDiagnoser {
         if (topFrame != null) {
             val owner = runCatching { CrashTranslator.toFrame(0, topFrame, packageName).module }.getOrNull()
             if (!owner.isNullOrEmpty()) return owner
-            val classMatch = Regex("""^at\s+([\p{L}\p{N}_$.]+)""").find(topFrame)
+            val classMatch = topFrameClassRegex.find(topFrame)
             if (classMatch != null) {
                 val byPrefix = CrashKnowledgeBase.moduleFor(classMatch.groupValues[1])
                 if (!byPrefix.isNullOrEmpty()) return byPrefix

@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.mcp.impl.regex
 
 import com.f0x1d.logfox.nativebridge.LogFoxNative
+import java.util.concurrent.atomic.AtomicLong
 
 /** Marks an accepting NFA state in the state sets. */
 private const val ACCEPT = -2
@@ -27,6 +28,12 @@ private const val MAX_STATES = 10_000
  * the same way a very slow queue is fast: it never stopped.
  */
 private const val MAX_WORK_PER_MATCH = 4_000_000
+
+/** Initial size of the shared per-thread NFA scratch arrays. */
+private const val INITIAL_SCRATCH_STATES = 64
+
+/** Above this many mark slots, scratch shrinks back down once patterns need much less. */
+private const val SCRATCH_SHRINK_THRESHOLD = 4_096
 
 /** Steps between two budget checks (a power of two, it is used as a mask). */
 private const val WORK_CHECK_EVERY = 64
@@ -95,15 +102,6 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
     }
 
     /**
-     * One simulation buffer per thread, reused across calls.
-     *
-     * A fresh Run per `containsMatchIn` allocated three IntArrays sized to the state count -
-     * for a few thousand states ~50 KB per scanned log line, i.e. gigabytes of garbage on a
-     * 60 000 line buffer. The buffers are pure scratch and reset(cleared) per run.
-     */
-    private val runs = ThreadLocal.withInitial { Run() }
-
-    /**
      * Handle of the same pattern compiled by the Rust engine (`native/logfox-native`), or 0.
      *
      * 0 covers every "cannot use it" case - the library is not in this build ([LogFoxNative]
@@ -113,13 +111,16 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
      *
      * The Kotlin NFA is still built: [stateCount] is the cache weight of [SafeRegex] and the
      * fallback has to be ready anyway, and compiling a pattern happens once per cache miss,
-     * not per line.
+     * not per line. AtomicLong so [releaseThreadLocals] frees the handle at most once even when
+     * a scan is using it concurrently.
      */
-    private val nativeHandle: Long = LogFoxNative.compile(pattern, ignoreCase)
+    private val nativeHandle = AtomicLong(LogFoxNative.compile(pattern, ignoreCase))
 
     fun containsMatchIn(text: String): Boolean {
-        if (nativeHandle != 0L) {
-            when (LogFoxNative.containsMatchIn(nativeHandle, text)) {
+        val handle = nativeHandle.get()
+
+        if (handle != 0L) {
+            when (LogFoxNative.containsMatchIn(handle, text)) {
                 // The native engine is the same NFA built by the same construction and simulated
                 // by the same algorithm (same state counts, same verdicts on a 20 000 line
                 // corpus), measured at 1.9x-13x this engine's speed on the shapes this class
@@ -139,16 +140,76 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
             }
         }
 
-        return runs.get().execute(text)
+        // Shared per-thread scratch: one Run per thread for every LinearRegex, not one per
+        // (thread, engine). Run is a plain nested class that never references this LinearRegex
+        // (or its NFA), so a live worker thread's ThreadLocalMap entry cannot pin an evicted
+        // engine or its NFA via `Run -> LinearRegex` strong references.
+        return sharedRun.get().execute(
+            nfa = nfa,
+            stateCount = stateCount,
+            start = start,
+            anchoredStart = anchoredStart,
+            anchoredEnd = anchoredEnd,
+            ignoreCase = ignoreCase,
+            text = text,
+        )
     }
 
     /**
-     * Releases this thread's scratch buffers and the native pattern (called when the compiled
-     * regex is dropped).
+     * Scans [lines] in one native call (each line matched on its own with the same per-line
+     * work budget as [containsMatchIn]) and returns the indices of the matching lines.
+     *
+     * Returns null when the batch path cannot be used and the caller must fall back to
+     * per-line [containsMatchIn]: the native handle is missing/released, a line contains
+     * '\n' (the joined text would be split into several lines and shift every index), or the
+     * last line is empty (the native splitter drops a trailing empty line, while a Kotlin
+     * list keeps it - so indices could not be trusted).
+     *
+     * Throws [RegexBudgetExceededException] when a line hits [MAX_WORK_PER_MATCH], exactly like
+     * [containsMatchIn] does for that line.
+     */
+    fun scanLines(lines: List<String>): IntArray? {
+        val handle = nativeHandle.get()
+
+        if (handle == 0L) return null
+        if (lines.isEmpty()) return IntArray(0)
+
+        val last = lines.size - 1
+        if (lines[last].isEmpty()) return null
+
+        for (index in 0..last) {
+            if (lines[index].indexOf('\n') >= 0) return null
+        }
+
+        val text = buildString {
+            for (index in 0..last) {
+                if (index > 0) append('\n')
+                append(lines[index])
+            }
+        }
+
+        val result = LogFoxNative.scanLines(handle, text) ?: return null
+
+        if (result.budgetExceeded) {
+            throw RegexBudgetExceededException(
+                "the pattern is too expensive for line ${result.budgetExceededLine} " +
+                    "(limit $MAX_WORK_PER_MATCH state visits): simplify it",
+            )
+        }
+
+        return result.matchedLines
+    }
+
+    /**
+     * Releases the native pattern handle (called when the compiled regex is dropped).
+     *
+     * Per-thread simulation scratch lives in the single companion-level [sharedRun] and holds
+     * only IntArrays, never this engine: dropping an engine never needs per-thread `remove()`
+     * (which could only ever clean the calling thread anyway).
      */
     fun releaseThreadLocals() {
-        runs.remove()
-        LogFoxNative.free(nativeHandle)
+        val handle = nativeHandle.getAndSet(0L)
+        if (handle != 0L) LogFoxNative.free(handle)
     }
 
     /** One simulation set: consuming states of the current position plus the accept marker. */
@@ -170,24 +231,21 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
     }
 
     /**
-     * One match run: holds the simulation arrays for a single [containsMatchIn] call.
+     * Per-thread simulation scratch shared by every [LinearRegex] on that thread.
      *
-     * This used to build a fresh HashSet<Int> per input character plus two more for every
-     * epsilon closure (boxing every state id): several collections per character on the engine
-     * that scans up to a hundred thousand lines. The sets are plain IntArrays with generation
-     * marks now.
+     * Plain nested class (not `inner`): it holds only IntArrays and StateSets and receives the
+     * NFA, start state, anchors and flags as [execute] parameters, so a thread's ThreadLocalMap
+     * value can never keep a LinearRegex instance (or its NFA arrays) alive after cache eviction.
      */
-    private inner class Run {
-
-        private val stateCount = nfa.matchers.size
+    private class Run {
 
         /** marks[state] == generation means the state already belongs to the set being built. */
-        private val marks = IntArray(stateCount)
+        private var marks = IntArray(INITIAL_SCRATCH_STATES)
         private var generation = 0
 
-        private val stack = IntArray(stateCount + 4)
-        private val outSeeds = IntArray(stateCount + 1)
-        private val startSeeds = intArrayOf(start)
+        private var stack = IntArray(INITIAL_SCRATCH_STATES + 4)
+        private var outSeeds = IntArray(INITIAL_SCRATCH_STATES + 1)
+        private val startSeeds = IntArray(1)
 
         private var current = StateSet()
         private var next = StateSet()
@@ -198,7 +256,42 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
          */
         private var work = 0
 
-        fun execute(text: String): Boolean {
+        private fun ensureCapacity(stateCount: Int) {
+            val needed = stateCount.coerceAtLeast(INITIAL_SCRATCH_STATES)
+
+            if (marks.size < needed) {
+                val grown = needed + (needed shr 1)
+
+                marks = IntArray(grown)
+                stack = IntArray(grown + 4)
+                outSeeds = IntArray(grown + 1)
+                generation = 0
+            } else if (marks.size > SCRATCH_SHRINK_THRESHOLD && stateCount * 2 < marks.size) {
+                // Shrink oversized scratch once a large pattern is gone so idle threads do not
+                // keep big buffers forever (IntArrays only, never pattern data).
+                val target = maxOf(needed + (needed shr 1), INITIAL_SCRATCH_STATES)
+
+                marks = IntArray(target)
+                stack = IntArray(target + 4)
+                outSeeds = IntArray(target + 1)
+                current.states = IntArray(target)
+                next.states = IntArray(target)
+                generation = 0
+            }
+        }
+
+        fun execute(
+            nfa: Nfa,
+            stateCount: Int,
+            start: Int,
+            anchoredStart: Boolean,
+            anchoredEnd: Boolean,
+            ignoreCase: Boolean,
+            text: String,
+        ): Boolean {
+            ensureCapacity(stateCount)
+            startSeeds[0] = start
+
             current.clear()
             next.clear()
 
@@ -207,7 +300,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
             val length = text.length
             var position = 0
 
-            addClosure(current, startSeeds, 1)
+            addClosure(nfa, current, startSeeds, 1)
 
             while (true) {
                 val acceptAllowed = if (anchoredEnd) {
@@ -222,7 +315,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
 
                 if (!anchoredStart && position > 0) {
                     // A new start position begins here: merge its closure into the current set
-                    addClosure(current, startSeeds, 1)
+                    addClosure(nfa, current, startSeeds, 1)
                 }
 
                 val char = text[position]
@@ -255,12 +348,12 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
 
                     position++
                     current.clear()
-                    addClosure(current, startSeeds, 1)
+                    addClosure(nfa, current, startSeeds, 1)
                     continue
                 }
 
                 next.clear()
-                addClosure(next, outSeeds, outCount)
+                addClosure(nfa, next, outSeeds, outCount)
 
                 val swap = current
                 current = next
@@ -275,13 +368,14 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
          * ACCEPT end up in the set, epsilon splits are expanded. Safe on a non-empty set: states
          * already there are not added twice.
          */
-        private fun addClosure(target: StateSet, seeds: IntArray, count: Int) {
-            generation++
-
-            if (generation == 0) {
-                // Generator overflow (not reached in practice): reset all marks
+        private fun addClosure(nfa: Nfa, target: StateSet, seeds: IntArray, count: Int) {
+            if (generation >= Int.MAX_VALUE) {
+                // Generator overflow: reset all marks instead of wrapping into negative gens
+                // (where an ancient stale mark could equal the current generation).
                 marks.fill(0)
                 generation = 1
+            } else {
+                generation++
             }
 
             val gen = generation
@@ -797,5 +891,16 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
                 if (nfa.out1[out] == NO_STATE) nfa.out1[out] = target else nfa.out2[out] = target
             }
         }
+    }
+
+    companion object {
+        /**
+         * The ONE simulation ThreadLocal for the whole engine (not one per LinearRegex).
+         *
+         * `Run` holds pure IntArray scratch and no outer-class reference, so keeping it in a
+         * companion singleton neither leaks ThreadLocal keys nor pins any evicted pattern/NFA
+         * on surviving worker threads.
+         */
+        private val sharedRun = ThreadLocal.withInitial { Run() }
     }
 }

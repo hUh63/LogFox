@@ -220,6 +220,117 @@ internal class LogRows private constructor(
         )
     }
 
+    /**
+     * Applies head eviction, optional tail replacement and tail append in ONE revision.
+     *
+     * Calling [removeHead], [removeTail] and [append] in sequence produced up to three
+     * intermediate instances and three consecutive revisions per refresh tick. An adapter whose
+     * `lastRevision` was the one before the tick then saw a revision gap and had to merge the
+     * chain and run `rebindChangedRows` across the entire window on the main thread. Reporting
+     * the net [RowsChange] from a single [next] call keeps the headSkip / full-block sharing
+     * invariants and moves only the delta.
+     *
+     * [onKept], when non-null, visits every surviving row during the same traversal so callers
+     * can accumulate bookkeeping (e.g. the selected count) without another O(size) pass.
+     */
+    fun applyDelta(
+        removedHead: Int,
+        removedTail: Int,
+        added: List<LogLineItem>,
+        onKept: ((LogLineItem) -> Unit)? = null,
+    ): LogRows {
+        val head = removedHead.coerceIn(0, size)
+        var kept = size - head
+        val tail = removedTail.coerceIn(0, kept)
+        kept -= tail
+
+        if (head == 0 && tail == 0 && added.isEmpty()) {
+            if (onKept != null) for (index in 0 until size) onKept(this[index])
+            return this
+        }
+
+        // Kept rows are visited once in logical order, so the caller can accumulate bookkeeping
+        // (e.g. the selected count) without another O(size) pass.
+        if (onKept != null) {
+            for (index in head until head + kept) onKept(this[index])
+        }
+
+        // An empty window must not carry a headSkip pointing past its first block: the next
+        // append would index into it (mirrors removeHead / removeTail empty-window branches).
+        if (kept == 0) {
+            return next(
+                blocks = buildBlocks(added),
+                headSkip = 0,
+                size = added.size,
+                change = RowsChange(removedHead = head, removedTail = tail, insertedTail = added.size),
+            )
+        }
+
+        // Head eviction: drop whole blocks and keep the remainder as headSkip (same invariant as
+        // removeHead: every block but the last holds exactly BLOCK rows).
+        var skip = headSkip + head
+        var start = 0
+
+        while (start < blocks.size - 1 && skip >= blocks[start].size) {
+            skip -= blocks[start].size
+            start++
+        }
+
+        val newBlocks = ArrayList<List<LogLineItem>>(blocks.size - start + 1)
+
+        for (index in start until blocks.size) newBlocks.add(blocks[index])
+
+        // Tail replacement: truncate the last kept block (same as removeTail).
+        val total = skip + kept
+        val keepBlocks = (total + BLOCK - 1) / BLOCK
+        val lastBlockSize = total - (keepBlocks - 1) * BLOCK
+
+        while (newBlocks.size > keepBlocks) newBlocks.removeAt(newBlocks.size - 1)
+
+        if (keepBlocks > 0) {
+            val lastIndex = keepBlocks - 1
+            val last = newBlocks[lastIndex]
+
+            if (last.size != lastBlockSize) {
+                newBlocks[lastIndex] = last.subList(0, lastBlockSize).toList()
+            }
+        }
+
+        // Tail append: grow the (possibly partial) tail block and re-chunk, or add whole new
+        // blocks (same as append).
+        if (added.isNotEmpty()) {
+            var index = 0
+            val partial = newBlocks.lastOrNull()
+
+            if (partial != null && partial.size < BLOCK) {
+                val merged = ArrayList<LogLineItem>(partial.size + added.size)
+                merged.addAll(partial)
+                merged.addAll(added)
+
+                newBlocks.removeAt(newBlocks.size - 1)
+
+                while (index < merged.size) {
+                    val end = minOf(index + BLOCK, merged.size)
+                    newBlocks.add(merged.subList(index, end).toList())
+                    index = end
+                }
+            } else {
+                while (index < added.size) {
+                    val end = minOf(index + BLOCK, added.size)
+                    newBlocks.add(added.subList(index, end).toList())
+                    index = end
+                }
+            }
+        }
+
+        return next(
+            blocks = newBlocks,
+            headSkip = skip,
+            size = kept + added.size,
+            change = RowsChange(removedHead = head, removedTail = tail, insertedTail = added.size),
+        )
+    }
+
     fun replace(rows: List<LogLineItem>): LogRows = next(
         blocks = buildBlocks(rows),
         headSkip = 0,

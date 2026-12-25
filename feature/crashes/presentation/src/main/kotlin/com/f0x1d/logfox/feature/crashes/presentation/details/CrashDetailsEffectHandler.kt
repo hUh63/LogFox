@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.presentation.details
 
 import com.f0x1d.logfox.core.di.DefaultDispatcher
+import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashLogAnalyzer
 import com.f0x1d.logfox.feature.crashes.api.domain.CheckAppDisabledUseCase
@@ -48,6 +49,7 @@ internal class CrashDetailsEffectHandler @Inject constructor(
     private val getLogFileExtensionUseCase: GetLogFileExtensionUseCase,
     private val dateTimeFormatter: DateTimeFormatter,
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
+    @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : EffectHandler<CrashDetailsSideEffect, CrashDetailsCommand> {
     /** Last diagnosed log text and its result: DB writes unrelated to the log reuse it. */
     private var lastDiagnosedLog: String? = null
@@ -101,9 +103,21 @@ internal class CrashDetailsEffectHandler @Inject constructor(
             is CrashDetailsSideEffect.LoadExitReasons -> {
                 // Empty on Android 10 and older, and for packages the system refuses to share
                 // its exit history for: the section simply stays hidden
-                val exitReasons = getProcessExitReasonsUseCase(effect.packageName)
+                // Binder call to ActivityManager: keep it off the main thread
+                val exitReasons = withContext(ioDispatcher) {
+                    getProcessExitReasonsUseCase(effect.packageName)
+                }
 
                 onCommand(CrashDetailsCommand.ExitReasonsLoaded(exitReasons))
+            }
+
+            is CrashDetailsSideEffect.ApplyReplace -> {
+                // Applied to the original log, so replacements do not stack on each other.
+                // MB-scale replace() must not run on the main thread (F0x1d/LogFox#264)
+                val replaced = withContext(defaultDispatcher) {
+                    effect.originalLog?.replace(effect.find, effect.replaceWith)
+                }
+                onCommand(CrashDetailsCommand.ReplaceApplied(effect.originalLog, replaced))
             }
 
             is CrashDetailsSideEffect.FindInLog -> {

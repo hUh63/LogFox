@@ -70,8 +70,8 @@ class UiInspectActivity : AppCompatActivity() {
             insets
         }
 
-        binding.uiInspectToolbar.setNavigationOnClickListener { finish() }
-        binding.uiInspectDumpButton.setOnClickListener { dump() }
+        binding.uiInspectToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
+        binding.uiInspectDumpButton.setOnClickListener { dump(interactive = true) }
 
         binding.uiInspectSearch.setText(savedInstanceState?.getString(KEY_QUERY).orEmpty())
         binding.uiInspectSearch.doAfterTextChanged { applyFilter() }
@@ -84,7 +84,7 @@ class UiInspectActivity : AppCompatActivity() {
     }
 
     /** Runs one dump off the main thread (the terminal call blocks a worker for seconds). */
-    private fun dump() {
+    private fun dump(interactive: Boolean) {
         // uiautomator only runs one instance at a time; a second tap must not queue behind it
         if (dumpJob?.isActive == true) return
 
@@ -92,7 +92,7 @@ class UiInspectActivity : AppCompatActivity() {
         binding.uiInspectStatus.text = getString(Strings.ui_inspect_status_dumping)
 
         dumpJob = lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { runner.dump() }
+            val result = withContext(Dispatchers.IO) { runner.dump(interactive = interactive) }
 
             if (isFinishing || isDestroyed) return@launch
 

@@ -30,7 +30,7 @@
         <activity
             android:name=".presentation.ui.activity.MainActivity"
             android:windowSoftInputMode="adjustResize"
-            android:launchMode="singleInstance"
+            android:launchMode="singleTop"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -41,6 +41,7 @@
 
         <activity
             android:name=".presentation.ui.activity.LogFileViewerActivity"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.LogFox">
@@ -69,6 +70,7 @@
         <activity
             android:name=".vdisplay.VirtualDisplayPreviewActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/virtual_display"
             android:launchMode="singleTop"
@@ -91,6 +93,7 @@
         <activity
             android:name=".net.dns.DnsCaptureActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/dns_capture"
             android:launchMode="singleTop"
@@ -116,6 +119,7 @@
         <activity
             android:name=".net.proxy.HttpCaptureActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/http_proxy_title"
             android:launchMode="singleTop"
@@ -136,6 +140,7 @@
              selected terminal (Root / Shizuku / ADB). No accessibility service. -->
         <activity
             android:name=".uiinspect.UiInspectActivity"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/ui_inspect_title"
             android:theme="@style/Theme.LogFox" />
@@ -144,6 +149,7 @@
         <activity
             android:name=".adb.AdbSetupActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/adb_setup_title"
             android:launchMode="singleTop"
@@ -154,6 +160,7 @@
         <activity
             android:name=".activitychain.ActivityChainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/activity_chain_title"
             android:launchMode="singleTop"
@@ -163,6 +170,7 @@
         <activity
             android:name=".pcap.PcapImportActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/pcap_import_title"
             android:launchMode="singleTop"
@@ -172,6 +180,7 @@
         <activity
             android:name=".adb.AdbSelfCheckActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/adb_startup_title"
             android:launchMode="singleTop"
@@ -181,6 +190,7 @@
         <activity
             android:name=".sensitive.SensitiveActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/sensitive_title"
             android:launchMode="singleTop"
@@ -190,6 +200,7 @@
         <activity
             android:name=".crashselfcheck.CrashSelfTestActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/crash_selfcheck_title"
             android:launchMode="singleTop"
@@ -200,6 +211,7 @@
         <activity
             android:name=".dex.DexBrowserActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/dex_browser_title"
             android:launchMode="singleTop"
@@ -209,6 +221,7 @@
         <!-- Device information page (no permissions needed). -->
         <activity
             android:name=".devinfo.DeviceInfoActivity"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/devinfo_title"
             android:theme="@style/Theme.LogFox" />
@@ -216,6 +229,7 @@
         <!-- About / licence page. -->
         <activity
             android:name=".about.AboutActivity"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/about_app"
             android:theme="@style/Theme.LogFox" />
@@ -224,10 +238,16 @@
         <activity
             android:name=".links.LinksActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
             android:exported="false"
             android:label="@string/links_title"
             android:launchMode="singleTop"
             android:theme="@style/Theme.LogFox" />
+
+        <!-- Receives the RemoteInput pairing code typed in the wireless ADB pairing notification. -->
+        <receiver
+            android:name=".adb.AdbPairingReceiver"
+            android:exported="false" />
 
         <receiver android:name=".receiver.BootReceiver" android:exported="true">
             <intent-filter>

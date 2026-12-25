@@ -607,11 +607,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // carry on and report Ready.
             val entryGeneration = stopGeneration.get()
 
-            // Whether this start passed the point where no healthy host existed and it took
-            // ownership of spawning one. Set only after adopting/failing an existing host is
-            // ruled out, so cancelling a start that merely reused a running display never
-            // tears that display down.
-            var ownsNewHost = false
+            // Whether this start actually called startHost and spawned a new host process.
+            // Only that evidence (never a global pgrep) authorises cancelling this start to
+            // tear down a host that might belong to another caller.
+            var spawnedNewHost = false
             var adoptedExistingHost = false
 
             try {
@@ -663,8 +662,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                             return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                         }
 
-                        clearStaleStreamMarker()
+                        // Claim the existing host BEFORE clearing the stream marker: if this
+                        // coroutine is cancelled right after the marker is removed, the catch
+                        // below must know we adopted a running display instead of killing it.
                         adoptedExistingHost = true
+                        clearStaleStreamMarker()
 
                         return@withContext launchOn(
                             existing,
@@ -683,11 +685,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 }
 
                 // From here on no healthy host existed: this start owns whatever it spawns,
-                // including a host that appeared right before its cancellation.
-                ownsNewHost = true
-
-                // A stop() that arrived while the state was being probed ends the start here,
-                // before the expensive jar deploy
+                // including a host that appeared right before its cancellation. The flag itself
+                // is only set by startWith's onSpawn callback, right before startHost runs.
                 if (stopRequestedSince(entryGeneration)) {
                     return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                 }
@@ -702,6 +701,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                         probe = true,
                         size = safeSize,
                         generation = entryGeneration,
+                        onSpawn = { spawnedNewHost = true },
                     )
 
                     // A stop that arrived during the deploy/host start wins: the teardown at the
@@ -770,6 +770,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     probe = false,
                     size = null,
                     generation = entryGeneration,
+                    onSpawn = { spawnedNewHost = true },
                 )
 
                 if (legacyId == null) {
@@ -816,10 +817,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // it had already spawned detached: no stopHost(), a residual vdisplay.state and a
                 // stale stream marker, plus a verified display id that pointed at nothing. Clean
                 // up under NonCancellable while still holding lifecycleMutex, but only when this
-                // start owned a new host (or a host pid appeared) - never when it merely adopted
-                // an already-running display.
+                // start actually spawned a new host - never when it merely adopted an
+                // already-running display (a global pgrep here killed another caller's host).
                 withContext(NonCancellable + ioDispatcher) {
-                    if (!adoptedExistingHost && (ownsNewHost || probeHostPid() != null)) {
+                    if (spawnedNewHost && !adoptedExistingHost) {
                         cleanupCancelledStart()
                     }
                 }
@@ -827,20 +828,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 throw cancellation
             }
         }
-    }
-
-    /** Reads the host pid from the state file or `pgrep`, or null when no host exists. */
-    private suspend fun probeHostPid(): String? {
-        val result = executeNowCatching(
-            "sh",
-            "-c",
-            "sed -n 's/^pid=//p' $STATE_PATH 2>/dev/null; pgrep -f 'vd[.]VdMai[n]' 2>/dev/null | head -n 1",
-            what = "Probing the virtual display host pid failed",
-        ) ?: return null
-
-        return result.output.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
     }
 
     /** NonCancellable teardown of a host whose [start] was cancelled. Caller holds lifecycleMutex. */
@@ -856,6 +843,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         logWindowVisible = false
         lastLogWindowProbe = null
         logWindowNonce = ""
+        clearLogWindowNonces()
         hostSuspectDead = false
         hostCaptureBlockedUntil = 0L
         captureFailures = 0
@@ -988,6 +976,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // Aligned with stopLocked(): a window that is gone must not be launchable with the
             // nonce of an intent that was captured before it was closed
             logWindowNonce = ""
+            clearLogWindowNonces()
         }
 
         return sent
@@ -1032,6 +1021,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         probe: Boolean,
         size: String?,
         generation: Long,
+        onSpawn: () -> Unit = {},
     ): Int? {
         lastHostFailure = null
 
@@ -1069,6 +1059,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         if (stopRequestedSince(generation)) return null
 
+        // Record that this start is about to spawn a host before the privileged call, so a
+        // cancellation during startHost's state wait still cleans up the process it launched.
+        onSpawn()
         val displayId = startHost(jarPath, size)
 
         // A cancelled start must not fall through to disableAdaptive() / stopHost()
@@ -1162,18 +1155,20 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * positive answer into [logWindowVisible], which nothing ever cleared, so a window that was
      * closed or killed from outside stayed "visible" for the rest of the process.
      */
-    private suspend fun detectLogWindow(displayId: Int): LogWindowProbe {
+    private suspend fun detectLogWindow(displayId: Int, force: Boolean = false): LogWindowProbe {
         val now = SystemClock.elapsedRealtime()
 
-        lastLogWindowProbe?.let { cached ->
-            if (cached.displayId == displayId) {
-                val ttl = if (cached.probe == LogWindowProbe.VISIBLE) {
-                    LOG_WINDOW_VISIBLE_TTL_MS
-                } else {
-                    LOG_WINDOW_PROBE_CACHE_MS
-                }
+        if (!force) {
+            lastLogWindowProbe?.let { cached ->
+                if (cached.displayId == displayId) {
+                    val ttl = if (cached.probe == LogWindowProbe.VISIBLE) {
+                        LOG_WINDOW_VISIBLE_TTL_MS
+                    } else {
+                        LOG_WINDOW_PROBE_CACHE_MS
+                    }
 
-                if (now - cached.at < ttl) return cached.probe
+                    if (now - cached.at < ttl) return cached.probe
+                }
             }
         }
 
@@ -1311,82 +1306,75 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // Counted BEFORE the script starts: start()'s clearStaleStreamMarker() checks this
         // counter, and if the script had written vdisplay.stream before the increment it could
         // delete the marker of the stream that is starting right now.
+        // Everything after the increment lives inside one try/finally so cancellation between
+        // the increment and the script launch cannot leak the counter.
         activeStreams.incrementAndGet()
+        try {
+            // One long-lived shell reader on the FIFO; the host sees vdisplay.stream and starts
+            // encoding frames into it. `exec cat` replaces the shell so destroying the process
+            // closes the only reader.
+            val script =
+                "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
+                    "echo $streamWidth > $STREAM_PATH; exec cat $FIFO_PATH"
 
-        // One long-lived shell reader on the FIFO; the host sees vdisplay.stream and starts
-        // encoding frames into it. `exec cat` replaces the shell so destroying the process
-        // closes the only reader.
-        val script =
-            "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
-                "echo $streamWidth > $STREAM_PATH; exec cat $FIFO_PATH"
-
-        val process = withContext(ioDispatcher) {
-            runCatching { shizukuTerminal.execute("sh", "-c", script) }.getOrNull()
-        }
-
-        if (process == null) {
-            activeStreams.decrementAndGet()
-
-            // The generation was already bumped, so the previous stream's finally will not
-            // remove the marker. Without this the host keeps encoding into a FIFO nobody reads
-            withContext(NonCancellable + ioDispatcher) {
-                val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
-                if (isLatest) runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+            val process = withContext(ioDispatcher) {
+                runCatching { shizukuTerminal.execute("sh", "-c", script) }.getOrNull()
             }
-            return@channelFlow
-        }
 
-        val input = process.output
-        val frames = Channel<ByteArray>(Channel.CONFLATED)
-        val lastFrameAt = AtomicLong(SystemClock.elapsedRealtime())
+            if (process == null) return@channelFlow
 
-        val readerJob = launch(ioDispatcher) {
-            try {
+            val input = process.output
+            val frames = Channel<ByteArray>(Channel.CONFLATED)
+            val lastFrameAt = AtomicLong(SystemClock.elapsedRealtime())
+
+            val readerJob = launch(ioDispatcher) {
+                try {
+                    while (isActive) {
+                        val frame = readStreamFrame(input) ?: break
+                        lastFrameAt.set(SystemClock.elapsedRealtime())
+                        frames.trySend(frame)
+                    }
+                } finally {
+                    frames.close()
+                }
+            }
+
+            // The host replays its last frame every 700 ms while the screen is static, so a long
+            // silence means the host died or stopped encoding. A blocking read on the FIFO would
+            // otherwise keep the stream (and the preview page's "live" state) alive forever on the
+            // last frame; closing the channel ends the flow so the caller can fall back to polling
+            // and detect that the display is gone.
+            val watchdogJob = launch(ioDispatcher) {
                 while (isActive) {
-                    val frame = readStreamFrame(input) ?: break
-                    lastFrameAt.set(SystemClock.elapsedRealtime())
-                    frames.trySend(frame)
+                    delay(STREAM_WATCHDOG_TICK_MS)
+
+                    if (SystemClock.elapsedRealtime() - lastFrameAt.get() >= STREAM_IDLE_TIMEOUT_MS) {
+                        frames.close()
+                        runCatching { process.destroy() }
+                        break
+                    }
+                }
+            }
+
+            try {
+                // No frame in the window: not a streaming host (legacy jar) or the display is
+                // frozen - end quietly so the caller falls back to the per-frame capture path
+                val first = withTimeoutOrNull(STREAM_FIRST_FRAME_TIMEOUT_MS) {
+                    frames.receiveCatching().getOrNull()
+                } ?: return@channelFlow
+
+                send(first)
+
+                for (frame in frames) {
+                    send(frame)
                 }
             } finally {
-                frames.close()
-            }
-        }
-
-        // The host replays its last frame every 700 ms while the screen is static, so a long
-        // silence means the host died or stopped encoding. A blocking read on the FIFO would
-        // otherwise keep the stream (and the preview page's "live" state) alive forever on the
-        // last frame; closing the channel ends the flow so the caller can fall back to polling
-        // and detect that the display is gone.
-        val watchdogJob = launch(ioDispatcher) {
-            while (isActive) {
-                delay(STREAM_WATCHDOG_TICK_MS)
-
-                if (SystemClock.elapsedRealtime() - lastFrameAt.get() >= STREAM_IDLE_TIMEOUT_MS) {
-                    frames.close()
-                    runCatching { process.destroy() }
-                    break
-                }
-            }
-        }
-
-        try {
-            // No frame in the window: not a streaming host (legacy jar) or the display is
-            // frozen - end quietly so the caller falls back to the per-frame capture path
-            val first = withTimeoutOrNull(STREAM_FIRST_FRAME_TIMEOUT_MS) {
-                frames.receiveCatching().getOrNull()
-            } ?: return@channelFlow
-
-            send(first)
-
-            for (frame in frames) {
-                send(frame)
+                readerJob.cancel()
+                watchdogJob.cancel()
+                runCatching { input.close() }
+                runCatching { process.destroy() }
             }
         } finally {
-            readerJob.cancel()
-            watchdogJob.cancel()
-            runCatching { input.close() }
-            runCatching { process.destroy() }
-
             // NonCancellable: when the caller cancels the flow the finally block runs in a
             // cancelled context, where a plain withContext would throw before telling the host
             // to stop streaming. Only the latest generation may remove the marker - a stale
@@ -2254,6 +2242,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // published meant the exported log window activity still accepted an intent naming a
         // display session that no longer exists
         logWindowNonce = ""
+        clearLogWindowNonces()
         hostCaptureBlockedUntil = 0L
         captureFailures = 0
         hostSuspectDead = false
@@ -2465,22 +2454,52 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var logWindowNonce: String = ""
 
-    override fun isLogWindowNonceValid(nonce: String?): Boolean {
-        val current = logWindowNonce
+    /**
+     * Nonces of log windows that may still be alive on the current display.
+     *
+     * Rolling back `logWindowNonce` on a failed `showOnDisplay` used to make a window that had
+     * already received the new nonce (or an older window still showing the previous one) fail
+     * `isLogWindowNonceValid` and finish itself on the next configuration change. Keeping the
+     * last few nonces valid makes the check tolerant of that rollback edge while still rejecting
+     * nonces from earlier display sessions (cleared by [clearLogWindowNonces]).
+     */
+    @Volatile
+    private var validLogWindowNonces: Set<String> = emptySet()
 
-        return nonce != null && current.isNotEmpty() && nonce == current
+    private val logWindowNonceLock = Any()
+
+    private fun rememberLogWindowNonce(nonce: String) {
+        if (nonce.isEmpty()) return
+
+        synchronized(logWindowNonceLock) {
+            val updated = LinkedHashSet(validLogWindowNonces)
+            updated.add(nonce)
+            while (updated.size > 4) {
+                updated.remove(updated.iterator().next())
+            }
+            validLogWindowNonces = updated
+        }
     }
+
+    private fun clearLogWindowNonces() {
+        synchronized(logWindowNonceLock) {
+            validLogWindowNonces = emptySet()
+        }
+    }
+
+    override fun isLogWindowNonceValid(nonce: String?): Boolean =
+        nonce != null && nonce.isNotEmpty() && nonce in validLogWindowNonces
 
     private suspend fun showOnDisplay(displayId: Int, filter: VirtualDisplayFilter): Boolean {
         val nonce = UUID.randomUUID().toString()
-        // The nonce has to be published before `am start`: the window validates the intent it
-        // receives against it. A failed start rolls it back (see below), otherwise the window
-        // that is still on the display keeps a nonce that no longer matches and finishes itself
-        // on the next configuration change.
+        // Publish the nonce before `am start`: the window validates the intent it receives
+        // against it. The previous nonce stays valid too, so a rollback on failure cannot make
+        // an already-launched window kill itself.
         val previousNonce = logWindowNonce
         logWindowNonce = nonce
+        rememberLogWindowNonce(nonce)
 
-        val started = runCatching {
+        val started = try {
             val command = mutableListOf(
                 "am",
                 "start",
@@ -2515,7 +2534,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             val refused = output.contains("Error:") || output.contains("Permission Denial")
 
             result.isSuccessful && !refused
-        }.getOrElse { throwable ->
+        } catch (cancellation: CancellationException) {
+            // Never swallow cancellation: a cancelled start/update must unwind, not run
+            // rollback side effects on a display that is being released.
+            throw cancellation
+        } catch (throwable: Throwable) {
             Timber.w(throwable, "Launching the log window on display $displayId failed")
 
             false
@@ -2527,11 +2550,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // "hidden" for up to LOG_WINDOW_PROBE_CACHE_MS after a successful show
             lastLogWindowProbe = null
         } else {
-            // The window did not come up: the nonce of whatever is still on the display stays
-            // valid, so a configuration change does not make that window finish itself
+            // The launch was refused, but a window from before may still be on the display:
+            // force a fresh probe instead of blindly claiming it is gone (or trusting a 5 s
+            // cache). The new nonce also stays in validLogWindowNonces in case the activity
+            // received it before the refusal was reported.
             logWindowNonce = previousNonce
-            logWindowVisible = false
             lastLogWindowProbe = null
+            val probe = detectLogWindow(displayId, force = true)
+            logWindowVisible = probe == LogWindowProbe.VISIBLE
         }
 
         return started

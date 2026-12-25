@@ -27,6 +27,13 @@ internal sealed interface CrashDetailsSideEffect {
 
     data class FindInLog(val query: String, val text: String) : CrashDetailsSideEffect
 
+    /** Applies a replacement to [originalLog] on a background dispatcher. */
+    data class ApplyReplace(
+        val originalLog: String?,
+        val find: String,
+        val replaceWith: String,
+    ) : CrashDetailsSideEffect
+
     data class MappingImported(val result: MappingImportResult) : CrashDetailsSideEffect
 
     data object ObservePreferences : CrashDetailsSideEffect

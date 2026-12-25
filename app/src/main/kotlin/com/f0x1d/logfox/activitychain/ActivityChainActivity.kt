@@ -48,13 +48,17 @@ class ActivityChainActivity : AppCompatActivity() {
 
     private var query: String = ""
 
+    private var backCallback: OnBackPressedCallback? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         binding = ActivityActivityChainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.activityChainToolbar.setNavigationOnClickListener { navigateUp() }
+        binding.activityChainToolbar.setNavigationOnClickListener {
+            onBackPressedDispatcher.onBackPressed()
+        }
 
         binding.activityChainPackagesList.layoutManager = LinearLayoutManager(this)
         binding.activityChainPackagesList.adapter = packageAdapter
@@ -73,15 +77,12 @@ class ActivityChainActivity : AppCompatActivity() {
 
         binding.activityChainClearButton.setOnClickListener { clearCurrent() }
 
-        onBackPressedDispatcher.addCallback(
-            this,
-            object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() {
-                    navigateUp()
-                }
-            },
-        )
-
+        backCallback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                navigateUp()
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, backCallback!!)
         // The chains only exist while something follows the log stream: the screen is the one
         // that makes sure that is running (the application and the MCP tool do the same)
         store.start()
@@ -122,7 +123,14 @@ class ActivityChainActivity : AppCompatActivity() {
             return
         }
 
-        finish()
+        // Let this screen's own back handler (and through it the parent Activity) take over
+        // instead of finishing this Activity directly; disabling the callback here avoids
+        // re-entering navigateUp() in a loop.
+        val callback = backCallback
+        if (callback != null && callback.isEnabled) {
+            callback.isEnabled = false
+        }
+        onBackPressedDispatcher.onBackPressed()
     }
 
     private fun clearCurrent() {

@@ -37,6 +37,7 @@ class DexApkIndex @Inject constructor() {
         apkFile: File,
         limits: DexLimits = DexLimits.Default,
         onProgress: (DexScanProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
     ): DexApkSnapshot {
         val key = cacheKey(apkFile)
 
@@ -47,7 +48,9 @@ class DexApkIndex @Inject constructor() {
         }
 
         val started = System.currentTimeMillis()
-        val scan = DexFileParser.forEachDex(apkFile, limits, onProgress)
+        val scan = DexFileParser.forEachDex(apkFile, limits, onProgress, isCancelled = isCancelled)
+        // A cancelled scan must never be cached as a complete snapshot.
+        ensureIndexCancelled(isCancelled)
         val snapshot = DexApkSnapshot(
             cacheKey = key,
             apkPath = apkFile.absolutePath,
@@ -97,12 +100,14 @@ class DexApkIndex @Inject constructor() {
         dexName: String,
         classDataOff: Int,
         limits: DexLimits = DexLimits.Default,
+        isCancelled: () -> Boolean = { false },
     ): DexClassMembers {
+        ensureIndexCancelled(isCancelled)
         if (classDataOff <= 0) {
             return DexClassMembers(methods = emptyList(), fields = emptyList(), truncated = false)
         }
 
-        val bytes = DexFileParser.readDexEntry(File(snapshot.apkPath), dexName, limits)
+        val bytes = DexFileParser.readDexEntry(File(snapshot.apkPath), dexName, limits, isCancelled)
             ?: return DexClassMembers(methods = emptyList(), fields = emptyList(), truncated = false)
 
         return try {
@@ -126,17 +131,19 @@ class DexApkIndex @Inject constructor() {
         limit: Int,
         maxLength: Int,
         limits: DexLimits = DexLimits.Default,
+        isCancelled: () -> Boolean = { false },
         accept: (String) -> Boolean,
     ): DexStringSearchResult {
         val cappedLimit = limit.coerceIn(1, MAX_RESULTS)
         val cappedLength = maxLength.coerceIn(8, limits.maxStringChars)
         val matches = ArrayList<DexStringMatch>()
-        val notes = ArrayList<String>()
+        val notes = BoundedNotes()
 
         var decoded = 0
         var truncated = false
 
-        val readNotes = DexFileParser.forEachDexBytes(apkFile, limits) { name, bytes ->
+        val readNotes = DexFileParser.forEachDexBytes(apkFile, limits, isCancelled = isCancelled) { name, bytes ->
+            ensureIndexCancelled(isCancelled)
             if (matches.size >= cappedLimit || decoded >= limits.maxStringsDecoded) {
                 truncated = true
                 return@forEachDexBytes
@@ -167,7 +174,13 @@ class DexApkIndex @Inject constructor() {
                     }
                 }
 
-                decoded += DexFileParser.forEachString(bytes, limits, remaining, visit)
+                decoded += DexFileParser.forEachString(
+                    bytes = bytes,
+                    limits = limits,
+                    maxStrings = remaining,
+                    isCancelled = isCancelled,
+                    visit = visit,
+                )
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
@@ -181,7 +194,7 @@ class DexApkIndex @Inject constructor() {
             matches = matches,
             decoded = decoded,
             truncated = truncated || decoded >= limits.maxStringsDecoded,
-            notes = notes,
+            notes = notes.toList(),
         )
     }
 
@@ -196,6 +209,7 @@ class DexApkIndex @Inject constructor() {
         apkFile: File,
         needles: List<String>,
         limits: DexLimits = DexLimits.Default,
+        isCancelled: () -> Boolean = { false },
     ): DexStringScan {
         val set = DexNeedleSet(needles)
 
@@ -206,12 +220,13 @@ class DexApkIndex @Inject constructor() {
         val counts = HashMap<String, Int>(64)
         val examples = HashMap<String, String>(64)
         val sources = HashMap<String, String>(64)
-        val notes = ArrayList<String>()
+        val notes = BoundedNotes()
 
         var decoded = 0
         var truncated = false
 
-        val readNotes = DexFileParser.forEachDexBytes(apkFile, limits) { name, bytes ->
+        val readNotes = DexFileParser.forEachDexBytes(apkFile, limits, isCancelled = isCancelled) { name, bytes ->
+            ensureIndexCancelled(isCancelled)
             if (decoded >= limits.maxStringsDecoded) {
                 truncated = true
                 return@forEachDexBytes
@@ -233,7 +248,13 @@ class DexApkIndex @Inject constructor() {
                     true
                 }
 
-                decoded += DexFileParser.forEachString(bytes, limits, remaining, visit)
+                decoded += DexFileParser.forEachString(
+                    bytes = bytes,
+                    limits = limits,
+                    maxStrings = remaining,
+                    isCancelled = isCancelled,
+                    visit = visit,
+                )
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
@@ -262,7 +283,7 @@ class DexApkIndex @Inject constructor() {
             hits = hits,
             decoded = decoded,
             truncated = truncated || decoded >= limits.maxStringsDecoded,
-            notes = notes,
+            notes = notes.toList(),
         )
     }
 
@@ -270,8 +291,14 @@ class DexApkIndex @Inject constructor() {
      * Every reference in [snapshot] that matches [query]: `owner`, `owner#name`, or a glob such
      * as `*Socket*`. Pure in-memory work on the cached index.
      */
-    fun apiMatches(snapshot: DexApkSnapshot, query: String, limit: Int): List<DexApiMatch> {
+    fun apiMatches(
+        snapshot: DexApkSnapshot,
+        query: String,
+        limit: Int,
+        isCancelled: () -> Boolean = { false },
+    ): List<DexApiMatch> {
         val trimmed = query.trim()
+        ensureIndexCancelled(isCancelled)
 
         if (trimmed.isEmpty()) return emptyList()
 
@@ -284,8 +311,10 @@ class DexApkIndex @Inject constructor() {
             if (!trimmed.contains('#')) {
                 val prefix = "$trimmed#"
 
-                for ((key, callers) in snapshot.apiRefs) {
+                for ((index, entry) in snapshot.apiRefs.withIndex()) {
+                    if ((index and 0x3FF) == 0) ensureIndexCancelled(isCancelled)
                     if (result.size >= capped) break
+                    val (key, callers) = entry
                     if (key.startsWith(prefix)) result.add(DexApiMatch(api = key, callers = callers))
                 }
             }
@@ -293,8 +322,10 @@ class DexApkIndex @Inject constructor() {
             return result.take(capped)
         }
 
-        for ((key, callers) in snapshot.apiRefs) {
+        for ((index, entry) in snapshot.apiRefs.withIndex()) {
+            if ((index and 0x3FF) == 0) ensureIndexCancelled(isCancelled)
             if (result.size >= capped) break
+            val (key, callers) = entry
             if (DexWildcard.matches(trimmed, key)) result.add(DexApiMatch(api = key, callers = callers))
         }
 
@@ -305,7 +336,11 @@ class DexApkIndex @Inject constructor() {
      * The classes that reference one API: exact `owner#name`, or every member of a type when
      * only the owner is given (`dalvik.system.DexClassLoader`).
      */
-    fun apiCallers(snapshot: DexApkSnapshot, api: String): List<String> {
+    fun apiCallers(
+        snapshot: DexApkSnapshot,
+        api: String,
+        isCancelled: () -> Boolean = { false },
+    ): List<String> {
         snapshot.apiRefs[api]?.let { callers -> return callers }
 
         if (api.contains('#')) return emptyList()
@@ -313,7 +348,9 @@ class DexApkIndex @Inject constructor() {
         val prefix = "$api#"
         val result = ArrayList<String>()
 
-        for ((key, callers) in snapshot.apiRefs) {
+        for ((index, entry) in snapshot.apiRefs.withIndex()) {
+            if ((index and 0x3FF) == 0) ensureIndexCancelled(isCancelled)
+            val (key, callers) = entry
             if (key.startsWith(prefix)) result.addAll(callers)
         }
 
@@ -329,5 +366,12 @@ class DexApkIndex @Inject constructor() {
 
         /** Characters of an example string kept in a keyword hit. */
         const val EXAMPLE_LENGTH = 160
+    }
+}
+
+/** Cancellation check shared by the index's blocking scans. */
+private fun ensureIndexCancelled(isCancelled: () -> Boolean) {
+    if (Thread.currentThread().isInterrupted || isCancelled()) {
+        throw CancellationException("DEX index scan cancelled")
     }
 }

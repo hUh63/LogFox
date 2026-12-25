@@ -17,6 +17,8 @@ import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 
@@ -622,60 +624,77 @@ class NotesTool(
         val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
             ?: return ToolResult.Error("'id' is required for action=update.")
 
-        val existing = withContext(Dispatchers.IO) { getNoteOnceUseCase(id) }
-            ?: return ToolResult.Error("No note with id=$id", badRequest = true)
+        // Fixed 64-bucket Mutex array keyed by id hash: serialises the whole read -> merge -> save
+        // transaction for this id (across IO dispatcher hops too, because withLock wraps
+        // withContext(IO)) while unrelated note ids still update concurrently.
+        val mutex = NOTE_LOCKS[id.hashCode() and 0x3F]
 
-        // Missing fields keep their current value, so a caller can replace just the body without
-        // resending the title
-        val title = params.stringOrNull("title") ?: existing.title
-        val body = params.stringOrNull("body") ?: existing.body
+        return mutex.withLock {
+            withContext(Dispatchers.IO) {
+                val existing = getNoteOnceUseCase(id)
+                    ?: return@withContext ToolResult.Error("No note with id=$id", badRequest = true)
 
-        validateNoteSize(title, body)?.let { return it }
+                // Missing fields keep their current value, so a caller can replace just the body without
+                // resending the title
+                val title = params.stringOrNull("title") ?: existing.title
+                val body = params.stringOrNull("body") ?: existing.body
 
-        withContext(Dispatchers.IO) { saveNoteUseCase(id, title, body) }
+                validateNoteSize(title, body)?.let { return@withContext it }
 
-        Timber.d("MCP notes/update: id=$id")
+                saveNoteUseCase(id, title, body)
 
-        return ToolResult.text(
-            "Note $id updated.",
-            JsonObject().apply {
-                addProperty("action", ACTION_UPDATE)
-                addProperty("id", id)
-            },
-        )
+                Timber.d("MCP notes/update: id=$id")
+
+                ToolResult.text(
+                    "Note $id updated.",
+                    JsonObject().apply {
+                        addProperty("action", ACTION_UPDATE)
+                        addProperty("id", id)
+                    },
+                )
+            }
+        }
     }
 
     private suspend fun delete(params: JsonObject): ToolResult {
         val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
             ?: return ToolResult.Error("'id' is required for action=delete.")
 
-        // Check first: the delete used to answer "note deleted" for an id that never existed
-        // (a typo or a note deleted twice looked like success)
-        val existing = withContext(Dispatchers.IO) { getNoteOnceUseCase(id) }
+        // Same per-id bucket lock as update: "exists?" -> delete is one atomic step, so two
+        // concurrent deletes can never both observe `existing != null` and report deleted=true.
+        val mutex = NOTE_LOCKS[id.hashCode() and 0x3F]
 
-        if (existing == null) {
-            return ToolResult.text(
-                "No note with id=$id.",
-                JsonObject().apply {
-                    addProperty("action", ACTION_DELETE)
-                    addProperty("id", id)
-                    addProperty("deleted", false)
-                },
-            )
+        return mutex.withLock {
+            withContext(Dispatchers.IO) {
+                // Check first: the delete used to answer "note deleted" for an id that never existed
+                // (a typo or a note deleted twice looked like success)
+                val existing = getNoteOnceUseCase(id)
+
+                if (existing == null) {
+                    return@withContext ToolResult.text(
+                        "No note with id=$id.",
+                        JsonObject().apply {
+                            addProperty("action", ACTION_DELETE)
+                            addProperty("id", id)
+                            addProperty("deleted", false)
+                        },
+                    )
+                }
+
+                deleteNoteByIdUseCase(id)
+
+                Timber.d("MCP notes/delete: id=$id")
+
+                ToolResult.text(
+                    "Note $id deleted.",
+                    JsonObject().apply {
+                        addProperty("action", ACTION_DELETE)
+                        addProperty("id", id)
+                        addProperty("deleted", true)
+                    },
+                )
+            }
         }
-
-        withContext(Dispatchers.IO) { deleteNoteByIdUseCase(id) }
-
-        Timber.d("MCP notes/delete: id=$id")
-
-        return ToolResult.text(
-            "Note $id deleted.",
-            JsonObject().apply {
-                addProperty("action", ACTION_DELETE)
-                addProperty("id", id)
-                addProperty("deleted", true)
-            },
-        )
     }
 
     private fun count(params: JsonObject): Int =
@@ -694,6 +713,14 @@ class NotesTool(
          * decide which note to open, and `get` returns the full text.
          */
         const val PREVIEW_LENGTH = 160
+
+        /**
+         * Fixed 64-bucket lock striping for note read-modify-write / delete transactions. Bounded
+         * memory (64 Mutex instances total, never grows with note count); per-id hashing means
+         * colliding ids merely serialise briefly on the same stripe without deadlocks (every
+         * critical section touches at most one bucket).
+         */
+        private val NOTE_LOCKS = Array(64) { Mutex() }
 
         private const val ACTION_LIST = "list"
         private const val ACTION_SEARCH = "search"

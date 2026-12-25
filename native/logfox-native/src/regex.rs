@@ -1616,6 +1616,94 @@ mod tests {
     }
 
     #[test]
+    fn batch_scan_matches_per_line_verdicts() {
+        // The batch path must agree with calling `is_match` on each line: the MCP tools only
+        // use it as a faster way to reach the same candidate indices.
+        let lines = [
+            "plain line",
+            "",
+            "ERROR in the middle",
+            "😀 emoji and error",
+            "error at the end",
+            "nothing here",
+            "ERROR",
+        ];
+        let text = lines.join("\n");
+        let units = to_units(&text);
+
+        for pattern in [
+            "error",
+            "^error",
+            "error$",
+            ".*",
+            "^$",
+            "e.r",
+            "(error|nothing)+",
+            "[a-z]+ error",
+        ] {
+            let compiled = CompiledRegex::compile(pattern, true).unwrap();
+
+            let mut batch_runner = Runner::new();
+            let batch = compiled.scan_lines(&units, &mut batch_runner);
+            assert!(
+                batch.budget_exceeded_at.is_none(),
+                "{pattern} must not hit the budget"
+            );
+
+            let mut per_line_runner = Runner::new();
+            let expected: Vec<u32> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| {
+                    compiled.is_match(&to_units(*line), &mut per_line_runner) == Outcome::Matched
+                })
+                .map(|(index, _)| index as u32)
+                .collect();
+
+            assert_eq!(batch.matched, expected, "pattern {pattern}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_batch_scan_vs_per_line() {
+        // Measured by the release workflow (`cargo test --release -- --ignored --nocapture`):
+        // 10 000 lines x ~120 chars, one batch `scan_lines` call vs 10 000 `is_match` calls on
+        // the same lines (they pay the per-line UTF-16 conversion the JNI path also pays).
+        let line = "2026-12-25 12:34:56.789  1234  1234 E SomeTag: some error text here and a bit more of it";
+        let lines: Vec<&str> = (0..10_000).map(|_| line).collect();
+        let text = lines.join("\n");
+        let compiled = CompiledRegex::compile("error\\s+text", true).unwrap();
+
+        let units = to_units(&text);
+        let mut runner = Runner::new();
+
+        let started = std::time::Instant::now();
+        let batch = compiled.scan_lines(&units, &mut runner);
+        let batch_time = started.elapsed();
+
+        let started = std::time::Instant::now();
+        let mut matched = 0usize;
+        for line in &lines {
+            if compiled.is_match(&to_units(*line), &mut runner) == Outcome::Matched {
+                matched += 1;
+            }
+        }
+        let per_line_time = started.elapsed();
+
+        assert_eq!(batch.matched.len(), matched);
+        assert_eq!(matched, lines.len());
+        assert!(batch.budget_exceeded_at.is_none());
+
+        println!(
+            "scan_lines: {:?} ({} lines matched) vs per-line is_match + to_units: {:?}",
+            batch_time,
+            batch.matched.len(),
+            per_line_time
+        );
+    }
+
+    #[test]
     fn budget_is_reported_instead_of_hanging() {
         // ~4160 states over a 4000 character line: far past the 4 000 000 state visit budget
         let compiled = CompiledRegex::compile("(a{64}){64}", true).unwrap();

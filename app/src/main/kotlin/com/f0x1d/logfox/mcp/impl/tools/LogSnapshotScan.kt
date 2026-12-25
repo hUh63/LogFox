@@ -3,6 +3,8 @@ package com.f0x1d.logfox.mcp.impl.tools
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
+import com.f0x1d.logfox.mcp.impl.batchMatchIndices
+import com.f0x1d.logfox.mcp.impl.upperBound
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -177,6 +179,12 @@ internal class LogSnapshotScan private constructor(
          */
         const val MAX_SCAN_LINES = 100_000
 
+        /**
+         * Lines per native batch regex scan in `extend`: bounded so the deadline and
+         * cancellation checks every [SCAN_CHECK_MASK] lines still bound the work.
+         */
+        private const val BATCH_SCAN_CHUNK_LINES = 4096
+
         /** Hard cap on the flat arrays (time/level/id): 131 072 rows, ~1.2 MB of longs. */
         private const val MAX_MATCHED_ARRAY = 131_072
 
@@ -336,7 +344,8 @@ internal class LogSnapshotScan private constructor(
         }
 
         /**
-         * Visits `lines[prefix.upTo until lines.size]` and merges the matches into [prefix].
+         * Visits `lines[prefix.upTo until upperExclusive]` (where `upperExclusive` is the binary-searched
+         * `to_ms` bound) and merges the matches into [prefix]. Lines after `to_ms` are never visited.
          *
          * @return false when the scan stopped early (the prefix is then incomplete)
          */
@@ -348,9 +357,19 @@ internal class LogSnapshotScan private constructor(
         ): Boolean {
             val startedAtNs = System.nanoTime()
 
-            var position = prefix.upTo
+            var position = prefix.upTo.coerceAtLeast(0)
+            val upperExclusive = minOf(lines.size, spec.upperBound(lines))
 
-            while (position < lines.size) {
+            // Native batch scan for a linear regex, one bounded chunk at a time so the
+            // cancellation/deadline checks below still bound the work: the candidates of a
+            // chunk are selected in one JNI call and only those get the remaining predicates.
+            // Null (fast JDK pattern, missing library, a line with '\n') keeps spec.matches.
+            var chunkEnd = position
+            var chunkCandidates: IntArray? = null
+            var chunkRest: LogQuerySpec? = null
+            var chunkCursor = 0
+
+            while (position < upperExclusive) {
                 // Cancellation and deadline, checked every 2048 lines: this loop runs a user
                 // regex per line and used to ignore a cancelled call to the very end
                 if ((position and SCAN_CHECK_MASK) == 0) {
@@ -360,6 +379,22 @@ internal class LogSnapshotScan private constructor(
                         prefix.truncated = true
 
                         return false
+                    }
+                }
+
+                if (spec.regex != null && position >= chunkEnd) {
+                    val end = minOf(upperExclusive, position + BATCH_SCAN_CHUNK_LINES)
+                    val found = spec.batchMatchIndices(lines, position, end)
+
+                    if (found != null) {
+                        chunkEnd = end
+                        chunkCandidates = found
+                        chunkRest = spec.withoutRegex()
+                        chunkCursor = 0
+                    } else {
+                        chunkEnd = upperExclusive
+                        chunkCandidates = null
+                        chunkRest = null
                     }
                 }
 
@@ -374,7 +409,24 @@ internal class LogSnapshotScan private constructor(
 
                 prefix.scanned++
 
-                if (!spec.matches(line)) continue
+                val matchedLine = if (chunkCandidates != null) {
+                    val candidates = chunkCandidates
+                    val scannedAt = position - 1
+
+                    while (chunkCursor < candidates.size && candidates[chunkCursor] < scannedAt) {
+                        chunkCursor++
+                    }
+
+                    if (chunkCursor < candidates.size && candidates[chunkCursor] == scannedAt) {
+                        chunkRest!!.matches(line)
+                    } else {
+                        false
+                    }
+                } else {
+                    spec.matches(line)
+                }
+
+                if (!matchedLine) continue
 
                 val index = prefix.matched
 

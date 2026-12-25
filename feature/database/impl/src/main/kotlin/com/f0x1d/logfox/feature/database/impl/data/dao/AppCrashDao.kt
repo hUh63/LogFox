@@ -185,10 +185,12 @@ internal interface AppCrashDao {
     ): Flow<List<AppCrashRoomEntity>>
 
     /**
-     * One row per package: the newest crash (`MAX(id)` is the newest insert) plus the count.
+     * One row per package: the most recent crash by occurrence time (`date_and_time DESC, id DESC`)
+     * plus the count of non-deleted (or deleted) crashes for that package.
      *
-     * The homepage used to read every crash metadata row and group it in memory, so a long
-     * history was fully transferred and grouped on every write just to show one row per app.
+     * `MAX(id)` picked the latest INSERT, not the latest crash: Dropbox imports and history
+     * backfill insert old crashes with larger auto-increment ids, which made an ancient crash
+     * represent the package and sorted stale groups to the top.
      */
     @Query(
         """
@@ -196,12 +198,20 @@ internal interface AppCrashDao {
                c.log_file, c.log_dump_file, c.is_deleted, c.deleted_time, t.crash_count AS crash_count
         FROM AppCrash c
         JOIN (
-            SELECT package_name, MAX(id) AS last_id, COUNT(*) AS crash_count
+            SELECT package_name, COUNT(*) AS crash_count
             FROM AppCrash
             WHERE is_deleted = :deleted
             GROUP BY package_name
-        ) t ON t.last_id = c.id
-        ORDER BY c.date_and_time DESC
+        ) t ON t.package_name = c.package_name
+        WHERE c.is_deleted = :deleted
+          AND c.id = (
+              SELECT c2.id
+              FROM AppCrash c2
+              WHERE c2.package_name = c.package_name AND c2.is_deleted = :deleted
+              ORDER BY c2.date_and_time DESC, c2.id DESC
+              LIMIT 1
+          )
+        ORDER BY c.date_and_time DESC, c.id DESC
         """,
     )
     fun getGroupsAsFlow(deleted: Boolean = false): Flow<List<AppCrashGroupRow>>
@@ -218,11 +228,19 @@ internal interface AppCrashDao {
                c.log_file, c.log_dump_file, c.is_deleted, c.deleted_time, t.crash_count AS crash_count
         FROM AppCrash c
         JOIN (
-            SELECT package_name, MAX(id) AS last_id, COUNT(*) AS crash_count
+            SELECT package_name, COUNT(*) AS crash_count
             FROM AppCrash
             WHERE is_deleted = :deleted
             GROUP BY package_name
-        ) t ON t.last_id = c.id
+        ) t ON t.package_name = c.package_name
+        WHERE c.is_deleted = :deleted
+          AND c.id = (
+              SELECT c2.id
+              FROM AppCrash c2
+              WHERE c2.package_name = c.package_name AND c2.is_deleted = :deleted
+              ORDER BY c2.date_and_time DESC, c2.id DESC
+              LIMIT 1
+          )
         ORDER BY c.date_and_time DESC, c.id DESC
         LIMIT :limit
         """,

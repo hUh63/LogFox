@@ -9,6 +9,7 @@ dependencies {
 
     implementation(projects.core.context)
     implementation(projects.core.copy)
+    implementation(projects.core.di)
     implementation(projects.feature.preferences.api)
     implementation(projects.feature.terminals.api)
 

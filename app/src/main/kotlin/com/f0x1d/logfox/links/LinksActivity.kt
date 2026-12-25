@@ -67,7 +67,7 @@ class LinksActivity : AppCompatActivity() {
             insets
         }
 
-        binding.linksToolbar.setNavigationOnClickListener { finish() }
+        binding.linksToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         binding.linksList.layoutManager = LinearLayoutManager(this)
         binding.linksList.adapter = adapter

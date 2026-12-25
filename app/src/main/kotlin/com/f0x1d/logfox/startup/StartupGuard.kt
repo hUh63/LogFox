@@ -173,13 +173,23 @@ object StartupGuard {
         val context = applicationContext ?: return emptyList()
         val dir = File(context.filesDir, CRASH_DIR)
         val files = runCatching {
-            dir.listFiles { file -> file.isFile && file.name.startsWith(STARTUP_CRASH_PREFIX) }
+            dir.listFiles { file ->
+                file.isFile && file.name.startsWith(STARTUP_CRASH_PREFIX) && file.name.endsWith(".txt")
+            }
         }.getOrNull() ?: return emptyList()
 
         return files.sortedBy { it.lastModified() }
     }
 
+    /**
+     * Deletes one pending startup report and its external convenience copy.
+     *
+     * Never pass an imported crash's persistent `-crash.log` here: this method only deletes
+     * pending `startup_crash_*.txt` reports (see `MainActivity.importStartupCrash`).
+     */
     fun deletePending(file: File) {
+        if (!file.name.startsWith(STARTUP_CRASH_PREFIX) || !file.name.endsWith(".txt")) return
+
         runCatching { file.delete() }
 
         // The external convenience copy (see recordCrash) is no longer needed once the report

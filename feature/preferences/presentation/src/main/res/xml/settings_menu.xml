@@ -2,45 +2,75 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
-    <PreferenceCategory android:title="@string/settings" app:iconSpaceReserved="false">
+    <!-- App overview hero; PreferencesMenuFragment.render() fills the version dynamically
+         from PackageInfo, so no release number is hardcoded here. -->
+    <Preference
+        android:layout="@layout/preference_app_header"
+        android:title="@string/app_name"
+        android:summary="@string/settings"
+        android:persistent="false"
+        android:selectable="false"
+        app:iconSpaceReserved="false" />
+
+    <PreferenceCategory
+        android:title="@string/settings"
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="false">
         <Preference
             android:title="@string/ui"
+            android:summary="@string/night_theme"
             android:key="pref_settings_ui"
-            android:icon="@drawable/ic_settings_ui" />
+            android:icon="@drawable/ic_settings_ui"
+            app:iconSpaceReserved="true" />
         <Preference
             android:title="@string/service"
+            android:summary="@string/terminal"
             android:key="pref_settings_service"
-            android:icon="@drawable/ic_settings_service" />
+            android:icon="@drawable/ic_settings_service"
+            app:iconSpaceReserved="true" />
         <Preference
             android:title="@string/crashes"
+            android:summary="@string/collect_java_crashes"
             android:key="pref_settings_crashes"
-            android:icon="@drawable/ic_settings_crashes" />
+            android:icon="@drawable/ic_settings_crashes"
+            app:iconSpaceReserved="true" />
         <Preference
             android:title="@string/notifications"
+            android:summary="@string/logging_notification"
             android:key="pref_settings_notifications"
-            android:icon="@drawable/ic_settings_notifications" />
+            android:icon="@drawable/ic_settings_notifications"
+            app:iconSpaceReserved="true" />
         <Preference
             android:title="@string/data_viewer"
+            android:summary="@string/logs"
             android:key="pref_settings_data_viewer"
-            android:icon="@drawable/ic_settings_code" />
+            android:icon="@drawable/ic_settings_code"
+            app:iconSpaceReserved="true" />
     </PreferenceCategory>
 
     <PreferenceCategory
         android:title="@string/about_app"
-        app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="false">
         <Preference
             android:title="@string/links"
+            android:summary="@string/source_code"
             android:key="pref_settings_links"
-            android:icon="@drawable/ic_add_link" />
+            android:icon="@drawable/ic_add_link"
+            app:iconSpaceReserved="true" />
         <Preference
-            android:title="1.0.0 (1)"
+            android:title="@string/app_name"
             android:key="pref_settings_app_version"
             android:icon="@drawable/ic_settings_info"
-            android:selectable="false" />
+            android:selectable="false"
+            app:iconSpaceReserved="true" />
         <Preference
             android:title="@string/share_logs"
-            android:key="pref_settings_share_logs" />
+            android:key="pref_settings_share_logs"
+            android:icon="@drawable/ic_pref_share"
+            app:iconSpaceReserved="true" />
     </PreferenceCategory>
 
 </PreferenceScreen>

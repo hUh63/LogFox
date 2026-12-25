@@ -21,6 +21,10 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -54,6 +58,12 @@ class DexBrowserActivity : AppCompatActivity() {
         /** A shorter string query would match half of the string table of any app. */
         const val STRING_MIN_QUERY = 3
 
+        /** Debounce before scanning up to 40 000 class names / API keys on each keystroke. */
+        const val SEARCH_DEBOUNCE_MS = 150L
+
+        /** Caps a pasted query so a pathological pattern cannot multiply its cost. */
+        const val MAX_QUERY_CHARS = 256
+
         const val STRING_ROW_LENGTH = 200
 
         /** Launcher apps offered as one-tap chips. */
@@ -82,6 +92,13 @@ class DexBrowserActivity : AppCompatActivity() {
 
     private var analysisJob: Job? = null
 
+    /**
+     * Guards progress callbacks and stale completion: incrementing this on every new analysis
+     * or Cancel invalidates work that is still unwinding on a worker thread.
+     */
+    @Volatile
+    private var analysisGeneration: Long = 0L
+
     private var searchJob: Job? = null
 
     private var packageName: String = ""
@@ -104,7 +121,7 @@ class DexBrowserActivity : AppCompatActivity() {
         binding.dexBrowserList.layoutManager = LinearLayoutManager(this)
         binding.dexBrowserList.adapter = adapter
 
-        binding.dexBrowserToolbar.setNavigationOnClickListener { finish() }
+        binding.dexBrowserToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
         binding.dexBrowserAnalyzeButton.setOnClickListener { analyze(readPackage()) }
         binding.dexBrowserCancelButton.setOnClickListener { cancelAnalysis() }
 
@@ -171,6 +188,7 @@ class DexBrowserActivity : AppCompatActivity() {
 
         analysisJob?.cancel()
         searchJob?.cancel()
+        val generation = ++analysisGeneration
 
         packageName = target
         snapshot = null
@@ -185,6 +203,12 @@ class DexBrowserActivity : AppCompatActivity() {
         binding.dexBrowserStatus.text = getString(Strings.dex_browser_status_parsing, target)
 
         analysisJob = lifecycleScope.launch {
+            val jobContext = currentCoroutineContext()
+            val isCancelled = {
+                generation != analysisGeneration ||
+                    !jobContext.isActive ||
+                    Thread.currentThread().isInterrupted
+            }
             var failure: String? = null
             var loadedReview: ApkReview? = null
             var loadedSnapshot: DexApkSnapshot? = null
@@ -193,17 +217,18 @@ class DexBrowserActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     val apkFile = analyzer.apkFile(applicationContext, target)
 
-                    if (apkFile != null) {
+                    if (apkFile != null && !isCancelled()) {
                         val result = analyzer.review(
                             context = applicationContext,
                             packageName = target,
-                            onProgress = { progress -> reportProgress(progress) },
+                            onProgress = { progress -> reportProgress(progress, generation) },
+                            isCancelled = isCancelled,
                         )
 
-                        if (result != null) {
+                        if (result != null && !isCancelled()) {
                             // the review just parsed this APK, so the index answers from its cache
                             loadedReview = result
-                            loadedSnapshot = index.snapshot(apkFile)
+                            loadedSnapshot = index.snapshot(apkFile, isCancelled = isCancelled)
                         }
                     }
                 }
@@ -214,6 +239,7 @@ class DexBrowserActivity : AppCompatActivity() {
             }
 
             if (isFinishing || isDestroyed) return@launch
+            if (isCancelled()) return@launch
 
             val finalReview = loadedReview
 
@@ -234,9 +260,11 @@ class DexBrowserActivity : AppCompatActivity() {
     }
 
     /** Called from the parsing thread once per dex entry. */
-    private fun reportProgress(progress: DexScanProgress) {
+    private fun reportProgress(progress: DexScanProgress, generation: Long) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
+            // A queued progress callback from a cancelled analysis must not overwrite the idle status
+            if (generation != analysisGeneration) return@runOnUiThread
 
             binding.dexBrowserStatus.text = getString(
                 Strings.dex_browser_status_progress,
@@ -249,6 +277,8 @@ class DexBrowserActivity : AppCompatActivity() {
     }
 
     private fun cancelAnalysis() {
+        // Invalidate queued progress callbacks before cancelling the parsing job
+        analysisGeneration++
         analysisJob?.cancel()
         searchJob?.cancel()
 
@@ -257,6 +287,14 @@ class DexBrowserActivity : AppCompatActivity() {
         binding.dexBrowserStatus.setText(Strings.dex_browser_status_idle)
 
         render()
+    }
+
+    override fun onDestroy() {
+        analysisGeneration++
+        analysisJob?.cancel()
+        searchJob?.cancel()
+
+        super.onDestroy()
     }
 
     /** One-tap chips with the apps that have a launcher entry: no permission is needed for this. */
@@ -313,7 +351,10 @@ class DexBrowserActivity : AppCompatActivity() {
 
     private fun render() {
         when (tab) {
-            DexTab.OVERVIEW -> renderOverview()
+            DexTab.OVERVIEW -> {
+                searchJob?.cancel()
+                renderOverview()
+            }
             DexTab.CLASSES -> renderClasses()
             DexTab.STRINGS -> renderStrings()
             DexTab.API -> renderApi()
@@ -438,6 +479,8 @@ class DexBrowserActivity : AppCompatActivity() {
     private fun renderClasses() {
         val loaded = snapshot
 
+        searchJob?.cancel()
+
         if (loaded == null) {
             adapter.submitRows(emptyList())
             showEmpty(true, Strings.dex_browser_empty_idle)
@@ -449,35 +492,56 @@ class DexBrowserActivity : AppCompatActivity() {
 
         val needle = queryText()
         val wildcard = DexWildcard.hasWildcard(needle)
-        val rows = ArrayList<DexEntryRow>()
+        val expectedTab = tab
 
-        for (info in loaded.classes) {
-            if (rows.size >= CLASS_ROWS) break
+        searchJob = lifecycleScope.launch {
+            delay(SEARCH_DEBOUNCE_MS)
 
-            val matches = when {
-                needle.isEmpty() -> true
-                wildcard -> DexWildcard.matches(needle, info.javaName)
-                else -> info.javaName.contains(needle, ignoreCase = true)
+            val rows = try {
+                withContext(Dispatchers.Default) {
+                    val filterContext = currentCoroutineContext()
+                    val result = ArrayList<DexEntryRow>(CLASS_ROWS)
+
+                    for ((index, info) in loaded.classes.withIndex()) {
+                        if ((index and 0x3FF) == 0) filterContext.ensureActive()
+                        if (result.size >= CLASS_ROWS) break
+
+                        val matches = when {
+                            needle.isEmpty() -> true
+                            wildcard -> DexWildcard.matches(needle, info.javaName)
+                            else -> info.javaName.contains(needle, ignoreCase = true)
+                        }
+
+                        if (!matches) continue
+
+                        result.add(
+                            DexEntryRow(
+                                title = info.javaName,
+                                subtitle = getString(
+                                    Strings.dex_browser_class_subtitle,
+                                    info.superclass ?: "-",
+                                    info.methodCount,
+                                    info.fieldCount,
+                                ),
+                                copy = info.javaName,
+                            ),
+                        )
+                    }
+
+                    result
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             }
 
-            if (!matches) continue
+            if (isFinishing || isDestroyed) return@launch
+            if (tab != expectedTab) return@launch
+            if (snapshot !== loaded) return@launch
+            if (queryText() != needle) return@launch
 
-            rows.add(
-                DexEntryRow(
-                    title = info.javaName,
-                    subtitle = getString(
-                        Strings.dex_browser_class_subtitle,
-                        info.superclass ?: "-",
-                        info.methodCount,
-                        info.fieldCount,
-                    ),
-                    copy = info.javaName,
-                ),
-            )
+            adapter.submitRows(rows)
+            showEmpty(rows.isEmpty(), Strings.dex_browser_empty_classes)
         }
-
-        adapter.submitRows(rows)
-        showEmpty(rows.isEmpty(), Strings.dex_browser_empty_classes)
     }
 
     private fun renderStrings() {
@@ -506,13 +570,20 @@ class DexBrowserActivity : AppCompatActivity() {
         adapter.submitRows(emptyList())
         showEmpty(false, Strings.dex_browser_empty_strings)
 
+        val expectedTab = tab
+
         searchJob = lifecycleScope.launch {
+            delay(SEARCH_DEBOUNCE_MS)
+
             val result = try {
                 withContext(Dispatchers.IO) {
+                    val searchContext = currentCoroutineContext()
+
                     index.searchStrings(
                         apkFile = File(loaded.apkPath),
                         limit = STRING_ROWS,
                         maxLength = STRING_ROW_LENGTH,
+                        isCancelled = { !searchContext.isActive || Thread.currentThread().isInterrupted },
                     ) { value -> value.contains(needle, ignoreCase = true) }
                 }
             } catch (cancellation: CancellationException) {
@@ -522,7 +593,8 @@ class DexBrowserActivity : AppCompatActivity() {
             }
 
             if (isFinishing || isDestroyed) return@launch
-            if (tab != DexTab.STRINGS) return@launch
+            if (tab != expectedTab) return@launch
+            if (snapshot !== loaded) return@launch
             if (queryText() != needle) return@launch
 
             val rows = result?.matches.orEmpty().map { match ->
@@ -541,6 +613,8 @@ class DexBrowserActivity : AppCompatActivity() {
     private fun renderApi() {
         val loaded = snapshot
 
+        searchJob?.cancel()
+
         if (loaded == null) {
             adapter.submitRows(emptyList())
             showEmpty(true, Strings.dex_browser_empty_idle)
@@ -551,28 +625,53 @@ class DexBrowserActivity : AppCompatActivity() {
         showQuery(Strings.dex_browser_query_api_hint)
 
         val needle = queryText()
+        val expectedTab = tab
 
-        val rows = if (needle.isEmpty()) {
-            emptyList()
-        } else {
-            index.apiMatches(loaded, needle, API_ROWS).map { match ->
-                DexEntryRow(
-                    title = match.api,
-                    subtitle = getString(
-                        Strings.dex_browser_api_subtitle,
-                        match.callers.size,
-                        match.callers.take(3).joinToString(", "),
-                    ),
-                    copy = match.api,
-                )
+        searchJob = lifecycleScope.launch {
+            delay(SEARCH_DEBOUNCE_MS)
+
+            val rows = try {
+                withContext(Dispatchers.Default) {
+                    val filterContext = currentCoroutineContext()
+                    val matches = if (needle.isEmpty()) {
+                        emptyList()
+                    } else {
+                        index.apiMatches(
+                            snapshot = loaded,
+                            query = needle,
+                            limit = API_ROWS,
+                            isCancelled = { !filterContext.isActive || Thread.currentThread().isInterrupted },
+                        )
+                    }
+
+                    matches.map { match ->
+                        DexEntryRow(
+                            title = match.api,
+                            subtitle = getString(
+                                Strings.dex_browser_api_subtitle,
+                                match.callers.size,
+                                match.callers.take(3).joinToString(", "),
+                            ),
+                            copy = match.api,
+                        )
+                    }
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             }
-        }
 
-        adapter.submitRows(rows)
-        showEmpty(rows.isEmpty(), Strings.dex_browser_empty_api)
+            if (isFinishing || isDestroyed) return@launch
+            if (tab != expectedTab) return@launch
+            if (snapshot !== loaded) return@launch
+            if (queryText() != needle) return@launch
+
+            adapter.submitRows(rows)
+            showEmpty(rows.isEmpty(), Strings.dex_browser_empty_api)
+        }
     }
 
-    private fun queryText(): String = binding.dexBrowserQuery.text?.toString()?.trim().orEmpty()
+    private fun queryText(): String =
+        binding.dexBrowserQuery.text?.toString()?.trim().orEmpty().take(MAX_QUERY_CHARS)
 
     /**
      * Shows the query box of a tab and sets its hint.

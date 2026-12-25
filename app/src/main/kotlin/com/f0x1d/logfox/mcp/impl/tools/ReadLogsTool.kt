@@ -8,21 +8,24 @@ import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
+import com.f0x1d.logfox.mcp.impl.LOG_TEXT_FORMAT_BUDGET_BYTES
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.takeLastMatching
-import com.f0x1d.logfox.mcp.impl.takeMatchingAfter
 import com.f0x1d.logfox.mcp.impl.takeMatchingFrom
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
 import com.f0x1d.logfox.mcp.impl.stringOrNull
+import com.f0x1d.logfox.mcp.impl.upperBound
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.flow.transform
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
-import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.util.Locale
@@ -209,50 +212,81 @@ class ReadLogsTool(
             )
         }
 
+        // Snapshot filtering (regex per line) and text formatting are CPU work: run them on
+        // Dispatchers.Default instead of pinning one of McpHttpServer's 16 work IO slots.
+        withContext(Dispatchers.Default) {
+            readWindow(
+                mode = mode,
+                count = count,
+                sinceId = sinceId,
+                waitMs = waitMs,
+                spec = spec,
+                compact = compact,
+            )
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        // Bad arguments (unknown level, bad regex, bad time window) are the caller's fault:
+        // the REST alias then answers 400 instead of 500, so a gateway does not retry them
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
+    } catch (e: Exception) {
+        Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
+        ToolResult.Error("Failed to read logs: ${e.message}")
+    }
+
+    private class FormattedWindow(
+        val text: String,
+        val keptCount: Int,
+        val firstId: Long?,
+        val lastId: Long?,
+        val truncated: Boolean,
+        val lastKeptLine: LogLine?,
+    )
+
+    private suspend fun readWindow(
+        mode: String,
+        count: Int,
+        sinceId: Long?,
+        waitMs: Int,
+        spec: LogQuerySpec,
+        compact: Boolean,
+    ): ToolResult {
         var timedOut = false
         var waitedMs = 0L
-
-        // True when the caller's since_id belongs to a previous buffer (clear_logs or a
-        // collection restart renumbers the buffer from 0). The answer then starts at the oldest
-        // buffered line and says so, instead of claiming that nothing is new.
         var cursorReset = false
+        var generation: Long? = null
 
-        val lines = when (mode) {
-            MODE_LIVE -> readLive(count, spec)
-            MODE_DUMP -> getLogsSnapshotUseCase().takeLastMatching(1, spec)
+        val lines: List<LogLine> = when (mode) {
+            MODE_LIVE -> {
+                val live = readLive(count, spec)
+                cursorReset = live.reset
+                generation = live.generation
+                live.lines
+            }
+
+            MODE_DUMP -> {
+                val snapshot = getLogsSnapshotUseCase()
+                generation = snapshot.sessionGenerationOrNull()
+                snapshot.takeLastMatching(1, spec)
+            }
+
             else -> {
                 val snapshot = getLogsSnapshotUseCase()
+                generation = snapshot.sessionGenerationOrNull()
 
-                // Incremental polling: ids are strictly increasing, so a caller can pass the
-                // last id it saw and only get what arrived since. A binary search keeps the
-                // cost at O(log n) instead of filtering (copying) the buffer.
-                //
-                // A backlog larger than `count` is delivered from its *beginning*
-                // (`start until start + count`). Taking the tail of the unseen window - what
-                // takeLast did here - silently skipped everything in the middle whenever more
-                // than `count` lines arrived between two polls, so a polling client lost logs
-                // and could never catch up.
-                // Both directions walk only the rows they return: newest-first from the tail
-                // for a plain read, and from the unseen start for a poll. Filtering (level/tag/
-                // message) happens inside the same pass, so a "only errors" request never
-                // materialises the lines it rejects.
                 if (sinceId == null) {
                     snapshot.takeLastMatching(count, spec)
                 } else if (waitMs > 0) {
-                    // Long poll: answer immediately when a backlog already matches, otherwise
-                    // block on the buffer flow until a matching line arrives or the wait expires
-                    awaitAfter(sinceId, count, spec, waitMs).also { awaited ->
-                        timedOut = awaited.timedOut
-                        waitedMs = awaited.waitedMs
-                        cursorReset = awaited.reset
-                    }.lines
+                    val awaited = awaitAfter(sinceId, count, spec, waitMs)
+                    timedOut = awaited.timedOut
+                    waitedMs = awaited.waitedMs
+                    cursorReset = awaited.reset
+                    generation = awaited.generation
+                    awaited.lines
                 } else {
-                    // The cursor is resolved once and tells us whether it is still valid: after a
-                    // clear the ids restart at 0, so `id > since_id` matched nothing forever and
-                    // the tool answered "No logs found" for a buffer full of unseen lines
                     val resolved = snapshot.resolveSince(sinceId)
                     cursorReset = resolved.second
-
                     snapshot.takeMatchingFrom(resolved.first, count, spec)
                 }
             }
@@ -278,15 +312,13 @@ class ReadLogsTool(
                 else -> "No logs found (mode=$mode)."
             }
 
-            ToolResult.text(
+            return ToolResult.text(
                 what,
                 JsonObject().apply {
                     addProperty("mode", mode)
                     addProperty("count", 0)
                     if (cursorReset) addProperty("reset", true)
 
-                    // Without the current window a client cannot tell "nothing new yet" from
-                    // "your since_id was evicted", which is the usual reason a poll looks stuck
                     val buffer = getLogsSnapshotUseCase()
 
                     addProperty("buffer_size", buffer.size)
@@ -300,48 +332,114 @@ class ReadLogsTool(
                     }
                 },
             )
-        } else {
-            // Building one StringBuilder beats a McpLogLine + a formatted String per line:
-            // a 2000-line response used to allocate ~4000 short-lived objects
-            ToolResult.text(
-                buildString {
-                    if (cursorReset) {
-                        append("Note: since_id #").append(sinceId)
-                        append(" is stale (the log buffer was cleared or restarted); ")
-                        append("the window below starts at the oldest buffered line.\n")
-                    }
-
-                    lines.forEachIndexed { index, line ->
-                        if (index > 0) append('\n')
-
-                        if (compact) {
-                            McpLogLine.appendCompact(this, line)
-                        } else {
-                            McpLogLine.appendFormatted(this, line)
-                        }
-                    }
-                },
-                JsonObject().apply {
-                    addProperty("mode", mode)
-                    addProperty("filter", spec.describe())
-                    addProperty("count", lines.size)
-                    if (cursorReset) addProperty("reset", true)
-
-                    // Lets a client poll incrementally with since_id without parsing text
-                    addProperty("first_id", lines.first().id)
-                    addProperty("last_id", lines.last().id)
-                },
-            )
         }
-    } catch (e: kotlinx.coroutines.CancellationException) {
-        throw e
-    } catch (e: IllegalArgumentException) {
-        // Bad arguments (unknown level, bad regex) are the caller's fault: the REST alias then
-        // answers 400 instead of 500, so a gateway does not retry them
-        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
-    } catch (e: Exception) {
-        Timber.e(e, "MCP read_logs failed (mode=${params.stringOrNull("mode")})")
-        ToolResult.Error("Failed to read logs: ${e.message}")
+
+        val formatted = formatWindowLines(lines, cursorReset, sinceId, compact)
+        formatted.lastKeptLine?.let { rememberCursorLine(it, generation) }
+
+        Timber.d("MCP read_logs formatted: kept=${formatted.keptCount} truncated=${formatted.truncated}")
+
+        return ToolResult.text(
+            formatted.text,
+            JsonObject().apply {
+                addProperty("mode", mode)
+                addProperty("filter", spec.describe())
+                addProperty("count", formatted.keptCount)
+                if (cursorReset) addProperty("reset", true)
+                if (formatted.truncated) addProperty("truncated", true)
+
+                // first_id/last_id describe ONLY the lines actually present in text: feeding
+                // last_id back as since_id resumes at the exact next line (no loss, no repeat).
+                formatted.firstId?.let { addProperty("first_id", it) }
+                formatted.lastId?.let { addProperty("last_id", it) }
+            },
+        )
+    }
+
+    private suspend fun formatWindowLines(
+        lines: List<LogLine>,
+        cursorReset: Boolean,
+        sinceId: Long?,
+        compact: Boolean,
+    ): FormattedWindow {
+        val builder = StringBuilder(minOf(lines.size * 96, OUTPUT_PRESIZE_CHARS))
+        var usedBytes = 0
+        var keptCount = 0
+        var truncated = false
+        var firstKeptId: Long? = null
+        var lastKeptId: Long? = null
+        var lastKeptLine: LogLine? = null
+
+        if (cursorReset) {
+            val note = buildString {
+                append("Note: since_id #").append(sinceId)
+                append(" is stale (the log buffer was cleared or restarted); ")
+                append("the window below starts at the oldest buffered line.\n")
+            }
+
+            usedBytes += McpLogLine.jsonEscapedUtf8Length(note)
+            builder.append(note)
+        }
+
+        var visited = 0
+
+        for (line in lines) {
+            if ((visited++ and 0xFF) == 0) currentCoroutineContext().ensureActive()
+
+            val mark = builder.length
+            if (keptCount > 0) builder.append('\n')
+            val lineStart = builder.length
+
+            if (compact) {
+                McpLogLine.appendCompact(builder, line)
+            } else {
+                McpLogLine.appendFormatted(builder, line)
+            }
+
+            val lineBytes = McpLogLine.jsonEscapedUtf8Length(builder, lineStart, builder.length) +
+                (if (keptCount > 0) NEWLINE_JSON_BYTES else 0)
+
+            if (usedBytes + lineBytes > LOG_TEXT_FORMAT_BUDGET_BYTES) {
+                builder.setLength(mark)
+                truncated = true
+                break
+            }
+
+            usedBytes += lineBytes
+            if (keptCount == 0) firstKeptId = line.id
+            lastKeptId = line.id
+            lastKeptLine = line
+            keptCount++
+        }
+
+        // Degenerate edge case of one single line larger than the whole text budget: return a
+        // budget-sized prefix so the caller sees why, without claiming a complete line was kept.
+        if (keptCount == 0 && lines.isNotEmpty()) {
+            val single = StringBuilder(512)
+            if (compact) {
+                McpLogLine.appendCompact(single, lines.first())
+            } else {
+                McpLogLine.appendFormatted(single, lines.first())
+            }
+
+            val full = single.toString()
+            val budget = (LOG_TEXT_FORMAT_BUDGET_BYTES - usedBytes).coerceAtLeast(0)
+            val fitChars = McpLogLine.prefixFittingEscapedUtf8Budget(full, budget)
+
+            builder.setLength(0)
+            builder.append(full.substring(0, fitChars))
+            truncated = true
+            lastKeptLine = null
+        }
+
+        return FormattedWindow(
+            text = builder.toString(),
+            keptCount = keptCount,
+            firstId = firstKeptId,
+            lastId = lastKeptId,
+            truncated = truncated,
+            lastKeptLine = lastKeptLine,
+        )
     }
 
     /**
@@ -356,6 +454,7 @@ class ReadLogsTool(
         val timedOut: Boolean,
         val waitedMs: Long,
         val reset: Boolean = false,
+        val generation: Long? = null,
     )
 
     private suspend fun awaitAfter(
@@ -366,56 +465,68 @@ class ReadLogsTool(
     ): AwaitResult {
         val startedAt = System.currentTimeMillis()
 
-        // Ids only grow, so an update that adds a handful of lines does not have to re-scan the
-        // whole window: everything up to `scannedUpToId` was already inspected (and rejected) by
-        // an earlier emission. Without this, a filtered wait re-walked up to MAX_SCAN_PER_WAIT
-        // lines on every single buffer update - several times per second on a busy device.
+        // Ids only grow within a generation, so an update that adds a handful of lines does not
+        // have to re-scan the whole window: everything up to `scannedUpToId` was already inspected
+        // (and rejected) by an earlier emission. The anchor row identity + sessionGeneration
+        // check catches a clear/restart even when the refilled buffer already passed `sinceId`.
         var scannedUpToId = sinceId
         var reset = false
+        var windowStart = 0
+        var anchor: LogCursorAnchor? = null
 
         val batch = withTimeoutOrNull(waitMs.toLong()) {
-            // The flow is the same snapshot stream the UI uses, so this resolves on the next
-            // buffer update instead of polling on a timer. firstOrNull (not first) so an
-            // upstream that ends quietly is reported as a timeout rather than an error.
             getLogsFlowUseCase().firstOrNull { lines ->
                 if (lines.isEmpty()) return@firstOrNull false
 
-                val resolved = lines.resolveSince(sinceId)
+                val gen = lines.sessionGenerationOrNull()
+                val resolved = lines.resolveSince(sinceId, anchor = anchor, sessionGeneration = gen)
 
                 if (resolved.second) {
-                    // The buffer was cleared / restarted: the cursor belongs to the previous
-                    // buffer and every buffered line is new for the caller, so answer now
-                    // instead of waiting out the whole wait_ms for a line that can never arrive
+                    // Cross-generation cursor: answer now from the oldest buffered line
                     reset = true
+                    windowStart = 0
+                    scannedUpToId = -1L
+                    anchor = lines.last().toCursorAnchor(gen)
                     return@firstOrNull true
                 }
 
                 val start = resolved.first
 
-                // Nothing newer than what an earlier update already inspected
-                if (start >= lines.size) return@firstOrNull false
+                if (start >= lines.size) {
+                    anchor = lines.last().toCursorAnchor(gen)
+                    return@firstOrNull false
+                }
 
-                val from = if (scannedUpToId > sinceId) lines.firstIndexAfter(scannedUpToId) else start
+                val from = if (scannedUpToId > sinceId) {
+                    maxOf(start, lines.firstIndexAfter(scannedUpToId))
+                } else {
+                    start
+                }
 
-                if (from >= lines.size) return@firstOrNull false
+                anchor = lines.last().toCursorAnchor(gen)
+                val upperExclusive = minOf(lines.size, spec.upperBound(lines))
+
+                if (from >= upperExclusive) {
+                    scannedUpToId = lines.last().id
+                    return@firstOrNull false
+                }
 
                 scannedUpToId = lines.last().id
 
-                // A huge backlog is answered immediately instead of scanning it here: the
-                // caller asked for "what happened after #id", and holding the request would only
-                // make the answer older. With a filter, only the bounded window is checked: a
-                // backlog without any match must not answer "done" (empty result, timed_out=false
-                // made a polling client retry in a tight loop)
-                // A huge backlog is answered immediately for filtered requests too. The old
-                // filtered branch returned false when nothing matched inside the first 20k
-                // lines, so with a match only beyond that window every poll timed out and the
-                // caller re-sent the same since_id forever
-                if (lines.size - start > MAX_SCAN_PER_WAIT) return@firstOrNull true
+                if (lines.size - start > MAX_SCAN_PER_WAIT || spec.isEmpty) {
+                    windowStart = start
+                    return@firstOrNull true
+                }
 
-                if (spec.isEmpty) return@firstOrNull true
+                var visited = 0
 
-                for (position in from until lines.size) {
-                    if (spec.matches(lines[position])) return@firstOrNull true
+                for (position in from until upperExclusive) {
+                    if ((visited++ and 0x3FF) == 0) currentCoroutineContext().ensureActive()
+
+                    if (spec.matches(lines[position])) {
+                        windowStart = start
+                        return@firstOrNull true
+                    }
                 }
 
                 false
@@ -428,64 +539,99 @@ class ReadLogsTool(
         // with wait_ms otherwise cannot tell a quiet app from a wait that ran out
         if (batch == null) return AwaitResult(emptyList(), timedOut = true, waitedMs = waitedMs)
 
+        // `batch` is the exact emission whose predicate returned true, so windowStart indexes
+        // it directly without a second resolveSince() that could disagree.
+        val startIndex = if (reset) 0 else windowStart.coerceIn(0, batch.size)
+
         return AwaitResult(
-            // takeMatchingAfter resolves the same stale cursor to index 0, so a reset window
-            // starts at the oldest buffered line
-            lines = batch.takeMatchingAfter(sinceId, count, spec),
+            lines = batch.takeMatchingFrom(startIndex, count, spec),
             timedOut = false,
             waitedMs = waitedMs,
             reset = reset,
+            generation = batch.sessionGenerationOrNull(),
         )
     }
+
+    private class LiveResult(
+        val lines: List<LogLine>,
+        val reset: Boolean,
+        val generation: Long?,
+    )
 
     /**
      * Collects the next [count] log lines from the logging buffer that is already
      * shared with the app. Starting another terminal/logcat process here would
      * duplicate the logging session, so only new lines are observed.
      */
-    private suspend fun readLive(count: Int, spec: LogQuerySpec): List<LogLine> {
-        // The timeout only ends the wait: the lines collected so far are the answer.
-        // `withTimeoutOrNull { ...take(count).toList() } ?: emptyList()` threw them away, and
-        // since `take(count)` only completes when `count` matches arrived, a quiet 5 s window
-        // with the default count=100 practically always returned an empty list.
+    private suspend fun readLive(count: Int, spec: LogQuerySpec): LiveResult {
         val collected = ArrayList<LogLine>(minOf(count, 64))
+        var liveReset = false
+        var lastGen: Long? = null
 
         withTimeoutOrNull(LIVE_TIMEOUT_MS) {
-            // Line ids are strictly increasing, so "new" means "id > the last id we saw". The
-            // previous implementation built a Set of every id on every tick (tens of thousands of
-            // longs, several times per second while a live read is open); walking the tail is O(new).
             var lastId: Long? = null
+            var anchor: LogCursorAnchor? = null
 
             getLogsFlowUseCase()
-                .map { lines ->
-                    val last = lastId
+                .transform { batch ->
+                    val gen = batch.sessionGenerationOrNull()
 
-                    if (last == null) {
-                        lastId = lines.lastOrNull()?.id
-
-                        emptyList()
-                    } else {
-                        // A clear + restart resets ids to 0, so "id > last" would never match again
-                        // and a live read would silently return nothing for its whole window
-                        if (lines.isNotEmpty() && lines.last().id < last) lastId = lines.first().id - 1
-
-                        val floor = lastId ?: last
-                        val fresh = lines.takeLastWhile { it.id > floor }
-
-                        if (fresh.isNotEmpty()) lastId = fresh.last().id
-
-                        fresh
+                    if (batch.isEmpty()) {
+                        if (lastId != null || anchor != null) liveReset = true
+                        lastId = -1L
+                        anchor = null
+                        lastGen = gen ?: lastGen
+                        return@transform
                     }
-                }
-                .filter { it.isNotEmpty() }
-                .transform { lines ->
-                    lines.forEach { line -> if (spec.matches(line)) emit(line) }
+
+                    val previousLastId = lastId
+                    val previousAnchor = anchor
+
+                    if (previousLastId == null && previousAnchor == null) {
+                        // First non-empty snapshot of this live window: remember its tail and
+                        // only emit lines that arrive after it (existing live-read semantics).
+                        lastId = batch.last().id
+                        anchor = batch.last().toCursorAnchor(gen)
+                        lastGen = gen
+                        return@transform
+                    }
+
+                    val resolved = batch.resolveSince(
+                        sinceId = previousLastId ?: -1L,
+                        anchor = previousAnchor,
+                        sessionGeneration = gen,
+                    )
+
+                    val start = if (resolved.second) {
+                        // Anchor failed identity / generation check or ids restarted: emit the
+                        // new buffer from its head instead of silently skipping lines 0..lastId.
+                        liveReset = true
+                        0
+                    } else {
+                        resolved.first
+                    }
+
+                    lastId = batch.last().id
+                    anchor = batch.last().toCursorAnchor(gen)
+                    lastGen = gen
+
+                    if (start >= batch.size) return@transform
+
+                    val upperExclusive = minOf(batch.size, spec.upperBound(batch)).coerceAtLeast(start)
+                    var visited = 0
+
+                    for (position in start until upperExclusive) {
+                        if ((visited++ and 0x3FF) == 0) currentCoroutineContext().ensureActive()
+
+                        val line = batch[position]
+                        if (spec.matches(line)) emit(line)
+                    }
                 }
                 .take(count)
                 .collect { collected.add(it) }
         }
 
-        return collected
+        return LiveResult(collected, liveReset, lastGen)
     }
 
     /** One buffered line plus [contextLines] around it, the target marked with `>`. */
@@ -547,5 +693,11 @@ class ReadLogsTool(
 
         /** Upper bound on backlog inspected inside a wait before answering immediately. */
         private const val MAX_SCAN_PER_WAIT = 20_000
+
+        /** Initial StringBuilder size cap for a formatted window (chars). */
+        private const val OUTPUT_PRESIZE_CHARS = 32 * 1024
+
+        /** JSON-escaped UTF-8 byte cost of one '\n' separator. */
+        private const val NEWLINE_JSON_BYTES = 2
     }
 }

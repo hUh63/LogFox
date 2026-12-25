@@ -13,7 +13,8 @@ import java.util.Locale
 object CrashReportFormatter {
 
     private val phoneRegex = Regex("""1[3-9]\d{9}""")
-    private val emailRegex = Regex("""[\w.+-]+@[\w-]+\.[\w.]+""")
+    // Bounded quantifiers keep masking O(N) even on huge strings without an '@'.
+    private val emailRegex = Regex("""[\w.+-]{1,64}@[\w-]{1,64}\.[A-Za-z0-9]{1,32}(?:\.[A-Za-z]{2,10})?""")
     private val idCardRegex = Regex("""\b\d{17}[\dXx]\b""")
     private val secretRegex = Regex("""(?i)(token|password|pwd|secret|authorization|apikey)([=:]\s*)[^\s,;}]+""")
     private val userDirRegex = Regex("""/data/user/\d+/[\w.]+""")
@@ -229,7 +230,9 @@ object CrashReportFormatter {
         var result = text
 
         result = phoneRegex.replace(result, "1**********")
-        result = emailRegex.replace(result, "***@***.***")
+        if ('@' in result) {
+            result = emailRegex.replace(result, "***@***.***")
+        }
         result = idCardRegex.replace(result, "******************")
         result = secretRegex.replace(result) { match ->
             val key = match.groupValues[1]

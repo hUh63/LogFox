@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -52,7 +53,9 @@ class ApkAnalyzer @Inject constructor(
         packageName: String,
         limits: DexLimits = DexLimits.Default,
         onProgress: (DexScanProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
     ): ApkReview? {
+        ensureReviewNotCancelled(isCancelled)
         val started = System.currentTimeMillis()
         val packageManager = context.packageManager
 
@@ -63,11 +66,12 @@ class ApkAnalyzer @Inject constructor(
         val apkPath = appInfo.sourceDir ?: return null
         val apkFile = File(apkPath)
 
-        val snapshot = index.snapshot(apkFile, limits, onProgress)
-        val stringScan = index.scanStrings(apkFile, ApkReviewRules.needles(), limits)
+        val snapshot = index.snapshot(apkFile, limits, onProgress, isCancelled = isCancelled)
+        val stringScan = index.scanStrings(apkFile, ApkReviewRules.needles(), limits, isCancelled = isCancelled)
+        ensureReviewNotCancelled(isCancelled)
 
         val findings = ArrayList<ApkFinding>()
-        val notes = ArrayList<String>()
+        val notes = BoundedNotes()
 
         notes.addAll(snapshot.notes)
         notes.addAll(stringScan.notes)
@@ -136,13 +140,15 @@ class ApkAnalyzer @Inject constructor(
 
         // --- dex dimensions (structure, not source) ----------------------------------------
 
-        for (rule in ApkReviewRules.RULES) {
+        for ((ruleIndex, rule) in ApkReviewRules.RULES.withIndex()) {
+            if ((ruleIndex and 7) == 0) ensureReviewNotCancelled(isCancelled)
+
             val stringCount = if (rule.needles.isEmpty()) 0 else stringScan.count(rule.needles)
             val stringExamples = if (rule.needles.isEmpty()) emptyList() else stringScan.examples(rule.needles, OWNER_LIMIT)
             val callers = if (rule.apis.isEmpty()) {
                 emptyList()
             } else {
-                rule.apis.flatMap { api -> index.apiCallers(snapshot, api) }.distinct()
+                rule.apis.flatMap { api -> index.apiCallers(snapshot, api, isCancelled = isCancelled) }.distinct()
             }
 
             if (stringCount == 0 && callers.isEmpty()) continue
@@ -204,7 +210,7 @@ class ApkAnalyzer @Inject constructor(
             score = score,
             grade = grade(score),
             truncated = snapshot.truncated,
-            notes = notes.take(NOTES_LIMIT),
+            notes = notes.toList().take(NOTES_LIMIT),
             elapsedMs = System.currentTimeMillis() - started,
         )
     }
@@ -276,5 +282,12 @@ class ApkAnalyzer @Inject constructor(
         const val SCORE_PERMISSIONS_MAX = 14
 
         const val SCORE_CLEARTEXT_ALLOWED = 10
+    }
+}
+
+/** Aborts a review as soon as its calling job is cancelled, without caching a partial result. */
+private fun ensureReviewNotCancelled(isCancelled: () -> Boolean) {
+    if (Thread.currentThread().isInterrupted || isCancelled()) {
+        throw CancellationException("APK review cancelled")
     }
 }

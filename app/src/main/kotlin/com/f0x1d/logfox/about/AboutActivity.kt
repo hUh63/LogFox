@@ -30,7 +30,7 @@ class AboutActivity : AppCompatActivity() {
         binding = ActivityAboutBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.aboutToolbar.setNavigationOnClickListener { finish() }
+        binding.aboutToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         // targetSdk 36 draws edge-to-edge: the last line would sit under the gesture bar
         ViewCompat.setOnApplyWindowInsetsListener(binding.aboutContent) { view, insets ->

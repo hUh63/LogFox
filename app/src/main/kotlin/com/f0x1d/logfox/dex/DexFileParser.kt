@@ -226,9 +226,10 @@ object DexFileParser {
         dexName: String,
         limits: DexLimits = DexLimits.Default,
         verifyChecksum: Boolean = false,
+        isCancelled: () -> Boolean = { false },
     ): DexScan {
         val header = parseHeader(bytes)
-        val ctx = Ctx(bytes, header, limits, dexName)
+        val ctx = Ctx(bytes, header, limits, dexName, isCancelled)
 
         if (header.fileSize > bytes.size) {
             ctx.notes.add("$dexName: file_size ${header.fileSize} is larger than the ${bytes.size} bytes read")
@@ -250,10 +251,13 @@ object DexFileParser {
         val classes = ArrayList<DexClassInfo>(minOf(classCount, 4096))
 
         for (index in 0 until classCount) {
+            if ((index and 0x3F) == 0) ensureNotCancelled(isCancelled)
             val info = readClassDef(ctx, index) ?: continue
 
             classes.add(info)
         }
+
+        ensureNotCancelled(isCancelled)
 
         val apiRefs: Map<String, List<String>> = if (ctx.apiRefs.isEmpty()) {
             emptyMap()
@@ -274,7 +278,7 @@ object DexFileParser {
             fieldCount = ctx.fieldCount,
             stringCount = header.stringIdsSize,
             truncated = ctx.truncated,
-            notes = ctx.notes,
+            notes = ctx.notes.toList(),
         )
     }
 
@@ -402,6 +406,7 @@ object DexFileParser {
         val cursor = ctx.cursor
 
         for (slot in 0 until (staticFields + instanceFields)) {
+            if ((slot and 0xFF) == 0) ensureNotCancelled(ctx.isCancelled)
             cursor.uleb128() // field_idx_diff
             cursor.uleb128() // access flags
         }
@@ -420,6 +425,7 @@ object DexFileParser {
      */
     private fun scanMethodBodies(ctx: Ctx, cursor: DexReader, caller: String, count: Int): Boolean {
         for (slot in 0 until count) {
+            if ((slot and 0x3F) == 0) ensureNotCancelled(ctx.isCancelled)
             cursor.uleb128() // method_idx_diff: index of the declared method, not used here
 
             cursor.uleb128() // access flags of the declaration
@@ -469,6 +475,7 @@ object DexFileParser {
         val maxSteps = units + 16
 
         while (index < units && steps < maxSteps) {
+            if ((steps and 0x1FF) == 0) ensureNotCancelled(ctx.isCancelled)
             steps += 1
 
             val at = insnsOff + index * 2
@@ -871,14 +878,17 @@ object DexFileParser {
         bytes: ByteArray,
         limits: DexLimits,
         maxStrings: Int = limits.maxStringsDecoded,
+        isCancelled: () -> Boolean = { false },
         visit: (index: Int, value: String) -> Boolean,
     ): Int {
+        ensureNotCancelled(isCancelled)
         val header = parseHeader(bytes)
-        val ctx = Ctx(bytes, header, limits, "strings")
+        val ctx = Ctx(bytes, header, limits, "strings", isCancelled)
         val count = minOf(header.stringIdsSize, limits.maxStringsPerDex, maxStrings)
         var decoded = 0
 
         for (index in 0 until count) {
+            if ((index and 0xFF) == 0) ensureNotCancelled(isCancelled)
             val value = stringAt(ctx, index) ?: continue
 
             decoded += 1
@@ -902,7 +912,12 @@ object DexFileParser {
      *
      * @return the bytes, or null when the entry is missing, larger than the budget or unreadable
      */
-    fun readDexEntry(apkFile: File, dexName: String, limits: DexLimits = DexLimits.Default): ByteArray? {
+    fun readDexEntry(
+        apkFile: File,
+        dexName: String,
+        limits: DexLimits = DexLimits.Default,
+        isCancelled: () -> Boolean = { false },
+    ): ByteArray? {
         if (!apkFile.isFile) return null
 
         val limit = minOf(limits.maxBytesPerDex, limits.maxTotalBytes)
@@ -913,7 +928,7 @@ object DexFileParser {
 
                 if (entry.size > 0 && entry.size > limit) return null
 
-                val bytes = readEntry(zip, entry, limit)
+                val bytes = readEntry(zip, entry, limit, isCancelled)
 
                 if (bytes.size < HEADER_SIZE) null else bytes
             }
@@ -939,18 +954,20 @@ object DexFileParser {
         apkFile: File,
         limits: DexLimits = DexLimits.Default,
         onProgress: (DexScanProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
         visit: (name: String, bytes: ByteArray) -> Unit,
     ): List<String> {
-        val notes = ArrayList<String>()
+        val notes = BoundedNotes()
+        ensureNotCancelled(isCancelled)
 
         if (!apkFile.isFile) {
             notes.add("APK not found: ${apkFile.absolutePath}")
-            return notes
+            return notes.toList()
         }
 
         try {
             ZipFile(apkFile).use { zip ->
-                val entries = dexEntries(zip)
+                val entries = dexEntries(zip, isCancelled)
 
                 if (entries.size > limits.maxDexFiles) {
                     notes.add("${entries.size} dex entries, reading the first ${limits.maxDexFiles}")
@@ -959,6 +976,7 @@ object DexFileParser {
                 var totalBytes = 0
 
                 for ((position, entry) in entries.withIndex()) {
+                    ensureNotCancelled(isCancelled)
                     if (position >= limits.maxDexFiles) break
 
                     val name = entry.name
@@ -978,7 +996,7 @@ object DexFileParser {
                     }
 
                     val bytes = try {
-                        readEntry(zip, entry, limit)
+                        readEntry(zip, entry, limit, isCancelled)
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (error: Exception) {
@@ -1011,7 +1029,7 @@ object DexFileParser {
             notes.add("cannot read ${apkFile.name}: ${error.javaClass.simpleName}: ${error.message}")
         }
 
-        return notes
+        return notes.toList()
     }
 
     /** Parses every dex entry of [apkFile] and merges the results into one index. */
@@ -1020,8 +1038,9 @@ object DexFileParser {
         limits: DexLimits = DexLimits.Default,
         onProgress: (DexScanProgress) -> Unit = {},
         onDex: (DexScan) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
     ): DexApkScan {
-        val notes = ArrayList<String>()
+        val notes = BoundedNotes()
         val classes = ArrayList<DexClassInfo>()
         val apiRefs = HashMap<String, List<String>>()
         val dexNames = ArrayList<String>()
@@ -1032,11 +1051,12 @@ object DexFileParser {
         var stringCount = 0
         var truncated = false
 
-        val readNotes = forEachDexBytes(apkFile, limits, onProgress) { name, bytes ->
+        val readNotes = forEachDexBytes(apkFile, limits, onProgress, isCancelled) { name, bytes ->
+            ensureNotCancelled(isCancelled)
             dexBytes += bytes.size
 
             val scan = try {
-                parse(bytes, name, limits)
+                parse(bytes, name, limits, isCancelled = isCancelled)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
@@ -1098,14 +1118,17 @@ object DexFileParser {
             methodCount = methodCount,
             fieldCount = fieldCount,
             stringCount = stringCount,
-            nativeLibs = nativeLibs(apkFile),
-            notes = notes,
+            nativeLibs = nativeLibs(apkFile, isCancelled),
+            notes = notes.toList(),
             truncated = truncated,
         )
     }
 
     /** Basenames of the native `*.so` entries under `lib/` in an APK. */
-    fun nativeLibs(apkFile: File): List<String> {
+    fun nativeLibs(
+        apkFile: File,
+        isCancelled: () -> Boolean = { false },
+    ): List<String> {
         val libraries = LinkedHashSet<String>()
 
         if (!apkFile.isFile) return emptyList()
@@ -1116,6 +1139,7 @@ object DexFileParser {
                 var guard = 0
 
                 while (entries.hasMoreElements() && guard < MAX_ZIP_ENTRIES) {
+                    if ((guard and 0x3F) == 0) ensureNotCancelled(isCancelled)
                     guard += 1
 
                     val entry = entries.nextElement()
@@ -1139,12 +1163,16 @@ object DexFileParser {
     }
 
     /** The `classes*.dex` entries of a zip, in natural order. */
-    private fun dexEntries(zip: ZipFile): List<ZipEntry> {
+    private fun dexEntries(
+        zip: ZipFile,
+        isCancelled: () -> Boolean = { false },
+    ): List<ZipEntry> {
         val entries = ArrayList<ZipEntry>()
         val iterator = zip.entries()
         var guard = 0
 
         while (iterator.hasMoreElements() && guard < MAX_ZIP_ENTRIES) {
+            if ((guard and 0x3F) == 0) ensureNotCancelled(isCancelled)
             guard += 1
 
             val entry = iterator.nextElement()
@@ -1171,7 +1199,12 @@ object DexFileParser {
      * bomb (a `classes.dex` that decompresses to 4 GB) costs 16 MB and a note instead of the
      * process.
      */
-    private fun readEntry(zip: ZipFile, entry: ZipEntry, limit: Int): ByteArray {
+    private fun readEntry(
+        zip: ZipFile,
+        entry: ZipEntry,
+        limit: Int,
+        isCancelled: () -> Boolean = { false },
+    ): ByteArray {
         val out = ByteArrayOutputStream(minOf(limit, 1 shl 16).coerceAtLeast(4096))
 
         zip.getInputStream(entry).use { input ->
@@ -1179,6 +1212,7 @@ object DexFileParser {
             var total = 0
 
             while (total < limit) {
+                ensureNotCancelled(isCancelled)
                 val want = minOf(buffer.size, limit - total)
                 val read = input.read(buffer, 0, want)
 
@@ -1241,12 +1275,13 @@ object DexFileParser {
         val header: DexHeader,
         val limits: DexLimits,
         val dexName: String,
+        val isCancelled: () -> Boolean = { false },
     ) {
         val cursor = DexReader(bytes)
         val stringCursor = DexReader(bytes)
 
         val apiRefs = HashMap<String, MutableSet<String>>()
-        val notes = ArrayList<String>(2)
+        val notes = BoundedNotes()
         val typeCache = HashMap<Int, String>(256)
         val methodKeyCache = HashMap<Int, String>(256)
         val fieldKeyCache = HashMap<Int, String>(256)
@@ -1256,5 +1291,47 @@ object DexFileParser {
         var fieldCount = 0
         var scannedMethods = 0
         var truncated = false
+    }
+}
+
+/** Aborts a blocking parser loop promptly when the caller cancelled it or interrupted the thread. */
+private fun ensureNotCancelled(isCancelled: () -> Boolean) {
+    if (Thread.currentThread().isInterrupted || isCancelled()) {
+        throw CancellationException("DEX parsing cancelled")
+    }
+}
+
+/**
+ * Bounded parser diagnostic list. A damaged dex can produce one note per class or zip entry;
+ * keeping them all (across up to 16 dex files in the cached [DexApkSnapshot]) used to retain
+ * hundreds of thousands of strings in memory. Beyond [MAX_PARSER_NOTES] only a dropped counter
+ * is kept, and every message is capped at [MAX_NOTE_CHARS].
+ */
+internal class BoundedNotes(private val maxNotes: Int = MAX_PARSER_NOTES) {
+
+    private val items = ArrayList<String>(minOf(maxNotes, 16))
+    private var dropped = 0L
+
+    val size: Int get() = items.size
+
+    fun add(message: String) {
+        if (items.size >= maxNotes) {
+            dropped += 1
+            return
+        }
+
+        items.add(message.take(MAX_NOTE_CHARS))
+    }
+
+    fun addAll(messages: Iterable<String>) {
+        for (message in messages) add(message)
+    }
+
+    fun toList(): List<String> =
+        if (dropped == 0L) items.toList() else items + "$dropped more parser notes omitted"
+
+    private companion object {
+        const val MAX_PARSER_NOTES = 64
+        const val MAX_NOTE_CHARS = 200
     }
 }

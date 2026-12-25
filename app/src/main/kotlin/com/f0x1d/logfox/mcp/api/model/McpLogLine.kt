@@ -181,18 +181,35 @@ data class McpLogLine(
             return bytes
         }
 
+        /**
+         * Escaped UTF-8 byte cost of `value[start until end]`, measured in place without
+         * allocating a substring (lets formatters budget text line by line).
+         */
+        fun jsonEscapedUtf8Length(value: CharSequence, start: Int, end: Int): Int {
+            var bytes = 0
+
+            for (index in start until end) {
+                bytes += escapedUtf8Cost(value[index])
+            }
+
+            return bytes
+        }
+
         /** Wire cost of one character once escaped, shared by the two length helpers. */
         private fun escapedUtf8Cost(char: Char): Int = when {
             char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
                 char == '\b' || char == '\u000C' -> 2
 
             // Gson is html-safe by default and escapes these five as \uXXXX (6 chars)
-            char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' -> 6
+            char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' ||
+                char.code == 0x2028 || char.code == 0x2029 -> 6
 
             char < ' ' -> 6
 
             char.code < 0x80 -> 1
             char.code < 0x800 -> 2
+            // One UTF-16 code unit (including one half of a surrogate pair) -> 3 bytes in
+            // CountingWriter; a surrogate pair therefore costs 6, matching Gson's output.
             else -> 3
         }
 

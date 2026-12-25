@@ -26,33 +26,55 @@ internal class PreferencesServiceReducer @Inject constructor() : Reducer<Prefere
         }
 
         is PreferencesServiceCommand.TerminalSelected -> {
+            // Store runs separate commands' side effects concurrently: an older support check
+            // can still be in flight. Bumping the generation invalidates it in either branch.
+            val nextCheckId = state.selectionCheckId + 1
+
             if (state.selectedTerminalType == command.type) {
                 // Already active: tapping the selected switch must neither save nor restart
-                // the logging service (it did, and a stray tap silently restarted capture)
-                state.noSideEffects()
+                // the logging service, and any in-flight check for another backend is obsolete.
+                state.copy(
+                    selectionCheckId = nextCheckId,
+                    checkingTerminalType = null,
+                ).noSideEffects()
             } else {
                 // Different terminal, check if it's supported
-                state.withSideEffects(
-                    PreferencesServiceSideEffect.CheckTerminalSupport(command.type),
+                state.copy(
+                    selectionCheckId = nextCheckId,
+                    checkingTerminalType = command.type,
+                ).withSideEffects(
+                    PreferencesServiceSideEffect.CheckTerminalSupport(command.type, requestId = nextCheckId),
                 )
             }
         }
 
         is PreferencesServiceCommand.TerminalSupported -> {
-            // Only remembered, not saved: the backend becomes effective (and persisted) when
-            // the user accepts the restart. Saving here made "No" a lie.
-            state.copy(
-                pendingTerminalType = command.type,
-            ).withSideEffects(
-                PreferencesServiceSideEffect.ShowTerminalChangedToast,
-                PreferencesServiceSideEffect.ShowTerminalRestartDialog,
-            )
+            if (!state.isCurrentCheck(command.type, command.requestId)) {
+                // Late result from an older selection (or an already-answered check): discard.
+                state.noSideEffects()
+            } else {
+                // Only remembered, not saved: the backend becomes effective (and persisted) when
+                // the user accepts the restart. Saving here made "No" a lie.
+                state.copy(
+                    pendingTerminalType = command.type,
+                    checkingTerminalType = null,
+                ).withSideEffects(
+                    PreferencesServiceSideEffect.ShowTerminalChangedToast,
+                    PreferencesServiceSideEffect.ShowTerminalRestartDialog,
+                )
+            }
         }
 
         is PreferencesServiceCommand.TerminalNotSupported -> {
-            state.withSideEffects(
-                PreferencesServiceSideEffect.ShowTerminalUnavailableToast(command.type),
-            )
+            if (!state.isCurrentCheck(command.type, command.requestId)) {
+                state.noSideEffects()
+            } else {
+                state.copy(
+                    checkingTerminalType = null,
+                ).withSideEffects(
+                    PreferencesServiceSideEffect.ShowTerminalUnavailableToast(command.type),
+                )
+            }
         }
 
         is PreferencesServiceCommand.StartOnBootChanged -> {
@@ -83,6 +105,8 @@ internal class PreferencesServiceReducer @Inject constructor() : Reducer<Prefere
                 state.copy(
                     selectedTerminalType = pending,
                     pendingTerminalType = null,
+                    selectionCheckId = state.selectionCheckId + 1,
+                    checkingTerminalType = null,
                 ).withSideEffects(
                     PreferencesServiceSideEffect.ApplyTerminalType(pending),
                 )
@@ -90,9 +114,18 @@ internal class PreferencesServiceReducer @Inject constructor() : Reducer<Prefere
         }
 
         is PreferencesServiceCommand.CancelRestartLogging -> {
-            // Drop the pending choice so the switch falls back to the backend that is really
-            // in use
-            state.copy(pendingTerminalType = null).noSideEffects()
+            // Drop the pending choice and invalidate any in-flight support check so a late
+            // result cannot pop the dialog open again after the user cancelled.
+            state.copy(
+                pendingTerminalType = null,
+                selectionCheckId = state.selectionCheckId + 1,
+                checkingTerminalType = null,
+            ).noSideEffects()
         }
     }
+
+    private fun PreferencesServiceState.isCurrentCheck(type: TerminalType, requestId: Long): Boolean =
+        requestId == selectionCheckId &&
+            checkingTerminalType == type &&
+            selectedTerminalType != type
 }

@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.preferences.presentation.ui.settings
 
 import com.f0x1d.logfox.core.tea.BaseStoreViewModel
+import com.f0x1d.logfox.feature.preferences.api.data.DateTimeSettingsRepository
 import com.f0x1d.logfox.feature.preferences.api.domain.datetime.GetDateFormatUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.datetime.GetTimeFormatUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsDisplayLimitUseCase
@@ -43,8 +44,10 @@ internal class PreferencesUIViewModel @Inject constructor(
     initialState = PreferencesUIState(
         nightTheme = getNightThemeUseCase(),
         orientationMode = getOrientationModeUseCase(),
-        dateFormat = getDateFormatUseCase(),
-        timeFormat = getTimeFormatUseCase(),
+        dateFormat = getDateFormatUseCase().takeIf { it.isNotBlank() }
+            ?: DateTimeSettingsRepository.DATE_FORMAT_DEFAULT,
+        timeFormat = getTimeFormatUseCase().takeIf { it.isNotBlank() }
+            ?: DateTimeSettingsRepository.TIME_FORMAT_DEFAULT,
         showLogDate = getShowLogDateUseCase(),
         showLogTime = getShowLogTimeUseCase(),
         showLogUid = getShowLogUidUseCase(),

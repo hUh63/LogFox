@@ -48,9 +48,9 @@ internal class PreferencesServiceEffectHandler @Inject constructor(
                 Log.d(TERMINAL_LOG_TAG, "isSupported(${effect.type}) = $supported")
 
                 if (supported) {
-                    onCommand(PreferencesServiceCommand.TerminalSupported(effect.type))
+                    onCommand(PreferencesServiceCommand.TerminalSupported(effect.type, requestId = effect.requestId))
                 } else {
-                    onCommand(PreferencesServiceCommand.TerminalNotSupported(effect.type))
+                    onCommand(PreferencesServiceCommand.TerminalNotSupported(effect.type, requestId = effect.requestId))
                 }
             }
 

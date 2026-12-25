@@ -4,8 +4,9 @@
 
     <PreferenceCategory
         android:title="@string/terminal"
-        app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="false">
 
         <Preference
             android:title="@string/terminal"
@@ -30,8 +31,9 @@
 
     <PreferenceCategory
         android:title="@string/service"
-        app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="false">
 
         <SwitchPreferenceCompat
             android:title="@string/start_on_boot"
@@ -83,8 +85,9 @@
 
     <PreferenceCategory
         android:title="@string/exports"
-        app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="false">
 
         <SwitchPreferenceCompat
             android:title="@string/include_device_information_in_archives"
@@ -125,95 +128,118 @@
             app:iconSpaceReserved="false" />
     </PreferenceCategory>
 
+    <!-- MCP section: highlighted M3 header + icon-badged tiles + copy affordances.
+         All keys and click listeners are unchanged; only visual presentation differs. -->
     <PreferenceCategory
+        android:layout="@layout/preference_category_mcp"
         android:title="@string/mcp_server"
-        app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        android:summary="@string/mcp_server_notification_desc"
+        android:icon="@drawable/ic_pref_mcp"
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="true">
 
         <SwitchPreferenceCompat
             android:title="@string/enable_mcp_server"
             android:summary="@string/enable_mcp_server_desc"
             android:key="pref_mcp_server_enabled"
             android:defaultValue="false"
+            android:icon="@drawable/ic_pref_mcp"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/server_status"
             android:key="pref_mcp_server_status"
+            android:icon="@drawable/ic_pref_status"
             android:selectable="false"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/server_port"
             android:key="pref_mcp_server_port"
-            app:iconSpaceReserved="false" />
+            android:icon="@drawable/ic_pref_port"
+            app:iconSpaceReserved="true" />
 
         <!-- What the server actually offers: a client can call exactly these tools -->
         <Preference
             android:title="@string/mcp_tools"
             android:key="pref_mcp_server_tools"
+            android:icon="@drawable/ic_settings_handyman"
             android:persistent="false"
             android:selectable="false"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true" />
 
         <SwitchPreferenceCompat
             android:title="@string/mcp_server_auth"
             android:summary="@string/mcp_server_auth_desc"
             android:key="pref_mcp_server_auth_enabled"
             android:defaultValue="true"
+            android:icon="@drawable/ic_pref_key"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/mcp_access_token"
             android:summary="@string/mcp_access_token_desc"
             android:key="pref_mcp_server_token"
+            android:icon="@drawable/ic_pref_key"
             android:selectable="true"
-            app:iconSpaceReserved="false" />
+            app:widgetLayout="@layout/preference_copy_widget"
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/mcp_token_regenerate"
             android:summary="@string/mcp_token_regenerate_desc"
             android:key="pref_mcp_server_token_regenerate"
+            android:icon="@drawable/ic_pref_refresh"
             android:selectable="true"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/mcp_token_custom"
             android:summary="@string/mcp_token_custom_desc"
             android:key="pref_mcp_server_token_custom"
+            android:icon="@drawable/ic_pref_edit"
             android:selectable="true"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/local_link"
             android:key="pref_mcp_server_local_link"
+            android:icon="@drawable/ic_add_link"
             android:selectable="true"
-            app:iconSpaceReserved="false" />
+            app:widgetLayout="@layout/preference_copy_widget"
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/lan_link"
             android:key="pref_mcp_server_lan_link"
+            android:icon="@drawable/ic_add_link"
             android:selectable="true"
-            app:iconSpaceReserved="false" />
+            app:widgetLayout="@layout/preference_copy_widget"
+            app:iconSpaceReserved="true" />
 
         <Preference
             android:title="@string/mcp_copy_client_config"
             android:summary="@string/mcp_client_config_desc"
             android:key="pref_mcp_server_copy_config"
+            android:icon="@drawable/ic_settings_code"
             android:selectable="true"
-            app:iconSpaceReserved="false" />
+            app:widgetLayout="@layout/preference_copy_widget"
+            app:iconSpaceReserved="true" />
 
         <Preference
+            android:layout="@layout/preference_info_card"
             android:title="@string/mcp_link_hint"
             android:key="pref_mcp_server_link_hint"
             android:selectable="false"
             app:iconSpaceReserved="false" />
 
         <Preference
+            android:layout="@layout/preference_warning_card"
             android:title="@string/mcp_server_warning"
             android:key="pref_mcp_server_warning"
             android:selectable="false"

@@ -96,6 +96,9 @@ internal class CrashDetailsFragment :
     /** Log currently shown in the text views (compared by reference: no multi-MB `toString()`). */
     private var shownLog: String? = null
 
+    /** Whether the text was last assigned to the wrapping TextView (switches need the other one). */
+    private var shownLogWrap: Boolean? = null
+
     /** Chinese diagnosis currently shown in the diagnosis card (null = hidden). */
     private var shownDiagnosis: String? = null
 
@@ -159,6 +162,7 @@ internal class CrashDetailsFragment :
         lastHighlightKey = null
         iconPackageLoaded = null
         shownLog = null
+        shownLogWrap = null
         shownDiagnosis = null
         shownExitReasons = emptyList()
         appliedTextSize = -1f
@@ -597,10 +601,17 @@ internal class CrashDetailsFragment :
         // highlight is applied the text is a SpannableString, and toString() copied the whole
         // (multi-megabyte) log on the main thread on every render
         // Compared by reference: `!=` is equals(), which walks the whole multi-MB string
-        if (shownLog !== crashLog) {
+        // on the main thread. Only the visible TextView gets the text: setting both used to
+        // lay out two multi-MB copies on every reload/replacement.
+        val wrap = logText.isVisible
+        if (shownLog !== crashLog || shownLogWrap != wrap) {
             shownLog = crashLog
-            logText.text = crashLog
-            logTextScrollable.text = crashLog
+            shownLogWrap = wrap
+            if (wrap) {
+                logText.text = crashLog
+            } else {
+                logTextScrollable.text = crashLog
+            }
             highlightsApplied = false
             lastHighlightKey = null
         }

@@ -1,14 +1,18 @@
 package com.f0x1d.logfox.adb
 
+import android.Manifest
+import android.content.Intent
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Bundle
 import android.widget.EditText
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
+import com.f0x1d.logfox.core.context.hasNotificationsPermission
 import com.f0x1d.logfox.databinding.ActivityAdbSetupBinding
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.terminals.api.adb.AdbConnectionController
@@ -63,6 +67,14 @@ class AdbSetupActivity : AppCompatActivity() {
 
     private val foundDevices = LinkedHashMap<String, FoundDevice>()
 
+    private val requestNotificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) {
+            setStatus(getString(Strings.adb_pairing_notification_permission_denied))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -76,16 +88,59 @@ class AdbSetupActivity : AppCompatActivity() {
             insets
         }
 
-        binding.adbSetupToolbar.setNavigationOnClickListener { finish() }
+        binding.adbSetupToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         prefill()
+        handleIncomingIntent(intent)
 
+        binding.adbSetupPairNotification.setOnClickListener { onPairNotificationClicked() }
         binding.adbSetupPair.setOnClickListener { pair() }
         binding.adbSetupConnect.setOnClickListener { connect() }
         binding.adbSetupTest.setOnClickListener { test() }
         binding.adbSetupScan.setOnClickListener { scan() }
 
         autoCheck()
+    }
+
+    /**
+     * `singleTop` + `parentActivityName`: a pairing-notification tap can reuse this instance.
+     * Prefill host/port (and pair immediately when an extra carries a pairing code).
+     */
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+
+        val host = intent.getStringExtra(AdbPairingNotifier.EXTRA_HOST)?.trim().orEmpty()
+        val pairPort = intent.getIntExtra(AdbPairingNotifier.EXTRA_PAIR_PORT, -1)
+        val connectPort = intent.getIntExtra(AdbPairingNotifier.EXTRA_CONNECT_PORT, -1)
+        val pairCode = intent.getStringExtra(AdbPairingNotifier.EXTRA_PAIR_CODE)?.trim().orEmpty()
+
+        if (host.isNotEmpty()) binding.adbSetupHost.setText(host)
+        if (pairPort in PORT_MIN..PORT_MAX) binding.adbSetupPairPort.setText(pairPort.toString())
+        if (connectPort in PORT_MIN..PORT_MAX) {
+            binding.adbSetupConnectPort.setText(connectPort.toString())
+        }
+
+        if (AdbPairingNotifier.isValidPairingCode(pairCode) && host.isNotEmpty() &&
+            pairPort in PORT_MIN..PORT_MAX
+        ) {
+            binding.adbSetupPairCode.setText(pairCode)
+            pair()
+        }
+    }
+
+    private fun onPairNotificationClicked() {
+        if (!hasNotificationsPermission()) {
+            requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+
+        scanForPairingNotification()
     }
 
     override fun onDestroy() {
@@ -104,6 +159,8 @@ class AdbSetupActivity : AppCompatActivity() {
 
         if (status.connected) {
             setStatus(getString(Strings.adb_setup_status_connected, status.host, status.port))
+        } else if (status.paired && status.host.isNotEmpty()) {
+            setStatus(getString(Strings.adb_setup_status_paired, "${status.host}:${status.port}"))
         }
     }
 
@@ -250,6 +307,7 @@ class AdbSetupActivity : AppCompatActivity() {
     }
 
     private fun setButtonsEnabled(enabled: Boolean) {
+        binding.adbSetupPairNotification.isEnabled = enabled
         binding.adbSetupPair.isEnabled = enabled
         binding.adbSetupConnect.isEnabled = enabled
         binding.adbSetupTest.isEnabled = enabled
@@ -310,7 +368,69 @@ class AdbSetupActivity : AppCompatActivity() {
         }
     }
 
-    private fun startDiscovery(manager: NsdManager, serviceType: String, pairing: Boolean) {
+    /**
+     * mDNS path for the full-width pairing notification: discovers the first
+     * `_adb-tls-pairing._tcp` service and posts the notification, where the user enters the
+     * 6-digit code through RemoteInput. Reuses the same NsdManager discovery helper as [scan].
+     */
+    private fun scanForPairingNotification() {
+        if (scanJob?.isActive == true) return
+
+        val manager = runCatching { getSystemService(NsdManager::class.java) }.getOrNull()
+
+        if (manager == null) {
+            setStatus(getString(Strings.adb_setup_scan_failed, "NsdManager is unavailable"))
+            return
+        }
+
+        var notified = false
+
+        setStatus(getString(Strings.adb_pairing_notification_scanning))
+
+        startDiscovery(manager, SERVICE_TYPE_PAIRING, pairing = true) { device ->
+            if (notified) return@startDiscovery
+
+            notified = true
+            stopScan()
+            scanJob?.cancel()
+
+            val connectPort = adbConnectionController.status.value.port.takeIf { it in PORT_MIN..PORT_MAX }
+            AdbPairingNotifier.notifyDiscovered(
+                context = this,
+                host = device.host,
+                pairingPort = device.port,
+                connectPort = connectPort,
+            )
+
+            runOnUiThread {
+                binding.adbSetupHost.setText(device.host)
+                binding.adbSetupPairPort.setText(device.port.toString())
+                setStatus(
+                    getString(
+                        Strings.adb_pairing_notification_discovered,
+                        "${device.host}:${device.port}",
+                    ),
+                )
+            }
+        }
+
+        scanJob = lifecycleScope.launch {
+            delay(SCAN_DURATION_MS)
+
+            stopScan()
+
+            if (!notified) setStatus(getString(Strings.adb_pairing_notification_not_found))
+        }
+    }
+
+    private fun startDiscovery(
+        manager: NsdManager,
+        serviceType: String,
+        pairing: Boolean,
+        onDeviceResolved: (FoundDevice) -> Unit = { device ->
+            synchronized(foundDevices) { foundDevices[device.key] = device }
+        },
+    ) {
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) = Unit
 
@@ -326,7 +446,7 @@ class AdbSetupActivity : AppCompatActivity() {
                             override fun onServiceResolved(info: NsdServiceInfo) {
                                 val device = info.toFoundDevice(pairing) ?: return
 
-                                synchronized(foundDevices) { foundDevices[device.key] = device }
+                                onDeviceResolved(device)
                             }
                         },
                     )

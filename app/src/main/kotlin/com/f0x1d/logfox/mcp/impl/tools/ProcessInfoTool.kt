@@ -14,6 +14,8 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
@@ -189,7 +191,7 @@ class ProcessInfoTool(
         running.filter { it.uid == uid }.forEach { pids.add(it.pid) }
 
         if (pids.size < max) {
-            procPidsForUid(uid).forEach { pids.add(it) }
+            for (pid in procPidsForUid(uid, max - pids.size)) pids.add(pid)
         }
 
         if (pids.size < max) {
@@ -306,7 +308,10 @@ class ProcessInfoTool(
                     if (name == null && line.startsWith("Name:")) {
                         name = line.substringAfter("Name:").trim()
                     } else if (uid == null && line.startsWith("Uid:")) {
-                        uid = line.substringAfter("Uid:").trim().split(WHITESPACE).firstOrNull()?.toIntOrNull()
+                        // First token after "Uid:" without allocating a split List (kernel pads
+                        // the columns with tabs and/or spaces)
+                        val rawUid = line.substringAfter("Uid:").trim()
+                        uid = rawUid.substringBefore(' ').substringBefore('\t').trim().toIntOrNull()
                     }
 
                     if (name != null && uid != null) break
@@ -319,22 +324,36 @@ class ProcessInfoTool(
         null
     }
 
-    private fun procPidsForUid(uid: Int): List<Int> = try {
-        val result = ArrayList<Int>()
+    private suspend fun procPidsForUid(uid: Int, remaining: Int): List<Int> {
+        if (remaining <= 0) return emptyList()
 
-        File("/proc").listFiles()?.forEach { entry ->
-            val pid = entry.name.toIntOrNull() ?: return@forEach
+        val result = ArrayList<Int>(minOf(remaining, 16))
 
-            if (result.size >= MAX_PROC_SCAN) return@forEach
+        try {
+            val entries = File("/proc").listFiles() ?: return emptyList()
+            // `visited` caps how many /proc/<pid>/status files are opened (hard budget), while
+            // `remaining` caps how many matching pids we still need. The old code used
+            // `return@forEach` on a size limit that kept walking every /proc entry to the end.
+            var visited = 0
 
-            val status = readProcStatus(pid)
+            for (entry in entries) {
+                if (result.size >= remaining || visited >= MAX_PROC_SCAN) break
 
-            if (status?.uid == uid) result.add(pid)
+                val pid = entry.name.toIntOrNull() ?: continue
+
+                if ((visited and 0x1F) == 0) currentCoroutineContext().ensureActive()
+                visited++
+
+                val status = readProcStatus(pid)
+                if (status?.uid == uid) result.add(pid)
+            }
+
+            return result
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (e: Exception) {
+            return result
         }
-
-        result
-    } catch (e: Exception) {
-        emptyList()
     }
 
     private suspend fun uidFromLogs(pid: Int): Int? = try {
@@ -404,8 +423,5 @@ class ProcessInfoTool(
         const val DEFAULT_MAX = 20
         const val MAX_MAX = 100
         const val MAX_PROC_SCAN = 512
-
-        /** Shared: a new Regex per /proc line was a needless allocation in the hot scan. */
-        val WHITESPACE = Regex("\\s+")
     }
 }

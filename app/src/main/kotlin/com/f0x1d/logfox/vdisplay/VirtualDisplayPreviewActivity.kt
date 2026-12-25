@@ -146,6 +146,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     @Volatile
     private var sessionGeneration = 0
 
+    /** Bumped by every [startDisplay] so a cancelled start's finally cannot reset a newer start's UI. */
+    @Volatile
+    private var startGeneration = 0
+
     private var syncJob: Job? = null
     private var startJob: Job? = null
     private var stopJob: Job? = null
@@ -213,7 +217,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             insets
         }
 
-        binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.toolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
         binding.toolbar.setOnMenuItemClickListener { item -> onMenuItem(item.itemId) }
 
         restorePreviewSize()
@@ -488,6 +492,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 // running" when it is not, so the next tap starts it
                 DISPLAY_UNKNOWN -> syncDisplayState()
 
+                DISPLAY_STOPPING -> Unit
+
                 else -> startDisplay()
             }
         }
@@ -736,6 +742,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun refreshNow(force: Boolean) {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        if (displayState == DISPLAY_STOPPING) return
 
         // While the live stream delivers frames an action's effect arrives on its own; the
         // polling fallback restarts the loop.
@@ -945,10 +952,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------------------------
 
     private fun startDisplay() {
-        // A second tap while the first start is still deploying (10-15 s) must not run a second
-        // start: both would fight for the lifecycle lock and the display would be created twice
-        if (starting) return
+        // A stop in progress owns the lifecycle lock; starting now would race its teardown.
+        if (starting || displayState == DISPLAY_STOPPING) return
 
+        val myStartGen = ++startGeneration
         starting = true
         binding.placeholderButton.isEnabled = false
         binding.statusText.text = getString(Strings.virtual_display_starting)
@@ -998,9 +1005,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     }
                 }
             } finally {
-                starting = false
-                binding.placeholderButton.isEnabled = true
-                if (startJob?.isActive != true) startJob = null
+                // Only the latest start job may reset the button: an older job cancelled by a
+                // stop or a newer start runs its finally after NonCancellable cleanup, and must
+                // not clear the newer job's "starting" state.
+                if (myStartGen == startGeneration) {
+                    starting = false
+                    binding.placeholderButton.isEnabled = true
+                    if (startJob?.isActive != true) startJob = null
+                }
             }
         }
     }
@@ -1038,6 +1050,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun onDisplayStopped(fromLoop: Boolean = false) {
         sessionGeneration++
+        // Cancel before dropping the handles: otherwise an in-flight start/sync keeps running
+        // with no reference to cancel it, and can bring the display back after this stop.
+        startJob?.cancel()
+        syncJob?.cancel()
         syncJob = null
         startJob = null
         stopJob = null
@@ -1081,6 +1097,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private fun stopDisplay() {
         binding.statusText.text = getString(Strings.virtual_display_stopping)
 
+        // Enter a non-RUNNING state before any suspension so a tap on the placeholder,
+        // Refresh or a key action while the stop is in flight cannot call startCaptureLoop()
+        // and re-open the stream that is being torn down.
+        displayState = DISPLAY_STOPPING
+        binding.placeholderButton.isEnabled = false
+
         // Bump the generation and cancel in-flight sync/start jobs FIRST: a probe or start that
         // was already suspended must not call onDisplayStarted() and restart the capture stream
         // after this stop.
@@ -1089,7 +1111,6 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         startJob?.cancel()
         geometryJob?.cancel()
         starting = false
-        binding.placeholderButton.isEnabled = true
 
         // An in-progress step recording belongs to this display session (restartDisplay does
         // the same): leaving it open kept the recorder in RECORDING after the display was gone,
@@ -1110,22 +1131,42 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                 if (!isSessionCurrent(generation)) return@launch
 
-                onDisplayStopped()
-                toast(
-                    getString(
-                        when (result) {
-                            VirtualDisplayUseCase.StopResult.TimedOut ->
-                                Strings.virtual_display_stop_timed_out
+                val stillRunning = withContext(Dispatchers.IO) {
+                    runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                }
 
-                            VirtualDisplayUseCase.StopResult.HandedOff ->
-                                Strings.virtual_display_stop_handed_off
+                if (!isSessionCurrent(generation)) return@launch
 
-                            else -> Strings.virtual_display_stopped
-                        },
-                    ),
-                )
+                // Only report "not running" when the stop succeeded (or handed off) AND the
+                // host is actually gone. A TimedOut stop or an unconfirmed teardown must keep
+                // the running state so the user can retry stopping instead of being lied to.
+                val confirmedStopped = result != VirtualDisplayUseCase.StopResult.TimedOut &&
+                    stillRunning == null
+
+                if (confirmedStopped) {
+                    onDisplayStopped()
+                    toast(
+                        getString(
+                            when (result) {
+                                VirtualDisplayUseCase.StopResult.HandedOff ->
+                                    Strings.virtual_display_stop_handed_off
+
+                                else -> Strings.virtual_display_stopped
+                            },
+                        ),
+                    )
+                } else {
+                    displayState = DISPLAY_RUNNING
+                    lastStatusSignature = ""
+                    binding.statusText.text = getString(Strings.virtual_display_stop_timed_out)
+                    toast(getString(Strings.virtual_display_stop_timed_out))
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startCaptureLoop()
+                }
             } finally {
-                if (generation == sessionGeneration) stopJob = null
+                if (generation == sessionGeneration) {
+                    stopJob = null
+                    if (!starting) binding.placeholderButton.isEnabled = true
+                }
             }
         }
     }
@@ -1222,6 +1263,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun sendKey(key: String) {
+        if (displayState == DISPLAY_STOPPING) return
+
         lifecycleScope.launch {
             val ok = safely {
                 virtualDisplayUseCase.perform(listOf(VirtualDisplayAction.Key(key)))
@@ -1790,6 +1833,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         const val DISPLAY_UNKNOWN = 0
         const val DISPLAY_RUNNING = 1
         const val DISPLAY_STOPPED = 2
+        const val DISPLAY_STOPPING = 3
 
         /**
          * A click recorded later than this after the last touch did not come from that touch

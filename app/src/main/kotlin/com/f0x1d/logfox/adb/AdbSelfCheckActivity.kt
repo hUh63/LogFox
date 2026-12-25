@@ -50,7 +50,7 @@ class AdbSelfCheckActivity : AppCompatActivity() {
             insets
         }
 
-        binding.adbSelfcheckToolbar.setNavigationOnClickListener { finish() }
+        binding.adbSelfcheckToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         binding.adbSelfcheckRescan.setOnClickListener { check() }
         binding.adbSelfcheckSetup.setOnClickListener {

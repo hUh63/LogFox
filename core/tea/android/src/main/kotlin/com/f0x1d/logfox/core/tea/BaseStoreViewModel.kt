@@ -93,13 +93,16 @@ abstract class BaseStoreViewModel<ViewState, State, Command, SideEffect>(
     val sideEffects: Flow<SideEffect> = store.sideEffects
 
     init {
-        // Initial side effects used to get one coroutine per (effect, handler) pair, so their
-        // handlers raced and broke the ordered startup pipeline (e.g. stop collection -> cancel
-        // updates -> exit terminal). A single coroutine keeps the documented order.
+        // Each (effect, handler) pair gets its own coroutine. Handlers like LoadLogs / LoadCrashes
+        // / ObservePreferences never return (they collect a Flow), so running them sequentially
+        // in one coroutine starves every handler after the first one: the crashes search and the
+        // details wrap/font-size/blacklist observers never start. `Store.send` keeps its ordered
+        // per-command pipeline for ordered command pipelines (stop -> cancel -> exit); startup
+        // observers must be concurrent and isolated so one failing observer cannot kill the rest.
         if (initialSideEffects.isNotEmpty() && effectHandlers.isNotEmpty()) {
-            viewModelScope.launch {
-                for (effect in initialSideEffects) {
-                    for (handler in effectHandlers) {
+            for (effect in initialSideEffects) {
+                for (handler in effectHandlers) {
+                    viewModelScope.launch {
                         try {
                             handler.handle(effect) { cmd ->
                                 withContext(Dispatchers.Main.immediate) {

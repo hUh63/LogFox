@@ -22,6 +22,7 @@ import com.f0x1d.logfox.core.logging.TimberFileTree
 import com.f0x1d.logfox.core.tea.SideEffectPersistenceProvider
 import com.f0x1d.logfox.data.SharedPreferencesSideEffectPersistence
 import com.f0x1d.logfox.feature.crashes.api.data.cleanupLegacyCrashChannels
+import com.f0x1d.logfox.feature.notifications.api.ADB_PAIRING_CHANNEL_ID
 import com.f0x1d.logfox.feature.notifications.api.LOGGING_STATUS_CHANNEL_ID
 import com.f0x1d.logfox.feature.notifications.api.MCP_SERVER_CHANNEL_ID
 import com.f0x1d.logfox.feature.notifications.api.RECORDING_STATUS_CHANNEL_ID
@@ -289,6 +290,20 @@ class LogFoxApp : Application(), ImageLoaderFactory {
                             .build(),
                     )
                 }.onFailure { Timber.w(it, "failed to build the MCP server channel") }
+
+                runCatching {
+                    add(
+                        NotificationChannelCompat
+                            .Builder(
+                                ADB_PAIRING_CHANNEL_ID,
+                                NotificationManagerCompat.IMPORTANCE_HIGH,
+                            )
+                            .setName(getString(Strings.adb_pairing_channel_name))
+                            .setDescription(getString(Strings.adb_pairing_channel_desc))
+                            .setShowBadge(true)
+                            .build(),
+                    )
+                }.onFailure { Timber.w(it, "failed to build the ADB pairing channel") }
             }
 
             if (channels.isNotEmpty()) {
@@ -384,11 +399,11 @@ class LogFoxApp : Application(), ImageLoaderFactory {
         private const val PREF_MCP_SERVER_RUNNING = "pref_mcp_server_running"
 
         /** Bump when a channel is added, or its name/importance/description changes. */
-        private const val CHANNELS_VERSION = 1
+        private const val CHANNELS_VERSION = 2
         private const val PREF_CHANNELS_VERSION = "pref_channels_version"
 
         /** Number of channels [createNotificationChannels] is supposed to build. */
-        private const val CHANNELS_COUNT = 3
+        private const val CHANNELS_COUNT = 4
 
         private const val PREF_LEGACY_CRASH_CHANNELS_CLEANED = "pref_legacy_crash_channels_cleaned"
 

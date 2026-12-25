@@ -62,7 +62,7 @@ class SensitiveActivity : AppCompatActivity() {
             insets
         }
 
-        binding.sensToolbar.setNavigationOnClickListener { finish() }
+        binding.sensToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         binding.sensList.layoutManager = LinearLayoutManager(this)
         binding.sensList.adapter = adapter

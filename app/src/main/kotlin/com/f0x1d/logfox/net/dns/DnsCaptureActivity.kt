@@ -89,7 +89,7 @@ class DnsCaptureActivity : AppCompatActivity() {
         binding = ActivityDnsCaptureBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.toolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         binding.eventsList.layoutManager = LinearLayoutManager(this)
         binding.eventsList.adapter = adapter

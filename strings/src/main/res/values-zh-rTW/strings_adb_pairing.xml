@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 終端機後端名稱，顯示於終端機選擇器與設定頁標題 -->
+    <string name="terminal_adb">ADB（無線）</string>
+
+    <!-- 無線 ADB 設定頁 -->
+    <string name="adb_wireless_setup">無線 ADB</string>
+    <string name="adb_wireless_setup_desc">透過 Wi-Fi 配對，並將 ADB 作為終端機使用</string>
+    <string name="adb_setup_unavailable">此版本不含無線 ADB 頁面</string>
+    <string name="adb_unavailable">無線 ADB 尚未連線：請先在「無線 ADB」頁面完成配對或連線</string>
+    <string name="adb_setup_title">無線 ADB</string>
+    <string name="adb_setup_intro">在本機「開發者選項 → 無線除錯」中開啟開關，保持該頁面開啟，並使用其中的配對碼完成配對。此頁面需要 Android 11 以上；Android 10 以下請先在電腦上執行「adb tcpip 5555」，再以 5555 連線埠連線本機。</string>
+    <string name="adb_setup_host_hint">主機（手機 IP）</string>
+    <string name="adb_setup_connect_port_hint">連線埠</string>
+    <string name="adb_setup_pair_port_hint">配對埠</string>
+    <string name="adb_setup_pair_code_hint">配對碼</string>
+    <string name="adb_setup_pair">配對</string>
+    <string name="adb_setup_connect">連線</string>
+    <string name="adb_setup_test">測試連線</string>
+    <string name="adb_setup_scan">掃描裝置</string>
+    <string name="adb_setup_scanning">正在搜尋無線除錯裝置…</string>
+    <string name="adb_setup_scan_title">無線除錯裝置</string>
+    <string name="adb_setup_scan_empty">找不到裝置。請保持「無線除錯」頁面開啟後重試。</string>
+    <string name="adb_setup_scan_failed">掃描失敗：%1$s</string>
+    <string name="adb_setup_status_idle">尚未連線</string>
+    <string name="adb_setup_status_pairing">正在配對…</string>
+    <string name="adb_setup_status_connecting">正在連線…</string>
+    <string name="adb_setup_status_testing">正在測試…</string>
+    <string name="adb_setup_status_paired">已與 %1$s 配對</string>
+    <string name="adb_setup_status_connected">已連線至 %1$s:%2$d</string>
+    <string name="adb_setup_status_probe_ok">Shell 可用：%1$s</string>
+    <string name="adb_setup_status_failed">失敗：%1$s</string>
+    <string name="adb_setup_invalid_host">請填入手機 IP 位址</string>
+    <string name="adb_setup_invalid_port">連線埠範圍應為 1-65535</string>
+    <string name="adb_setup_invalid_code">請填寫「無線除錯」頁面顯示的配對碼</string>
+    <string name="adb_setup_device_entry">%1$s — %2$s:%3$d</string>
+
+    <!-- logcat -G 緩衝區大小 -->
+    <string name="logcat_buffer_size">Logcat 緩衝區大小</string>
+    <string name="logcat_buffer_size_desc">以「logcat -G」修改；需要 Root、Shizuku 或 ADB 終端機</string>
+    <string name="logcat_buffer_current">目前：%1$s</string>
+    <string name="logcat_buffer_unknown">未知</string>
+    <string name="logcat_buffer_read_failed">無法讀取目前大小：%1$s\n修改大小需要具備 shell 權限的終端機（Root、Shizuku 或 ADB）。</string>
+    <string name="logcat_buffer_keep">不修改</string>
+    <string name="logcat_buffer_size_set_ok">緩衝區大小已設為 %1$s</string>
+    <string name="logcat_buffer_size_set_failed">設定緩衝區大小失敗：%1$s</string>
+
+    <!-- 無線 ADB 自我檢查（啟動檢查、連線埠回寫） -->
+    <string name="adb_startup_title">ADB 自我檢查</string>
+    <string name="adb_startup_checking">正在檢查無線 ADB 連線…</string>
+    <string name="adb_startup_ready">已連線至 %1$s:%2$d</string>
+    <string name="adb_startup_port_updated">連線埠已變更：%1$s:%2$d（原為 %3$d），新位址已儲存</string>
+    <string name="adb_startup_need_pairing">沒有已配對裝置：請在「開發者選項 → 無線除錯」重新配對</string>
+    <string name="adb_startup_debug_off">無線除錯未開啟：請在開發者選項中開啟「無線除錯」</string>
+    <string name="adb_startup_no_network">目前沒有可用網路：請先連線 Wi-Fi</string>
+    <string name="adb_startup_no_address">尚未儲存位址：請在下方配對或連線</string>
+    <string name="adb_startup_scan_timeout">掃描逾時：沒有裝置廣播無線除錯服務</string>
+    <string name="adb_startup_scan_failed">探索失敗：%1$s</string>
+    <string name="adb_startup_connect_failed">找到裝置但連線失敗：%1$s</string>
+    <string name="adb_startup_detail">詳細資料：%1$s</string>
+    <string name="adb_startup_saved_address">已儲存位址：%1$s:%2$d</string>
+    <string name="adb_startup_saved_address_empty">尚未儲存位址</string>
+    <string name="adb_startup_rescan">重新掃描</string>
+    <string name="adb_startup_scanning">正在掃描裝置…</string>
+    <string name="adb_startup_found_devices">找到 %1$d 台裝置：</string>
+    <string name="adb_startup_found_device">%1$s — %2$s:%3$d</string>
+    <string name="adb_startup_open_setup">配對 / 連線</string>
+    <string name="adb_startup_diag_network">網路：%1$s</string>
+    <string name="adb_startup_diag_network_yes">可用</string>
+    <string name="adb_startup_diag_network_no">不可用</string>
+    <string name="adb_startup_diag_wireless">無線除錯：%1$s</string>
+    <string name="adb_startup_diag_wireless_on">已開啟</string>
+    <string name="adb_startup_diag_wireless_off">未開啟（或未知）</string>
+    <string name="adb_startup_diag_paired">配對狀態：%1$s</string>
+    <string name="adb_startup_diag_paired_yes">已配對</string>
+    <string name="adb_startup_diag_paired_no">未配對</string>
+
+    <!-- 無線 ADB 配對通知管道與通知欄輸入配對碼 -->
+    <string name="adb_pairing_channel_name">無線 ADB 配對</string>
+    <string name="adb_pairing_channel_desc">從通知欄輸入配對碼完成授權</string>
+    <string name="adb_pairing_notification_title">無線 ADB 配對</string>
+    <string name="adb_pairing_notification_subtitle">已發現配對服務，輸入配對碼即可授權</string>
+    <string name="adb_pairing_notification_address">配對位址：%1$s</string>
+    <string name="adb_pairing_notification_hint">在本機開啟「開發者選項 → 無線除錯」，查看顯示的 6 位配對碼。</string>
+    <string name="adb_pairing_notification_action_hint">點下方「輸入配對碼」，無須離開通知欄即可直接輸入。</string>
+    <string name="adb_pairing_remote_input_label">6 位配對碼</string>
+    <string name="adb_pairing_action_input">輸入配對碼</string>
+    <string name="adb_pairing_action_open">開啟配對頁</string>
+    <string name="adb_pairing_notification_button">通欄配對通知</string>
+    <string name="adb_pairing_notification_scanning">正在搜尋無線 ADB 配對服務…</string>
+    <string name="adb_pairing_notification_discovered">已在 %1$s 發現配對服務，請在通知欄輸入配對碼</string>
+    <string name="adb_pairing_notification_not_found">找不到配對服務。請保持「無線除錯」頁面開啟後重試。</string>
+    <string name="adb_pairing_notification_permission_denied">通知權限遭拒絕，無法顯示配對通知</string>
+    <string name="adb_pairing_success_title">無線 ADB 配對成功</string>
+    <string name="adb_pairing_success_paired">已與 %1$s 配對。請連線至除錯埠以啟用 ADB 終端機。</string>
+    <string name="adb_pairing_success_connected">已配對並連線至 %1$s:%2$d</string>
+    <string name="adb_pairing_failure_title">無線 ADB 配對失敗</string>
+    <string name="adb_pairing_failure_reason">原因：%1$s</string>
+    <string name="adb_pairing_invalid_code">配對碼必須為 6 位數字</string>
+    <string name="adb_pairing_timeout">配對逾時，請重試</string>
+
+    <!-- 無線 ADB 設定頁 / 自我檢查頁卡片標題 -->
+    <string name="adb_setup_section_intro">配對步驟</string>
+    <string name="adb_setup_step_1">1. 開啟「開發者選項 → 無線除錯」</string>
+    <string name="adb_setup_step_2">2. 以 6 位配對碼或通欄配對通知完成配對</string>
+    <string name="adb_setup_step_3">3. 連線至除錯埠並點選「測試連線」</string>
+    <string name="adb_setup_section_connection">連線資訊</string>
+    <string name="adb_setup_section_pairing">配對資訊</string>
+    <string name="adb_setup_section_actions">操作</string>
+    <string name="adb_setup_section_status">狀態</string>
+    <string name="adb_setup_host_helper">同一 Wi-Fi 下的手機 IP 位址</string>
+    <string name="adb_setup_connect_port_helper">來自「無線除錯」或 mDNS 掃描</string>
+    <string name="adb_setup_pair_port_helper">「使用配對碼配對」中的連接埠</string>
+    <string name="adb_setup_pair_code_helper">「無線除錯」顯示的 6 位數字</string>
+    <string name="adb_selfcheck_section_result">檢查結果</string>
+    <string name="adb_selfcheck_section_diag">診斷資訊</string>
+    <string name="adb_selfcheck_section_actions">操作</string>
+</resources>

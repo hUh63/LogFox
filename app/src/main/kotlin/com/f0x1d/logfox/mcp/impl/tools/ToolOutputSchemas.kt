@@ -46,6 +46,9 @@ internal val logWindowOutputSchema: JsonObject = objectSchema(
     // since_id belonged to a buffer that was cleared/restarted: the window starts at the
     // oldest buffered line
     "reset" to prop("boolean"),
+    // text budget stopped the window before `count` lines: count/first_id/last_id describe
+    // only the lines actually present in the text
+    "truncated" to prop("boolean"),
     // read_logs(id=...) returns this shape instead of the window fields above
     "found" to prop("boolean"),
     "id" to prop("integer"),

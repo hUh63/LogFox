@@ -2,7 +2,9 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
-    <PreferenceCategory android:title="@string/ui" app:iconSpaceReserved="false">
+    <PreferenceCategory android:title="@string/ui" app:allowDividerAbove="false"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="false">
         <Preference
             android:title="@string/night_theme"
             android:key="pref_night_theme"
@@ -25,7 +27,8 @@
     <PreferenceCategory
         android:title="@string/date_time"
         app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false">
 
         <Preference
             android:title="@string/date_format"
@@ -40,7 +43,8 @@
     <PreferenceCategory
         android:title="@string/logs"
         app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false">
 
         <SwitchPreferenceCompat
             android:title="@string/open_crashes_page_on_startup"

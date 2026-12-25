@@ -14,4 +14,8 @@ internal data class PreferencesServiceState(
      */
     val pendingTerminalType: TerminalType? = null,
     val terminalNames: List<String>,
+    /** Monotonic generation of the latest terminal-selection support check. */
+    val selectionCheckId: Long = 0L,
+    /** Backend whose support check is currently in flight, if any. */
+    val checkingTerminalType: TerminalType? = null,
 )

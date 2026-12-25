@@ -54,7 +54,7 @@ class DeviceInfoActivity : AppCompatActivity() {
         binding = ActivityDeviceInfoBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.devinfoToolbar.setNavigationOnClickListener { finish() }
+        binding.devinfoToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         // targetSdk 36 draws edge-to-edge: the buttons would sit under the gesture bar
         ViewCompat.setOnApplyWindowInsetsListener(binding.devinfoContent) { view, insets ->

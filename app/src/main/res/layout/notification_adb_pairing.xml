@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    RemoteViews layout: SystemUI inflates this with a restricted view whitelist and without
+    the app theme, so only framework widgets and concrete (theme-independent) colors are used.
+    There is deliberately no EditText: notifications cannot host one; the pairing code is
+    entered through RemoteInput on the notification action.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/adb_pairing_notification_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@android:color/white"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:contentDescription="@string/adb_pairing_notification_title"
+            android:src="@drawable/ic_logfox" />
+
+        <TextView
+            android:id="@+id/adb_pairing_notification_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
+            android:layout_weight="1"
+            android:text="@string/adb_pairing_notification_title"
+            android:textColor="#FF202124"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/adb_pairing_notification_subtitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="@string/adb_pairing_notification_subtitle"
+        android:textColor="#FF3C4043"
+        android:textSize="13sp" />
+
+    <LinearLayout
+        android:id="@+id/adb_pairing_notification_address_row"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="#FFF1F3F9"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <TextView
+            android:id="@+id/adb_pairing_notification_address"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/adb_pairing_notification_address"
+            android:textColor="#FF202124"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/adb_pairing_notification_hint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="@string/adb_pairing_notification_hint"
+            android:textColor="#FF5F6368"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/adb_pairing_notification_action_hint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:text="@string/adb_pairing_notification_action_hint"
+        android:textColor="#FF5F6368"
+        android:textSize="12sp" />
+</LinearLayout>

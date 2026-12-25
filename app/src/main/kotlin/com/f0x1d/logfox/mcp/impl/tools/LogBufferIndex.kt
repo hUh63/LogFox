@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.feature.logging.api.model.LogsSnapshot
 
 /**
  * Log line ids increase strictly in the buffer, so a lookup is a binary search.
@@ -81,26 +82,139 @@ internal fun List<LogLine>.firstIndexAfterTime(timeMs: Long): Int {
     return low
 }
 
+/** The `sessionGeneration` of a buffer snapshot (`LogsSnapshot`), or null for plain lists. */
+internal fun List<LogLine>.sessionGenerationOrNull(): Long? = (this as? LogsSnapshot)?.sessionGeneration
+
+/**
+ * Identity of one anchor row: ids alone repeat after a clear/restart, `(id, timestamp, content)`
+ * does not (and [sessionGeneration] catches a clear even before ids collide).
+ */
+internal class LogCursorAnchor(
+    val id: Long,
+    val dateAndTime: Long,
+    val contentHash: Int,
+    val sessionGeneration: Long?,
+)
+
+internal fun LogLine.toCursorAnchor(sessionGeneration: Long? = null): LogCursorAnchor = LogCursorAnchor(
+    id = id,
+    dateAndTime = dateAndTime,
+    contentHash = content.hashCode(),
+    sessionGeneration = sessionGeneration,
+)
+
+private const val MAX_CURSOR_STAMPS = 512
+
+private val cursorStampLock = Any()
+
+/**
+ * Bounded LRU of recently returned / observed cursor rows (`id -> (dateAndTime, contentHash, gen)`).
+ *
+ * Stateless tools (`read_logs(since_id=...)`, `search_logs(since_id=...)`) only receive the numeric
+ * `since_id` back from a client. Remembering which `(dateAndTime, contentHash, sessionGeneration)`
+ * that id belonged to when it was handed out lets the next stateless call prove that the row now
+ * carrying the same id belongs to a *different* (cleared/refilled) generation instead of silently
+ * skipping `0..since_id` of the new buffer. 512 entries is ~tens of KB and covers every active
+ * polling client at once.
+ */
+private val cursorStamps = object : LinkedHashMap<Long, LogCursorAnchor>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, LogCursorAnchor>?): Boolean =
+        size > MAX_CURSOR_STAMPS
+}
+
+/** Records the row a tool handed out as a cursor (`last_id`), so its next `since_id` can be verified. */
+internal fun rememberCursorLine(line: LogLine, sessionGeneration: Long?) {
+    val stamp = line.toCursorAnchor(sessionGeneration)
+
+    synchronized(cursorStampLock) {
+        cursorStamps[stamp.id] = stamp
+    }
+}
+
 /**
  * Resolves a `since_id` cursor against this buffer.
  *
- * Returns the index of the first line newer than [sinceId] and whether the cursor is stale.
+ * Returns the index of the first line newer than [sinceId] and whether the cursor is stale
+ * (`reset` - caller must restart from the oldest buffered line and report `reset: true`).
  *
- * Ids are assigned by the collection pipeline and restart at 0 whenever the buffer is cleared or
- * collection restarts. A client that keeps polling with an id from the previous buffer therefore
- * matched nothing forever: `read_logs` long-polled the full `wait_ms` on every call and
- * `search_logs` answered "no logs found" - a silent lie, because the buffer was actually full of
- * lines the caller had never seen.
+ * Detection, in order of strength:
+ * 1. `last().id < sinceId`: nothing buffered is newer than the cursor - it belongs to an older
+ *    numbering, so everything buffered is new for the caller (`start = 0`, `reset = true`).
+ * 2. Explicit [anchor] (long-poll / live / SSE loops that remember the last row they saw):
+ *    binary-search the anchor row. If [sessionGeneration] changed since the anchor, or a row with
+ *    `id == anchor.id` exists but carries a different timestamp/content, the buffer was cleared
+ *    and renumbered -> `start = 0`, `reset = true`. An anchor simply missing below the head of
+ *    the *same* generation is ordinary ring-buffer head eviction: `firstIndexAfter(sinceId)`
+ *    still returns every surviving unseen line with no duplicate replay.
+ * 3. Stateless calls (`anchor == null`): consult the bounded [cursorStamps] LRU of recently
+ *    handed-out cursor ids. A generation mismatch or timestamp/content change at `sinceId` proves
+ *    a cross-generation cursor even when `last().id >= sinceId` after a fast refill.
  *
- * A cursor above the newest buffered id cannot be answered normally - nothing newer exists - and
- * the only way to get there is a buffer that was renumbered after a clear/restart (or a caller
- * that invented the id). Either way every buffered line is new for the caller: the answer starts
- * at index 0 and the caller is told about it (`reset: true`).
+ * Existing `since_id`-only callers keep the exact same call shape and return type; [anchor] and
+ * [sessionGeneration] are defaulted parameters (generation auto-detected from `LogsSnapshot`).
  */
-internal fun List<LogLine>.resolveSince(sinceId: Long): Pair<Int, Boolean> {
+internal fun List<LogLine>.resolveSince(
+    sinceId: Long,
+    anchor: LogCursorAnchor? = null,
+    sessionGeneration: Long? = sessionGenerationOrNull(),
+): Pair<Int, Boolean> {
     if (isEmpty()) return 0 to false
 
-    if (last().id < sinceId) return 0 to true
+    val currentGen = sessionGeneration ?: sessionGenerationOrNull()
 
-    return firstIndexAfter(sinceId) to false
+    if (last().id < sinceId) {
+        rememberCursorLine(last(), currentGen)
+        return 0 to true
+    }
+
+    val reset = if (anchor != null) {
+        val genChanged = anchor.sessionGeneration != null && currentGen != null &&
+            anchor.sessionGeneration != currentGen
+        val anchorIndex = indexOfLogId(anchor.id)
+        val anchorReplaced = anchorIndex >= 0 &&
+            (this[anchorIndex].dateAndTime != anchor.dateAndTime ||
+                this[anchorIndex].content.hashCode() != anchor.contentHash)
+
+        genChanged || anchorReplaced
+    } else {
+        val known = synchronized(cursorStampLock) { cursorStamps[sinceId] }
+
+        if (known == null) {
+            false
+        } else if (known.sessionGeneration != null && currentGen != null &&
+            known.sessionGeneration == currentGen
+        ) {
+            // Stamp was recorded in this very generation: cursor is provably not cross-generation.
+            false
+        } else {
+            // Stamp came from another generation (or an unlabelled list): only conclude a reset
+            // if the row that NOW carries `sinceId` has different (timestamp, content) from the
+            // row that produced this stamp - never on generation mismatch alone, because the
+            // stamp cache is shared across clients and a fresh client may simply share an id.
+            val rowIndex = indexOfLogId(sinceId)
+            rowIndex >= 0 &&
+                (this[rowIndex].dateAndTime != known.dateAndTime ||
+                    this[rowIndex].content.hashCode() != known.contentHash)
+        }
+    }
+
+    val start = if (reset) 0 else firstIndexAfter(sinceId)
+
+    // Refresh stamps for the newest row and the row just before the returned window so the
+    // caller's next `since_id` (typically the new `last_id`) resolves cleanly in this generation.
+    // Keep a cross-generation stamp on `sinceId` itself intact so a retry of the stale cursor
+    // also answers reset=true instead of silently skipping 0..sinceId on a fast refill.
+    val lastLine = last()
+    val previousLine = if (start in 1..size) this[start - 1] else null
+
+    synchronized(cursorStampLock) {
+        if (!reset || lastLine.id != sinceId) {
+            cursorStamps[lastLine.id] = lastLine.toCursorAnchor(currentGen)
+        }
+        if (previousLine != null && (!reset || previousLine.id != sinceId)) {
+            cursorStamps[previousLine.id] = previousLine.toCursorAnchor(currentGen)
+        }
+    }
+
+    return start to reset
 }

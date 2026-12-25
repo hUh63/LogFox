@@ -718,16 +718,19 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         val quickTagFilter = quickTag
         val quickPidFilter = quickPid
         val quickPackageFilter = quickPackage
+        // Computed once per matcher instead of allocating a String for every buffered line.
+        val quickPidText = quickPidFilter?.toString()
 
         return { line ->
-            matcher.matches(line) &&
+            // Cheap exact-value quick filters first, then the level set, then the regex chains.
+            (quickTagFilter == null || line.tag == quickTagFilter) &&
+                (quickPidText == null || line.pid == quickPidText) &&
+                (quickPackageFilter == null || line.packageName == quickPackageFilter) &&
+                (levels.isEmpty() || line.level in levels) &&
                 (!crashOnlyFilter || LogCrashFocus.matches(line)) &&
                 (!secretsOnlyFilter || LogSecretFocus.matches(line)) &&
-                (quickTagFilter == null || line.tag == quickTagFilter) &&
-                (quickPidFilter == null || line.pid == quickPidFilter.toString()) &&
-                (quickPackageFilter == null || line.packageName == quickPackageFilter) &&
-                compiledQuery.matches(line) &&
-                (levels.isEmpty() || line.level in levels)
+                matcher.matches(line) &&
+                compiledQuery.matches(line)
         }
     }
 

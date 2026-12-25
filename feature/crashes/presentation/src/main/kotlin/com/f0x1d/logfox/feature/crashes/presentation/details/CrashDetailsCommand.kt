@@ -79,6 +79,9 @@ internal sealed interface CrashDetailsCommand {
 
     data class ApplyReplace(val find: String, val replaceWith: String) : CrashDetailsCommand
 
+    /** Result of applying a replacement off the main thread; [baseLog] guards against stale results. */
+    data class ReplaceApplied(val baseLog: String?, val crashLog: String?) : CrashDetailsCommand
+
     data object ClearReplace : CrashDetailsCommand
 
     data object ImportMappingClicked : CrashDetailsCommand

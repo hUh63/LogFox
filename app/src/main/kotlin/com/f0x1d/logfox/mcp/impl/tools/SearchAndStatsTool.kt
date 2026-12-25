@@ -318,6 +318,8 @@ class SearchAndStatsTool(
         ToolResult.text(text, json)
     } catch (e: CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid filter", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP search_and_stats failed")
         ToolResult.Error("Failed to search and summarise logs: ${e.message}")

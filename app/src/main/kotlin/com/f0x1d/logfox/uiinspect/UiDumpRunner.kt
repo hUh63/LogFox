@@ -120,14 +120,24 @@ class UiDumpRunner(
     private val WHITESPACE: Regex = Regex("\\s+")
 
     /**
+     * @param interactive true for an explicit user action: uses [Terminal.ensureAccess] so
+     *   Root / Shizuku may show its authorization prompt. Background and MCP callers leave it
+     *   false and stay silent via [Terminal.isSupported].
      * @return the parsed dump, or a [Result.Error] describing why there is none. Never throws:
-     *   a broken terminal / a dying binder comes back as a readable message.
+     *   a broken terminal / a dying binder comes back as a readable message, but cancellation
+     *   and timeouts affecting the caller are always rethrown.
      */
-    suspend fun dump(): Result = DUMP_LOCK.withLock { dumpLocked() }
+    suspend fun dump(interactive: Boolean = false): Result = DUMP_LOCK.withLock { dumpLocked(interactive) }
 
-    private suspend fun dumpLocked(): Result {
-        val terminal: Terminal = runCatching { getSelectedTerminalUseCase.invoke() }.getOrNull()
-            ?: return Result.Error(Failure.Unavailable, "No terminal is selected")
+    private suspend fun dumpLocked(interactive: Boolean): Result {
+        val terminal: Terminal = try {
+            getSelectedTerminalUseCase.invoke()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "could not resolve the selected terminal")
+            null
+        } ?: return Result.Error(Failure.Unavailable, "No terminal is selected")
 
         if (terminal.type == TerminalType.Default) {
             return Result.Error(
@@ -138,7 +148,13 @@ class UiDumpRunner(
         }
 
         val supported = withTimeoutOrNull(SUPPORT_TIMEOUT_MS) {
-            runCatching { terminal.isSupported() }.getOrDefault(false)
+            try {
+                if (interactive) terminal.ensureAccess() else terminal.isSupported()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                false
+            }
         } ?: false
 
         if (!supported) {

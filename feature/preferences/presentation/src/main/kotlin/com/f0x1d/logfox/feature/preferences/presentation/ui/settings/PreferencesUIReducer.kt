@@ -30,8 +30,10 @@ constructor() : Reducer<PreferencesUIState, PreferencesUICommand, PreferencesUIS
                 .copy(
                     nightTheme = command.nightTheme,
                     orientationMode = command.orientationMode,
-                    dateFormat = command.dateFormat,
-                    timeFormat = command.timeFormat,
+                    dateFormat = command.dateFormat.takeIf { it.isNotBlank() }
+                        ?: DateTimeSettingsRepository.DATE_FORMAT_DEFAULT,
+                    timeFormat = command.timeFormat.takeIf { it.isNotBlank() }
+                        ?: DateTimeSettingsRepository.TIME_FORMAT_DEFAULT,
                     showLogDate = command.showLogDate,
                     showLogTime = command.showLogTime,
                     showLogUid = command.showLogUid,

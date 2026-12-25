@@ -5,9 +5,11 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.LOG_TEXT_FORMAT_BUDGET_BYTES
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
+import com.f0x1d.logfox.mcp.impl.batchMatchIndices
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.compileRegexPattern
 import com.f0x1d.logfox.mcp.impl.intOrNull
@@ -186,43 +188,19 @@ class SearchLogsTool(
         val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
         val contextLines = (params.intOrNull("context") ?: 0).coerceIn(0, MAX_CONTEXT)
 
-        // A search with no filter at all is a mistake, not a request for the whole buffer. The
-        // guard counts the filters added with the shared spec (time range, source) so asking
-        // "only com.example.app" is a valid search on its own.
-        if (pattern.isBlank() && levelText == null && tagQuery == null &&
-            params.stringOrNull("min_level") == null &&
-            params.get("from_ms") == null && params.get("to_ms") == null && params.get("span_ms") == null &&
-            params.get("package") == null && params.get("pid") == null &&
-            params.get("tid") == null && params.get("uid") == null
-        ) {
-            return ToolResult.Error("Provide at least one of query, level or tag")
-        }
-
         val level = levelText?.let { text ->
             parseLogLevel(text) ?: return ToolResult.Error("Unknown level: $levelText", badRequest = true)
         }
 
-        val minLevel = try {
-            params.parseLevelField("min_level")
-        } catch (e: IllegalArgumentException) {
-            return ToolResult.Error(e.message ?: "Invalid min_level", badRequest = true)
-        }
+        // Parse the shared filters first (min_level, strict time range, sources). Invalid values
+        // throw IllegalArgumentException which the outer catch maps to badRequest=true (HTTP 400).
+        val minLevel = params.parseLevelField("min_level")
+        val (fromMs, toMs) = params.parseTimeRange()
+        val source = params.parseSourceFilters()
 
         // One pattern compiler for every tool: the length cap and the linear-engine choice live
         // in LogQuerySpec, so search_logs cannot drift from read_logs / log_stats.
-        val compiledRegex = if (useRegex) {
-            runCatching { compileRegexPattern(pattern) }.getOrElse { error ->
-                return ToolResult.Error("Invalid regex: ${error.message }")
-            }
-        } else {
-            null
-        }
-
-        // The same predicate every other filtering tool uses. search_logs re-implemented the
-        // level/tag/text rules inside its own scan loop, so the two drifted apart (and it could
-        // not be given the time range / source filters at all).
-        val (fromMs, toMs) = params.parseTimeRange()
-        val source = params.parseSourceFilters()
+        val compiledRegex = if (useRegex) compileRegexPattern(pattern) else null
 
         val spec = LogQuerySpec(
             level = level,
@@ -239,6 +217,12 @@ class SearchLogsTool(
             uid = source.uid,
         )
 
+        // Guard on the parsed spec, not raw JSON key presence: "package": "   ", "min_level": " "
+        // or "from_ms": null all parse to no filter and must never become a full-buffer scan.
+        if (spec.isEmpty) {
+            return ToolResult.Error("Provide at least one of query, level or tag", badRequest = true)
+        }
+
         var cursorReset = false
 
         val result = withContext(Dispatchers.Default) {
@@ -246,17 +230,16 @@ class SearchLogsTool(
 
             // Incremental search: skip everything the caller has already seen instead of
             // scanning the whole buffer again on every poll (O(log n) start index).
-            // A cursor above the newest id means the buffer was cleared/restarted: search from
-            // the oldest buffered line and report it instead of "no matches" forever.
             val resolved = if (sinceId == null) 0 to false else lines.resolveSince(sinceId)
             val start = resolved.first
             cursorReset = resolved.second
 
             var matched = 0
+            var returnedMatches = 0
             var truncated = false
+            var budgetExceeded = false
+            var usedBytes = 0
 
-            // Grows on demand: pre-sizing to count * 120 allocated ~240 KB for a request that
-            // ends up matching three lines, and search_logs is polled in loops
             val builder = StringBuilder(minOf(count * 120, OUTPUT_PRESIZE_CHARS))
 
             // With context the rows must come out in buffer order and without duplicates, so
@@ -264,72 +247,152 @@ class SearchLogsTool(
             val picked: TreeSet<Int>? = if (contextLines > 0) TreeSet() else null
             val matchIds: HashSet<Long>? = if (contextLines > 0) HashSet() else null
 
-            // A time range is a *range* in a time-ordered buffer: two binary searches bound the
-            // walk instead of rejecting every older/newer line one at a time
             val lower = spec.lowerBound(lines, start)
-            val upperExclusive = spec.upperBound(lines)
+            val upperExclusive = minOf(lines.size, spec.upperBound(lines))
+
+            // One native batch scan over the whole window when the filter has a linear regex:
+            // the candidates are selected in a single JNI call and only those are checked
+            // against the remaining predicates, instead of one JNI match call per line.
+            // Null (fast JDK pattern, missing library, small window) keeps the per-line path.
+            val candidates = spec.batchMatchIndices(lines, lower, upperExclusive)
+            val candidateRest = if (candidates != null) spec.withoutRegex() else null
+            var candidateCursor = 0
 
             for (position in lower until upperExclusive) {
-                // A cancelled call must stop burning a core: this is one pass over up to 60 000
-                // lines with a regex per line, and nothing here used to look at the coroutine -
-                // a client that timed out left the scan running to its end
                 if ((position and CANCEL_CHECK_MASK) == 0) currentCoroutineContext().ensureActive()
 
                 val line = lines[position]
 
-                if (!spec.matches(line)) continue
+                val matchedLine = if (candidates != null) {
+                    while (candidateCursor < candidates.size && candidates[candidateCursor] < position) {
+                        candidateCursor++
+                    }
+
+                    if (candidateCursor < candidates.size && candidates[candidateCursor] == position) {
+                        candidateRest!!.matches(line)
+                    } else {
+                        false
+                    }
+                } else {
+                    spec.matches(line)
+                }
+
+                if (!matchedLine) continue
 
                 matched++
 
-                if (matched <= count) {
-                    if (picked == null) {
-                        appendLine(builder, line)
-                    } else {
+                if (picked != null) {
+                    // Context mode: collect positions for the first `count` matches (bounded),
+                    // text is emitted and budget-checked below.
+                    if (matched <= count) {
                         matchIds?.add(line.id)
 
                         val from = (position - contextLines).coerceAtLeast(lower)
-                        // Context must stay inside the same to_ms window: upperExclusive is the
-                        // first index past it, not lines.lastIndex
                         val to = (position + contextLines).coerceAtMost(upperExclusive - 1)
 
                         for (index in from..to) picked.add(index)
+                    } else if (!countAll) {
+                        truncated = true
+                        matched = count + 1
+                        break
                     }
-                } else if (!countAll) {
+                } else if (matched <= count && !budgetExceeded) {
+                    // contextLines == 0: format inline with per-line rollback on byte budget
+                    val mark = builder.length
+                    appendLine(builder, line)
+                    val cost = McpLogLine.jsonEscapedUtf8Length(builder, mark, builder.length)
+
+                    if (usedBytes + cost > LOG_TEXT_FORMAT_BUDGET_BYTES) {
+                        builder.setLength(mark)
+                        budgetExceeded = true
+                        truncated = true
+
+                        if (!countAll) {
+                            // `matched` is now returnedMatches + 1 (the extra match that did not
+                            // fit); truncated=true tells the client the scan stopped early.
+                            break
+                        }
+                    } else {
+                        usedBytes += cost
+                        returnedMatches++
+                    }
+                } else if (!countAll && matched > count) {
                     // Everything the caller asked for is already found: no need to pay O(N) for
                     // the rest of the buffer (search_logs is the most-polled tool)
                     truncated = true
                     matched = count + 1
                     break
                 }
+                // count_all == true and (matched > count or budgetExceeded): keep counting
+                // `matched` exactly over the whole window without allocating any more text.
             }
 
+            var emittedContext = 0
+
             if (picked != null) {
+                var visitedPicked = 0
+
                 for (position in picked) {
+                    if ((visitedPicked++ and 0xFF) == 0) currentCoroutineContext().ensureActive()
+
                     // Belt and braces: no context line may ever escape the to_ms window
                     if (position !in lower until upperExclusive) continue
 
                     val line = lines[position]
+                    val mark = builder.length
 
                     // The indent is the only difference between a match and its surroundings
                     if (matchIds?.contains(line.id) != true) builder.append(CONTEXT_INDENT)
 
                     appendLine(builder, line)
+                    val cost = McpLogLine.jsonEscapedUtf8Length(builder, mark, builder.length)
+
+                    if (usedBytes + cost > LOG_TEXT_FORMAT_BUDGET_BYTES) {
+                        builder.setLength(mark)
+                        budgetExceeded = true
+                        truncated = true
+                        break
+                    }
+
+                    usedBytes += cost
+                    emittedContext++
                 }
             }
 
-            // With context the text holds every picked position, which can be several times
-            // `count`; reporting `count` there made the structured payload disagree with the
-            // text (and with any token estimate derived from it)
+            val scanned = lines.size - start
+            // `returned` counts the rows actually present in text, matching `returned` to text.
+            val returned = if (picked != null) emittedContext else returnedMatches
+
+            // Trim the last newline in place and prepend the header into the SAME StringBuilder:
+            // no `toString().trimEnd()` copy and no outer `buildString` full-body copy - only one
+            // `toString()` at the very end.
+            if (builder.isNotEmpty() && builder[builder.length - 1] == '\n') {
+                builder.setLength(builder.length - 1)
+            }
+
+            val header = buildString {
+                append("scanned=").append(scanned)
+                append(" matched=").append(matched)
+                append(" returned=").append(returned)
+                if (truncated) append(" truncated=true (pass count_all=true for the exact total)")
+            }
+
+            if (builder.isNotEmpty()) {
+                builder.insert(0, "$header\n")
+            } else {
+                builder.insert(0, header)
+            }
+
             SearchResult(
-                scanned = lines.size - start,
+                scanned = scanned,
                 matched = matched,
-                returned = picked?.size ?: minOf(matched, count),
-                builder = builder,
+                returned = returned,
+                text = builder.toString(),
                 truncated = truncated,
             )
         }
 
-        val (scanned, matched, returned, builder, truncated) = result
+        val (scanned, matched, returned, text, truncated) = result
 
         Timber.d("MCP search_logs: scanned=$scanned matched=$matched returned=$returned truncated=$truncated")
 
@@ -355,19 +418,11 @@ class SearchLogsTool(
             return ToolResult.text(what, structured)
         }
 
-        ToolResult.text(
-            buildString {
-                append("scanned=").append(scanned)
-                append(" matched=").append(matched)
-                append(" returned=").append(returned)
-                if (truncated) append(" truncated=true (pass count_all=true for the exact total)")
-                append('\n')
-                append(builder.toString().trimEnd('\n'))
-            },
-            structured,
-        )
+        ToolResult.text(text, structured)
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP search_logs failed")
         ToolResult.Error("Failed to search logs: ${e.message}")
@@ -377,7 +432,7 @@ class SearchLogsTool(
         val scanned: Int,
         val matched: Int,
         val returned: Int,
-        val builder: StringBuilder,
+        val text: String,
         val truncated: Boolean,
     )
 

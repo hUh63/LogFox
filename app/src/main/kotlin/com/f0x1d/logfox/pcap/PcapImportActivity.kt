@@ -58,7 +58,7 @@ class PcapImportActivity : AppCompatActivity() {
         binding = ActivityPcapImportBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.pcapToolbar.setNavigationOnClickListener { finish() }
+        binding.pcapToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         binding.pcapRowsList.layoutManager = LinearLayoutManager(this)
         binding.pcapRowsList.adapter = adapter

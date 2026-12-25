@@ -5,7 +5,8 @@
     <PreferenceCategory
         android:title="@string/crashes"
         app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false">
 
         <SwitchPreferenceCompat
             android:title="@string/collect_java_crashes"

@@ -204,15 +204,8 @@ class PcapAnalyzer @Inject constructor() {
 
         var little = false
         var collector: Collector? = null
-        val interfaceScales = ArrayList<Double>()
-        val interfaceSnaplens = ArrayList<Int>()
+        val interfaces = ArrayList<InterfaceDesc>()
 
-        /**
-         * One parser per described interface: a capture with several interfaces (or with several
-         * sections, each with its own interface table) can mix link types, and reading a packet
-         * with the parser of another interface decodes noise as a packet.
-         */
-        val interfaceParsers = ArrayList<PcapPacketParser>()
         val danglingNotes = NoteBuffer()
         var stoppedEarly = false
 
@@ -324,9 +317,7 @@ class PcapAnalyzer @Inject constructor() {
                 // id is only an index into the *current* section's descriptions, so a stale entry
                 // reads a packet with another interface's link type, timestamp resolution and
                 // snaplen. The collector itself is kept: it is what the whole file counts into.
-                interfaceScales.clear()
-                interfaceSnaplens.clear()
-                interfaceParsers.clear()
+                interfaces.clear()
 
                 sections++
 
@@ -352,12 +343,21 @@ class PcapAnalyzer @Inject constructor() {
                 PCAPNG_INTERFACE_DESCRIPTION -> {
                     if (body.size < 8) continue
 
+                    // The body and trailing length have already been read, so ignoring this block
+                    // cannot desynchronise the stream. Out-of-range interface ids in packets fall
+                    // back to the first interface / default scale via getOrNull below.
+                    if (interfaces.size >= MAX_INTERFACES_PER_SECTION) {
+                        (collector?.notes ?: danglingNotes).add(
+                            "pcapng section interface limit of $MAX_INTERFACES_PER_SECTION reached, extra interfaces ignored",
+                        )
+
+                        continue
+                    }
+
                     val linkType = u16(body, 0, little)
-
-                    interfaceScales.add(readInterfaceScale(body, little))
-                    interfaceSnaplens.add(u32(body, 4, little).toInt())
-
                     val parser = PcapPacketParser(linkType)
+                    val scale = readInterfaceScale(body, little)
+                    val snaplen = u32(body, 4, little).toInt()
 
                     if (collector == null) {
                         // The link type of the first interface is what the summary reports, and an
@@ -388,7 +388,7 @@ class PcapAnalyzer @Inject constructor() {
                     }
 
                     // Position matters: an interface id is an index into this list
-                    interfaceParsers.add(parser)
+                    interfaces.add(InterfaceDesc(scale = scale, snaplen = snaplen, parser = parser))
                 }
 
                 PCAPNG_ENHANCED_PACKET -> {
@@ -418,12 +418,13 @@ class PcapAnalyzer @Inject constructor() {
                         continue
                     }
 
-                    val scale = interfaceScales.getOrElse(interfaceId) { DEFAULT_SCALE_MS }
+                    val desc = interfaces.getOrNull(interfaceId)
+                    val scale = desc?.scale ?: DEFAULT_SCALE_MS
                     val timestampMs = (((high shl 32) or low).toDouble() * scale).toLong()
 
                     // The interface the packet belongs to names the link type it was captured
                     // with; an id with no description of its own falls back to the first one
-                    val parser = interfaceParsers.getOrNull(interfaceId) ?: active.parser
+                    val parser = desc?.parser ?: active.parser
 
                     active.onPacket(
                         timestampMs = timestampMs,
@@ -443,13 +444,14 @@ class PcapAnalyzer @Inject constructor() {
                     // A simple packet block carries no timestamp: the packet is counted, it just
                     // cannot take part in the time range of the summary
                     val available = body.size - 4
-                    val snaplen = interfaceSnaplens.firstOrNull() ?: Int.MAX_VALUE
+                    val desc = interfaces.firstOrNull()
+                    val snaplen = desc?.snaplen ?: Int.MAX_VALUE
                     val capturedLength = if (snaplen in 1 until available) snaplen else available
 
                     active.onPacket(
                         timestampMs = UNKNOWN_TIMESTAMP,
                         packet = body.copyOfRange(4, 4 + capturedLength),
-                        parser = interfaceParsers.firstOrNull() ?: active.parser,
+                        parser = desc?.parser ?: active.parser,
                     )
                 }
 
@@ -509,6 +511,12 @@ class PcapAnalyzer @Inject constructor() {
 
     private fun toTimestampMs(seconds: Long, fraction: Long, nanosecond: Boolean): Long =
         seconds * 1000 + if (nanosecond) fraction / 1_000_000 else fraction / 1_000
+
+    private data class InterfaceDesc(
+        val scale: Double,
+        val snaplen: Int,
+        val parser: PcapPacketParser,
+    )
 
     /**
      * Everything one import counted. Holds no file reference: the reader above feeds it packet by
@@ -881,6 +889,9 @@ class PcapAnalyzer @Inject constructor() {
         const val MAX_RECORD_BYTES = 16L * 1024 * 1024
 
         const val MAX_BLOCK_BYTES = 16L * 1024 * 1024
+
+        /** Upper bound of pcapng interface descriptions kept per section. */
+        const val MAX_INTERFACES_PER_SECTION = 256
 
         const val PCAPNG_MIN_BLOCK = 12L
 

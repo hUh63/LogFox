@@ -7,7 +7,10 @@ import com.f0x1d.logfox.mcp.impl.tools.firstIndexAfterTime
 import com.f0x1d.logfox.mcp.impl.tools.firstIndexAtOrAfter
 import com.f0x1d.logfox.mcp.impl.tools.resolveSince
 import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.util.Locale
 
 /**
@@ -75,9 +78,28 @@ internal class LogQuerySpec(
         return true
     }
 
+    /**
+     * A copy without the regex predicate.
+     *
+     * Used after a native batch regex scan already selected the candidate lines: the remaining
+     * cheap predicates are applied to those candidates, so the regex is not evaluated twice.
+     */
+    fun withoutRegex(): LogQuerySpec = LogQuerySpec(
+        level = level,
+        tag = tag,
+        contains = contains,
+        regex = null,
+        minLevel = minLevel,
+        fromTime = fromTime,
+        toTime = toTime,
+        packageName = packageName,
+        pid = pid,
+        tid = tid,
+        uid = uid,
+    )
+
     /** Human-readable form for the first line of a tool result. */
-    fun describe(): String {
-        if (isEmpty) return "all lines"
+    fun describe(): String {        if (isEmpty) return "all lines"
 
         val parts = ArrayList<String>(11)
 
@@ -186,13 +208,55 @@ internal fun JsonObject.parseLevelField(name: String): LogLevel? {
  * two tools in the same chain disagree about the window by a few milliseconds.
  */
 internal fun JsonObject.parseTimeRange(): Pair<Long?, Long?> {
-    val fromMs = get("from_ms")?.let { runCatching { it.asLong }.getOrNull() }
-        ?: get("span_ms")?.let { runCatching { it.asLong }.getOrNull() }
-            ?.takeIf { it > 0 }
-            ?.let { System.currentTimeMillis() - it }
-    val toMs = get("to_ms")?.let { runCatching { it.asLong }.getOrNull() }
+    val fromElement = get("from_ms")?.takeIf { !it.isJsonNull }
+    val spanElement = get("span_ms")?.takeIf { !it.isJsonNull }
+    val toElement = get("to_ms")?.takeIf { !it.isJsonNull }
+
+    // Validate explicit span_ms even when from_ms is also supplied: an explicit non-positive
+    // span_ms is a caller bug and must never be silently ignored.
+    val spanMs = spanElement?.let { element ->
+        val parsed = parseStrictLongField(element, "span_ms")
+        if (parsed <= 0L) {
+            throw IllegalArgumentException("span_ms must be positive (got $parsed)")
+        }
+        parsed
+    }
+
+    val fromMs = when {
+        fromElement != null -> parseStrictLongField(fromElement, "from_ms")
+        spanMs != null -> System.currentTimeMillis() - spanMs
+        else -> null
+    }
+
+    val toMs = toElement?.let { parseStrictLongField(it, "to_ms") }
+
+    if (fromMs != null && toMs != null && fromMs > toMs) {
+        throw IllegalArgumentException("from_ms ($fromMs) must not be greater than to_ms ($toMs)")
+    }
 
     return fromMs to toMs
+}
+
+/**
+ * Strictly parses an explicit non-null `from_ms` / `to_ms` / `span_ms` value.
+ *
+ * Accepts a JSON integer number or a string of integer digits (with optional sign); rejects
+ * booleans, arrays, objects, floats and non-numeric strings with [IllegalArgumentException]
+ * instead of silently treating a malformed filter as "no time filter".
+ */
+private fun parseStrictLongField(element: JsonElement, field: String): Long {
+    if (!element.isJsonPrimitive || element.asJsonPrimitive.isBoolean) {
+        throw IllegalArgumentException("$field must be an integer epoch-millisecond value")
+    }
+
+    val raw = try {
+        element.asString
+    } catch (e: Exception) {
+        throw IllegalArgumentException("$field must be an integer epoch-millisecond value", e)
+    }
+
+    return raw.trim().toLongOrNull()
+        ?: throw IllegalArgumentException("$field must be an integer or integer string (got '$raw')")
 }
 
 /** `package` / `pid` / `tid` / `uid` exactly as the log line carries them. */
@@ -243,13 +307,67 @@ internal fun LogQuerySpec.upperBound(lines: List<LogLine>): Int =
     toTime?.let { lines.firstIndexAfterTime(it) } ?: lines.size
 
 /**
+ * Smallest window worth a native batch scan. Below it the per-line loop touches a handful of
+ * strings and building the joined text would cost more than the JNI calls it saves.
+ */
+internal const val BATCH_SCAN_MIN_LINES: Int = 32
+
+/**
+ * Absolute ascending indices of the lines in `[start, endExclusive)` that [spec] matches,
+ * evaluated through the native batch regex engine when [spec] carries a linear regex.
+ *
+ * The native engine scans the whole window in one JNI call (one `String` copy instead of N)
+ * and the remaining predicates are then applied only to the candidate lines. Returns null when
+ * the batch path does not apply - no regex, a fast JDK pattern, the native library is missing,
+ * a line contains '\n', a trailing empty line, or a window smaller than
+ * [BATCH_SCAN_MIN_LINES] - and the caller keeps its per-line loop, so behaviour is identical
+ * either way.
+ *
+ * @throws com.f0x1d.logfox.mcp.impl.regex.RegexBudgetExceededException when a line hits the
+ * per-match work budget, exactly like the per-line `containsMatchIn` would.
+ */
+internal fun LogQuerySpec.batchMatchIndices(
+    lines: List<LogLine>,
+    start: Int,
+    endExclusive: Int,
+    limit: Int = Int.MAX_VALUE,
+): IntArray? {
+    val compiled = regex ?: return null
+    if (!compiled.supportsBatchScan) return null
+
+    val count = endExclusive - start
+    if (count < BATCH_SCAN_MIN_LINES || limit <= 0) return null
+
+    val contents = ArrayList<String>(count)
+    for (position in start until endExclusive) contents.add(lines[position].content)
+
+    val matchedRelative = compiled.scanLineIndices(contents) ?: return null
+
+    val rest = withoutRegex()
+    val capacity = minOf(matchedRelative.size, limit)
+    val result = IntArray(capacity)
+    var found = 0
+
+    for (relative in matchedRelative) {
+        val index = start + relative
+        if (!rest.matches(lines[index])) continue
+
+        result[found++] = index
+
+        if (found >= limit) break
+    }
+
+    return if (found == result.size) result else result.copyOf(found)
+}
+
+/**
  * The newest [count] lines that match [spec], in buffer order.
  *
  * Walked from the tail so the cost is O(count) for the common "give me the last few errors"
  * request instead of a full scan plus a tail slice: at 100k buffered lines that difference is a
  * couple of hundred microseconds per call.
  */
-internal fun List<LogLine>.takeLastMatching(count: Int, spec: LogQuerySpec): List<LogLine> {
+internal suspend fun List<LogLine>.takeLastMatching(count: Int, spec: LogQuerySpec): List<LogLine> {
     if (isEmpty() || count <= 0) return emptyList()
 
     if (spec.isEmpty) return takeLast(count)
@@ -263,8 +381,11 @@ internal fun List<LogLine>.takeLastMatching(count: Int, spec: LogQuerySpec): Lis
     if (lower >= upperExclusive) return emptyList()
 
     val result = ArrayList<LogLine>(minOf(count, 64))
+    var visited = 0
 
     for (index in upperExclusive - 1 downTo lower) {
+        if ((visited++ and 0x3FF) == 0) currentCoroutineContext().ensureActive()
+
         val line = this[index]
 
         if (!spec.matches(line)) continue
@@ -287,7 +408,7 @@ internal fun List<LogLine>.takeLastMatching(count: Int, spec: LogQuerySpec): Lis
  * every line it missed, in order. Returning the tail silently skipped the middle whenever more
  * than [count] lines arrived between two polls, which made polling clients lose logs.
  */
-internal fun List<LogLine>.takeMatchingAfter(
+internal suspend fun List<LogLine>.takeMatchingAfter(
     sinceId: Long,
     count: Int,
     spec: LogQuerySpec,
@@ -299,7 +420,7 @@ internal fun List<LogLine>.takeMatchingAfter(
  * Split out of [takeMatchingAfter] so a caller that already resolved its `since_id` cursor (and
  * knows whether it was stale) does not have to look it up twice.
  */
-internal fun List<LogLine>.takeMatchingFrom(
+internal suspend fun List<LogLine>.takeMatchingFrom(
     start: Int,
     count: Int,
     spec: LogQuerySpec,
@@ -322,9 +443,21 @@ internal fun List<LogLine>.takeMatchingFrom(
 
     if (lower >= upperExclusive) return emptyList()
 
+    // Forward scan over a large window: when the filter has a linear regex the native engine
+    // scans every content in one JNI call, instead of one call per line. Null means "not
+    // applicable" (fast JDK pattern, missing library, small window) and the loop below runs.
+    val batch = spec.batchMatchIndices(this, lower, upperExclusive, limit = count)
+    if (batch != null) {
+        val result = ArrayList<LogLine>(batch.size)
+        for (index in batch) result.add(this[index])
+        return result
+    }
+
     val result = ArrayList<LogLine>(minOf(count, 64))
 
     for (position in lower until upperExclusive) {
+        if ((position and 0x3FF) == 0) currentCoroutineContext().ensureActive()
+
         val line = this[position]
 
         if (!spec.matches(line)) continue
@@ -345,6 +478,13 @@ internal fun List<LogLine>.countAfter(sinceId: Long): Int {
 }
 
 private const val MAX_REGEX_LENGTH = 512
+
+/**
+ * Escaped-UTF-8 budget for log text formatted by `read_logs` / `search_logs` before it reaches
+ * [McpHttpServer]: 400 KB leaves ~112 KB under HTTP's 512 KB `MAX_CONTENT_BYTES` for the JSON-RPC
+ * envelope, truncation notice and `structuredContent`, so HTTP never has to cut tool text again.
+ */
+internal const val LOG_TEXT_FORMAT_BUDGET_BYTES: Int = 400 * 1024
 
 /** Adds the shared `from_ms` / `to_ms` / `span_ms` properties to a tool input schema. */
 internal fun JsonObject.addTimeRangeSchema() {

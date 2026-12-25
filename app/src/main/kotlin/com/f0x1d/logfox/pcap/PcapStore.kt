@@ -92,7 +92,7 @@ class PcapStore @Inject constructor(
                     )
                 } catch (cancellation: CancellationException) {
                     throw cancellation
-                } catch (throwable: Throwable) {
+                } catch (throwable: Exception) {
                     Timber.w(throwable, "pcap import failed")
 
                     if (isCurrent(token)) {

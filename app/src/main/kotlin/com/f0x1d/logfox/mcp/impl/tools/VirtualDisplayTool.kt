@@ -29,10 +29,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
@@ -1379,7 +1382,9 @@ class VirtualDisplayTool(
             synchronized(backgroundLock) {
                 val current = backgroundPlay
 
-                if (current != null && current.job?.isActive == true) {
+                // isActive is already false during the Cancelling phase; only isCompleted
+                // means the old shell batches have really stopped injecting input.
+                if (current != null && current.job?.let { !it.isCompleted } == true) {
                     return ToolResult.Error("a background replay is already running: ${current.id}")
                 }
 
@@ -1397,35 +1402,11 @@ class VirtualDisplayTool(
 
             // Starting a second replay would also detach the running one from
             // record_play_stop, since backgroundPlay is the only handle on it
-            if (current != null && current.job?.isActive == true) {
+            if (current != null && current.job?.let { !it.isCompleted } == true) {
                 return ToolResult.Error("a replay is already running: ${current.id}")
             }
 
-            play.job = ensureBackgroundScope().launch {
-                val outcome = runCatching {
-                    // Same total budget as the background path: a foreground replay must not
-                    // keep one MCP request (and the display) busy for hours either
-                    withTimeoutOrNull(budgetMs) {
-                        playRecordingUseCase.playDetailed(id, speed, repeat, intervalMs)
-                    }
-                }.onFailure { throwable ->
-                    // A cancelled replay must not be reported as "a round failed", and the
-                    // cancellation must not be swallowed: rethrowing keeps the Job's state
-                    // honest, `cancelled` tells record_play_status what happened
-                    if (throwable is CancellationException) {
-                        play.cancelled = true
-
-                        throw throwable
-                    }
-                }.getOrNull()
-
-                play.result = outcome
-                // A null result is the budget running out, not a failing round
-                play.timedOut = outcome == null && !play.cancelled
-                play.success = outcome?.ok == true
-                play.finished = true
-            }
-
+            launchPlayJob(play, id, speed, repeat, intervalMs, budgetMs)
             backgroundPlay = play
         }
 
@@ -1433,14 +1414,17 @@ class VirtualDisplayTool(
             play.job?.join()
         } finally {
             // Caller gone (request cancelled) while the replay is still running: do not leave
-            // it driving the display with nobody waiting for the answer
-            if (!play.finished) play.job?.cancel()
-        }
-
-        // The foreground replay is over: keeping its handle made record_play_status describe a
-        // finished foreground replay as a background one ("background replay ... finished ok")
-        synchronized(backgroundLock) {
-            if (backgroundPlay === play) backgroundPlay = null
+            // it driving the display with nobody waiting for the answer. The cleanup must run
+            // under NonCancellable with a bounded wait so the in-flight shell batch can settle.
+            if (!play.finished) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    play.cancelled = true
+                    play.job?.cancel()
+                    withTimeoutOrNull(PLAY_STOP_JOIN_MS) { play.job?.cancelAndJoin() }
+                }
+            }
+            // The handle is intentionally kept (same policy as record_play_stop) so
+            // record_play_status can still report this foreground replay's final state.
         }
 
         val outcome = play.result
@@ -1480,6 +1464,54 @@ class VirtualDisplayTool(
         )
     }
 
+    /**
+     * Starts a replay job with uniform cancellation / failure / completion bookkeeping.
+     *
+     * The invokeOnCompletion guard covers cancellation before the coroutine body ever runs:
+     * without it a job cancelled at launch left `cancelled=false, finished=false`, which
+     * record_play_status reported as "a round failed: unknown reason".
+     */
+    private fun launchPlayJob(
+        play: BackgroundPlay,
+        recordingId: String,
+        speed: Float,
+        repeat: Int,
+        intervalMs: Long,
+        budgetMs: Long,
+    ): Job {
+        val job = ensureBackgroundScope().launch {
+            try {
+                // Same total budget for both foreground and background: repeat=100 with long
+                // gaps must not keep driving the display for hours.
+                val outcome = withTimeoutOrNull(budgetMs) {
+                    playRecordingUseCase.playDetailed(recordingId, speed, repeat, intervalMs)
+                }
+                play.result = outcome
+                // A null result is the budget running out, not a failing round
+                play.timedOut = outcome == null && !play.cancelled
+                play.success = outcome?.ok == true
+            } catch (ce: CancellationException) {
+                play.cancelled = true
+                throw ce
+            } catch (t: Throwable) {
+                play.result = PlayResult(ok = false, reason = t.message ?: t.toString())
+                play.success = false
+            } finally {
+                play.finished = true
+            }
+        }
+
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                play.cancelled = true
+                play.finished = true
+            }
+        }
+
+        play.job = job
+        return job
+    }
+
     private fun startBackgroundPlay(
         recordingId: String,
         speed: Float,
@@ -1488,32 +1520,7 @@ class VirtualDisplayTool(
         budgetMs: Long,
     ): ToolResult {
         val play = BackgroundPlay("play-" + System.currentTimeMillis())
-
-        play.job = ensureBackgroundScope().launch {
-            val outcome = runCatching {
-                // Total budget of a background replay: the per-round caps say nothing about how
-                // many rounds run, so repeat=100 with long gaps kept driving the display for
-                // hours after the caller had stopped asking. Running out ends the replay as a
-                // timed out one instead of leaving it behind.
-                withTimeoutOrNull(budgetMs) {
-                    playRecordingUseCase.playDetailed(recordingId, speed, repeat, intervalMs)
-                }
-            }.onFailure { throwable ->
-                // See recordPlay: a stop/cancel is not a failing round, and the cancellation
-                // itself must keep propagating
-                if (throwable is CancellationException) {
-                    play.cancelled = true
-
-                    throw throwable
-                }
-            }.getOrNull()
-
-            play.result = outcome
-            play.timedOut = outcome == null && !play.cancelled
-            play.success = outcome?.ok == true
-            play.finished = true
-        }
-
+        launchPlayJob(play, recordingId, speed, repeat, intervalMs, budgetMs)
         backgroundPlay = play
 
         return ToolResult.text(
@@ -1534,12 +1541,16 @@ class VirtualDisplayTool(
 
     private fun recordPlayStatus(): ToolResult {
         val play = backgroundPlay
-        val running = play?.job?.isActive == true
+        val job = play?.job
+        // Not terminal is the honest definition of running: isActive goes false already in the
+        // Cancelling phase while the last shell batch is still winding down.
+        val running = job != null && !job.isCompleted
         val kind = if (play?.background == false) "replay" else "background replay"
 
         val text = when {
             play == null -> "no replay has been started"
             running -> "$kind ${play.id} is running"
+            !play.finished -> "$kind ${play.id} is stopping: in-flight input steps are still winding down"
             play.success -> "$kind ${play.id} finished ok"
             play.cancelled -> "$kind ${play.id} was cancelled"
             play.timedOut -> "$kind ${play.id} ran out of its time budget"
@@ -1565,39 +1576,68 @@ class VirtualDisplayTool(
         )
     }
 
-    private fun recordPlayStop(): ToolResult {
+    private suspend fun recordPlayStop(): ToolResult {
         var wasRunning = false
         var kind = "background replay"
+        var play: BackgroundPlay? = null
+        var job: Job? = null
 
         synchronized(backgroundLock) {
-            val play = backgroundPlay
+            val current = backgroundPlay
+            play = current
+            job = current?.job
 
-            wasRunning = play?.job?.isActive == true
+            wasRunning = job?.let { !it.isCompleted } == true
             // A blocking replay (background=false) is registered here too, so it can be stopped
             // from another request - and used to be reported as a "background replay" that the
             // caller never started
-            kind = if (play?.background == false) "replay" else "background replay"
+            kind = if (current?.background == false) "replay" else "background replay"
 
-            if (play != null) {
-                // The handle is kept: record_play_status used to answer "no background replay
-                // has been started" right after a stop, which is not what happened. Marking it
-                // cancelled keeps the last state readable; the next record_play replaces it
-                if (wasRunning) {
-                    play.cancelled = true
-                    play.job?.cancel()
-                }
-
-                // A cancelled job never reaches the "finished" line at the end of its body,
-                // so the stop has to mark it here or the status stayed "finished = false"
-                play.finished = true
+            if (current != null && wasRunning) {
+                // The handle is kept for record_play_status (it used to answer "no background
+                // replay has been started" right after a stop). Marking it cancelled keeps the
+                // last state readable; the next record_play replaces it.
+                current.cancelled = true
+                job?.cancel()
             }
         }
 
+        val target = play
+        val runningJob = job
+
+        // Bounded wait for the coroutine to actually exit. An already-dispatched shell batch
+        // can take up to ~3.5 s to wind down; reporting "stopped" before that would lie about
+        // the display being idle.
+        val joined = withTimeoutOrNull(PLAY_STOP_JOIN_MS) {
+            runningJob?.join()
+            true
+        } == true
+        val stopped = runningJob == null || runningJob.isCompleted || joined
+
+        if (target != null) {
+            if (stopped) {
+                target.finished = true
+            } else {
+                // Job is still in its Cancelling phase; keep finished honest until it really exits
+                target.cancelled = true
+            }
+        }
+
+        val stillStopping = target != null && !stopped
+        val text = when {
+            target == null -> "no $kind is running"
+            stillStopping -> "$kind ${target.id} is stopping: in-flight input steps are still winding down " +
+                "(poll record_play_status)"
+            wasRunning -> "$kind stopped"
+            else -> "no $kind is running"
+        }
+
         return ToolResult.text(
-            if (wasRunning) "$kind stopped" else "no $kind is running",
+            text,
             JsonObject().apply {
                 addProperty("action", "record_play_stop")
                 addProperty("ok", wasRunning)
+                addProperty("stopping", stillStopping)
             },
         )
     }
@@ -1652,6 +1692,9 @@ class VirtualDisplayTool(
 
         /** Upper bound of `record_play` rounds (the schema advertises "max 100"). */
         const val MAX_REPEAT = 100
+
+        /** Bounded wait for a replay job to finish unwinding its in-flight shell batch. */
+        const val PLAY_STOP_JOIN_MS = 1500L
 
         /** Total pause budget of a background replay (repeat x interval_ms), 10 minutes. */
         const val MAX_BACKGROUND_PLAY_MS = 10 * 60 * 1000L

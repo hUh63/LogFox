@@ -5,7 +5,7 @@ import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 internal sealed interface PreferencesServiceSideEffect {
     // Business logic side effects - handled by EffectHandler
     data object LoadPreferences : PreferencesServiceSideEffect
-    data class CheckTerminalSupport(val type: TerminalType) : PreferencesServiceSideEffect
+    data class CheckTerminalSupport(val type: TerminalType, val requestId: Long = 0L) : PreferencesServiceSideEffect
     data object RestartLogging : PreferencesServiceSideEffect
 
     /**

@@ -91,7 +91,7 @@ class CrashSelfTestActivity : AppCompatActivity() {
             insets
         }
 
-        binding.crashSelfcheckToolbar.setNavigationOnClickListener { finish() }
+        binding.crashSelfcheckToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         binding.crashSelfcheckCrashLine.setOnClickListener { writeTestCrash() }
         binding.crashSelfcheckAnrLine.setOnClickListener { writeTestAnr() }

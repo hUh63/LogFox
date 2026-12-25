@@ -17,9 +17,12 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
     ): ReduceResult<CrashDetailsState, CrashDetailsSideEffect> = when (command) {
         is CrashDetailsCommand.CrashLoaded -> {
             // A reload for the same log text (e.g. the row was updated by another screen) must
-            // not drop the user's search or the replacement they applied
+            // not drop the user's search or the replacement they applied. Reference equality
+            // short-circuits; comparing lengths first avoids a multi-MB equals() on reloads.
             val sameLog = state.originalCrashLog === command.crashLog ||
-                (state.originalCrashLog != null && state.originalCrashLog == command.crashLog)
+                (state.originalCrashLog != null && command.crashLog != null &&
+                    state.originalCrashLog.length == command.crashLog.length &&
+                    state.originalCrashLog == command.crashLog)
             val newState = state.copy(
                 crash = command.crash,
                 crashLog = command.crashLog,
@@ -29,7 +32,9 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
                 // a term nothing was highlighted for
                 searchQuery = if (sameLog) state.searchQuery else "",
                 searchMatchRanges = if (sameLog) state.searchMatchRanges else emptyList(),
-                diagnosisText = if (sameLog) state.diagnosisText else command.diagnosisText,
+                // The effect handler caches diagnosis by rawLog reference, so unchanged raw logs
+                // reuse the previous text while a mapping import can refresh it.
+                diagnosisText = command.diagnosisText ?: state.diagnosisText,
                 loaded = true,
             )
 
@@ -115,14 +120,27 @@ internal class CrashDetailsReducer @Inject constructor() : Reducer<CrashDetailsS
             CrashDetailsSideEffect.ShowReplace,
         )
 
-        is CrashDetailsCommand.ApplyReplace -> state.copy(
-            // Applied to the original log, so replacements do not stack on each other.
-            // Lets the user strip noisy R8 tokens out of a stacktrace (F0x1d/LogFox#264)
-            crashLog = state.originalCrashLog?.replace(command.find, command.replaceWith)
-                ?: state.crashLog,
-            searchQuery = "",
-            searchMatchRanges = emptyList(),
-        ).noSideEffects()
+        is CrashDetailsCommand.ApplyReplace -> state.withSideEffects(
+            CrashDetailsSideEffect.ApplyReplace(
+                originalLog = state.originalCrashLog,
+                find = command.find,
+                replaceWith = command.replaceWith,
+            ),
+        )
+
+        is CrashDetailsCommand.ReplaceApplied -> {
+            // A mapping import / reload may have replaced the log while the background
+            // replacement was running; ignore results computed from an older base log.
+            if (state.originalCrashLog !== command.baseLog) {
+                state.noSideEffects()
+            } else {
+                state.copy(
+                    crashLog = command.crashLog ?: state.crashLog,
+                    searchQuery = "",
+                    searchMatchRanges = emptyList(),
+                ).noSideEffects()
+            }
+        }
 
         is CrashDetailsCommand.ClearReplace -> state.copy(
             crashLog = state.originalCrashLog,

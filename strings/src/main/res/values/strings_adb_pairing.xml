@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wireless ADB pairing notification channel and RemoteInput flow -->
+    <string name="adb_pairing_channel_name">Wireless ADB pairing</string>
+    <string name="adb_pairing_channel_desc">Pairing code entry from the notification shade</string>
+    <string name="adb_pairing_notification_title">Wireless ADB pairing</string>
+    <string name="adb_pairing_notification_subtitle">Pairing service found — enter the code to authorize</string>
+    <string name="adb_pairing_notification_address">Pairing address: %1$s</string>
+    <string name="adb_pairing_notification_hint">Open «Developer options → Wireless debugging» on this phone and read the 6-digit pairing code shown there.</string>
+    <string name="adb_pairing_notification_action_hint">Tap «Enter pairing code» below to type the code directly in the notification.</string>
+    <string name="adb_pairing_remote_input_label">6-digit pairing code</string>
+    <string name="adb_pairing_action_input">Enter pairing code</string>
+    <string name="adb_pairing_action_open">Open pairing page</string>
+    <string name="adb_pairing_notification_button">Pairing notification</string>
+    <string name="adb_pairing_notification_scanning">Searching for a wireless ADB pairing service…</string>
+    <string name="adb_pairing_notification_discovered">Pairing service found at %1$s — enter the code in the notification</string>
+    <string name="adb_pairing_notification_not_found">No pairing service found. Keep «Wireless debugging» open and try again.</string>
+    <string name="adb_pairing_notification_permission_denied">Notification permission denied: the pairing notification cannot be shown</string>
+    <string name="adb_pairing_success_title">Wireless ADB paired</string>
+    <string name="adb_pairing_success_paired">Paired with %1$s. Connect to the debugging port to enable the ADB terminal.</string>
+    <string name="adb_pairing_success_connected">Paired and connected to %1$s:%2$d</string>
+    <string name="adb_pairing_failure_title">Wireless ADB pairing failed</string>
+    <string name="adb_pairing_failure_reason">Reason: %1$s</string>
+    <string name="adb_pairing_invalid_code">The pairing code must be 6 digits</string>
+    <string name="adb_pairing_timeout">Pairing timed out, please try again</string>
+
+    <!-- Wireless ADB setup / self-check card headings -->
+    <string name="adb_setup_section_intro">How to pair</string>
+    <string name="adb_setup_step_1">1. Enable «Developer options → Wireless debugging»</string>
+    <string name="adb_setup_step_2">2. Pair with the 6-digit code or the pairing notification</string>
+    <string name="adb_setup_step_3">3. Connect to the debugging port and tap Test</string>
+    <string name="adb_setup_section_connection">Connection</string>
+    <string name="adb_setup_section_pairing">Pairing</string>
+    <string name="adb_setup_section_actions">Actions</string>
+    <string name="adb_setup_section_status">Status</string>
+    <string name="adb_setup_host_helper">Phone IP address on the same Wi-Fi network</string>
+    <string name="adb_setup_connect_port_helper">From «Wireless debugging» or mDNS scan</string>
+    <string name="adb_setup_pair_port_helper">Pairing port from «Use pairing code»</string>
+    <string name="adb_setup_pair_code_helper">6 digits, shown by «Wireless debugging»</string>
+    <string name="adb_selfcheck_section_result">Check result</string>
+    <string name="adb_selfcheck_section_diag">Diagnostics</string>
+    <string name="adb_selfcheck_section_actions">Actions</string>
+</resources>

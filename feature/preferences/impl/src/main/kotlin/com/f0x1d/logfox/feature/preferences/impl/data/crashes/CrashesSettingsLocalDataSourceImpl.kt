@@ -5,6 +5,7 @@ import com.f0x1d.logfox.feature.preferences.api.CrashesSort
 import com.f0x1d.logfox.feature.preferences.impl.base.BasePreferences
 import com.fredporciuncula.flow.preferences.Preference
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -35,12 +36,12 @@ internal class CrashesSettingsLocalDataSourceImpl @Inject constructor(
     )
 
     override fun collectingFor(crashTypeName: String): Boolean = booleanPreference(
-        key = "pref_collect_${crashTypeName.lowercase()}",
+        key = "pref_collect_${crashTypeName.lowercase(Locale.ROOT)}",
         defaultValue = true,
     ).get()
 
     override fun showingNotificationsFor(crashTypeName: String): Boolean = booleanPreference(
-        key = "pref_notifications_${crashTypeName.lowercase()}",
+        key = "pref_notifications_${crashTypeName.lowercase(Locale.ROOT)}",
         defaultValue = true,
     ).get()
 

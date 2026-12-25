@@ -15,8 +15,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -39,8 +40,21 @@ class UserService() : IUserService.Stub() {
         // Shutdown must always finish, even if a pipe coroutine is stuck in read()
         const val DESTROY_TIMEOUT_MS = 2_000L
 
+        /** Grace period between SIGTERM and SIGKILL before streams are closed. */
+        const val DESTROY_GRACE_MS = 300L
+
         /** After the process exited, how long to wait for its pipes to reach EOF. */
         const val STREAM_DRAIN_TIMEOUT_MS = 5_000L
+
+        /**
+         * stdout and stderr travel back through one Binder reply. Each is capped at 512 KiB
+         * (well below Android's ~1 MB transaction buffer limit); excess bytes are still read
+         * and discarded so the child never blocks on a full pipe.
+         */
+        const val MAX_STREAM_BYTES = 512 * 1024
+
+        const val TRUNCATED_SUFFIX = "\n[truncated]"
+        const val READ_BUFFER_BYTES = 16 * 1024
     }
 
     private val latestId = AtomicLong(0L)
@@ -56,9 +70,14 @@ class UserService() : IUserService.Stub() {
     override fun destroy() {
         // Kill the children BEFORE joining: their pipe coroutines block inside
         // InputStream.read(), which cannot be interrupted by cancellation, so join() would
-        // wait forever and exitProcess() would never run - leaking the :service process
-        currentProcesses.values.forEach { process -> process.tryDestroy() }
+        // wait forever and exitProcess() would never run - leaking the :service process.
+        val processes = currentProcesses.values.toList()
         currentProcesses.clear()
+
+        // Signal every process first so the 300 ms grace periods overlap, then escalate and
+        // close streams per process so no privileged child survives outside the map.
+        processes.forEach { process -> process.tryDestroy() }
+        processes.forEach { process -> finishDestroy(process) }
 
         serviceScope.cancel()
 
@@ -81,7 +100,6 @@ class UserService() : IUserService.Stub() {
             return@runBlocking TerminalResult(exitCode = -1, errorOutput = "Empty command")
         }
 
-        // exec(String) tokenises on whitespace and destroyed arguments that contain a space
         val process = runCatching { Runtime.getRuntime().exec(args) }
             .getOrElse { throwable ->
                 return@runBlocking TerminalResult(
@@ -92,28 +110,24 @@ class UserService() : IUserService.Stub() {
 
         try {
             // Drain both pipes while the process runs (a full pipe would block the child).
-            // They live on the service's own scope rather than as children of this runBlocking
-            // block, so a grandchild that keeps a pipe open cannot hold the binder reply after
-            // the command itself has exited.
+            // Bounded reads also drain past the cap without buffering it.
             val outputJob = serviceScope.async {
-                runCatching { process.inputStream.readBytes().decodeToString() }.getOrDefault("")
+                runCatching { readBoundedStream(process.inputStream, MAX_STREAM_BYTES) }.getOrDefault("")
             }
             val errorJob = serviceScope.async {
-                runCatching { process.errorStream.readBytes().decodeToString() }.getOrDefault("")
+                runCatching { readBoundedStream(process.errorStream, MAX_STREAM_BYTES) }.getOrDefault("")
             }
 
             // waitFor(timeout) instead of wrapping a blocking withTimeoutOrNull: coroutine
-            // cancellation cannot interrupt the blocking Process.waitFor(), so the 60 s limit
-            // never fired and a stuck command pinned a binder thread forever
+            // cancellation cannot interrupt the blocking Process.waitFor().
             val exited = process.waitFor(EXECUTE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
 
             if (!exited) {
-                process.tryDestroy()
+                // Only this child command times out: kill it forcibly and close every stream.
                 process.tryDestroyForcibly()
                 outputJob.cancel()
                 errorJob.cancel()
-                runCatching { process.inputStream.close() }
-                runCatching { process.errorStream.close() }
+                closeProcessStreams(process)
 
                 return@runBlocking TerminalResult(
                     exitCode = -1,
@@ -125,17 +139,17 @@ class UserService() : IUserService.Stub() {
             val output = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { outputJob.await() }
             val error = withTimeoutOrNull(STREAM_DRAIN_TIMEOUT_MS) { errorJob.await() }
 
-            if (output == null || error == null) {
-                // A grandchild that inherited the pipe keeps readBytes() blocked forever, so
-                // the drain coroutine stays parked on a Dispatchers.IO thread for the life of
-                // the process. Closing the streams makes read() throw and frees the thread.
-                runCatching { process.inputStream.close() }
-                runCatching { process.errorStream.close() }
-            }
-
             TerminalResult(exitCode, output.orEmpty(), error.orEmpty())
         } finally {
-            process.tryDestroy()
+            // Close all streams on normal completion, drain timeout, timeout return or
+            // cancellation (closing them also frees any thread still parked in read()).
+            if (runCatching { process.isAlive }.getOrDefault(false)) {
+                process.tryDestroy()
+                val exitedNow = runCatching { process.waitFor(DESTROY_GRACE_MS, TimeUnit.MILLISECONDS) }
+                    .getOrDefault(false)
+                if (!exitedNow) process.tryDestroyForcibly()
+            }
+            closeProcessStreams(process)
         }
     }
 
@@ -172,14 +186,27 @@ class UserService() : IUserService.Stub() {
     private fun pipeFrom(inputStream: InputStream): ParcelFileDescriptor {
         val pipe = ParcelFileDescriptor.createPipe()
 
-        serviceScope.launch {
-            AutoCloseOutputStream(pipe[1]).use {
-                try {
-                    inputStream.copyTo(it)
-                } catch (e: Exception) {
-                    e.printStackTrace()
+        val job = serviceScope.launch {
+            try {
+                AutoCloseOutputStream(pipe[1]).use { output ->
+                    try {
+                        inputStream.copyTo(output)
+                        runCatching { output.flush() }
+                    } catch (e: Exception) {
+                        // Client closed the pipe or the child closed its stream.
+                    }
                 }
+            } finally {
+                // Close both the source process stream and our pipe write end on every exit.
+                runCatching { inputStream.close() }
+                runCatching { pipe[1].close() }
             }
+        }
+
+        job.invokeOnCompletion {
+            // Also covers cancellation before the coroutine body starts, or while parked in read().
+            runCatching { inputStream.close() }
+            runCatching { pipe[1].close() }
         }
 
         return pipe[0]
@@ -189,21 +216,90 @@ class UserService() : IUserService.Stub() {
         val process = currentProcesses[processId] ?: return null
 
         val pipe = ParcelFileDescriptor.createPipe()
-        serviceScope.launch {
-            AutoCloseInputStream(pipe[0]).use {
-                try {
-                    it.copyTo(process.outputStream)
-                } catch (e: Exception) {
-                    e.printStackTrace()
+        val job = serviceScope.launch {
+            try {
+                AutoCloseInputStream(pipe[0]).use { input ->
+                    try {
+                        input.copyTo(process.outputStream)
+                        runCatching { process.outputStream.flush() }
+                    } catch (e: Exception) {
+                        // Pipe closed or stdin closed; EOF is still delivered in finally.
+                    } finally {
+                        // Deliver EOF to the child once copy reaches EOF (or stops): without
+                        // closing/flushing process.outputStream the child waits on stdin forever.
+                        runCatching { process.outputStream.flush() }
+                        runCatching { process.outputStream.close() }
+                    }
                 }
+            } finally {
+                runCatching { process.outputStream.close() }
+                runCatching { pipe[0].close() }
             }
+        }
+
+        job.invokeOnCompletion {
+            runCatching { process.outputStream.close() }
+            runCatching { pipe[0].close() }
         }
 
         return pipe[1]
     }
 
     override fun destroyProcess(processId: Long) {
-        currentProcesses.remove(processId)?.tryDestroy()
+        val process = currentProcesses.remove(processId) ?: return
+        destroyProcessGracefully(process)
+    }
+
+    private fun destroyProcessGracefully(process: Process) {
+        process.tryDestroy()
+        finishDestroy(process)
+    }
+
+    /** Waits out the grace period after tryDestroy, SIGKILLs if still alive, then closes streams. */
+    private fun finishDestroy(process: Process) {
+        val exited = runCatching {
+            process.waitFor(DESTROY_GRACE_MS, TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+
+        if (!exited && runCatching { process.isAlive }.getOrDefault(false)) {
+            process.tryDestroyForcibly()
+        }
+
+        closeProcessStreams(process)
+    }
+
+    private fun closeProcessStreams(process: Process) {
+        runCatching { process.outputStream.close() }
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
+    }
+
+    /**
+     * Reads up to [maxBytes] into memory; bytes past the cap are read and discarded so the
+     * child process never blocks on a full pipe, and a truncation notice is appended.
+     */
+    private fun readBoundedStream(input: InputStream, maxBytes: Int): String {
+        val output = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+        val buffer = ByteArray(READ_BUFFER_BYTES)
+        var truncated = false
+
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+
+            val spaceLeft = maxBytes - output.size()
+            if (spaceLeft > 0) {
+                val toWrite = minOf(read, spaceLeft)
+                output.write(buffer, 0, toWrite)
+                if (toWrite < read) truncated = true
+            } else {
+                truncated = true
+            }
+        }
+
+        val text = String(output.toByteArray(), Charsets.UTF_8)
+        return if (truncated) text + TRUNCATED_SUFFIX else text
     }
 
     // Cancellable implementation

@@ -1,8 +1,73 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
+    <!-- Applied by PreferenceFragmentCompat.onCreate() onto the Activity theme.
+         Everything here only overrides preference-specific attributes, so the
+         Material3 / Monet palette from core:ui:theme stays untouched. -->
     <style name="ThemeOverlay.LogFox.PreferenceTheme" parent="PreferenceThemeOverlay">
         <item name="android:layout">@layout/fragment_settings</item>
+
+        <item name="preferenceFragmentCompatStyle">@style/Widget.LogFox.PreferenceFragment</item>
+        <item name="preferenceFragmentListStyle">@style/Widget.LogFox.PreferenceFragmentList</item>
+        <item name="preferenceCategoryStyle">@style/Widget.LogFox.PreferenceCategory</item>
+        <item name="preferenceStyle">@style/Widget.LogFox.Preference</item>
+        <item name="switchPreferenceCompatStyle">@style/Widget.LogFox.Preference.Switch</item>
+        <item name="dialogPreferenceStyle">@style/Widget.LogFox.Preference.Dialog</item>
+        <item name="editTextPreferenceStyle">@style/Widget.LogFox.Preference.EditText</item>
+
+        <item name="preferenceCategoryTitleTextColor">?attr/colorPrimary</item>
+    </style>
+
+    <!-- No legacy list dividers: spacing and grouping are expressed by M3 cards instead -->
+    <style name="Widget.LogFox.PreferenceFragment" parent="PreferenceFragment.Material">
+        <item name="android:divider">@null</item>
+        <item name="android:dividerHeight">0dp</item>
+        <item name="allowDividerAfterLastItem">false</item>
+    </style>
+
+    <style name="Widget.LogFox.PreferenceFragmentList" parent="PreferenceFragmentList.Material">
+        <item name="android:paddingStart">0dp</item>
+        <item name="android:paddingEnd">0dp</item>
+    </style>
+
+    <style name="Widget.LogFox.PreferenceCategory" parent="Preference.Category.Material">
+        <item name="android:layout">@layout/preference_category_card</item>
+        <item name="allowDividerAbove">false</item>
+        <item name="allowDividerBelow">false</item>
+        <item name="iconSpaceReserved">false</item>
+        <item name="selectable">false</item>
+    </style>
+
+    <style name="Widget.LogFox.Preference" parent="Preference.Material">
+        <item name="android:layout">@layout/preference_material_card</item>
+        <item name="allowDividerAbove">false</item>
+        <item name="allowDividerBelow">false</item>
+        <item name="singleLineTitle">false</item>
+        <item name="iconSpaceReserved">false</item>
+    </style>
+
+    <style name="Widget.LogFox.Preference.Switch" parent="Preference.SwitchPreferenceCompat.Material">
+        <item name="android:layout">@layout/preference_material_card</item>
+        <item name="allowDividerAbove">false</item>
+        <item name="allowDividerBelow">false</item>
+        <item name="singleLineTitle">false</item>
+        <item name="iconSpaceReserved">false</item>
+    </style>
+
+    <style name="Widget.LogFox.Preference.Dialog" parent="Preference.DialogPreference.Material">
+        <item name="android:layout">@layout/preference_material_card</item>
+        <item name="allowDividerAbove">false</item>
+        <item name="allowDividerBelow">false</item>
+        <item name="singleLineTitle">false</item>
+        <item name="iconSpaceReserved">false</item>
+    </style>
+
+    <style name="Widget.LogFox.Preference.EditText" parent="Preference.DialogPreference.EditTextPreference.Material">
+        <item name="android:layout">@layout/preference_material_card</item>
+        <item name="allowDividerAbove">false</item>
+        <item name="allowDividerBelow">false</item>
+        <item name="singleLineTitle">false</item>
+        <item name="iconSpaceReserved">false</item>
     </style>
 
 </resources>

@@ -7,6 +7,7 @@ android.namespace = "com.f0x1d.logfox.feature.preferences.impl"
 dependencies {
     api(projects.feature.preferences.api)
 
+    implementation(projects.core.di)
     implementation(projects.core.preferences.impl)
     implementation(projects.feature.terminals.api)
 

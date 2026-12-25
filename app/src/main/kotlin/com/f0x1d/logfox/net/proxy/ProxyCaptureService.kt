@@ -24,6 +24,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import javax.inject.Inject
@@ -205,7 +206,7 @@ class ProxyCaptureService : LifecycleService() {
                     return@withLock
                 }
 
-                state.clearBackup()
+                withContext(Dispatchers.IO) { state.clearBackup() }
             }
 
             val current = proxySystemSettings.read(terminal)
@@ -220,19 +221,31 @@ class ProxyCaptureService : LifecycleService() {
 
             // Written to disk synchronously and BEFORE `settings put` below: the process may be
             // killed between the two, and a device left on our loopback port without a backup on
-            // disk has no network at all and nothing to repair it from
-            if (!state.saveBackup(original)) {
-                Timber.w("the system proxy backup could not be written to disk")
+            // disk has no network at all and nothing to repair it from. Both the commit and the
+            // socket bind run on IO so the main thread is never blocked by disk or networking.
+            val backedUp = withContext(Dispatchers.IO) { state.saveBackup(original) }
+
+            if (!backedUp) {
+                fail(
+                    getString(
+                        Strings.http_proxy_error_proxy,
+                        "the original proxy backup could not be written to disk",
+                    ),
+                )
+
+                return@withLock
             }
 
             val proxyServer = HttpProxyServer(store)
 
             val port = try {
-                proxyServer.start()
+                withContext(Dispatchers.IO) { proxyServer.start() }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             } catch (e: Exception) {
                 Timber.e(e, "failed to bind the local proxy")
 
-                state.clearBackup()
+                withContext(Dispatchers.IO) { state.clearBackup() }
                 fail(getString(Strings.http_proxy_error_server, e.message ?: e.javaClass.simpleName))
 
                 return@withLock
@@ -243,19 +256,36 @@ class ProxyCaptureService : LifecycleService() {
             val written = proxySystemSettings.set(terminal, port)
 
             if (!written.isSuccessful) {
-                runCatching { proxyServer.stop() }
+                try {
+                    withContext(Dispatchers.IO) { proxyServer.stop() }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Exception) {
+                    Timber.w(error, "failed to stop the local proxy after a failed set")
+                }
                 server = null
 
-                // Nothing was changed on the device, but the backup has to go back anyway
-                proxySystemSettings.restore(terminal, original)
-                state.clearBackup()
+                // Nothing was changed on the device, but the backup has to go back anyway.
+                // Only clear it when the restore actually succeeded: otherwise keep it on disk
+                // (and tell the user to restore manually) so a process kill can still be repaired.
+                val details = written.errorOutput.trim().ifEmpty { "exit code ${written.exitCode}" }
+                val restored = proxySystemSettings.restore(terminal, original)
 
-                fail(
-                    getString(
-                        Strings.http_proxy_error_proxy,
-                        written.errorOutput.trim().ifEmpty { "exit code ${written.exitCode}" },
-                    ),
-                )
+                if (restored.isSuccessful) {
+                    withContext(Dispatchers.IO) { state.clearBackup() }
+                } else {
+                    Timber.w("failed to restore the system proxy after set failed: %s", restored.errorOutput)
+                }
+
+                val message = getString(Strings.http_proxy_error_proxy, details) +
+                    if (restored.isSuccessful) {
+                        ""
+                    } else {
+                        "\n" + getString(Strings.http_proxy_repair) + " (" +
+                            getString(Strings.http_proxy_status_backup, state.backup.value.orEmpty()) + ")"
+                    }
+
+                fail(message)
 
                 return@withLock
             }
@@ -288,7 +318,7 @@ class ProxyCaptureService : LifecycleService() {
             val restored = proxySystemSettings.restore(terminal, original)
 
             if (restored.isSuccessful) {
-                state.clearBackup()
+                withContext(Dispatchers.IO) { state.clearBackup() }
             } else {
                 Timber.w("failed to restore the system proxy: %s", restored.errorOutput)
             }

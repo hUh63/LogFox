@@ -61,8 +61,15 @@ object SensitiveDetector {
     private const val SHAPE_HEX_RUN = 4
     private const val SHAPE_BASE64_RUN = 8
 
-    /** Same pattern as the «only credentials» filter: a JWT always starts with a `{` header. */
-    private val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}""")
+    /**
+     * Same pattern as the «only credentials» filter: a JWT always starts with a `{` header.
+     *
+     * Possessive quantifiers: the `.` separator is not in `[A-Za-z0-9_-]`, so a greedy segment
+     * can never give a character back to make the next `\.` match - the possessive form matches
+     * exactly the same tokens while refusing O(N^2) backtracking on long `eyJ...` lines with no
+     * dots (which used to freeze the Default dispatcher).
+     */
+    private val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{6,}+\.[A-Za-z0-9_-]{6,}+\.[A-Za-z0-9_-]{6,}+""")
 
     private val labeledSecretRegex = Regex(
         """(?i)(?:password|passwd|pwd|secret|token|apikey|api_key|authorization|private_?key|access_?key)\s*[=:]\s*(\S{4,})""",

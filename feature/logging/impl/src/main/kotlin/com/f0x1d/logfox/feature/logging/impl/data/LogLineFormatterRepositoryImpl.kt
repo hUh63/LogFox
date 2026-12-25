@@ -12,19 +12,48 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
     private val dateTimeFormatter: DateTimeFormatter,
 ) : LogLineFormatterRepository {
 
+    /**
+     * The preference flows and both formatter references are resolved once per repository, not
+     * once per formatted line. Single-line copy/share calls run on the main thread and used to
+     * allocate 8 PreferenceStateFlow wrappers + a ShowLogValues (with its BooleanArray) + 2
+     * bound method references for every call.
+     */
+    private val exportLogsInOriginalFormat = logsSettingsRepository.exportLogsInOriginalFormat()
+    private val showLogDate = logsSettingsRepository.showLogDate()
+    private val showLogTime = logsSettingsRepository.showLogTime()
+    private val showLogUid = logsSettingsRepository.showLogUid()
+    private val showLogPid = logsSettingsRepository.showLogPid()
+    private val showLogTid = logsSettingsRepository.showLogTid()
+    private val showLogPackage = logsSettingsRepository.showLogPackage()
+    private val showLogTag = logsSettingsRepository.showLogTag()
+    private val showLogContent = logsSettingsRepository.showLogContent()
+
+    private val formatDate: (Long) -> String = dateTimeFormatter::formatDate
+    private val formatTime: (Long) -> String = dateTimeFormatter::formatTime
+
+    /**
+     * Last [ShowLogValues] snapshot, reused while all eight preferences still read the same.
+     *
+     * The values are re-read on every call instead of relying on a listener: a preference set
+     * through any path (including another process) is therefore visible to the very next format
+     * call, with no missing invalidation and no coroutine scope to keep alive.
+     */
+    @Volatile
+    private var cachedValues: ShowLogValues? = null
+
     override fun formatForExport(logLine: LogLine): String =
-        if (logsSettingsRepository.exportLogsInOriginalFormat().value) {
+        if (exportLogsInOriginalFormat.value) {
             logLine.originalContent
         } else {
             logLine.formatOriginal(
                 values = getShowLogValues(),
-                formatDate = dateTimeFormatter::formatDate,
-                formatTime = dateTimeFormatter::formatTime,
+                formatDate = formatDate,
+                formatTime = formatTime,
             )
         }
 
     override fun formatForExport(lines: List<LogLine>): List<String> {
-        if (logsSettingsRepository.exportLogsInOriginalFormat().value) {
+        if (exportLogsInOriginalFormat.value) {
             return lines.map { it.originalContent }
         }
 
@@ -32,7 +61,7 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
     }
 
     override fun formatForExportSequence(lines: Sequence<LogLine>): Sequence<String> {
-        if (logsSettingsRepository.exportLogsInOriginalFormat().value) {
+        if (exportLogsInOriginalFormat.value) {
             return lines.map { it.originalContent }
         }
 
@@ -42,8 +71,8 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
     override fun formatOriginal(logLine: LogLine): String =
         logLine.formatOriginal(
             values = getShowLogValues(),
-            formatDate = dateTimeFormatter::formatDate,
-            formatTime = dateTimeFormatter::formatTime,
+            formatDate = formatDate,
+            formatTime = formatTime,
         )
 
     override fun formatOriginalSequence(lines: Sequence<LogLine>): Sequence<String> =
@@ -52,16 +81,9 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
     override fun formatOriginal(lines: List<LogLine>): List<String> =
         formatLines(lines)
 
-    /**
-     * One settings snapshot and one pair of method references for the whole list.
-     *
-     * The bound `::formatDate` / `::formatTime` references used to be created inside the map
-     * lambda, i.e. two throw-away objects per line on export paths that can format 100k lines.
-     */
+    /** One settings snapshot and one pair of method references for the whole list. */
     private fun formatLines(lines: List<LogLine>): List<String> {
         val values = getShowLogValues()
-        val formatDate = dateTimeFormatter::formatDate
-        val formatTime = dateTimeFormatter::formatTime
 
         return lines.map { line ->
             line.formatOriginal(values = values, formatDate = formatDate, formatTime = formatTime)
@@ -70,22 +92,46 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
 
     private fun formatLinesSequence(lines: Sequence<LogLine>): Sequence<String> {
         val values = getShowLogValues()
-        val formatDate = dateTimeFormatter::formatDate
-        val formatTime = dateTimeFormatter::formatTime
 
         return lines.map { line ->
             line.formatOriginal(values = values, formatDate = formatDate, formatTime = formatTime)
         }
     }
 
-    private fun getShowLogValues(): ShowLogValues = ShowLogValues(
-        date = logsSettingsRepository.showLogDate().value,
-        time = logsSettingsRepository.showLogTime().value,
-        uid = logsSettingsRepository.showLogUid().value,
-        pid = logsSettingsRepository.showLogPid().value,
-        tid = logsSettingsRepository.showLogTid().value,
-        packageName = logsSettingsRepository.showLogPackage().value,
-        tag = logsSettingsRepository.showLogTag().value,
-        content = logsSettingsRepository.showLogContent().value,
-    )
+    private fun getShowLogValues(): ShowLogValues {
+        val date = showLogDate.value
+        val time = showLogTime.value
+        val uid = showLogUid.value
+        val pid = showLogPid.value
+        val tid = showLogTid.value
+        val packageName = showLogPackage.value
+        val tag = showLogTag.value
+        val content = showLogContent.value
+
+        val cached = cachedValues
+
+        if (cached != null &&
+            cached.date == date &&
+            cached.time == time &&
+            cached.uid == uid &&
+            cached.pid == pid &&
+            cached.tid == tid &&
+            cached.packageName == packageName &&
+            cached.tag == tag &&
+            cached.content == content
+        ) {
+            return cached
+        }
+
+        return ShowLogValues(
+            date = date,
+            time = time,
+            uid = uid,
+            pid = pid,
+            tid = tid,
+            packageName = packageName,
+            tag = tag,
+            content = content,
+        ).also { cachedValues = it }
+    }
 }

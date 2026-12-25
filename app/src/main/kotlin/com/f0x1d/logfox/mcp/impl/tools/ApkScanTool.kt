@@ -10,12 +10,13 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import timber.log.Timber
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.zip.ZipFile
 import java.util.Locale
+import java.util.zip.ZipFile
 
 /**
  * `apk_scan` tool: static analysis of an installed APK.
@@ -24,9 +25,9 @@ import java.util.Locale
  * that implementation turned the raw dex bytes into chars one by one as Latin-1 (so non-ASCII
  * keywords could never match), read a whole multi-megabyte dex into the Java heap per entry and
  * looked for <uses-permission> inside decompiled .java sources. Here the permission/component
- * data comes from PackageManager (authoritative), and the dex scan searches the raw bytes as
- * ISO-8859-1 (ASCII keywords only, no decoding step, bounded read) so it cannot OOM and cannot
- * be fooled by the charset.
+ * data comes from PackageManager (authoritative), and the dex scan searches the raw bytes directly
+ * (ASCII case-folded Boyer-Moore-Horspool on ByteArray, no ISO_8859_1 String + lowercase String
+ * copies, one reusable read buffer per scan) so it cannot OOM and cannot be fooled by the charset.
  */
 class ApkScanTool(
     private val context: Context,
@@ -96,7 +97,7 @@ class ApkScanTool(
         ToolResult.Error("Failed to scan package: ${throwable.message ?: throwable.javaClass.simpleName}")
     }
 
-    private fun scan(packageName: String): ToolResult? {
+    private suspend fun scan(packageName: String): ToolResult? {
         val pm = context.packageManager
         val info = runCatching {
             pm.getPackageInfo(
@@ -187,20 +188,37 @@ class ApkScanTool(
         val hits: List<Hit>,
     )
 
-    private fun scanDex(apk: File): DexScan {
+    private class ByteSlice(val buffer: ByteArray, val size: Int)
+
+    private class KeywordPattern(
+        val category: String,
+        val keyword: String,
+        val needle: ByteArray,
+        val badChar: IntArray,
+    )
+
+    private suspend fun scanDex(apk: File): DexScan {
         var dexCount = 0
         var bytesScanned = 0
         val nativeLibs = LinkedHashSet<String>()
-        val hits = ArrayList<Hit>()
-        val seenHits = HashSet<String>()
+
+        // Per-keyword-index "found anywhere" flags (indexed by KEYWORD_PATTERNS index). Only a real
+        // match sets its flag, so a keyword that misses classes.dex is STILL searched in
+        // classes2.dex..classesN.dex (the old seenHits.add(key) marked misses as done and searched
+        // only the first dex). Order is preserved when collecting `hits` below.
+        val hitFound = BooleanArray(KEYWORD_PATTERNS.size)
+        var remainingKeywords = KEYWORD_PATTERNS.size
+        var readBuffer = ByteArray(0)
 
         if (!apk.isFile) return DexScan(0, 0, emptyList(), emptyList())
 
-        runCatching {
+        try {
             ZipFile(apk).use { zip ->
                 val entries = zip.entries()
 
                 while (entries.hasMoreElements()) {
+                    currentCoroutineContext().ensureActive()
+
                     val entry = entries.nextElement()
 
                     if (entry.isDirectory) continue
@@ -218,26 +236,40 @@ class ApkScanTool(
                     val budget = (MAX_TOTAL_DEX_BYTES - bytesScanned).coerceAtLeast(0)
                     val sizeKnown = entry.size
                     val limit = if (sizeKnown > 0) minOf(sizeKnown, budget.toLong()).toInt() else budget
-                    val bytes = readBounded(zip, entry.name, limit)
+                    val slice = readBounded(zip, entry.name, limit, readBuffer)
+                    readBuffer = slice.buffer
 
-                    bytesScanned += bytes.size
+                    bytesScanned += slice.size
 
-                    // ISO-8859-1 maps every byte to one char: no decoding step, every ASCII keyword
-                    // matches exactly as it appears in the dex string table (the old per-byte
-                    // Latin-1 loop broke on multi-byte UTF-8 and lowered non-ASCII bytes into
-                    // unrelated characters)
-                    val text = String(bytes, Charsets.ISO_8859_1).lowercase(Locale.ROOT)
+                    // Scan the raw ByteArray directly with ASCII case-folding + precompiled BMH
+                    // bad-character tables. Zero String(bytes) / lowercase() multi-megabyte copies.
+                    if (remainingKeywords > 0) {
+                        for (index in KEYWORD_PATTERNS.indices) {
+                            if ((index and 0x07) == 0) currentCoroutineContext().ensureActive()
+                            if (hitFound[index]) continue
 
-                    for (category in CATEGORIES) {
-                        for (keyword in category.keywords) {
-                            if (seenHits.add(category.name + "\u0000" + keyword) && text.contains(keyword)) {
-                                hits.add(Hit(category.name, keyword))
+                            val pattern = KEYWORD_PATTERNS[index]
+                            if (containsAsciiFold(slice.buffer, slice.size, pattern)) {
+                                hitFound[index] = true
+                                remainingKeywords--
                             }
                         }
                     }
                 }
             }
-        }.onFailure { Timber.w(it, "APK scan of ${apk.name} failed") }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (e: Exception) {
+            Timber.w(e, "APK scan of ${apk.name} failed")
+        }
+
+        val hits = ArrayList<Hit>(remainingKeywords.let { KEYWORD_PATTERNS.size - it })
+        for (index in KEYWORD_PATTERNS.indices) {
+            if (hitFound[index]) {
+                val pattern = KEYWORD_PATTERNS[index]
+                hits.add(Hit(pattern.category, pattern.keyword))
+            }
+        }
 
         return DexScan(
             dexCount = dexCount,
@@ -247,27 +279,88 @@ class ApkScanTool(
         )
     }
 
-    private fun readBounded(zip: ZipFile, name: String, limit: Int): ByteArray {
-        if (limit <= 0) return ByteArray(0)
+    /**
+     * Reads up to `limit` bytes straight into a reusable [reuse] ByteArray (growing it once as needed
+     * and never copying with ByteArrayOutputStream.toByteArray). Callers must consume [ByteSlice.size]
+     * bytes before the next read overwrites the shared buffer.
+     */
+    private suspend fun readBounded(
+        zip: ZipFile,
+        name: String,
+        limit: Int,
+        reuse: ByteArray,
+    ): ByteSlice {
+        if (limit <= 0) return ByteSlice(reuse, 0)
 
-        val entry = zip.getEntry(name) ?: return ByteArray(0)
+        val entry = zip.getEntry(name) ?: return ByteSlice(reuse, 0)
 
         zip.getInputStream(entry).use { input ->
-            val out = ByteArrayOutputStream(minOf(limit, 1 shl 20))
+            var buffer = if (reuse.size >= minOf(limit, MIN_READ_CHUNK_BYTES)) {
+                reuse
+            } else {
+                ByteArray(minOf(limit, maxOf(MIN_READ_CHUNK_BYTES, reuse.size)))
+            }
+            var offset = 0
 
-            val buffer = ByteArray(64 * 1024)
-            var remaining = limit
+            while (offset < limit) {
+                if (offset == buffer.size) {
+                    val grown = minOf(limit.toLong(), buffer.size.toLong() * 2L).toInt()
+                    if (grown <= buffer.size) break
+                    buffer = buffer.copyOf(grown)
+                }
 
-            while (remaining > 0) {
-                val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+                currentCoroutineContext().ensureActive()
+
+                val toRead = minOf(minOf(MAX_READ_CHUNK_BYTES, limit - offset), buffer.size - offset)
+                val read = input.read(buffer, offset, toRead)
                 if (read <= 0) break
 
-                out.write(buffer, 0, read)
-                remaining -= read
+                offset += read
             }
 
-            return out.toByteArray()
+            return ByteSlice(buffer, offset)
         }
+    }
+
+    /**
+     * Case-insensitive ASCII substring search (Horspool variant with ASCII case folding on the
+     * window characters). Equivalent to searching an ISO_8859_1-decoded, lowercase copy of
+     * `haystack[0 until length]` for `pattern.needle` (keywords are pure ASCII; non-ASCII bytes >=
+     * 0x80 never match any keyword byte < 0x80).
+     */
+    private fun containsAsciiFold(haystack: ByteArray, length: Int, pattern: KeywordPattern): Boolean {
+        val needle = pattern.needle
+        val m = needle.size
+        if (m == 0) return true
+        if (length < m) return false
+
+        val badChar = pattern.badChar
+        val last = m - 1
+        var pos = last
+
+        while (pos < length) {
+            var j = last
+            var probe = pos
+
+            while (j >= 0) {
+                val b = haystack[probe].toInt() and 0xFF
+                val folded = if (b in 'A'.code..'Z'.code) b + 32 else b
+                if (folded != (needle[j].toInt() and 0xFF)) break
+                j--
+                probe--
+            }
+
+            if (j < 0) return true
+
+            // badChar is indexed by folded (lowercase ASCII) bytes, so fold the window's
+            // trailing byte before looking up the shift; otherwise an uppercase tail byte
+            // misses the table and shifts by m, skipping possible matches.
+            val tail = haystack[pos].toInt() and 0xFF
+            val tailFolded = if (tail in 'A'.code..'Z'.code) tail + 32 else tail
+            pos += badChar[tailFolded]
+        }
+
+        return false
     }
 
     private class Category(val name: String, val keywords: List<String>)
@@ -277,6 +370,8 @@ class ApkScanTool(
 
         const val MAX_DEX_FILES = 16
         const val MAX_TOTAL_DEX_BYTES = 24 * 1024 * 1024
+        const val MIN_READ_CHUNK_BYTES = 256 * 1024
+        const val MAX_READ_CHUNK_BYTES = 64 * 1024
 
         val CATEGORIES = listOf(
             Category(
@@ -321,5 +416,22 @@ class ApkScanTool(
                 ),
             ),
         )
+
+        private fun toLowerAsciiBytes(keyword: String): ByteArray {
+            val lower = keyword.lowercase(Locale.ROOT)
+            return ByteArray(lower.length) { lower[it].code.toByte() }
+        }
+
+        private val KEYWORD_PATTERNS: List<KeywordPattern> = CATEGORIES.flatMap { category ->
+            category.keywords.map { keyword ->
+                val needle = toLowerAsciiBytes(keyword)
+                val badChar = IntArray(256) { needle.size }
+                for (i in 0 until needle.size - 1) {
+                    badChar[needle[i].toInt() and 0xFF] = needle.size - 1 - i
+                }
+
+                KeywordPattern(category.name, keyword, needle, badChar)
+            }
+        }
     }
 }

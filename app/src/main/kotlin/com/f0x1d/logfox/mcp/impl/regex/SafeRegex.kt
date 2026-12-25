@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.mcp.impl.regex
 
+import com.f0x1d.logfox.nativebridge.LogFoxNative
+
 /**
  * A compiled regular expression that cannot run for an unbounded time.
  *
@@ -33,6 +35,25 @@ internal class SafeRegex private constructor(
     fun containsMatchIn(text: String): Boolean =
         fast?.containsMatchIn(text) ?: linear!!.containsMatchIn(text)
 
+    /**
+     * True when [scanLineIndices] can scan a batch of lines in one native call.
+     *
+     * Only the linear engine has a native batch scanner; a fast JDK pattern stays per-line
+     * (it runs in-process and is already cheap). When the native library is missing the flag
+     * is false too, so callers never waste a join/shuffle on a path that would fall back.
+     */
+    val supportsBatchScan: Boolean
+        get() = linear != null && LogFoxNative.available
+
+    /**
+     * Indices of [lines] matched by the pattern, scanned in one native call, or null when the
+     * batch path is not usable (fast pattern, native missing, a line contains '\n', a trailing
+     * empty line) and the caller must fall back to per-line [containsMatchIn].
+     *
+     * @throws RegexBudgetExceededException when a line hits the per-match work budget.
+     */
+    fun scanLineIndices(lines: List<String>): IntArray? = linear?.scanLines(lines)
+
     companion object {
         /**
          * Compilation is cached: the same filter is applied to every line, and the tools are
@@ -50,7 +71,8 @@ internal class SafeRegex private constructor(
         /** Drops every cached engine (called when the server stops). */
         @Synchronized
         fun clearCache() {
-            // Drop the per-thread simulation buffers along with the compiled engines
+            // Free native pattern handles; per-thread NFA scratch is shared across engines and
+            // holds no reference back to them, so it never pins evicted LinearRegex instances.
             cache.values.forEach { it.linear?.releaseThreadLocals() }
             cache.clear()
             cacheWeight = 0
@@ -106,8 +128,9 @@ internal class SafeRegex private constructor(
             while (iterator.hasNext() && (cache.size > CACHE_SIZE || cacheWeight > CACHE_MAX_WEIGHT)) {
                 val eldest = iterator.next()
                 cacheWeight -= eldest.value.weight
-                // Drop the evicted engine's per-thread NFA buffers as well (clearCache did
-                // this, eviction did not)
+                // Release the evicted engine's native handle (idempotent). Its Kotlin NFA is
+                // unreferenced once evicted, and shared per-thread scratch never points back
+                // to it, so eviction needs no per-thread ThreadLocal cleanup.
                 eldest.value.linear?.releaseThreadLocals()
                 iterator.remove()
             }

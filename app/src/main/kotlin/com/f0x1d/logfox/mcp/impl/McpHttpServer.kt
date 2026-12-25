@@ -14,6 +14,10 @@ import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
+import com.f0x1d.logfox.mcp.impl.tools.LogCursorAnchor
+import com.f0x1d.logfox.mcp.impl.tools.resolveSince
+import com.f0x1d.logfox.mcp.impl.tools.sessionGenerationOrNull
+import com.f0x1d.logfox.mcp.impl.tools.toCursorAnchor
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
@@ -238,6 +242,11 @@ internal class McpHttpServer(
 
     private val clientSemaphore = Semaphore(MAX_CLIENTS)
 
+    // Bounded queue of /messages (legacy SSE POST) bodies waiting to be processed. Admission is
+    // non-blocking and happens BEFORE 202 Accepted is written and before a coroutine is launched,
+    // so a flood cannot queue thousands of suspended coroutines holding parsed JSON trees.
+    private val messagePendingSemaphore = Semaphore(MAX_PENDING_MESSAGES)
+
     // Connection count alone was not enough: one client could fire hundreds of concurrent
     // tools/call requests on a single connection (read_logs collects 5 s of live output)
     // and exhaust the shared IO pool
@@ -288,7 +297,9 @@ internal class McpHttpServer(
         // stopped server is never kept alive by the tool.
         McpRuntimeStats.bind(this) { metricsJson() }
 
-        scope.launch { acceptLoop(socket) }
+        // Blocking ServerSocket.accept() runs on its own single-thread view (acceptDispatcher),
+        // never on ioDispatcher's 16 work slots.
+        scope.launch(acceptDispatcher) { acceptLoop(socket) }
 
         Timber.d("[MCP] Server started successfully on port $port")
     }
@@ -345,37 +356,56 @@ internal class McpHttpServer(
             // accepting sockets while every slot was pinned, so a LAN attacker could pile up
             // thousands of file descriptors before EMFILE. When all slots are busy the new
             // socket is simply closed.
-            scope.launch(connectionDispatcher) {
-                if (!clientSemaphore.tryAcquire()) {
-                    // Tell the client the server is busy instead of closing with a bare EOF
-                    runCatching {
-                        client.soTimeout = 1_000
-                        val out = client.getOutputStream()
-                        out.write(SERVICE_BUSY_RESPONSE_BYTES)
-                        out.flush()
-                    }
-                    runCatching { client.close() }
-                    return@launch
+            // Acquire the connection permit BEFORE launching (never inside the coroutine):
+            // when the connectionDispatcher's 32 threads are all busy, an un-admitted coroutine
+            // queue used to pile up accepted sockets that were neither in `activeClients` (so
+            // stop() could not close them) nor holding a permit. Now over-limit sockets are
+            // rejected right here without creating a coroutine at all, and admitted sockets are
+            // tracked in `activeClients` before `launch` returns.
+            if (!clientSemaphore.tryAcquire()) {
+                runCatching {
+                    client.soTimeout = 1_000
+                    val out = client.getOutputStream()
+                    out.write(SERVICE_BUSY_RESPONSE_BYTES)
+                    out.flush()
                 }
+                runCatching { client.close() }
+                continue
+            }
 
-                try {
-                    handleClient(client)
-                } finally {
+            activeClients.add(client)
+
+            // One shared, idempotent cleanup block owned by both handleClient's `finally` and
+            // the Job's invokeOnCompletion (covers cancel-before-start too): it removes the
+            // socket from activeClients, closes it and releases the client permit exactly once.
+            val cleanedUp = AtomicBoolean(false)
+            val cleanup: () -> Unit = {
+                if (cleanedUp.compareAndSet(false, true)) {
+                    activeClients.remove(client)
+                    runCatching { client.close() }
                     clientSemaphore.release()
                 }
+            }
+
+            try {
+                val job = scope.launch(connectionDispatcher) { handleClient(client, cleanup) }
+                job.invokeOnCompletion { cleanup() }
+            } catch (t: Throwable) {
+                cleanup()
+                throw t
             }
         }
     }
 
-    private suspend fun handleClient(client: Socket) {
-        // accept() may hand over a socket right as stop() closes every active client
+    private suspend fun handleClient(client: Socket, cleanup: () -> Unit) {
+        // accept() may hand over a socket right as stop() closes every active client.
+        // Ownership (activeClients entry + client permit) was already registered before launch.
         if (stopped.get() || !running.get()) {
-            runCatching { client.close() }
+            cleanup()
             return
         }
 
         connectionsServed.incrementAndGet()
-        activeClients.add(client)
 
         try {
             // A client that connects and never sends anything used to hold an IO thread
@@ -546,8 +576,7 @@ internal class McpHttpServer(
             // used to let escape and kill the whole app process
             Timber.e(throwable, "[MCP] Failed to handle connection")
         } finally {
-            activeClients.remove(client)
-            runCatching { client.close() }
+            cleanup()
         }
     }
 
@@ -1420,81 +1449,120 @@ internal class McpHttpServer(
         }
         Timber.d("[MCP] Processing msg for $sessionId")
 
-        writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, "Accepted".toByteArray())
+        // Non-blocking bounded admission BEFORE 202 Accepted and BEFORE scope.launch:
+        // a flood that exceeds the global (64) or per-session (16) pending queue budget gets an
+        // immediate HTTP 429 with Retry-After and creates no coroutine and no JSON-RPC task.
+        // Normal serial clients have 1-4 in flight and never hit this cap.
+        val globalPendingAcquired = messagePendingSemaphore.tryAcquire()
+        val sessionPendingAcquired = if (globalPendingAcquired) session.tryAcquirePending() else false
 
-        scope.launch {
-            // Register this detached job with the session so closing the SSE stream can cancel
-            // the in-flight tool call instead of leaving it to finish into a closed channel.
-            val job = currentCoroutineContext()[Job]
+        if (!sessionPendingAcquired) {
+            if (globalPendingAcquired) messagePendingSemaphore.release()
+            rejectedBusy.incrementAndGet()
 
-            if (job != null) session.track(job)
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Too many pending messages, retry later") },
+                status = "429 Too Many Requests",
+                extraHeaders = mapOf("Retry-After" to "1"),
+            )
+            return
+        }
 
-            try {
-                // The HTTP request's permit is released as soon as 202 is written, so the work done
-                // here must take a permit of its own: otherwise a single SSE connection could run
-                // unlimited concurrent tool calls outside the request budget.
-                // A long poll takes the long-poll budget instead, exactly like the /mcp path.
-                val admission = admissionSemaphore(request) ?: requestSemaphore
-                val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) { admission.acquire() } != null
+        // Idempotent, thread-safe release of the two pending-queue slots only (the execution
+        // admission semaphore below has its own independent acquire/release pair).
+        val pendingReleased = AtomicBoolean(false)
+        val releasePendingSlots: () -> Unit = {
+            if (pendingReleased.compareAndSet(false, true)) {
+                session.releasePending()
+                messagePendingSemaphore.release()
+            }
+        }
 
-                if (!admitted) {
-                    rejectedBusy.incrementAndGet()
+        try {
+            writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, "Accepted".toByteArray())
 
-                    enqueueSessionResponse(
-                        session,
-                        errorResponse(message.get("id"), -32000, "Server busy, retry later"),
-                        "sse:$sessionId",
-                    )
+            val job = scope.launch {
+                // Register this detached job with the session so closing the SSE stream can cancel
+                // the in-flight tool call instead of leaving it to finish into a closed channel.
+                val currentJob = currentCoroutineContext()[Job]
 
-                    return@launch
-                }
+                if (currentJob != null) session.track(currentJob)
 
-                // The permit is released as soon as the tool work finishes (see the finally on
-                // this inner try). The old code released it in an outer finally that wrapped the
-                // channel.send as well, so a client that stopped reading held a permit for up to
-                // 10 s per request and 16 such sessions starved the whole server.
-                val response = try {
-                    try {
-                        // A tool that never returns (a hung terminal, a blocking file read) used to
-                        // hold a permit forever. Bound the work itself, not the HTTP hop.
-                        // RpcOutcome keeps "completed with no response" (a notification) apart from
-                        // "timed out": withTimeoutOrNull returns null for both, so every notification
-                        // was answered with a -32603 Request timed out error
-                        val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                            RpcOutcome(withCancellable("sse:$sessionId", message.get("id")) { handleJsonRpc(message, "sse:$sessionId") })
+                try {
+                    // The HTTP request's permit is released as soon as 202 is written, so the work done
+                    // here must take a permit of its own: otherwise a single SSE connection could run
+                    // unlimited concurrent tool calls outside the request budget.
+                    // A long poll takes the long-poll budget instead, exactly like the /mcp path.
+                    val admission = admissionSemaphore(request) ?: requestSemaphore
+                    val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) { admission.acquire() } != null
+
+                    if (!admitted) {
+                        rejectedBusy.incrementAndGet()
+
+                        enqueueSessionResponse(
+                            session,
+                            errorResponse(message.get("id"), -32000, "Server busy, retry later"),
+                            "sse:$sessionId",
+                        )
+
+                        return@launch
+                    }
+
+                    // The permit is released as soon as the tool work finishes (see the finally on
+                    // this inner try). The old code released it in an outer finally that wrapped the
+                    // channel.send as well, so a client that stopped reading held a permit for up to
+                    // 10 s per request and 16 such sessions starved the whole server.
+                    val response = try {
+                        try {
+                            // A tool that never returns (a hung terminal, a blocking file read) used to
+                            // hold a permit forever. Bound the work itself, not the HTTP hop.
+                            // RpcOutcome keeps "completed with no response" (a notification) apart from
+                            // "timed out": withTimeoutOrNull returns null for both, so every notification
+                            // was answered with a -32603 Request timed out error
+                            val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                                RpcOutcome(withCancellable("sse:$sessionId", message.get("id")) { handleJsonRpc(message, "sse:$sessionId") })
+                            }
+                            if (outcome == null) {
+                                errorResponse(message.get("id"), -32603, "Request timed out")
+                            } else {
+                                outcome.value
+                            }
+                        } catch (cancelled: RequestCancelledException) {
+                            // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
+                            null
+                        } catch (duplicate: DuplicateRequestException) {
+                            errorResponse(message.get("id"), -32600, "Duplicate in-flight request id")
+                        } catch (e: Throwable) {
+                            // Throwable, not Exception: an Error (OOM while building a big result, ...)
+                            // escaping this detached launch killed the whole process (the scope has a
+                            // handler now, but the client would still get no JSON-RPC error)
+                            if (e is CancellationException) throw e
+                            Timber.e(e, "[MCP] Failed to process message for $sessionId")
+
+                            // The HTTP layer already answered 202: without a JSON-RPC error the client
+                            // waits on the SSE channel until its own timeout, with nothing to correlate
+                            // (the /mcp endpoint answers -32603 in the same situation)
+                            errorResponse(message.get("id"), -32603, "Internal error (${e::class.java.simpleName})")
                         }
-                        if (outcome == null) {
-                            errorResponse(message.get("id"), -32603, "Request timed out")
-                        } else {
-                            outcome.value
-                        }
-                    } catch (cancelled: RequestCancelledException) {
-                        // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
-                        null
-                    } catch (duplicate: DuplicateRequestException) {
-                        errorResponse(message.get("id"), -32600, "Duplicate in-flight request id")
-                    } catch (e: Throwable) {
-                        // Throwable, not Exception: an Error (OOM while building a big result, ...)
-                        // escaping this detached launch killed the whole process (the scope has a
-                        // handler now, but the client would still get no JSON-RPC error)
-                        if (e is CancellationException) throw e
-                        Timber.e(e, "[MCP] Failed to process message for $sessionId")
+                    } finally {
+                        admission.release()
+                    }
 
-                        // The HTTP layer already answered 202: without a JSON-RPC error the client
-                        // waits on the SSE channel until its own timeout, with nothing to correlate
-                        // (the /mcp endpoint answers -32603 in the same situation)
-                        errorResponse(message.get("id"), -32603, "Internal error (${e::class.java.simpleName})")
+                    if (response != null) {
+                        enqueueSessionResponse(session, response, "sse:$sessionId")
                     }
                 } finally {
-                    admission.release()
+                    if (currentJob != null) session.untrack(currentJob)
+                    releasePendingSlots()
                 }
-
-                if (response != null) {
-                    enqueueSessionResponse(session, response, "sse:$sessionId")
-                }
-            } finally {
-                if (job != null) session.untrack(job)
             }
+
+            job.invokeOnCompletion { releasePendingSlots() }
+        } catch (t: Throwable) {
+            // writeResponse(202) failed, or launch was rejected/cancelled before starting
+            releasePendingSlots()
+            throw t
         }
     }
 
@@ -2190,23 +2258,37 @@ internal class McpHttpServer(
     private suspend fun toolResultJson(result: ToolResult, outputSchema: JsonObject? = null): JsonObject =
         when (result) {
             is ToolResult.Value -> {
-                val blocks = blocksJson(result.content)
+                // Structured-first budget reservation: fitStructured decides Full vs schema
+                // skeleton against the response budget first, then blocksJson gets whatever
+                // budget remains after reserving exact structured bytes + envelope overhead.
+                // Text-first budgeting used to eat all MAX_CONTENT_BYTES and Drop structuredContent
+                // even on tools whose outputSchema promised it. Each structured payload is still
+                // measured only once (structuredBytes inside fitStructured).
+                val fit = fitStructured(result.structured, MAX_CONTENT_BYTES, outputSchema)
 
-                val envelope = JsonObject().apply { add("content", blocks.content) }
-
-                // ONE budget for the whole response, text first. Text and structured used to get
-                // MAX_CONTENT_BYTES each (so a response could reach ~1 MB) and the structured
-                // part was serialised twice: once to be measured, once to be sent.
-                val remaining = MAX_CONTENT_BYTES - blocks.usedBytes
-
-                when (val fit = fitStructured(result.structured, remaining, outputSchema)) {
-                    is StructuredFit.Full -> envelope.add("structuredContent", fit.value)
-                    is StructuredFit.Skeleton -> envelope.add("structuredContent", fit.value)
-                    StructuredFit.Drop -> Unit
-                    StructuredFit.Fail -> return toolErrorJson(
+                if (fit is StructuredFit.Fail) {
+                    return toolErrorJson(
                         "The result does not fit the $MAX_CONTENT_BYTES byte response budget; " +
                             "narrow the query (count, limit, since_id, ...)",
                     )
+                }
+
+                val fitBytes = when (fit) {
+                    is StructuredFit.Full -> fit.bytes
+                    is StructuredFit.Skeleton -> fit.bytes
+                    StructuredFit.Drop -> 0
+                    StructuredFit.Fail -> 0
+                }
+                val textBudget = (MAX_CONTENT_BYTES - STRUCTURED_ENVELOPE_OVERHEAD_BYTES - fitBytes).coerceAtLeast(0)
+                val blocks = blocksJson(result.content, textBudget)
+
+                val envelope = JsonObject().apply { add("content", blocks.content) }
+
+                when (fit) {
+                    is StructuredFit.Full -> envelope.add("structuredContent", fit.value)
+                    is StructuredFit.Skeleton -> envelope.add("structuredContent", fit.value)
+                    StructuredFit.Drop -> Unit
+                    StructuredFit.Fail -> Unit // handled above
                 }
 
                 envelope
@@ -2224,8 +2306,8 @@ internal class McpHttpServer(
          */
         class Full(val value: JsonElement, val bytes: Int) : StructuredFit
 
-        /** Too big, but the tool declares an outputSchema: send its skeleton. */
-        class Skeleton(val value: JsonElement) : StructuredFit
+        /** Too big, but the tool declares an outputSchema: send its skeleton ([bytes] = exact UTF-8 size). */
+        class Skeleton(val value: JsonElement, val bytes: Int) : StructuredFit
 
         /** Too big and no schema was declared: drop it (the text block carries the same JSON). */
         object Drop : StructuredFit
@@ -2241,9 +2323,9 @@ internal class McpHttpServer(
     ): StructuredFit {
         if (structured == null || structured.isJsonNull) return StructuredFit.Drop
 
-        // The content blocks already accounted for their full JSON bytes (including wrappers
-        // and images). Reserve room for the envelope keys before deciding anything: when the
-        // blocks used the whole budget, no structuredContent and no skeleton may be emitted.
+        // `remaining` is the response budget offered to structuredContent (the caller reserves
+        // structured bytes first and hands the rest to blocksJson). Subtract envelope room once
+        // here so Full never claims more than `remaining - STRUCTURED_ENVELOPE_OVERHEAD_BYTES`.
         val budget = (remaining - STRUCTURED_ENVELOPE_OVERHEAD_BYTES).coerceAtLeast(0)
 
         if (budget > 0) {
@@ -2262,8 +2344,9 @@ internal class McpHttpServer(
 
         val skeleton = structuredSkeleton(outputSchema)
         val skeletonLimit = minOf(budget, MAX_STRUCTURED_SKELETON_BYTES)
+        val skeletonBytes = structuredBytes(skeleton, skeletonLimit)
 
-        if (structuredBytes(skeleton, skeletonLimit) > skeletonLimit) {
+        if (skeletonBytes > skeletonLimit) {
             Log.w(TAG, "structuredContent over budget and the skeleton does not fit either")
 
             return StructuredFit.Fail
@@ -2271,7 +2354,7 @@ internal class McpHttpServer(
 
         Log.w(TAG, "structuredContent over budget: sending the schema skeleton (truncated=true)")
 
-        return StructuredFit.Skeleton(skeleton)
+        return StructuredFit.Skeleton(skeleton, skeletonBytes)
     }
 
     /**
@@ -2403,7 +2486,7 @@ internal class McpHttpServer(
      */
     private class BudgetedBlocks(val content: JsonArray, val usedBytes: Int)
 
-    private fun blocksJson(blocks: List<ContentBlock>): BudgetedBlocks {
+    private fun blocksJson(blocks: List<ContentBlock>, maxBytes: Int = MAX_CONTENT_BYTES): BudgetedBlocks {
         val array = JsonArray()
 
         // One wire budget for every content block - text and images alike - measured from the
@@ -2426,7 +2509,7 @@ internal class McpHttpServer(
         }
 
         for (block in blocks) {
-            val remaining = MAX_CONTENT_BYTES - used
+            val remaining = maxBytes - used
 
             if (remaining <= 0) break
 
@@ -2476,7 +2559,7 @@ internal class McpHttpServer(
 
             val notice = "\n[TRUNCATED: response exceeded $MAX_CONTENT_BYTES bytes, " +
                 "narrow the query (count/limit/since_id)]"
-            addBlock(textBlockJson(notice), MAX_CONTENT_BYTES - used)
+            addBlock(textBlockJson(notice), maxBytes - used)
             break
         }
 
@@ -2536,44 +2619,65 @@ internal class McpHttpServer(
         // DROP_OLDEST dropped lines silently: the consumer could not tell a gap from a quiet
         // device. The channel is suspended-full instead, and a line that does not fit is counted
         // (`event: dropped` in the stream, `logs_stream_dropped` in /health).
-        val lines = Channel<LogLine>(capacity = LOGS_STREAM_BUFFER_LINES)
+        val lines = Channel<Any>(capacity = LOGS_STREAM_BUFFER_LINES)
         val dropped = java.util.concurrent.atomic.AtomicLong()
 
         val collecting = scope.launch {
-            // Ids are assigned monotonically, so "newer than the last id we sent" is both
-            // correct and cheap - the previous implementation rebuilt a Set of every id in
-            // the buffer (up to 10k) on every tick, for every connected client.
-            //
-            // A reconnect seeds the anchor with the id the client already processed, so the
-            // buffer window it missed is replayed from the snapshot the collector emits first -
-            // no second replay path, and the window is whatever the buffer still holds.
+            // Cursor is anchored by the last row's identity (id + dateAndTime + contentHash) plus
+            // real `sessionGeneration` when present, not by last().id alone: a clear+restart whose
+            // new ids quickly overtake `lastSeenId` is still detected, the cursor resets, the
+            // client gets an explicit `event: reset` (data {"reset":true}) and the whole current
+            // window is replayed from index 0. Reconnect (`sinceId` without anchor) uses the
+            // stateless resolveSince (bounded stamp LRU + generation + last().id check).
             var lastSeenId: Long? = sinceId
+            var anchor: LogCursorAnchor? = null
+            var clearedSinceLastBatch = false
 
             try {
                 getLogsFlowUseCase().collect { batch ->
                     if (batch.isEmpty()) {
                         // Buffer cleared / collection restarted from id 0: keeping the old anchor
                         // made the new ids 0..previous disappear (only the tail above it was sent)
+                        if (lastSeenId != -1L || anchor != null) clearedSinceLastBatch = true
                         lastSeenId = -1L
+                        anchor = null
                         return@collect
                     }
 
-                    val newest = batch.last().id
+                    val gen = batch.sessionGenerationOrNull()
                     val previous = lastSeenId
-                    lastSeenId = newest
+                    val previousAnchor = anchor
+
+                    lastSeenId = batch.last().id
+                    anchor = batch.last().toCursorAnchor(gen)
 
                     // The connection starts from "now": the first snapshot is only remembered
                     if (previous == null) return@collect
 
-                    var start = batch.size
+                    var reset = clearedSinceLastBatch
+                    clearedSinceLastBatch = false
 
-                    if (newest >= previous) {
-                        // New lines always sit at the tail, so walk backwards to the first
-                        // unseen index instead of scanning the whole buffer
-                        while (start > 0 && batch[start - 1].id > previous) start--
+                    val start: Int = if (previousAnchor != null) {
+                        val resolved = batch.resolveSince(
+                            previous,
+                            anchor = previousAnchor,
+                            sessionGeneration = gen,
+                        )
+                        reset = reset || resolved.second
+                        if (reset) 0 else resolved.first
                     } else {
-                        // Buffer cleared / collection restarted from id 0: all of it is new
-                        start = 0
+                        val resolved = batch.resolveSince(previous, sessionGeneration = gen)
+                        reset = reset || resolved.second
+                        if (reset) 0 else resolved.first
+                    }
+
+                    if (reset) {
+                        val sent = lines.trySend(LOGS_RESET_SENTINEL)
+                        if (sent.isFailure) {
+                            if (lines.isClosedForSend) return@collect
+                            dropped.incrementAndGet()
+                            logsStreamDropped.incrementAndGet()
+                        }
                     }
 
                     for (position in start until batch.size) {
@@ -2623,12 +2727,12 @@ internal class McpHttpServer(
                 val wait = if (pendingEvents > 0) SSE_FLUSH_INTERVAL_MS else SSE_KEEPALIVE_MS
                 // select, not withTimeoutOrNull { receive() }: a line resumed at the same instant
                 // as the timeout was dropped by the cancelled continuation
-                val line = select<LogLine?> {
+                val item = select<Any?> {
                     lines.onReceive { it }
                     onTimeout(wait) { null }
                 }
 
-                if (line == null) {
+                if (item == null) {
                     if (pendingEvents > 0) {
                         writer.flush()
                         watchdog.progress()
@@ -2638,7 +2742,15 @@ internal class McpHttpServer(
                         writer.flush()
                         watchdog.progress()
                     }
+                } else if (item === LOGS_RESET_SENTINEL) {
+                    // Flushed immediately so it is guaranteed to arrive before any replayed
+                    // window line written below.
+                    writer.write(EVENT_RESET_TEXT)
+                    writer.flush()
+                    watchdog.progress()
+                    pendingEvents = 0
                 } else {
+                    val line = item as LogLine
                     eventBuilder.setLength(0)
                     McpLogLine.appendJson(eventBuilder, line)
 
@@ -2911,21 +3023,32 @@ internal class McpHttpServer(
         val json = JsonObject().apply {
             when (result) {
                 is ToolResult.Value -> {
-                    val blocks = blocksJson(result.content)
+                    // Same structured-first reservation as toolResultJson: reserve exact
+                    // structured bytes (+ skeleton fallback) before sizing content blocks so
+                    // `data` is not Dropped merely because text filled the 512 KB budget.
+                    val fit = fitStructured(result.structured, MAX_CONTENT_BYTES, outputSchema)
+                    val fitBytes = when (fit) {
+                        is StructuredFit.Full -> fit.bytes
+                        is StructuredFit.Skeleton -> fit.bytes
+                        StructuredFit.Drop, StructuredFit.Fail -> 0
+                    }
+                    val textBudget = (MAX_CONTENT_BYTES - STRUCTURED_ENVELOPE_OVERHEAD_BYTES - fitBytes).coerceAtLeast(0)
+                    val blocks = blocksJson(result.content, textBudget)
 
                     addProperty("ok", true)
                     add("content", blocks.content)
 
-                    // The same single response budget as the MCP path: text first, then the
-                    // machine-readable payload from what is left (it used to be a second,
-                    // independent 512 KB)
-                    when (val fit = fitStructured(result.structured, MAX_CONTENT_BYTES - blocks.usedBytes, outputSchema)) {
+                    when (fit) {
                         is StructuredFit.Full -> {
                             add("data", fit.value)
                             payloadHint = fit.bytes
                         }
 
-                        is StructuredFit.Skeleton -> add("data", fit.value)
+                        is StructuredFit.Skeleton -> {
+                            add("data", fit.value)
+                            payloadHint = fit.bytes
+                        }
+
                         StructuredFit.Drop -> Unit
                         // REST has no isError: say so in the payload instead
                         StructuredFit.Fail -> addProperty("data_truncated", true)
@@ -4366,6 +4489,22 @@ internal class McpHttpServer(
         fun release(bytes: Int) {
             queuedBytes.addAndGet(-bytes)
         }
+
+        /** Non-blocking in-flight /messages count for this session (bounded by MAX_PENDING_PER_SESSION). */
+        private val pendingMessages = java.util.concurrent.atomic.AtomicInteger(0)
+
+        fun tryAcquirePending(): Boolean {
+            val next = pendingMessages.incrementAndGet()
+            if (next > MAX_PENDING_PER_SESSION) {
+                pendingMessages.decrementAndGet()
+                return false
+            }
+            return true
+        }
+
+        fun releasePending() {
+            pendingMessages.decrementAndGet()
+        }
     }
 
     /**
@@ -4718,6 +4857,12 @@ internal class McpHttpServer(
         /** `event: dropped` carries {"count":N}: how many lines the buffer had to lose. */
         private const val EVENT_DROPPED_PREFIX_TEXT = "event: dropped\ndata: {\"count\":"
         private const val EVENT_DROPPED_SUFFIX_TEXT = "}\n\n"
+
+        /** In-channel marker (singleton reference, zero per-line boxing/allocation) for cursor resets. */
+        private val LOGS_RESET_SENTINEL: Any = Any()
+
+        /** Sent on cross-generation cursor reset: `{"reset":true}` followed by the current window. */
+        private const val EVENT_RESET_TEXT = "event: reset\ndata: {\"reset\":true}\n\n"
         private val SSE_KEEPALIVE_BYTES = SSE_KEEPALIVE_TEXT.toByteArray(Charsets.UTF_8)
         const val MAX_CONCURRENT_STREAMS = 8
 
@@ -4775,6 +4920,12 @@ internal class McpHttpServer(
 
         const val MAX_CLIENTS = 32
         const val MAX_CONCURRENT_REQUESTS = 16
+
+        /** Global non-blocking pending queue cap for `/messages` POSTs (429 + Retry-After above it). */
+        private const val MAX_PENDING_MESSAGES = 64
+
+        /** Per-session cap on pending `/messages` POSTs (serial clients use 1-4). */
+        private const val MAX_PENDING_PER_SESSION = 16
 
         /**
          * Work threads (tools, resource reads, REST aliases) out of the shared IO pool.

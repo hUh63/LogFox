@@ -1,7 +1,9 @@
 package com.f0x1d.logfox.links
 
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogsAppendedTotalUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,9 +40,15 @@ import javax.inject.Singleton
  * [start] is idempotent, so the screen calls it on open and the application may call it at
  * start-up; whichever comes first wins.
  */
+/** Fallback for manual constructions in tests; Hilt always injects the real use case. */
+private val NO_OP_APPENDED_TOTAL = object : GetLogsAppendedTotalUseCase {
+    override suspend fun invoke(): Long = 0L
+}
+
 @Singleton
 class LinkEventStore @Inject constructor(
     private val getLogsFlowUseCase: GetLogsFlowUseCase,
+    private val getLogsAppendedTotalUseCase: GetLogsAppendedTotalUseCase = NO_OP_APPENDED_TOTAL,
 ) {
 
     private companion object {
@@ -87,6 +95,14 @@ class LinkEventStore @Inject constructor(
     @Volatile
     private var lastLineId: Long = Long.MIN_VALUE
 
+    /** Oldest buffered line id of the snapshot consumed last (see `ActivityChainStore`). */
+    @Volatile
+    private var lastHeadId: Long = Long.MIN_VALUE
+
+    /** Session append counter sampled at the last tick (see `ActivityChainStore`). */
+    @Volatile
+    private var lastAppendedTotal: Long = 0L
+
     init {
         // One resident ticker for the whole life of the store, like the DNS capture's: a burst
         // of lines only sets the flag, the ticker publishes once
@@ -108,7 +124,11 @@ class LinkEventStore @Inject constructor(
             if (feedJob?.isActive == true) return
 
             feedJob = scope.launch {
-                getLogsFlowUseCase().collect { lines -> consume(lines) }
+                getLogsFlowUseCase().collect { lines ->
+                    if (lines.isEmpty()) return@collect
+
+                    consume(lines, appendedTotal())
+                }
             }
         }
     }
@@ -122,14 +142,22 @@ class LinkEventStore @Inject constructor(
         publish()
     }
 
-    private fun consume(lines: List<LogLine>) {
+    private fun consume(lines: List<LogLine>, sessionAppendedTotal: Long = lastAppendedTotal) {
         if (lines.isEmpty()) return
 
         val newest = lines.last().id
+        val oldest = lines.first().id
 
-        // LogFox restarts the ids with the buffer, so a lower id than the last one we saw means
-        // "this is another session" and the whole list has to be read again
-        if (newest < lastLineId) lastLineId = Long.MIN_VALUE
+        // The tail alone misses a new session that grew past the old tail between two ticks.
+        // All three signals match the log screen (see ActivityChainStore.consume).
+        val restarted = newest < lastLineId ||
+            oldest < lastHeadId ||
+            (lastAppendedTotal > 0L && sessionAppendedTotal < lastAppendedTotal)
+
+        if (restarted) {
+            lastLineId = Long.MIN_VALUE
+            lastHeadId = Long.MIN_VALUE
+        }
 
         val pending = ArrayList<LogLine>(8)
 
@@ -151,6 +179,16 @@ class LinkEventStore @Inject constructor(
         }
 
         if (newest > lastLineId) lastLineId = newest
+        if (oldest > lastHeadId) lastHeadId = oldest
+        lastAppendedTotal = sessionAppendedTotal
+    }
+
+    private suspend fun appendedTotal(): Long = try {
+        getLogsAppendedTotalUseCase()
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: Throwable) {
+        lastAppendedTotal
     }
 
     private fun record(line: LogLine) {

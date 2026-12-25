@@ -46,8 +46,10 @@ import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
 import com.f0x1d.logfox.startup.StartupGuard
 import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.File
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -124,6 +126,16 @@ class MainActivity :
 
     override fun inflateBinding() = ActivityMainBinding.inflate(layoutInflater)
 
+    /**
+     * With `launchMode="singleTop"` a launcher / notification intent can reuse this instance.
+     * `onCreate` does not read `intent`, but keeping the active intent up to date avoids a stale
+     * intent after process recreation, without re-inflating or resetting the navigation graph.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
     @SuppressLint("InlinedApi")
     override fun ActivityMainBinding.onCreate(savedInstanceState: Bundle?) {
         setupNavigation(viewModel.state.value.openCrashesOnStartup)
@@ -184,39 +196,95 @@ class MainActivity :
 
         lifecycleScope.launch(Dispatchers.IO) {
             pending.forEach { file ->
-                val dateAndTime = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
-
-                // Deleting a file can fail; without this check the same launch crash would be
-                // added again on every start. When the lookup itself fails (the database may be
-                // exactly what crashed) try the insert anyway - a failed insert keeps the file.
-                val alreadyImported = runCatching {
-                    crashesRepository.getAllByDateAndTime(
-                        dateAndTime = dateAndTime,
-                        packageName = packageName,
-                    )
-                }.getOrNull()?.isNotEmpty() ?: false
-
-                if (alreadyImported) {
-                    StartupGuard.deletePending(file)
-                    return@forEach
-                }
-
-                val inserted = runCatching {
-                    crashesRepository.insert(
-                        AppCrash(
-                            appName = getString(Strings.app_name),
-                            packageName = packageName,
-                            crashType = CrashType.JAVA,
-                            dateAndTime = dateAndTime,
-                            logFile = file,
-                        ),
-                    )
-                }.isSuccess
-
-                if (inserted) StartupGuard.deletePending(file)
+                importStartupCrash(file)
             }
         }
     }
+
+    private suspend fun importStartupCrash(file: File) {
+        if (!file.isFile) return
+
+        val dateAndTime = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
+        val crashDir = File(filesDir, "crashes")
+        // Deterministic name: a retry overwrites the same file instead of leaving orphan logs,
+        // and it does not start with StartupGuard's pending-report prefix.
+        val persistentFile = File(
+            crashDir,
+            "${dateAndTime}-${Integer.toHexString(file.name.hashCode())}-crash.log",
+        )
+        val sourcePath = file.canonicalPathSafe()
+
+        // A lookup failure (the database may be exactly what crashed) is not "already imported":
+        // try the insert anyway, with its own persistent log file.
+        val existing = catchingStartupDb {
+            crashesRepository.getAllByDateAndTime(
+                dateAndTime = dateAndTime,
+                packageName = packageName,
+            )
+        }.getOrNull()
+
+        if (existing != null && existing.isNotEmpty()) {
+            // Only a row whose logFile exists AND is not the pending report itself is healthy.
+            // A legacy row pointing at the pending file (or at a deleted path) must be repaired
+            // before the source is cleaned up, otherwise its detail and export stay blank.
+            val broken = existing.filter { crash ->
+                val logFile = crash.logFile
+                logFile == null || !logFile.exists() || !logFile.isFile ||
+                    logFile.canonicalPathSafe() == sourcePath
+            }
+
+            if (broken.isEmpty()) {
+                StartupGuard.deletePending(file)
+                return
+            }
+
+            if (!writeStartupCrashLog(file, persistentFile) || !persistentFile.exists()) return
+
+            val healed = catchingStartupDb {
+                broken.forEach { crash -> crashesRepository.update(crash.copy(logFile = persistentFile)) }
+            }.isSuccess
+
+            if (healed && persistentFile.exists()) StartupGuard.deletePending(file)
+            return
+        }
+
+        if (!writeStartupCrashLog(file, persistentFile) || !persistentFile.exists()) return
+
+        val inserted = catchingStartupDb {
+            crashesRepository.insert(
+                AppCrash(
+                    appName = getString(Strings.app_name),
+                    packageName = packageName,
+                    crashType = CrashType.JAVA,
+                    dateAndTime = dateAndTime,
+                    logFile = persistentFile,
+                ),
+            )
+        }.getOrNull()
+
+        // Room returns -1 on a failed insert. The row and the persistent log must both exist
+        // before the pending file and its external copy are deleted.
+        if (inserted != null && inserted >= 0L && persistentFile.exists()) {
+            StartupGuard.deletePending(file)
+        }
+    }
+
+    private suspend fun <T> catchingStartupDb(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Exception) {
+        Result.failure(throwable)
+    }
+
+    private fun File.canonicalPathSafe(): String =
+        runCatching { canonicalPath }.getOrDefault(absolutePath)
+
+    private fun writeStartupCrashLog(source: File, target: File): Boolean = runCatching {
+        target.parentFile?.let { dir -> if (!dir.exists()) dir.mkdirs() }
+        target.writeText(source.readText())
+        target.exists() && target.isFile
+    }.getOrDefault(false)
 
     private fun showSafeModeNotice(failure: String?) {
         runCatching {

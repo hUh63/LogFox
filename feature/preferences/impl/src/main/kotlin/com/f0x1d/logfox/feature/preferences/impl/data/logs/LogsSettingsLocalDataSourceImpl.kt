@@ -1,16 +1,25 @@
 package com.f0x1d.logfox.feature.preferences.impl.data.logs
 
 import android.content.Context
+import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.preferences.api.data.LogsSettingsRepository
 import com.f0x1d.logfox.feature.preferences.impl.base.BasePreferences
+import com.f0x1d.logfox.feature.preferences.impl.base.LazyMigratedPreference
 import com.fredporciuncula.flow.preferences.Preference
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     @ApplicationContext context: Context,
+    @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : BasePreferences(context),
     LogsSettingsLocalDataSource {
 
@@ -20,25 +29,22 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     @Volatile
     private var migrationDone = false
 
+    private val migrationScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    init {
+        // Run the one-shot migration on IO at pre-initialization: never touch the disk on the
+        // Main thread when Hilt constructs this singleton.
+        migrationScope.launch {
+            runCatching { ensureMigratedSuspend() }
+        }
+    }
+
     /**
      * Moves the old numeric defaults to "unlimited" - once.
      *
-     * Previous versions stored their default explicitly: 10_000 in older builds, then a
-     * heap-derived 12_000 / 24_000 / 40_000 / 60_000. To the user those values were "the
-     * default", not a decision, and now that the default means "keep every line" a device that
-     * never touched the setting would keep discarding lines forever. A stored value that is one
-     * of those defaults is therefore reset to 0; any other value (a limit the user typed, e.g.
-     * 50_000 or 3_000_000) is left alone.
-     *
-     * The boolean marker makes this a one-shot migration: a user who deliberately picks 60_000
-     * after the update must not have it reset again on the next start. It is committed, not
-     * applied: the marker has to be on disk before anything else happens, otherwise a crash in
-     * the same session would run the migration a second time.
-     *
-     * Called from the first read of the display limit instead of the constructor: this is a
-     * `@Singleton` created during Hilt's application injection, which happens on the main
-     * thread of a cold start, and loading the default SharedPreferences file is a synchronous
-     * read of every setting.
+     * Runs only on [ioDispatcher] (pre-warmed above or awaited on the IO dispatcher by the
+     * first read/collection). Once [migrationDone] is true the fast path in [logsDisplayLimit]
+     * reads the cached in-memory value without locks or disk I/O.
      */
     private fun migrateLegacyDisplayLimit() {
         if (migrationDone) return
@@ -63,10 +69,7 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
                     )
                 }
 
-                // Only mark the migration done when the marker really reached the disk. The
-                // result used to be ignored: on a failed write the process kept the in-memory
-                // "migrated" flag, and the next cold start ran the migration again - resetting
-                // a value the user had deliberately typed afterwards.
+                // Only mark the migration done when the marker really reached the disk.
                 val committed = runCatching {
                     editor.putBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, true).commit()
                 }.getOrDefault(false)
@@ -74,8 +77,39 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
                 if (!committed) return
             }
 
+            // Warm the underlying Preference (and SharedPreferences XML load) on IO so later
+            // Main-thread .get() reads are pure memory lookups.
+            logsDisplayLimitPreferenceInternal
             migrationDone = true
         }
+    }
+
+    private suspend fun ensureMigratedSuspend() {
+        if (migrationDone) return
+        withContext(ioDispatcher) {
+            migrateLegacyDisplayLimit()
+        }
+    }
+
+    private fun ensureMigratedBlocking() {
+        if (migrationDone) return
+        runBlocking { ensureMigratedSuspend() }
+    }
+
+    private val logsDisplayLimitPreferenceInternal: Preference<Int> by lazy {
+        intPreference(
+            key = KEY_LOGS_DISPLAY_LIMIT,
+            defaultValue = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT,
+        )
+    }
+
+    private val logsDisplayLimitPreference: Preference<Int> by lazy {
+        LazyMigratedPreference(
+            delegate = { logsDisplayLimitPreferenceInternal },
+            isMigrated = { migrationDone },
+            migrateBlocking = { ensureMigratedBlocking() },
+            migrateSuspend = { ensureMigratedSuspend() },
+        )
     }
 
     override fun logsUpdateInterval(): Preference<Long> = longPreference(
@@ -89,15 +123,9 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     )
 
     override fun logsDisplayLimit(): Preference<Int> {
-        // The migration has to run before this value is ever read, and this is the only way the
-        // old value reaches anybody. Doing it here keeps the constructor free of disk IO
-        // (see migrateLegacyDisplayLimit)
-        migrateLegacyDisplayLimit()
-
-        return intPreference(
-            key = KEY_LOGS_DISPLAY_LIMIT,
-            defaultValue = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT,
-        )
+        // Zero I/O here: called from PreferencesUIViewModel's constructor on the Main thread.
+        // Returns a cached wrapper; migration is pre-warmed on IO and completed before first read.
+        return logsDisplayLimitPreference
     }
 
     override fun logsLevelFilters(): Preference<String> = stringPreference(

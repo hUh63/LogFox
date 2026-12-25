@@ -158,8 +158,10 @@ internal class CrashExportRepositoryImpl @Inject constructor(
             CrashReportFormat.PLAIN -> CrashReportFormatter.plain(analysis, snapshot, appInfo)
         }
 
-        // Personal data (phone, email, id card, tokens, user paths) is always masked
-        exportRepository.writeContentToUri(uri, CrashReportFormatter.mask(report))
+        // Every formatter above already applies CrashReportFormatter.mask() to its output,
+        // so masking again here would only run all six regexes over the report twice.
+        // Personal data (phone, email, id card, tokens, user paths) is always masked.
+        exportRepository.writeContentToUri(uri, report)
     }
 
     private fun formatLogFileContent(file: File): String {

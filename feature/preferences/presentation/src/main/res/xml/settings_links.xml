@@ -5,9 +5,11 @@
     <PreferenceCategory
         android:title="@string/about_app"
         app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false">
         <Preference
             android:title="@string/developer"
+            app:iconSpaceReserved="true"
             android:icon="@drawable/ic_settings_person">
 
             <intent
@@ -16,6 +18,7 @@
         </Preference>
         <Preference
             android:title="@string/source_code"
+            app:iconSpaceReserved="true"
             android:icon="@drawable/ic_settings_code">
 
             <intent
@@ -27,9 +30,11 @@
     <PreferenceCategory
         android:title="@string/telegram"
         app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false">
         <Preference
             android:title="@string/releases"
+            app:iconSpaceReserved="true"
             android:icon="@drawable/ic_settings_releases">
 
             <intent
@@ -38,6 +43,7 @@
         </Preference>
         <Preference
             android:title="@string/alpha_builds"
+            app:iconSpaceReserved="true"
             android:icon="@drawable/ic_settings_handyman">
 
             <intent

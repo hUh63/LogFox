@@ -19,6 +19,6 @@ internal sealed interface PreferencesServiceCommand {
         val terminalNames: List<String>,
     ) : PreferencesServiceCommand
 
-    data class TerminalSupported(val type: TerminalType) : PreferencesServiceCommand
-    data class TerminalNotSupported(val type: TerminalType) : PreferencesServiceCommand
+    data class TerminalSupported(val type: TerminalType, val requestId: Long = 0L) : PreferencesServiceCommand
+    data class TerminalNotSupported(val type: TerminalType, val requestId: Long = 0L) : PreferencesServiceCommand
 }

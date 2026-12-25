@@ -241,6 +241,8 @@ class LogStatsTool(
         ToolResult.text(summary, json)
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid filter", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP log_stats failed")
         ToolResult.Error("Failed to build log stats: ${e.message}")

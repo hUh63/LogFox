@@ -26,6 +26,7 @@ import android.system.OsConstants;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
@@ -168,6 +169,9 @@ public class VdMain {
     static volatile boolean fifoOpening = false;
     static volatile OutputStream pendingFifo = null;
 
+    /** Serialises reading, publishing and closing of [fifoOut] and [pendingFifo]. */
+    static final Object FIFO_LOCK = new Object();
+
     /** Smallest interval between two scaler enqueues (target ~15 fps for the live preview). */
     static final long STREAM_MIN_FRAME_INTERVAL_MS = 66L;
     /** Short sleep when the scaler drops a frame because of back-pressure. */
@@ -190,6 +194,8 @@ public class VdMain {
     static final java.util.concurrent.atomic.AtomicInteger fifoWriterGen =
             new java.util.concurrent.atomic.AtomicInteger(0);
     static final long FIFO_STALL_MS = 2_000L;
+    /** Total budget for writing one 4+len framed JPEG before closing the FIFO and resyncing. */
+    static final long FIFO_WRITE_TIMEOUT_MS = 1_800L;
     static final ByteArrayOutputStream JPEG_BUFFER = new ByteArrayOutputStream(256 * 1024);
     static final int MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
 
@@ -591,13 +597,25 @@ public class VdMain {
         }
     }
 
-    /** OutputStream over a raw fd opened with O_NONBLOCK; owns the fd. */
+    /**
+     * OutputStream over a raw fd opened with O_NONBLOCK; owns the fd.
+     *
+     * Os.write on a non-blocking FIFO can accept only part of a buffer. The old single-call
+     * write dropped the rest of the JPEG, leaving the reader with a 4-byte length prefix and a
+     * truncated body - every subsequent frame was then permanently misaligned. Writing in a
+     * loop until every byte is accepted keeps the wire protocol intact; EAGAIN/EWOULDBLOCK/
+     * EINTR only sleep this writer thread (back-pressure, not a broken connection).
+     */
     static final class FdOutputStream extends OutputStream {
-        private final int fd;
-        private boolean closed = false;
+        private final FileDescriptor fd;
+        private volatile boolean closed = false;
 
-        FdOutputStream(int fd) {
+        FdOutputStream(FileDescriptor fd) {
             this.fd = fd;
+        }
+
+        boolean isClosed() {
+            return closed;
         }
 
         @Override
@@ -607,12 +625,53 @@ public class VdMain {
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            if (closed) throw new IOException("fifo fd closed");
+            writeWithDeadline(b, off, len, 0L);
+        }
+
+        /** Writes all [len] bytes, retrying transient errno until [deadlineMs] (0 = no deadline). */
+        void writeWithDeadline(byte[] b, int off, int len, long deadlineMs) throws IOException {
+            if (b == null) throw new NullPointerException("b");
+            if (off < 0 || len < 0 || off + len > b.length) throw new IndexOutOfBoundsException();
+
+            int end = off + len;
+            while (off < end) {
+                if (closed) throw new IOException("fifo fd closed");
+                if (deadlineMs != 0L && SystemClock.uptimeMillis() >= deadlineMs) {
+                    throw new IOException("fifo write timed out");
+                }
+
+                try {
+                    int n = Os.write(fd, b, off, end - off);
+                    if (n <= 0) {
+                        // No progress: never spin on a full pipe
+                        sleepBackoff();
+                        continue;
+                    }
+                    off += n;
+                } catch (ErrnoException e) {
+                    int errno = e.errno;
+                    if (errno == OsConstants.EAGAIN
+                            || errno == OsConstants.EWOULDBLOCK
+                            || errno == OsConstants.EINTR) {
+                        if (deadlineMs != 0L && SystemClock.uptimeMillis() >= deadlineMs) {
+                            throw new IOException("fifo write timed out (errno=" + errno + ")", e);
+                        }
+                        sleepBackoff();
+                        continue;
+                    }
+                    // EPIPE and friends mean the reader is gone: propagate so the writer closes
+                    // this FIFO and lets the next reader resynchronise.
+                    throw new IOException("Os.write failed: " + e, e);
+                }
+            }
+        }
+
+        private static void sleepBackoff() throws IOException {
             try {
-                Os.write(fd, b, off, len);
-            } catch (ErrnoException e) {
-                // EPIPE when the reader (cat) went away; the writer loop closes the FIFO
-                throw new IOException("Os.write failed: " + e);
+                Thread.sleep(3);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("fifo write interrupted", e);
             }
         }
 
@@ -622,12 +681,13 @@ public class VdMain {
 
         @Override
         public void close() {
-            if (!closed) {
+            synchronized (this) {
+                if (closed) return;
                 closed = true;
-                try {
-                    Os.close(fd);
-                } catch (Throwable ignored) {
-                }
+            }
+            try {
+                Os.close(fd);
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -645,50 +705,106 @@ public class VdMain {
      * (4-byte big-endian length prefix + JPEG bytes) is unchanged.
      */
     static void ensureFifoOpened() {
-        if (fifoOut != null || fifoOpening) return;
+        synchronized (FIFO_LOCK) {
+            if (fifoOut != null || pendingFifo != null || fifoOpening) return;
+            fifoOpening = true;
+        }
 
-        fifoOpening = true;
+        FileDescriptor fd = null;
         try {
-            int fd = Os.open(FIFO_FILE, OsConstants.O_WRONLY | OsConstants.O_NONBLOCK, 0);
-            pendingFifo = new FdOutputStream(fd);
+            fd = Os.open(FIFO_FILE, OsConstants.O_WRONLY | OsConstants.O_NONBLOCK, 0);
+            FdOutputStream out = new FdOutputStream(fd);
+            fd = null; // ownership transferred to out
+            boolean keep = false;
+            synchronized (FIFO_LOCK) {
+                if (streamingRequested && fifoOut == null && pendingFifo == null) {
+                    pendingFifo = out;
+                    keep = true;
+                }
+            }
+            if (!keep) out.close();
         } catch (Throwable ignored) {
             // ENXIO (no reader yet) or a missing FIFO: the next streamLoop tick retries
+            if (fd != null) {
+                try {
+                    Os.close(fd);
+                } catch (Throwable ignored2) {
+                }
+            }
         } finally {
-            fifoOpening = false;
+            synchronized (FIFO_LOCK) {
+                fifoOpening = false;
+            }
         }
     }
 
+    /** Closes the current and pending FIFO fds, bumps the writer generation and clears the queue. */
     static void closeFifo() {
-        OutputStream out = fifoOut;
-        fifoOut = null;
-        pendingFifo = null;
-        fifoWriterGen.incrementAndGet();
-        synchronized (FIFO_WRITE_LOCK) {
-            pendingFifoJpeg = null;
-            FIFO_WRITE_LOCK.notifyAll();
-        }
-        if (out != null) {
-            try {
-                out.close();
-            } catch (Throwable ignored) {
+        synchronized (FIFO_LOCK) {
+            FdOutputStream out = fifoOut instanceof FdOutputStream ? (FdOutputStream) fifoOut : null;
+            FdOutputStream pending = pendingFifo instanceof FdOutputStream
+                    ? (FdOutputStream) pendingFifo : null;
+            fifoOut = null;
+            pendingFifo = null;
+            fifoWriterGen.incrementAndGet();
+            fifoWriteStartedAt = 0L;
+            synchronized (FIFO_WRITE_LOCK) {
+                pendingFifoJpeg = null;
+                FIFO_WRITE_LOCK.notifyAll();
             }
+            if (out != null) out.close();
+            if (pending != null) pending.close();
+        }
+    }
+
+    /**
+     * Closes a writer only if it is still the live one for [gen].
+     *
+     * A failing old writer must never call the global [closeFifo]: that could kill a fresh
+     * connection established just after the old reader died.
+     */
+    static void closeFifoIfCurrent(FdOutputStream myOut, int gen) {
+        synchronized (FIFO_LOCK) {
+            if (gen != fifoWriterGen.get() || fifoOut != myOut) return;
+            fifoOut = null;
+            fifoWriterGen.incrementAndGet();
+            fifoWriteStartedAt = 0L;
+            synchronized (FIFO_WRITE_LOCK) {
+                pendingFifoJpeg = null;
+                FIFO_WRITE_LOCK.notifyAll();
+            }
+            myOut.close();
         }
     }
 
     /** Starts the dedicated FIFO writer for the current fifoOut (one per opened FIFO). */
     static void startFifoWriter() {
-        final int gen = fifoWriterGen.incrementAndGet();
+        final int gen;
+        final FdOutputStream myOut;
+        synchronized (FIFO_LOCK) {
+            if (!(fifoOut instanceof FdOutputStream)) return;
+            myOut = (FdOutputStream) fifoOut;
+            gen = fifoWriterGen.incrementAndGet();
+        }
+        startFifoWriterThread(gen, myOut);
+    }
+
+    static void startFifoWriterThread(final int gen, final FdOutputStream myOut) {
         Thread w = new Thread(new Runnable() {
             public void run() {
-                fifoWriterLoop(gen);
+                fifoWriterLoop(gen, myOut);
             }
         }, "fifowrite");
         w.setDaemon(true);
         w.start();
     }
 
-    static void fifoWriterLoop(int gen) {
-        while (gen == fifoWriterGen.get()) {
+    static void fifoWriterLoop(int gen, FdOutputStream myOut) {
+        // Grow-only buffer owned solely by this writer thread; never published to the frame
+        // queue, so a later frame cannot overwrite bytes still being written.
+        byte[] frameBuf = null;
+
+        while (gen == fifoWriterGen.get() && fifoOut == myOut && !myOut.isClosed()) {
             byte[] jpeg;
             synchronized (FIFO_WRITE_LOCK) {
                 if (pendingFifoJpeg == null) {
@@ -703,26 +819,35 @@ public class VdMain {
                 pendingFifoJpeg = null;
             }
 
-            OutputStream out = fifoOut;
-            if (out == null) continue;
+            if (gen != fifoWriterGen.get() || fifoOut != myOut || myOut.isClosed()) return;
+            if (jpeg == null || jpeg.length == 0) continue;
+
+            // One contiguous 4-byte big-endian length + JPEG body buffer, written as a single
+            // frame: a header written without its body would desynchronise the reader forever.
+            int frameLen = 4 + jpeg.length;
+            if (frameBuf == null || frameBuf.length < frameLen) {
+                frameBuf = new byte[Math.max(frameLen, 64 * 1024)];
+            }
+            frameBuf[0] = (byte) (jpeg.length >>> 24);
+            frameBuf[1] = (byte) (jpeg.length >>> 16);
+            frameBuf[2] = (byte) (jpeg.length >>> 8);
+            frameBuf[3] = (byte) jpeg.length;
+            System.arraycopy(jpeg, 0, frameBuf, 4, jpeg.length);
 
             try {
-                synchronized (out) {
+                synchronized (myOut) {
+                    if (gen != fifoWriterGen.get() || fifoOut != myOut || myOut.isClosed()) return;
                     fifoWriteStartedAt = SystemClock.uptimeMillis();
-                    byte[] header = new byte[4];
-                    header[0] = (byte) (jpeg.length >>> 24);
-                    header[1] = (byte) (jpeg.length >>> 16);
-                    header[2] = (byte) (jpeg.length >>> 8);
-                    header[3] = (byte) jpeg.length;
-                    out.write(header);
-                    out.write(jpeg);
-                    out.flush();
+                    myOut.writeWithDeadline(
+                            frameBuf, 0, frameLen, fifoWriteStartedAt + FIFO_WRITE_TIMEOUT_MS);
                     fifoWriteStartedAt = 0L;
                 }
             } catch (Throwable t) {
-                // Reader went away: drop the writer; the next stream attaches a fresh one
+                // Timeout or non-EAGAIN error: drop this FIFO so the reader sees EOF and can
+                // resynchronise, instead of leaving a half-frame in the pipe.
                 fifoWriteStartedAt = 0L;
-                closeFifo();
+                closeFifoIfCurrent(myOut, gen);
+                return;
             }
         }
     }
@@ -770,7 +895,9 @@ public class VdMain {
     /** Hands the newest frame to the FIFO writer thread; never blocks on a full pipe. */
     static void writeFifoFrame(byte[] jpeg) {
         if (jpeg == null || jpeg.length == 0 || jpeg.length > MAX_STREAM_FRAME_BYTES) return;
-        if (fifoOut == null) return;
+        synchronized (FIFO_LOCK) {
+            if (fifoOut == null) return;
+        }
 
         synchronized (FIFO_WRITE_LOCK) {
             pendingFifoJpeg = jpeg;
@@ -848,16 +975,16 @@ public class VdMain {
 
         while (true) {
             try {
-                OutputStream ready = pendingFifo;
-                if (ready != null) {
-                    pendingFifo = null;
-                    if (streamingRequested && fifoOut == null) {
-                        fifoOut = ready;
-                        startFifoWriter();
-                    } else {
-                        try {
+                synchronized (FIFO_LOCK) {
+                    FdOutputStream ready = pendingFifo instanceof FdOutputStream
+                            ? (FdOutputStream) pendingFifo : null;
+                    if (ready != null) {
+                        pendingFifo = null;
+                        if (streamingRequested && fifoOut == null) {
+                            fifoOut = ready;
+                            startFifoWriterThread(fifoWriterGen.incrementAndGet(), ready);
+                        } else {
                             ready.close();
-                        } catch (Throwable ignored) {
                         }
                     }
                 }

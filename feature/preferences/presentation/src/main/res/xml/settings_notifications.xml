@@ -6,7 +6,8 @@
         android:title="@string/grant_notification_permission"
         android:summary="@string/open_system_settings"
         android:key="pref_grant_notification_permission"
-        app:iconSpaceReserved="false"/>
+        android:icon="@drawable/ic_settings_notifications"
+        app:iconSpaceReserved="true"/>
 
     <Preference
         android:title="@string/no_notification_permission"
@@ -19,7 +20,8 @@
     <PreferenceCategory
         android:title="@string/logging"
         app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false">
 
         <Preference
             android:title="@string/logging_notification"
@@ -30,7 +32,8 @@
     <PreferenceCategory
         android:title="@string/crashes"
         app:iconSpaceReserved="false"
-        app:allowDividerAbove="false">
+        app:allowDividerAbove="false"
+        app:allowDividerBelow="false">
 
         <Preference
             android:summary="@string/per_app_notifications_settings"

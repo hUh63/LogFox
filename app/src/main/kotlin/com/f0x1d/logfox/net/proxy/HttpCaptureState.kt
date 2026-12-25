@@ -4,9 +4,11 @@ import android.content.Context
 import androidx.preference.PreferenceManager
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -84,13 +86,17 @@ class HttpCaptureState @Inject constructor(
         }.onFailure { Timber.w(it, "failed to store the system proxy backup") }
             .getOrDefault(false)
 
-        _backup.value = value
+        // Only publish the backup in memory when it is on disk: a failed commit must never let
+        // the caller proceed to `settings put` without a durable restore value.
+        if (stored) {
+            _backup.value = value
+        }
 
         return stored
     }
 
     /** The original value was written back - there is nothing left to restore. */
-    fun clearBackup() {
+    fun clearBackup(): Boolean {
         val cleared = runCatching {
             preferences.edit()
                 .remove(ProxyCaptureService.PREF_HTTP_PROXY_BACKUP)
@@ -103,6 +109,8 @@ class HttpCaptureState @Inject constructor(
         if (cleared) {
             _backup.value = null
         }
+
+        return cleared
     }
 
     /**
@@ -126,7 +134,7 @@ class HttpCaptureState @Inject constructor(
         val restored = proxySystemSettings.restore(terminal, leftover)
 
         if (restored.isSuccessful) {
-            clearBackup()
+            withContext(Dispatchers.IO) { clearBackup() }
 
             return true
         }

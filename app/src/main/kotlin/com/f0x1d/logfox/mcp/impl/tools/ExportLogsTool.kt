@@ -315,6 +315,8 @@ class ExportLogsTool(
         ToolResult.text(text, structured)
     } catch (e: CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid filter", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP export_logs failed")
         ToolResult.Error("Failed to export logs: ${e.message}")
@@ -522,13 +524,44 @@ class ExportLogsTool(
         // rejecting every older line one at a time (the header backfill uses the same bounds, so
         // the rows announced in the CSV/JSON header always match the rows actually written)
         val lower = spec.lowerBound(lines, start)
-        val upperExclusive = spec.upperBound(lines)
+        val upperExclusive = minOf(lines.size, spec.upperBound(lines))
+
+        // Cumulative UTF-8 byte estimate updated per written row + periodic flush/stat calibration,
+        // instead of a `file.length()` stat syscall every 256 rows (which also under-reported because
+        // BufferedWriter had not flushed yet). The 64 KiB soft margin covers the one JSON `pending`
+        // record held back by writeJson plus closing braces and header backfill; for unusually large
+        // rows the margin grows with the last row size so a single huge line cannot overshoot the cap.
+        val newlineBytes = System.lineSeparator().toByteArray(Charsets.UTF_8).size
+
+        writer.flush()
+        var estimatedBytes = file.length()
+        var lastChunkBytes = 0L
+        var lastStatAtScanned = 0
 
         for (position in lower until upperExclusive) {
-            val line = lines[position]
-
             scanned++
 
+            // Cancel check keyed on ITERATIONS (scanned), not `written`: a restrictive filter that
+            // rejects everything must still honour cancellation promptly.
+            if ((scanned and 0xFF) == 0) {
+                currentCoroutineContext().ensureActive()
+
+                if (scanned - lastStatAtScanned >= 4096) {
+                    writer.flush()
+                    estimatedBytes = maxOf(estimatedBytes, file.length())
+                    lastStatAtScanned = scanned
+                }
+            }
+
+            // Pure counter comparison every row (no syscall): catches size overflow immediately.
+            // Checked BEFORE formatLine so JSON's held-back `pending` record is never skipped.
+            val sizeReserve = maxOf(64L * 1024L, lastChunkBytes * 2 + 1024L)
+            if (estimatedBytes + sizeReserve > MAX_FILE_BYTES) {
+                truncated = true
+                break
+            }
+
+            val line = lines[position]
             if (!spec.matches(line)) continue
 
             if (written >= count) {
@@ -540,21 +573,16 @@ class ExportLogsTool(
             formatLine(builder, line)
 
             if (builder.isNotEmpty()) {
-                writer.write(builder.toString())
+                val chunk = builder.toString()
+                val chunkBytes = chunk.toByteArray(Charsets.UTF_8).size + newlineBytes
+                estimatedBytes += chunkBytes
+                lastChunkBytes = chunkBytes.toLong()
+                writer.write(chunk)
                 writer.newLine()
             }
 
             lastId = line.id
             written++
-
-            if ((written and 0xFF) == 0) {
-                currentCoroutineContext().ensureActive()
-
-                if (file.length() > MAX_FILE_BYTES) {
-                    truncated = true
-                    break
-                }
-            }
         }
 
         return WriteOutcome(written, scanned, truncated, lastId)

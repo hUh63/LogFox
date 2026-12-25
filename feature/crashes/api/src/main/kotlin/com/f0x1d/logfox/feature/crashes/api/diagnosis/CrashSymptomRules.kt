@@ -41,6 +41,7 @@ object CrashSymptomRules {
     private val indexRegex = Regex("""(?:index[ =]+(-?\d+).*?(?:length|size)[ =]+(\d+))|(?:length[ =]+(\d+);\s*index[ =]+(-?\d+))""")
     private val badWindowRegex = Regex("""Unable to add window[^.]*\.?([^']*)(?:'([^']+)')?""")
     private val activityComponentRegex = Regex("""Unable to (?:start|create|bind to) (?:activity|service|receiver)?\s*\{?[^}]*?([\w.]+/[\w.$]+)""")
+    private val frameClassRegex = Regex("""^at\s+([\p{L}\p{N}_$.]+)""")
 
     /** 匹配一条症状规则；没有命中返回 null。 */
     fun match(event: ParsedCrashEvent): CrashSymptom? {
@@ -467,7 +468,7 @@ object CrashSymptomRules {
             return CrashSymptom(
                 title = "下标越界（IndexOutOfBounds）",
                 confidenceBoost = 32,
-                rootCause = "访问集合/数组/字符串的下标超过了实际长度（$detail）：数据被并发修改、删除后索引未更新，" +
+                rootCause = "越界位置（$detail）：数据被并发修改、删除后索引未更新，" +
                     "或长度判断缺失。",
                 module = moduleOfFrame(topFrame) ?: "业务代码",
                 evidence = buildEvidence("越界位置", detail, topFrame),
@@ -518,7 +519,7 @@ object CrashSymptomRules {
 
     private fun moduleOfFrame(frame: String?): String? {
         if (frame.isNullOrEmpty()) return null
-        val match = Regex("""^at\s+([\p{L}\p{N}_$.]+)""").find(frame) ?: return null
+        val match = frameClassRegex.find(frame) ?: return null
         return CrashKnowledgeBase.moduleFor(match.groupValues[1])
     }
 

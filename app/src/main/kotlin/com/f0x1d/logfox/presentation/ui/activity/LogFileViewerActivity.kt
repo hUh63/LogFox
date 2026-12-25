@@ -80,7 +80,7 @@ class LogFileViewerActivity : AppCompatActivity() {
         binding = ActivityLogFileViewerBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.toolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
         binding.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.log_file_wrap_lines_item -> {
