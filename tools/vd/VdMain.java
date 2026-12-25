@@ -651,7 +651,6 @@ public class VdMain {
                 } catch (ErrnoException e) {
                     int errno = e.errno;
                     if (errno == OsConstants.EAGAIN
-                            || errno == OsConstants.EWOULDBLOCK
                             || errno == OsConstants.EINTR) {
                         if (deadlineMs != 0L && SystemClock.uptimeMillis() >= deadlineMs) {
                             throw new IOException("fifo write timed out (errno=" + errno + ")", e);
