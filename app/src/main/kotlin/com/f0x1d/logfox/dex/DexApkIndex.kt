@@ -311,7 +311,7 @@ class DexApkIndex @Inject constructor() {
             if (!trimmed.contains('#')) {
                 val prefix = "$trimmed#"
 
-                for ((index, entry) in snapshot.apiRefs.withIndex()) {
+                for ((index, entry) in snapshot.apiRefs.entries.withIndex()) {
                     if ((index and 0x3FF) == 0) ensureIndexCancelled(isCancelled)
                     if (result.size >= capped) break
                     val (key, callers) = entry
@@ -322,7 +322,7 @@ class DexApkIndex @Inject constructor() {
             return result.take(capped)
         }
 
-        for ((index, entry) in snapshot.apiRefs.withIndex()) {
+        for ((index, entry) in snapshot.apiRefs.entries.withIndex()) {
             if ((index and 0x3FF) == 0) ensureIndexCancelled(isCancelled)
             if (result.size >= capped) break
             val (key, callers) = entry
@@ -348,7 +348,7 @@ class DexApkIndex @Inject constructor() {
         val prefix = "$api#"
         val result = ArrayList<String>()
 
-        for ((index, entry) in snapshot.apiRefs.withIndex()) {
+        for ((index, entry) in snapshot.apiRefs.entries.withIndex()) {
             if ((index and 0x3FF) == 0) ensureIndexCancelled(isCancelled)
             val (key, callers) = entry
             if (key.startsWith(prefix)) result.addAll(callers)
