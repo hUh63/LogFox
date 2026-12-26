@@ -551,8 +551,8 @@ mod contains_scan_tests {
     fn case_insensitive_matching_follows_java_region_matches() {
         let lines = ["stra\u{00df}e", "STRASSE", "\u{00df}"];
 
-        // 'ß' does not fold to an ASCII 's' in Java's 1:1 mapping
-        assert_eq!(scan(&lines, "s", true), Vec::<usize>::new());
+        // 'ß' does not expand to "ss" in Java's 1:1 mapping: "ss" hits STRASSE but not straße
+        assert_eq!(scan(&lines, "ss", true), vec![1]);
         assert_eq!(scan(&lines, "STRA", true), vec![1]);
         // non-ASCII needle folded through the 1:1 uppercase table
         assert_eq!(scan(&["\u{00c9}cole"], "\u{00e9}COLE", true), vec![0]);
