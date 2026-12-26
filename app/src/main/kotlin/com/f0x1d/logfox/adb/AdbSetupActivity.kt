@@ -27,6 +27,7 @@ import com.f0x1d.logfox.feature.terminals.api.adb.AdbStatus
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -432,7 +433,7 @@ class AdbSetupActivity : AppCompatActivity() {
             waitingForWireless = true
             val deadline = SystemClock.elapsedRealtime() + WIRELESS_WAIT_MAX_MS
 
-            while (isActive) {
+            while (currentCoroutineContext().isActive) {
                 delay(WIRELESS_POLL_MS)
                 if (adbStartupCheck.isWirelessDebuggingEnabled()) break
                 if (SystemClock.elapsedRealtime() >= deadline) break

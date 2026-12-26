@@ -89,10 +89,10 @@ class AdbStepAdapter : RecyclerView.Adapter<AdbStepAdapter.StepViewHolder>() {
 
         private fun tintFor(status: AdbStepStatus): Int = when (status) {
             AdbStepStatus.COMPLETED, AdbStepStatus.RUNNING ->
-                color(com.google.android.material.R.attr.colorPrimary)
+                color(androidx.appcompat.R.attr.colorPrimary)
 
             AdbStepStatus.ERROR, AdbStepStatus.WARNING ->
-                color(com.google.android.material.R.attr.colorError)
+                color(androidx.appcompat.R.attr.colorError)
 
             AdbStepStatus.PENDING -> color(com.google.android.material.R.attr.colorOnSurfaceVariant)
         }
