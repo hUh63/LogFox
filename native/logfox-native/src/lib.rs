@@ -553,7 +553,8 @@ mod contains_scan_tests {
 
         // 'ß' does not expand to "ss" in Java's 1:1 mapping: "ss" hits STRASSE but not straße
         assert_eq!(scan(&lines, "ss", true), vec![1]);
-        assert_eq!(scan(&lines, "STRA", true), vec![1]);
+        // "stra" is an ASCII prefix of both "straße" (ASCII s,t,r,a) and "STRASSE"
+        assert_eq!(scan(&lines, "STRA", true), vec![0, 1]);
         // non-ASCII needle folded through the 1:1 uppercase table
         assert_eq!(scan(&["\u{00c9}cole"], "\u{00e9}COLE", true), vec![0]);
         // longer than the line, no match
