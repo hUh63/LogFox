@@ -12,6 +12,7 @@
 //! optional: `System.loadLibrary` failing, a pattern this engine cannot compile, or a handle
 //! that was already released all mean "fall back to the Kotlin implementation", never "crash".
 
+pub mod contains;
 pub mod logline;
 pub mod regex;
 
@@ -100,6 +101,23 @@ pub fn state_count(handle: u64) -> u32 {
     match lookup(handle) {
         Some(compiled) => compiled.state_count() as u32,
         None => 0,
+    }
+}
+
+/// Largest JNI string (in UTF-16 code units) this crate copies in one call. Bigger inputs
+/// make the entry points answer "not available" so the Kotlin fallback runs; without a cap a
+/// huge window made Rust's allocator abort the process on OOM, which `catch_unwind` cannot see.
+const MAX_UNITS: usize = 4_000_000;
+
+/// Scratch larger than this is released after the call: a `Vec::clear()` keeps its capacity,
+/// so one huge request used to pin tens of MB per worker thread for the life of the process.
+const PINNED_UNITS: usize = 1 << 18;
+const PINNED_RECORDS: usize = 1 << 16;
+
+fn release_large<T>(buffer: &mut Vec<T>, limit: usize) {
+    if buffer.capacity() > limit {
+        buffer.clear();
+        buffer.shrink_to(limit);
     }
 }
 
@@ -216,12 +234,25 @@ fn read_utf16(env: &mut JNIEnv, text: &JString, out: &mut Vec<u16>) -> bool {
 
         let length = length as usize;
 
+        if length > MAX_UNITS {
+            // Too large to copy safely: the caller falls back to the Kotlin path
+            return false;
+        }
+
         out.clear();
         out.resize(length, 0);
 
         if length > 0 {
             get_region(raw, string, 0, length as jsize, out.as_mut_ptr());
         }
+    }
+
+    // GetStringRegion has no return value: a failure (a pending OutOfMemoryError) leaves
+    // `out` full of zeros, and scanning zeros would answer "no match" as if it succeeded.
+    // A pending exception means the copy did not happen, so report unreadable instead.
+    if env.exception_check().unwrap_or(true) {
+        let _ = env.exception_clear();
+        return false;
     }
 
     true
@@ -286,7 +317,11 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeMat
                 return -1;
             }
 
-            match matches_units(handle as u64, &units) {
+            let outcome = matches_units(handle as u64, &units);
+
+            release_large(&mut units, PINNED_UNITS);
+
+            match outcome {
                 None => -1,
                 Some(Outcome::Matched) => 1,
                 Some(Outcome::NoMatch) => 0,
@@ -316,7 +351,11 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
                 return None;
             }
 
-            scan_units(handle as u64, &units)
+            let scan = scan_units(handle as u64, &units);
+
+            release_large(&mut units, PINNED_UNITS);
+
+            scan
         });
 
         let scan = match scan {
@@ -380,15 +419,74 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePar
 
             let array = match env.new_long_array(records.len() as jsize) {
                 Ok(array) => array,
-                Err(_) => return std::ptr::null_mut(),
+                Err(_) => {
+                    release_large(&mut records, PINNED_RECORDS);
+                    return std::ptr::null_mut();
+                }
             };
 
             if env.set_long_array_region(&array, 0, &records).is_err() {
+                release_large(&mut records, PINNED_RECORDS);
                 return std::ptr::null_mut();
             }
 
+            release_large(&mut records, PINNED_RECORDS);
+
             array.into_raw()
         })
+    })
+}
+
+/// `LogFoxNative.nativeScanContains(text: String, needle: String, ignoreCase: Boolean): IntArray?`
+///
+/// Indices of the lines of `text` (split like a Kotlin list joined with '\n', see
+/// [`logline::lines_keep_trailing`]) whose text contains `needle`, in one call. Packed as
+/// `[count, ...indices]`; null when the strings cannot be read (the caller falls back).
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeScanContains<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+    needle: JString<'local>,
+    ignore_case: jboolean,
+) -> jintArray {
+    guarded(std::ptr::null_mut(), || {
+        let mut needle_units: Vec<u16> = Vec::new();
+
+        if !read_utf16(&mut env, &needle, &mut needle_units) || needle_units.is_empty() {
+            return std::ptr::null_mut();
+        }
+
+        let matched = UNITS.with(|units| {
+            let mut units = units.borrow_mut();
+
+            if !read_utf16(&mut env, &text, &mut units) {
+                return None;
+            }
+
+            let mut matched: Vec<jint> = Vec::new();
+
+            for (index, line) in logline::lines_keep_trailing(&units).enumerate() {
+                if contains::contains_units(line, &needle_units, ignore_case != 0) {
+                    matched.push(index as jint);
+                }
+            }
+
+            release_large(&mut units, PINNED_UNITS);
+
+            Some(matched)
+        });
+
+        let matched = match matched {
+            Some(matched) => matched,
+            None => return std::ptr::null_mut(),
+        };
+
+        let mut values: Vec<jint> = Vec::with_capacity(matched.len() + 1);
+        values.push(matched.len() as jint);
+        values.extend_from_slice(&matched);
+
+        new_int_array(&mut env, &values)
     })
 }
 
@@ -403,6 +501,62 @@ fn fill_records(env: &mut JNIEnv, text: &JString, out: &mut Vec<i64>) -> bool {
 
         logline::parse_lines_into(&units, out);
 
+        release_large(&mut units, PINNED_UNITS);
+
         true
     })
+}
+
+#[cfg(test)]
+mod contains_scan_tests {
+    use crate::contains::contains_units;
+    use crate::logline::lines_keep_trailing;
+    use crate::regex::to_units;
+
+    fn scan(lines: &[&str], needle: &str, ignore_case: bool) -> Vec<usize> {
+        let joined = lines.join("\n");
+        let units = to_units(&joined);
+        let needle = to_units(needle);
+
+        lines_keep_trailing(&units)
+            .enumerate()
+            .filter(|(_, line)| contains_units(line, &needle, ignore_case))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn finds_lines_containing_the_needle() {
+        let lines = ["plain", "an ERROR here", "nothing", "error again", ""];
+
+        assert_eq!(scan(&lines, "error", true), vec![1, 3]);
+        assert_eq!(scan(&lines, "ERROR", false), vec![1]);
+        assert_eq!(scan(&lines, "ERROR", true), vec![1, 3]);
+        assert_eq!(scan(&lines, "zzz", true), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn empty_lines_and_trailing_empty_line_align_with_kotlin() {
+        // The joined text ends with '\n' when the last line is empty: the scanner has to see
+        // that empty last line, otherwise indices would drop it silently.
+        let lines = ["", "x", ""];
+
+        assert_eq!(scan(&lines, "x", false), vec![1]);
+
+        let single = [""];
+        assert_eq!(scan(&single, "x", false), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn case_insensitive_matching_follows_java_region_matches() {
+        let lines = ["stra\u{00df}e", "STRASSE", "\u{00df}"];
+
+        // 'ß' does not fold to an ASCII 's' in Java's 1:1 mapping
+        assert_eq!(scan(&lines, "s", true), Vec::<usize>::new());
+        assert_eq!(scan(&lines, "STRA", true), vec![1]);
+        // non-ASCII needle folded through the 1:1 uppercase table
+        assert_eq!(scan(&["\u{00c9}cole"], "\u{00e9}COLE", true), vec![0]);
+        // longer than the line, no match
+        assert_eq!(scan(&["ab"], "abc", true), Vec::<usize>::new());
+    }
 }

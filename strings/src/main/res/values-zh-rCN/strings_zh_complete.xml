@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="activity_chain_hop_crashes">☠ %1$d</string>
+    <string name="activity_chain_hop_errors">⚠ %1$d</string>
+    <string name="adb">ADB</string>
+    <string name="app_name">LogFox</string>
+    <string name="foxbin">foxbin</string>
+    <string name="monet">Monet</string>
+    <string name="pid">PID</string>
+    <string name="root">Root</string>
+    <string name="sensitive_line_preview">（仅保留该行的前 %1$d 个字符）</string>
+    <string name="shizuku">Shizuku</string>
+    <string name="telegram">Telegram</string>
+    <string name="tid">TID</string>
+    <string name="uid">UID</string>
+</resources>

@@ -479,6 +479,18 @@ public class VdMain {
         int rowPadding = rowStride - pixelStride * width;
         int paddedWidth = width + rowPadding / pixelStride;
 
+        // copyPixelsFromBuffer needs paddedWidth * height * 4 bytes; a plane whose last row is
+        // not padded returned a smaller buffer, the call threw RuntimeException inside the
+        // stream loop and one malformed frame tore down the whole live stream (closeFifo)
+        buffer.position(0);
+        long needed = (long) paddedWidth * height * 4L;
+        if ((long) buffer.remaining() < needed) {
+            System.out.println("CAPTURE_FAIL short-plane w=" + width + " h=" + height
+                    + " rs=" + rowStride + " ps=" + pixelStride
+                    + " have=" + buffer.remaining() + " need=" + needed);
+            return null;
+        }
+
         // copyPixelsFromBuffer is row-major and ignores row padding, so the bitmap is
         // created wide enough to absorb the padding and then cropped
         if (sc.padded == null || sc.paddedW != paddedWidth || sc.paddedH != height) {
@@ -489,7 +501,6 @@ public class VdMain {
         }
 
         Bitmap padded = sc.padded;
-        buffer.position(0);
         padded.copyPixelsFromBuffer(buffer);
 
         Bitmap cropped;
@@ -609,6 +620,15 @@ public class VdMain {
     static final class FdOutputStream extends OutputStream {
         private final FileDescriptor fd;
         private volatile boolean closed = false;
+        /**
+         * Guards the descriptor against close() racing an in-flight Os.write(). Closing the fd
+         * from another thread while a writer thread was between its `closed` check and the
+         * write syscall let the kernel reuse the descriptor number for the next Os.open of the
+         * FIFO, and the stale writer then wrote half a frame into the NEW FIFO: the reader saw
+         * a desynchronised length prefix and fell back to slow polling. Os.write is on a
+         * non-blocking fd so it returns immediately; holding this lock across it is cheap.
+         */
+        private final Object fdLock = new Object();
 
         FdOutputStream(FileDescriptor fd) {
             this.fd = fd;
@@ -641,7 +661,11 @@ public class VdMain {
                 }
 
                 try {
-                    int n = Os.write(fd, b, off, end - off);
+                    int n = 0;
+                    synchronized (fdLock) {
+                        if (closed) throw new IOException("fifo fd closed");
+                        n = Os.write(fd, b, off, end - off);
+                    }
                     if (n <= 0) {
                         // No progress: never spin on a full pipe
                         sleepBackoff();
@@ -684,9 +708,13 @@ public class VdMain {
                 if (closed) return;
                 closed = true;
             }
-            try {
-                Os.close(fd);
-            } catch (Throwable ignored) {
+            // Waits for an in-flight Os.write (which re-checks `closed` under the lock) before
+            // the descriptor number can be handed to a new Os.open
+            synchronized (fdLock) {
+                try {
+                    Os.close(fd);
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -893,7 +921,13 @@ public class VdMain {
 
     /** Hands the newest frame to the FIFO writer thread; never blocks on a full pipe. */
     static void writeFifoFrame(byte[] jpeg) {
-        if (jpeg == null || jpeg.length == 0 || jpeg.length > MAX_STREAM_FRAME_BYTES) return;
+        if (jpeg == null || jpeg.length == 0) return;
+        if (jpeg.length > MAX_STREAM_FRAME_BYTES) {
+            // Never silent: a frame over the reader's limit was dropped here without a trace,
+            // and the preview just skipped it
+            System.out.println("STREAM_FRAME_TOO_LARGE " + jpeg.length);
+            return;
+        }
         synchronized (FIFO_LOCK) {
             if (fifoOut == null) return;
         }
@@ -1036,7 +1070,13 @@ public class VdMain {
                     // ImageReader's 3 buffers never fill up, then short-wait instead of
                     // spinning at 1 ms
                     Image drop = acquire(reader);
-                    if (drop != null) drop.close();
+                    if (drop != null) {
+                        // Keep the cached frame fresh here too: this branch skipped cacheFrame,
+                        // so while the stream was visibly moving a one-shot capture (whose
+                        // fallback is the cached frame) returned a picture from seconds ago
+                        if (now - lastFrameAt >= CACHE_INTERVAL_MS) cacheFrame(drop);
+                        drop.close();
+                    }
                     Thread.sleep(STREAM_BACKOFF_SLEEP_MS);
                     continue;
                 }
@@ -1102,7 +1142,12 @@ public class VdMain {
                     }
                 }
             } catch (Throwable t) {
-                closeFifo();
+                // Only an IO failure of the FIFO itself justifies dropping it; a decode/encode
+                // failure of one frame (bad plane, OOM of a bitmap) used to close a healthy
+                // connection and cost the preview its live stream for the next reconnect
+                if (t instanceof IOException) {
+                    closeFifo();
+                }
                 System.out.println("STREAM_FAIL " + t);
                 try {
                     Thread.sleep(20);

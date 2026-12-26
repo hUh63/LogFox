@@ -57,8 +57,11 @@ internal class LogSnapshotScan private constructor(
     val levels: ByteArray,
     /** Id of each matched line (valid up to [matched]). */
     val ids: LongArray,
-    /** Ids of the first `sampleLimit` matched lines, for `search_and_stats`. */
-    val sampleIds: LongArray,
+    /**
+     * How many leading entries of [ids] `search_and_stats` may show (`of`'s `sampleLimit`).
+     * Carrying the limit instead of a copied LongArray saved one allocation + copy per call.
+     */
+    val sampleLimit: Int,
     /**
      * True when the scan stopped early (its deadline, the maximum number of lines or the
      * maximum number of matched rows). The numbers above then describe only what was scanned.
@@ -193,7 +196,6 @@ internal class LogSnapshotScan private constructor(
 
         private const val INITIAL_CAPACITY = 1024
 
-        private val EMPTY_IDS = LongArray(0)
 
         private val lock = Any()
 
@@ -382,14 +384,14 @@ internal class LogSnapshotScan private constructor(
                     }
                 }
 
-                if (spec.regex != null && position >= chunkEnd) {
+                if ((spec.regex != null || spec.contains != null) && position >= chunkEnd) {
                     val end = minOf(upperExclusive, position + BATCH_SCAN_CHUNK_LINES)
                     val found = spec.batchMatchIndices(lines, position, end)
 
                     if (found != null) {
                         chunkEnd = end
                         chunkCandidates = found
-                        chunkRest = spec.withoutRegex()
+                        chunkRest = spec.withoutBatched()
                         chunkCursor = 0
                     } else {
                         chunkEnd = upperExclusive
@@ -478,15 +480,18 @@ internal class LogSnapshotScan private constructor(
             // Copied: the 7 histogram counters are cheap, and a concurrent extension of the same
             // prefix must not change the numbers of a result that was already handed out
             levelCounts = levelCounts.copyOf(),
-            tags = tags,
-            packages = packages,
+            // Frozen like levelCounts: the prefix keeps being extended (this prefix is shared
+            // between calls) while the caller builds its response, so a live ConcurrentHashMap
+            // let top_tags count lines the frozen `total` never saw.
+            tags = HashMap(tags),
+            packages = HashMap(packages),
             errorLines = errors.toList(),
             times = times,
             levels = levels,
             ids = ids,
-            // A prefix of `ids`: the matched ids are already collected in buffer order, so a
-            // separate sample array was a second copy of the same numbers plus a write per match
-            sampleIds = if (sampleLimit <= 0) EMPTY_IDS else ids.copyOfRange(0, minOf(sampleLimit, matched)),
+            // The sample is a prefix of `ids`: the caller reads ids[0 until min(sampleLimit,
+            // matched)] instead of a second array being allocated and filled per call
+            sampleLimit = sampleLimit.coerceAtLeast(0),
             truncated = truncated,
         )
     }

@@ -19,6 +19,9 @@ private const val MAX_REPEAT = 64
  */
 private const val MAX_STATES = 10_000
 
+/** Deepest group nesting the recursive descent parser accepts (matches the Rust parser). */
+private const val MAX_NESTING_DEPTH = 64
+
 /**
  * Work one `containsMatchIn` call may do before the pattern is called too expensive.
  *
@@ -116,6 +119,14 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
      */
     private val nativeHandle = AtomicLong(LogFoxNative.compile(pattern, ignoreCase))
 
+    /**
+     * True when the native engine compiled this pattern: `LogFoxNative.available` alone is not
+     * enough (patterns with backreferences, a nesting this engine refuses or more than
+     * [MAX_STATES] states get handle 0), and callers used to build a whole joined text only to
+     * find out the handle was 0.
+     */
+    val hasNativeHandle: Boolean get() = nativeHandle.get() != 0L
+
     fun containsMatchIn(text: String): Boolean {
         val handle = nativeHandle.get()
 
@@ -160,33 +171,42 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
      * work budget as [containsMatchIn]) and returns the indices of the matching lines.
      *
      * Returns null when the batch path cannot be used and the caller must fall back to
-     * per-line [containsMatchIn]: the native handle is missing/released, a line contains
-     * '\n' (the joined text would be split into several lines and shift every index), or the
-     * last line is empty (the native splitter drops a trailing empty line, while a Kotlin
-     * list keeps it - so indices could not be trusted).
+     * per-line [containsMatchIn]: the native handle is missing/released, or a line contains
+     * '\n' (the joined text would be split into several lines and shift every index). A last
+     * line that is empty is fine: the native splitter treats a trailing newline as that empty
+     * line, exactly like a Kotlin list joined with '\n'.
      *
      * Throws [RegexBudgetExceededException] when a line hits [MAX_WORK_PER_MATCH], exactly like
      * [containsMatchIn] does for that line.
      */
     fun scanLines(lines: List<String>): IntArray? {
-        val handle = nativeHandle.get()
-
-        if (handle == 0L) return null
         if (lines.isEmpty()) return IntArray(0)
+        if (!hasNativeHandle) return null
 
-        val last = lines.size - 1
-        if (lines[last].isEmpty()) return null
-
-        for (index in 0..last) {
+        for (index in lines.indices) {
             if (lines[index].indexOf('\n') >= 0) return null
         }
 
         val text = buildString {
-            for (index in 0..last) {
+            for (index in lines.indices) {
                 if (index > 0) append('\n')
                 append(lines[index])
             }
         }
+
+        return scanLinesText(text)
+    }
+
+    /**
+     * Same as [scanLines] over lines that are already joined with '\n' (a trailing newline is
+     * an empty last line). The caller has checked that no line contains '\n' itself.
+     *
+     * Throws [RegexBudgetExceededException] when a line hits [MAX_WORK_PER_MATCH].
+     */
+    fun scanLinesText(text: String): IntArray? {
+        val handle = nativeHandle.get()
+
+        if (handle == 0L) return null
 
         val result = LogFoxNative.scanLines(handle, text) ?: return null
 
@@ -487,6 +507,9 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
 
         private var index = 0
 
+        /** Current group nesting, bounded by [MAX_NESTING_DEPTH] (see [atom]). */
+        private var depth = 0
+
         fun parse(): Int {
             if (peek() == '^') {
                 index++
@@ -574,6 +597,12 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
             val char = peek()
 
             if (char == '(') {
+                // The same bound as the Rust parser: a pattern nested deeper than this used to
+                // overflow the stack (StackOverflowError in Kotlin, abort in Rust) before any
+                // state limit could trigger.
+                if (depth >= MAX_NESTING_DEPTH) throw unsupported("nesting too deep")
+
+                depth++
                 index++
 
                 if (pattern.startsWith("?:", index)) {
@@ -587,6 +616,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
                 if (peek() != ')') throw unsupported("unbalanced (")
 
                 index++
+                depth--
 
                 return inner
             }

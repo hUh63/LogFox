@@ -8,9 +8,12 @@ import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
+import com.f0x1d.logfox.mcp.impl.batchMatchIndices
 import com.f0x1d.logfox.mcp.impl.LOG_TEXT_FORMAT_BUDGET_BYTES
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
+import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.longOrNull
 import com.f0x1d.logfox.mcp.impl.takeLastMatching
 import com.f0x1d.logfox.mcp.impl.takeMatchingFrom
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
@@ -195,14 +198,14 @@ class ReadLogsTool(
             )
         }
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
-        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val sinceId = params.longOrNull("since_id")
         val spec = params.toLogQuerySpec()
-        val compact = params.get("compact")?.let { runCatching { it.asBoolean }.getOrNull() } ?: false
+        val compact = params.booleanOrNull("compact")
         val waitMs = (params.intOrNull("wait_ms") ?: 0).coerceIn(0, MAX_WAIT_MS)
 
         // One line + context: what get_log_line used to be. Same snapshot, same formatting, so
         // keeping it here removes a tool without removing any capability.
-        val lineId = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
+        val lineId = params.longOrNull("id")
 
         if (lineId != null) {
             return readById(
@@ -518,6 +521,20 @@ class ReadLogsTool(
                     return@firstOrNull true
                 }
 
+                // Batch scan over the newly arrived window (limit = 1: only "is there a hit" is
+                // asked): one native call instead of one JNI crossing per line. Null keeps the
+                // per-line loop below (small window, JDK fast regex, missing library).
+                val candidates = spec.batchMatchIndices(lines, from, upperExclusive, limit = 1)
+
+                if (candidates != null) {
+                    if (candidates.isNotEmpty()) {
+                        windowStart = start
+                        return@firstOrNull true
+                    }
+
+                    return@firstOrNull false
+                }
+
                 var visited = 0
 
                 for (position in from until upperExclusive) {
@@ -618,13 +635,26 @@ class ReadLogsTool(
                     if (start >= batch.size) return@transform
 
                     val upperExclusive = minOf(batch.size, spec.upperBound(batch)).coerceAtLeast(start)
-                    var visited = 0
 
-                    for (position in start until upperExclusive) {
-                        if ((visited++ and 0x3FF) == 0) currentCoroutineContext().ensureActive()
+                    // Same batch path as search_logs / log_stats: the candidates already passed
+                    // the batched predicate and the remaining ones, so they are emitted as is.
+                    val candidates = spec.batchMatchIndices(batch, start, upperExclusive)
 
-                        val line = batch[position]
-                        if (spec.matches(line)) emit(line)
+                    if (candidates != null) {
+                        for (index in candidates.indices) {
+                            if ((index and 0x3FF) == 0) currentCoroutineContext().ensureActive()
+
+                            emit(batch[candidates[index]])
+                        }
+                    } else {
+                        var visited = 0
+
+                        for (position in start until upperExclusive) {
+                            if ((visited++ and 0x3FF) == 0) currentCoroutineContext().ensureActive()
+
+                            val line = batch[position]
+                            if (spec.matches(line)) emit(line)
+                        }
                     }
                 }
                 .take(count)

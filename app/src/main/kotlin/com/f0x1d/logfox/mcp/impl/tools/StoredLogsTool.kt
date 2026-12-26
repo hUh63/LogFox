@@ -318,7 +318,7 @@ class StoredLogsTool(
 
         // No range and no filter: the whole-file path stays exactly as it was
         if (filter == null && startLine == 0 && lineCount == 0) {
-            val text = readLimited(file, maxChars)
+            val (text, truncated) = readLimited(file, maxChars)
 
             return ToolResult.text(
                 text,
@@ -326,7 +326,7 @@ class StoredLogsTool(
                     addProperty("path", file.relativeTo(context.filesDir).path)
                     addProperty("size", file.length())
                     addProperty("modified", file.lastModified())
-                    addProperty("truncated", text.length >= maxChars)
+                    addProperty("truncated", truncated)
                 },
             )
         }
@@ -619,7 +619,7 @@ class StoredLogsTool(
 
                 try {
                     if (filter == null) {
-                        builder.append(readLimited(file, minOf(MAX_FILE_CHARS, remaining)))
+                        builder.append(readLimited(file, minOf(MAX_FILE_CHARS, remaining)).first)
                     } else {
                         // Same budget as the unfiltered dump: the file's matching lines only
                         val range = readLineRange(file, 0, 0, minOf(MAX_FILE_CHARS, remaining), filter)
@@ -649,7 +649,7 @@ class StoredLogsTool(
      * Reads at most [limit] characters so that huge logs can not blow up the heap
      * (files are still read through a small buffer).
      */
-    private fun readLimited(file: File, limit: Int): String = file.bufferedReader().use { reader ->
+    private fun readLimited(file: File, limit: Int): Pair<String, Boolean> = file.bufferedReader().use { reader ->
         // Size-aware: allocating a fixed 4M-char buffer for a 2 KB crash log, once per file,
         // was pure waste
         val capacity = minOf(limit.toLong(), (file.length() + 1).coerceAtLeast(1)).toInt()
@@ -668,7 +668,11 @@ class StoredLogsTool(
 
         val text = String(buffer, 0, total)
 
-        if (reader.read() >= 0) "$text\n[TRUNCATED at $capacity chars]\n" else text
+        // The real truncation answer: a file whose length is exactly `limit` chars was reported
+        // as truncated by `text.length >= maxChars`, making a paginating client fetch again
+        val truncated = reader.read() >= 0
+
+        (if (truncated) "$text\n[TRUNCATED at $capacity chars]\n" else text) to truncated
     }
 
     private companion object {

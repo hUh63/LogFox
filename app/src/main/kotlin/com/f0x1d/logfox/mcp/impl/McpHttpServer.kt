@@ -646,83 +646,73 @@ internal class McpHttpServer(
      * - [longPollSemaphore]: a call that sleeps waiting for device output instead of working.
      * - [requestSemaphore]: everything that actually runs a tool.
      */
-    private fun admissionSemaphore(request: HttpRequest): Semaphore? = when {
-        isMetaRequest(request) -> null
-        isLongPollRequest(request) -> longPollSemaphore
-        else -> requestSemaphore
+    private fun admissionSemaphore(request: HttpRequest): Semaphore? = when (classifyAdmission(request)) {
+        Admission.META -> null
+        Admission.LONG_POLL -> longPollSemaphore
+        Admission.REQUEST -> requestSemaphore
     }
 
-    private fun isMetaRequest(request: HttpRequest): Boolean {
-        if (request.method == METHOD_OPTIONS) return true
+    private enum class Admission { META, LONG_POLL, REQUEST }
+
+    /**
+     * Picks the budget for one non-streaming request.
+     *
+     * - [Admission.META]: only reads in-memory state (`/health`, `/tools`, `initialize`,
+     *   `tools/list`), admitted without a permit so a busy tool budget cannot make the server
+     *   look down.
+     * - [Admission.LONG_POLL]: a `read_logs` call that sleeps waiting for device output.
+     * - [Admission.REQUEST]: everything that actually runs work, including `/filters` (it runs
+     *   the `server_info` tool, which reads preferences and waits for the filters database).
+     *
+     * The JSON-RPC verdict is taken from the parsed method, never from a substring of the body:
+     * Gson accepts `"tools\/call"` or `"tools/c\u0061ll"` as the same method name, so a
+     * substring test let a client skip the request budget (or the long-poll budget) by writing
+     * an escape in the method. A body that does not parse is treated as real work (fail closed);
+     * it is answered with a parse error right after admission anyway.
+     */
+    private fun classifyAdmission(request: HttpRequest): Admission {
+        if (request.method == METHOD_OPTIONS) return Admission.META
 
         val path = request.path
 
-        if (path == "/health" || path == "/help" || path == "/" || path == "/tools" || path == "/filters") {
-            return true
-        }
+        if (path == "/health" || path == "/help" || path == "/" || path == "/tools") return Admission.META
 
         // POST /messages answers 202 at once and takes a permit of its own for the work
-        if (path == "/messages" || path == "/mcp/messages") return true
+        if (path == "/messages" || path == "/mcp/messages") return Admission.META
 
         if (path == "/mcp") {
-            if (request.method == "DELETE") return true
+            if (request.method == "DELETE") return Admission.META
+            if (request.method != "POST") return Admission.REQUEST
 
-            // JSON-RPC metadata: initialize / ping / tools/list / resources/list. Only a
-            // tools/call or a resources/read can run work, and both are recognised by the
-            // method name in the body - a false positive merely costs a permit.
-            if (request.method == "POST") {
-                val body = request.body
+            val json = parseJson(request.body) ?: return Admission.REQUEST
+            val method = json.stringOrNull("method")
 
-                return !body.contains(METHOD_TOOLS_CALL_QUOTED) &&
-                    !body.contains(METHOD_RESOURCES_READ_QUOTED)
-            }
+            if (method != METHOD_TOOLS_CALL && method != METHOD_RESOURCES_READ) return Admission.META
+            if (method == METHOD_RESOURCES_READ) return Admission.REQUEST
+
+            val params = json.objOrNull("params") ?: return Admission.REQUEST
+            val toolName = params.stringOrNull("name") ?: return Admission.REQUEST
+            val arguments = params.objOrNull("arguments") ?: JsonObject()
+
+            return if (isLongPollCall(toolName, arguments)) Admission.LONG_POLL else Admission.REQUEST
         }
 
-        return false
+        if (path.startsWith("/tools/") && path.endsWith("/call")) {
+            val toolName = path.removePrefix("/tools/").removeSuffix("/call")
+            val json = parseJson(request.body) ?: return Admission.REQUEST
+
+            return if (isLongPollCall(toolName, json)) Admission.LONG_POLL else Admission.REQUEST
+        }
+
+        return Admission.REQUEST
     }
 
     /**
      * A call that blocks on device output rather than working: `read_logs` with `wait_ms` +
      * `since_id` or `mode=live`. Only those move to the long-poll budget - a plain `read_logs`
      * snapshot is a normal request and keeps using the request budget.
-     *
-     * The verdict is taken from the parsed arguments instead of a substring of the body: any
-     * call whose text happened to contain `"live"` (a `search_logs` with `contains: "\"live\""`,
-     * a note body mentioning `wait_ms`) counted as a long poll and was refused by the 4-slot
-     * long-poll budget although it never sleeps.
      */
-    private fun isLongPollRequest(request: HttpRequest): Boolean {
-        val body = request.body
-
-        // Cheap pre-filter: without one of the two markers there is nothing to parse (this runs
-        // for every request, and most of them are /health or metadata)
-        if (!body.contains(LONG_WAIT_WAIT_MS_QUOTED) && !body.contains(LONG_WAIT_LIVE_QUOTED)) return false
-
-        val pathTool = if (request.path.startsWith("/tools/") && request.path.endsWith("/call")) {
-            request.path.removePrefix("/tools/").removeSuffix("/call")
-        } else {
-            null
-        }
-
-        val json = parseJson(body) ?: return false
-
-        val toolName: String
-        val arguments: JsonObject
-
-        if (pathTool != null) {
-            // POST /tools/<name>/call: the body *is* the argument object
-            toolName = pathTool
-            arguments = json
-        } else {
-            // POST /mcp and POST /messages: JSON-RPC envelope, the tool is params.name
-            if (json.stringOrNull("method") != METHOD_TOOLS_CALL) return false
-
-            val params = json.objOrNull("params") ?: return false
-
-            toolName = params.stringOrNull("name") ?: return false
-            arguments = params.objOrNull("arguments") ?: JsonObject()
-        }
-
+    private fun isLongPollCall(toolName: String, arguments: JsonObject): Boolean {
         if (toolName != TOOL_READ_LOGS) return false
 
         // A tool that does not declare itself long-polling keeps its plain request budget
@@ -732,7 +722,7 @@ internal class McpHttpServer(
 
         // wait_ms alone is a plain read: only since_id + wait_ms blocks waiting for new lines
         val waitMs = arguments.intOrNull("wait_ms") ?: 0
-        val sinceId = arguments.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val sinceId = arguments.longOrNull("since_id")
 
         return waitMs > 0 && sinceId != null
     }
@@ -3742,6 +3732,7 @@ internal class McpHttpServer(
         fun readLine(deadlineAt: Long, socket: Socket?): String? {
             var line: ByteArrayOutputStream? = null
             var checked = 0
+            var pendingCarriageReturn = false
 
             while (true) {
                 if (position >= limit) {
@@ -3771,13 +3762,29 @@ internal class McpHttpServer(
                     return line?.toString("UTF-8") ?: ""
                 }
 
-                if (byte != '\r'.code) {
+                // Only the CR directly before the LF belongs to CRLF. Every CR used to be
+                // dropped, so a bare CR inside a header value reached the field validators as
+                // if it had never been there (RFC 9112 requires rejecting it).
+                if (pendingCarriageReturn) {
+                    pendingCarriageReturn = false
+
                     val buffer = line ?: ByteArrayOutputStream(LINE_INITIAL_BYTES).also { line = it }
 
                     if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
 
-                    buffer.write(byte)
+                    buffer.write('\r'.code)
                 }
+
+                if (byte == '\r'.code) {
+                    pendingCarriageReturn = true
+                    continue
+                }
+
+                val buffer = line ?: ByteArrayOutputStream(LINE_INITIAL_BYTES).also { line = it }
+
+                if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
+
+                buffer.write(byte)
             }
         }
 
@@ -4033,10 +4040,11 @@ internal class McpHttpServer(
 
                 if (!text.isJsonPrimitive) continue
 
-                val length = runCatching { text.asString.length }.getOrNull() ?: continue
-
-                // +50%: the escapes and the block wrapper
-                estimate += length + length / 2
+                // Escaped UTF-8 bytes, not UTF-16 chars: a CJK log line is 3 bytes per char
+                // (6 when escaped) and the old `length + length / 2` under-estimated it by half,
+                // making the buffer double its way up with full-array copies. The same cost
+                // function the log formatter budgets with already existed.
+                estimate += McpLogLine.jsonEscapedUtf8Length(text.asString)
             }
         }
 
@@ -5015,17 +5023,13 @@ internal class McpHttpServer(
         private val EXPORT_NAME = Regex("[A-Za-z0-9._-]+")
 
         /** Quoted JSON-RPC method names, used to tell metadata calls from real work. */
-        private const val METHOD_TOOLS_CALL_QUOTED = "\"tools/call\""
 
         /** `tools/list` / `GET /tools?detail=` levels. */
         private const val TOOLS_DETAIL_FULL = "full"
         private const val TOOLS_DETAIL_BRIEF = "brief"
         private const val TOOLS_DETAIL_NAMES = "names"
-        private const val METHOD_RESOURCES_READ_QUOTED = "\"resources/read\""
 
         /** Markers of a read_logs call that blocks waiting for output. */
-        private const val LONG_WAIT_WAIT_MS_QUOTED = "\"wait_ms\""
-        private const val LONG_WAIT_LIVE_QUOTED = "\"live\""
 
         private const val TOOL_READ_LOGS = "read_logs"
 

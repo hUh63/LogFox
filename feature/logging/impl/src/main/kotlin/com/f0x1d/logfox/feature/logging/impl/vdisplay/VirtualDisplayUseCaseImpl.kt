@@ -1371,8 +1371,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             } finally {
                 readerJob.cancel()
                 watchdogJob.cancel()
-                runCatching { input.close() }
+                // Destroying the process closes the pipe end, which is what wakes a reader
+                // blocked in read(): coroutine cancellation cannot interrupt a blocking
+                // syscall, and close() alone may not unblock a concurrent read. Joining the
+                // reader (bounded) gives the IO thread back before the next stream starts.
                 runCatching { process.destroy() }
+                runCatching { input.close() }
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(READER_JOIN_TIMEOUT_MS) { readerJob.join() }
+                }
             }
         } finally {
             // NonCancellable: when the caller cancels the flow the finally block runs in a
@@ -1399,7 +1406,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             ((header[2].toInt() and 0xFF) shl 8) or
             (header[3].toInt() and 0xFF)
 
-        if (length <= 0 || length > MAX_STREAM_FRAME_BYTES) return null
+        if (length <= 0 || length > MAX_STREAM_FRAME_BYTES) {
+            // Say why the stream is being treated as ended: a desynchronised length (an fd
+            // race or a torn frame) looked exactly like the host exiting
+            Timber.w("Virtual display stream frame out of range: length=%d", length)
+            return null
+        }
 
         val frame = ByteArray(length)
 
@@ -2924,6 +2936,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
          */
         const val STREAM_IDLE_TIMEOUT_MS = 5_000L
         const val STREAM_WATCHDOG_TICK_MS = 500L
+        const val READER_JOIN_TIMEOUT_MS = 250L
         const val MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024
 
         /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */

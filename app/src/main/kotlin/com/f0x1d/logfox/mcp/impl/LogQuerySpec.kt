@@ -2,7 +2,9 @@ package com.f0x1d.logfox.mcp.impl
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.mcp.impl.regex.RegexBudgetExceededException
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import com.f0x1d.logfox.mcp.impl.tools.firstIndexAfterTime
 import com.f0x1d.logfox.mcp.impl.tools.firstIndexAtOrAfter
 import com.f0x1d.logfox.mcp.impl.tools.resolveSince
@@ -97,6 +99,27 @@ internal class LogQuerySpec(
         tid = tid,
         uid = uid,
     )
+
+    /** A copy without the `contains` predicate (see [withoutRegex] and [withoutBatched]). */
+    fun withoutContains(): LogQuerySpec = LogQuerySpec(
+        level = level,
+        tag = tag,
+        contains = null,
+        regex = regex,
+        minLevel = minLevel,
+        fromTime = fromTime,
+        toTime = toTime,
+        packageName = packageName,
+        pid = pid,
+        tid = tid,
+        uid = uid,
+    )
+
+    /**
+     * A copy without the predicate a native batch scan already applied: `regex` when there is
+     * one, otherwise `contains`. Used for the candidate rows' remaining predicates.
+     */
+    fun withoutBatched(): LogQuerySpec = if (regex != null) withoutRegex() else withoutContains()
 
     /** Human-readable form for the first line of a tool result. */
     fun describe(): String {        if (isEmpty) return "all lines"
@@ -313,18 +336,43 @@ internal fun LogQuerySpec.upperBound(lines: List<LogLine>): Int =
 internal const val BATCH_SCAN_MIN_LINES: Int = 32
 
 /**
+ * Lines joined into one native call at most. A whole 100k-line window used to be concatenated
+ * into one string (plus its UTF-16 copy inside Rust): chunking bounds the native allocation and
+ * keeps a single huge window from pushing the copy over the engine's size limit.
+ */
+internal const val BATCH_SCAN_CHUNK_LINES: Int = 4096
+
+/**
+ * Joins the `content` of `lines[start until endExclusive]` with '\n', or null when one of them
+ * contains a '\n' itself (it could not be told apart from a separator after joining).
+ */
+private fun joinContents(lines: List<LogLine>, start: Int, endExclusive: Int): String? {
+    val builder = StringBuilder((endExclusive - start) * 64)
+
+    for (position in start until endExclusive) {
+        val content = lines[position].content
+
+        if (content.indexOf('\n') >= 0) return null
+
+        if (position > start) builder.append('\n')
+
+        builder.append(content)
+    }
+
+    return builder.toString()
+}
+
+/**
  * Absolute ascending indices of the lines in `[start, endExclusive)` that [spec] matches,
  * evaluated through the native batch regex engine when [spec] carries a linear regex.
  *
  * The native engine scans the whole window in one JNI call (one `String` copy instead of N)
- * and the remaining predicates are then applied only to the candidate lines. Returns null when
- * the batch path does not apply - no regex, a fast JDK pattern, the native library is missing,
- * a line contains '\n', a trailing empty line, or a window smaller than
- * [BATCH_SCAN_MIN_LINES] - and the caller keeps its per-line loop, so behaviour is identical
- * either way.
- *
- * @throws com.f0x1d.logfox.mcp.impl.regex.RegexBudgetExceededException when a line hits the
- * per-match work budget, exactly like the per-line `containsMatchIn` would.
+ * and the remaining predicates are then applied only to the candidate lines. A filter with only
+ * `contains` (no regex) takes the same path through the native substring scanner. Returns null
+ * when the batch path does not apply - no regex and no `contains`, a fast JDK pattern, the
+ * native library is missing, a line contains '\n', a window smaller than
+ * [BATCH_SCAN_MIN_LINES], or a chunk that hits the regex work budget - and the caller keeps
+ * its per-line loop, so behaviour is identical either way.
  */
 internal fun LogQuerySpec.batchMatchIndices(
     lines: List<LogLine>,
@@ -332,32 +380,76 @@ internal fun LogQuerySpec.batchMatchIndices(
     endExclusive: Int,
     limit: Int = Int.MAX_VALUE,
 ): IntArray? {
-    val compiled = regex ?: return null
-    if (!compiled.supportsBatchScan) return null
-
     val count = endExclusive - start
     if (count < BATCH_SCAN_MIN_LINES || limit <= 0) return null
 
-    val contents = ArrayList<String>(count)
-    for (position in start until endExclusive) contents.add(lines[position].content)
+    val compiled = regex
 
-    val matchedRelative = compiled.scanLineIndices(contents) ?: return null
+    if (compiled != null) {
+        if (!compiled.supportsBatchScan) return null
 
-    val rest = withoutRegex()
-    val capacity = minOf(matchedRelative.size, limit)
-    val result = IntArray(capacity)
-    var found = 0
-
-    for (relative in matchedRelative) {
-        val index = start + relative
-        if (!rest.matches(lines[index])) continue
-
-        result[found++] = index
-
-        if (found >= limit) break
+        return batchIndices(lines, start, endExclusive, limit, withoutRegex()) { text ->
+            compiled.scanLineText(text)
+        }
     }
 
-    return if (found == result.size) result else result.copyOf(found)
+    // `contains` without a regex: String.contains runs once per line in Kotlin; the native
+    // scanner answers the whole chunk in one call with the same Java folding rule.
+    val needle = contains
+    if (needle.isNullOrEmpty() || !LogFoxNative.available) return null
+
+    return batchIndices(lines, start, endExclusive, limit, withoutContains()) { text ->
+        LogFoxNative.scanContainsLines(text, needle, ignoreCase = true)
+    }
+}
+
+/**
+ * Runs `scan` over chunks of [lines] and keeps the indices that also pass [rest].
+ *
+ * `scan` returns the relative indices matched in the joined chunk text, throws
+ * [RegexBudgetExceededException] when a line hits the regex work budget, or returns null when
+ * the chunk cannot be scanned natively. Both latter cases fall back to the caller's per-line
+ * loop: a budget exception from a batch scan aborted the whole request even when the per-line
+ * loop would have stopped at `limit` before reaching the pathological line.
+ */
+private inline fun batchIndices(
+    lines: List<LogLine>,
+    start: Int,
+    endExclusive: Int,
+    limit: Int,
+    rest: LogQuerySpec,
+    scan: (String) -> IntArray?,
+): IntArray? {
+    val capacity = minOf(endExclusive - start, limit)
+    val result = IntArray(capacity)
+    var found = 0
+    var chunkStart = start
+
+    while (chunkStart < endExclusive && found < capacity) {
+        val chunkEnd = minOf(chunkStart + BATCH_SCAN_CHUNK_LINES, endExclusive)
+        val text = joinContents(lines, chunkStart, chunkEnd) ?: return null
+
+        val relative = try {
+            scan(text)
+        } catch (budget: RegexBudgetExceededException) {
+            return null
+        } ?: return null
+
+        for (offset in relative) {
+            val index = chunkStart + offset
+
+            if (index < chunkStart || index >= chunkEnd) continue
+            if (!rest.matches(lines[index])) continue
+
+            result[found++] = index
+
+            if (found >= capacity) break
+        }
+
+        chunkStart = chunkEnd
+    }
+
+    return if (found == capacity) result else result.copyOf(found)
 }
 
 /**

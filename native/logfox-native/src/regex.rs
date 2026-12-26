@@ -42,6 +42,11 @@ pub const MAX_WORK_PER_MATCH: u64 = 4_000_000;
 /// Steps between two budget checks (a power of two, it is used as a mask).
 const WORK_CHECK_EVERY: usize = 64;
 
+/// Deepest group nesting the recursive descent parser accepts. Deeper patterns are reported
+/// as unsupported (the Kotlin parser keeps its own behaviour) instead of overflowing the
+/// native stack, which a `panic`/SIGSEGV in an `extern "system"` function cannot survive.
+const MAX_NESTING_DEPTH: usize = 64;
+
 /// A pattern construct the linear engine cannot express, or a pattern too large to compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported(pub String);
@@ -143,7 +148,7 @@ impl Matcher {
 /// Kotlin's `Char.lowercaseChar()` uses. Full case folding (`to_lowercase` can expand to
 /// several characters) is deliberately not used: the NFA consumes one code unit per step.
 #[inline]
-fn lower_unit(code: u32) -> u32 {
+pub(crate) fn lower_unit(code: u32) -> u32 {
     if code < 128 {
         if (b'A' as u32..=b'Z' as u32).contains(&code) {
             code + 32
@@ -152,7 +157,16 @@ fn lower_unit(code: u32) -> u32 {
         }
     } else {
         match char::from_u32(code) {
-            Some(c) => c.to_lowercase().next().map(|l| l as u32).unwrap_or(code),
+            // Only a 1:1 mapping is the same thing as Java's Character.toLowerCase(char).
+            // Rust's full mapping expands a few code points to several characters; taking the
+            // first one of those produced verdicts the Kotlin engine can never reproduce.
+            Some(c) => {
+                let mut mapped = c.to_lowercase();
+                match (mapped.next(), mapped.next()) {
+                    (Some(first), None) => first as u32,
+                    _ => code,
+                }
+            }
             None => code,
         }
     }
@@ -160,7 +174,7 @@ fn lower_unit(code: u32) -> u32 {
 
 /// Simple (1:1) uppercase mapping, the counterpart of [`lower_unit`].
 #[inline]
-fn upper_unit(code: u32) -> u32 {
+pub(crate) fn upper_unit(code: u32) -> u32 {
     if code < 128 {
         if (b'a' as u32..=b'z' as u32).contains(&code) {
             code - 32
@@ -169,7 +183,16 @@ fn upper_unit(code: u32) -> u32 {
         }
     } else {
         match char::from_u32(code) {
-            Some(c) => c.to_uppercase().next().map(|u| u as u32).unwrap_or(code),
+            // See lower_unit: 'ß'.to_uppercase() is "SS" in Rust, while Java's
+            // Character.toUpperCase('ß') is 'ß' itself, so a full expansion must be ignored
+            // (taking its first char made 'ß' match an ASCII 'S' under ignore_case).
+            Some(c) => {
+                let mut mapped = c.to_uppercase();
+                match (mapped.next(), mapped.next()) {
+                    (Some(first), None) => first as u32,
+                    _ => code,
+                }
+            }
             None => code,
         }
     }
@@ -217,6 +240,7 @@ impl CompiledRegex {
             raw: Vec::new(),
             anchored_start: false,
             anchored_end: false,
+            depth: 0,
         };
 
         let start = parser.parse()?;
@@ -316,8 +340,13 @@ impl CompiledRegex {
         runner.execute(self, text)
     }
 
-    /// Scans every `\n`-separated line of `units` (the line split of `String.lines()`: a trailing
-    /// newline does not produce an extra line).
+    /// Scans every `\n`-separated line of `units`.
+    ///
+    /// The split matches a Kotlin list of lines joined with '\n' ([`crate::logline::lines_keep_trailing`]):
+    /// a trailing newline means the last line is the empty string (the joined text of
+    /// `["a", ""]` is `"a\n"`), and empty text is one empty line. The Kotlin caller used to
+    /// give up on a batch scan whenever the last line was empty because the plain splitter
+    /// dropped that line and every index after it would have been shifted.
     ///
     /// Returns the indices of the lines that match. The scan stops at the first line that
     /// exceeds the work budget, reporting it as [`ScanResult::budget_exceeded_at`].
@@ -325,7 +354,7 @@ impl CompiledRegex {
         let mut matched = Vec::new();
         let mut budget_exceeded_at = None;
 
-        for (index, line) in crate::logline::lines(units).enumerate() {
+        for (index, line) in crate::logline::lines_keep_trailing(units).enumerate() {
             match runner.execute(self, line) {
                 Outcome::Matched => matched.push(index as u32),
                 Outcome::NoMatch => {}
@@ -395,12 +424,14 @@ impl Runner {
             self.out_seeds.resize(states + 1, 0);
         }
 
+        // reserve(additional) guarantees len + additional, and len is 0 here, so
+        // reserve(states - capacity) was a no-op that left the push loop to reallocate.
         if self.current.capacity() < states {
-            self.current.reserve(states - self.current.capacity());
+            self.current.reserve_exact(states);
         }
 
         if self.next.capacity() < states {
-            self.next.reserve(states - self.next.capacity());
+            self.next.reserve_exact(states);
         }
     }
 
@@ -816,6 +847,8 @@ struct Parser<'a> {
 
     anchored_start: bool,
     anchored_end: bool,
+    /// Group nesting level currently being parsed (bounded by [`MAX_NESTING_DEPTH`]).
+    depth: usize,
 }
 
 fn is_digit(unit: u16) -> bool {
@@ -1020,6 +1053,11 @@ impl<'a> Parser<'a> {
         };
 
         if unit == b'(' as u16 {
+            if self.depth >= MAX_NESTING_DEPTH {
+                return Err(Unsupported::new("nesting too deep"));
+            }
+
+            self.depth += 1;
             self.index += 1;
 
             if self.starts_with("?:", self.index) {
@@ -1035,6 +1073,7 @@ impl<'a> Parser<'a> {
             }
 
             self.index += 1;
+            self.depth -= 1;
 
             return Ok(inner);
         }
@@ -1599,6 +1638,49 @@ mod tests {
         // "😀" is one Rust char but two UTF-16 code units, exactly like java.lang.Char
         assert!(matched("^..$", true, "😀"));
         assert!(!matched("^.$", true, "😀"));
+    }
+
+    #[test]
+    fn full_case_expansions_do_not_match_like_java() {
+        // Java's Character.toUpperCase(char) is a 1:1 table: 'ß' stays 'ß' and 'ﬁ' stays 'ﬁ',
+        // so an ASCII 'S'/'FI' must not match them under ignore_case (Rust's full mapping
+        // expands ß to "SS", which made the native engine disagree with the Kotlin one).
+        assert!(!matched("S", true, "ß"));
+        assert!(!matched("s", true, "ß"));
+        assert!(!matched("FI", true, "ﬁ"));
+        assert!(!matched("fi", true, "ﬁ"));
+        // ordinary ASCII and single-character Unicode folding still works
+        assert!(matched("error", true, "An ERROR here"));
+        assert!(matched("\u{00e9}", true, "\u{00c9}t\u{00e9}"));
+    }
+
+    #[test]
+    fn batch_scan_sees_a_trailing_empty_line() {
+        // The Kotlin caller joins a list of lines with '\n': ["a", ""] is "a\n" and
+        // [""] is "". A trailing newline therefore produces one more (empty) line.
+        let compiled = CompiledRegex::compile("^$", false).unwrap();
+        let mut runner = Runner::new();
+
+        let units = to_units("a\n");
+        assert_eq!(compiled.scan_lines(&units, &mut runner).matched, vec![1]);
+
+        let units = to_units("");
+        assert_eq!(compiled.scan_lines(&units, &mut runner).matched, vec![0]);
+
+        let units = to_units("a\n\nb");
+        assert_eq!(compiled.scan_lines(&units, &mut runner).matched, vec![1]);
+    }
+
+    #[test]
+    fn deep_group_nesting_is_rejected_instead_of_overflowing_the_stack() {
+        let depth = 400;
+        let pattern = format!("{}a{}", "(".repeat(depth), ")".repeat(depth));
+
+        assert!(CompiledRegex::compile(&pattern, false).is_err());
+
+        // just under the limit still compiles and matches
+        let shallow = format!("{}a{}", "(".repeat(16), ")".repeat(16));
+        assert!(CompiledRegex::compile(&shallow, false).is_ok());
     }
 
     #[test]

@@ -265,14 +265,15 @@ internal class LogsViewStateMapper @Inject constructor(
         /**
          * True when every row would format to the same text it did in the previous pass.
          *
-         * `textSize` and `logsExpanded` are deliberately not part of this: neither affects
-         * `displayText` (see [LogLine.formatOriginal] and [Visibility.highlight]), only the
-         * `textSize` / `expanded` fields of [LogLineItem]. Changing them goes through the
-         * per-row flag pass, reusing every cached `displayText` instance.
+         * The whole [FormatKey] is compared, not only `showLogValues`: the key also carries the
+         * highlight inputs (query / case / mode), and relying on the visibility identity to
+         * change whenever those change is an implicit contract - a future value-equal
+         * visibility cache would silently keep stale highlights. `textSize` and `logsExpanded`
+         * are deliberately not part of this: neither affects `displayText`, only the
+         * `textSize` / `expanded` fields of [LogLineItem], and changing them goes through the
+         * per-row flag pass.
          */
-        fun sameFormat(state: LogsState): Boolean =
-            (formatKey.showLogValues === state.showLogValues ||
-                formatKey.showLogValues == state.showLogValues)
+        fun sameFormat(formatKey: FormatKey): Boolean = this.formatKey == formatKey
     }
 
     private val itemCache = ConcurrentHashMap<Long, CacheEntry>(512)
@@ -298,16 +299,20 @@ internal class LogsViewStateMapper @Inject constructor(
         // flags (selection, expansion, text size) are *not* part of this: a change to them is
         // applied by the cheap per-row pass below (LogRows.mapChanged) instead of re-running the
         // whole filter chain or re-formatting any line.
-        val base = if (prev != null &&
-            prev.visibility === currentVisibility &&
-            prev.sameFormat(state)
-        ) {
+        // Computed once: it is both the comparison key for `base` and the key the pass uses
+        val nextFormatKey = if (prev != null && prev.visibility === currentVisibility) {
+            formatKeyOf(state, currentVisibility)
+        } else {
+            null
+        }
+
+        val base = if (prev != null && nextFormatKey != null && prev.sameFormat(nextFormatKey)) {
             prev
         } else {
             null
         }
 
-        val formatKey = if (base != null) base.formatKey else formatKeyOf(state, currentVisibility)
+        val formatKey = nextFormatKey ?: formatKeyOf(state, currentVisibility)
 
         val sameSelection = base != null &&
             base.selectedIds === state.selectedIds &&
@@ -467,7 +472,12 @@ internal class LogsViewStateMapper @Inject constructor(
         // Ids only increase inside a session, so dropping everything below the first visible id is
         // enough - and it allocates nothing, unlike the old build-a-set-then-retainAll sweep that
         // walked the whole cache.
-        val cacheLimit = input.size + CACHE_SLACK
+        // The buffer's default display limit is unlimited, so `input.size + CACHE_SLACK` grew
+        // with the session and the cache kept one formatted copy (displayText) of every line
+        // ever mapped - roughly a second copy of the whole log text. The bound is capped now;
+        // past it only the newest entries (the rows the user is looking at) are kept, which is
+        // also what the incremental pass touches.
+        val cacheLimit = minOf(input.size + CACHE_SLACK, CACHE_MAX_ENTRIES)
 
         if (itemCache.size > cacheLimit) {
             val oldestVisible = rows.firstLineId()
@@ -478,8 +488,19 @@ internal class LogsViewStateMapper @Inject constructor(
                 itemCache.clear()
             } else {
                 itemCache.keys.removeAll { it < oldestVisible }
-                // Ids restart from 0 after a clear, leaving entries above the new head behind
-                if (itemCache.size > cacheLimit) itemCache.clear()
+
+                if (itemCache.size > cacheLimit) {
+                    // Ids strictly increase inside a buffer, so the newest `cacheLimit` rows are
+                    // exactly the ones whose ids are at least the id at that position
+                    if (rows.size > cacheLimit) {
+                        val cutoff = rows[rows.size - cacheLimit].logLineId
+
+                        itemCache.keys.removeAll { it < cutoff }
+                    }
+
+                    // Ids restart from 0 after a clear, leaving entries above the new head behind
+                    if (itemCache.size > cacheLimit) itemCache.clear()
+                }
             }
         }
 
@@ -703,3 +724,6 @@ private const val TAG_CONTENT_SEPARATOR_LENGTH = 2
 
 /** Entries the item cache may hold on top of the buffered lines before it is swept. */
 private const val CACHE_SLACK = 1_024
+
+/** Hard cap on cached [LogLineItem]s (see the sweep in [LogsViewStateMapper.map]). */
+private const val CACHE_MAX_ENTRIES = 32_768

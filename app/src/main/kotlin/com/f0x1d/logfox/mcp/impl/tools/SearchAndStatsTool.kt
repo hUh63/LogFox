@@ -197,8 +197,10 @@ class SearchAndStatsTool(
 
             // The sample ids are a prefix of the scan's matched ids, so each sample line is looked
             // up with one binary search instead of being collected during the scan
-            for (id in scan.sampleIds) {
-                val line = lines.getOrNull(lines.indexOfLogId(id)) ?: continue
+            val sampleCount = minOf(scan.sampleLimit, scan.matched)
+
+            for (sampleIndex in 0 until sampleCount) {
+                val line = lines.getOrNull(lines.indexOfLogId(scan.ids[sampleIndex])) ?: continue
 
                 if (sample.isNotEmpty()) sample.append('\n')
 
@@ -219,7 +221,7 @@ class SearchAndStatsTool(
                 packages = topEntries(scan.packages, topLimit),
                 errors = if (errorLimit == 0) emptyList() else scan.errorLines.takeLast(errorLimit),
                 sample = sample.toString(),
-                sampleTruncated = scan.matched > scan.sampleIds.size,
+                sampleTruncated = scan.matched > sampleCount,
                 truncated = scan.truncated,
             )
         }

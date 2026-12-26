@@ -70,7 +70,12 @@ class CompiledLogQuery private constructor(
 
     /** True when [logLine] passes the query (already accounting for the inverted mode). */
     fun matches(logLine: LogLine): Boolean {
-        val pattern = query ?: return true
+        // An empty string is "no query", exactly like null: `hasQuery` and `highlight` already
+        // treated it that way, while this function only checked null. With INVERT or REGEX + an
+        // empty query `contains("")` is true for every line and got negated - the list emptied
+        // itself as soon as an invert/regex mode was toggled after clearing the search, and
+        // copy/export saw zero lines.
+        val pattern = query?.takeIf { it.isNotEmpty() } ?: return true
 
         val matched = if (mode == LogSearchMode.REGEX && regex != null) {
             // Bound the text handed to the engine: a single merged dump line can be tens of
@@ -139,20 +144,42 @@ class CompiledLogQuery private constructor(
     }
 
     companion object {
+        /**
+         * How many compiled queries are kept. The list mapper builds one per visibility change,
+         * the reducer one per refresh tick for copy/export/selection (visibleLineMatcher()), so
+         * without a cache every tick compiled the regex again and ran the structural
+         * expensive-pattern scan (which allocates a deque) on the main thread.
+         */
+        private const val CACHE_SIZE = 16
+
+        private data class CacheKey(
+            val mode: LogSearchMode,
+            val query: String?,
+            val caseSensitive: Boolean,
+        )
+
+        private val cache = object : LinkedHashMap<CacheKey, CompiledLogQuery>(CACHE_SIZE, 0.75f, true) {}
+
+        @Synchronized
         fun of(mode: LogSearchMode, query: String?, caseSensitive: Boolean): CompiledLogQuery {
+            val normalized = query?.takeIf { it.isNotEmpty() }
+            val key = CacheKey(mode, normalized, caseSensitive)
+
+            cache[key]?.let { return it }
+
             var compiled: Regex? = null
             var invalid = false
             var expensive = false
 
-            if (query != null && mode == LogSearchMode.REGEX) {
+            if (normalized != null && mode == LogSearchMode.REGEX) {
                 // A user-typed pattern runs against every buffered line on every tick. Refuse
                 // to compile exponential shapes and cap the length; an unused regex cannot be
                 // interrupted by cancelling the coroutine.
-                if (isExpensiveRegex(query)) {
+                if (isExpensiveRegex(normalized)) {
                     expensive = true
                 } else {
                     val result = runCatching {
-                        Regex(query, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
+                        Regex(normalized, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
                     }
 
                     compiled = result.getOrNull()
@@ -161,14 +188,27 @@ class CompiledLogQuery private constructor(
                 }
             }
 
-            return CompiledLogQuery(
+            val created = CompiledLogQuery(
                 mode = mode,
-                query = query,
+                query = normalized,
                 caseSensitive = caseSensitive,
                 regex = compiled,
                 invalidRegex = invalid,
                 expensiveFallback = expensive,
             )
+
+            if (cache.size >= CACHE_SIZE) {
+                val oldest = cache.entries.iterator()
+
+                if (oldest.hasNext()) {
+                    oldest.next()
+                    oldest.remove()
+                }
+            }
+
+            cache[key] = created
+
+            return created
         }
     }
 }

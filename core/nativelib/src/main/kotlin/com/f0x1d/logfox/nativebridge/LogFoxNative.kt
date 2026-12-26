@@ -112,6 +112,9 @@ object LogFoxNative {
     /** Flat records of [PARSE_STRIDE] longs per line, or null when the call failed. */
     private external fun nativeParseLines(text: String): LongArray?
 
+    /** `[count, ...matchedLineIndices]` of the lines of `text` containing `needle`, or null. */
+    private external fun nativeScanContains(text: String, needle: String, ignoreCase: Boolean): IntArray?
+
     // ---- high level ------------------------------------------------------------------------
 
     /** Number of `long`s one parsed line occupies in the array [nativeParseLines] returns. */
@@ -172,8 +175,9 @@ object LogFoxNative {
     }
 
     /**
-     * Scans every `\n`-separated line of [text] (lines joined with `\n`, no trailing newline of
-     * its own) and returns the lines that matched, in one call.
+     * Scans every `\n`-separated line of [text] and returns the lines that matched, in one
+     * call. The split matches a Kotlin list of lines joined with `\n`: a trailing newline is
+     * the empty last line, and empty text is one empty line.
      *
      * null means the handle is unknown or the engine is unavailable.
      */
@@ -188,10 +192,8 @@ object LogFoxNative {
 
         if (packed.size < 4) return null
 
-        val status = packed[0]
-
-        if (status == STATUS_INVALID_HANDLE) return null
-
+        // The native side reports an unknown handle as null, never as a status code inside the
+        // array; only status 0 (ok) and 1 (budget exceeded) can appear here.
         val count = packed[2].coerceAtLeast(0).coerceAtMost(packed.size - 4)
         val matched = IntArray(count) { index -> packed[4 + index] }
 
@@ -200,6 +202,31 @@ object LogFoxNative {
             matchedLines = matched,
             budgetExceededLine = packed[3],
         )
+    }
+
+    /**
+     * Indices of the lines of [text] that contain [needle], in one native call, using the same
+     * verdict as `String.contains(needle, ignoreCase)` (Java's 1:1 uppercase/lowercase folding,
+     * so `ß` does not match an ASCII `s`).
+     *
+     * The line split matches [scanLines]. Returns null when the engine is unavailable, the
+     * needle is empty, the text is too large or the call failed: the caller keeps its per-line
+     * loop and the answer is the same.
+     */
+    fun scanContainsLines(text: String, needle: String, ignoreCase: Boolean): IntArray? {
+        if (!available || needle.isEmpty()) return null
+
+        val packed = try {
+            nativeScanContains(text, needle, ignoreCase)
+        } catch (error: Throwable) {
+            null
+        } ?: return null
+
+        if (packed.isEmpty()) return null
+
+        val count = packed[0].coerceAtLeast(0).coerceAtMost(packed.size - 1)
+
+        return if (count == 0) IntArray(0) else packed.copyOfRange(1, 1 + count)
     }
 
     /**
@@ -262,6 +289,4 @@ object LogFoxNative {
             contentLength = records[base + 11].toInt(),
         )
     }
-
-    private const val STATUS_INVALID_HANDLE = 2
 }

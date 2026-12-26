@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.os.SystemClock
@@ -126,6 +127,15 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
      * a new host may be a different jar.
      */
     private var streamRetryDelayMs = STREAM_RETRY_MS
+
+    /**
+     * Delay before reopening a stream that delivered frames and then ended.
+     *
+     * A stream that died right after its first frame (FIFO drop, host restarting) used to be
+     * reopened every 800 ms: a privileged `sh` process + FIFO close/open every second. The
+     * delay doubles while the deaths are immediate and resets after a healthy run.
+     */
+    private var streamRestartDelayMs = STREAM_RESTART_DELAY_MS
 
     /**
      * Whether the display is known to be running.
@@ -509,12 +519,15 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 ): Boolean {
                     if (first == null) return false
 
-                    dragHandledByFling = true
-
                     val from = toDisplayPoint(first.x, first.y)
                     val to = toDisplayPoint(second.x, second.y)
 
+                    // A fling that starts or ends in the letterbox band injects nothing: marking
+                    // it handled anyway swallowed the tap that followed (the gesture neither
+                    // scrolled nor clicked)
                     if (from[0] < 0 || to[0] < 0) return false
+
+                    dragHandledByFling = true
 
                     lifecycleScope.launch {
                         runCatching {
@@ -611,6 +624,31 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                                     }
                                 }
                             }
+                        } else if (SystemClock.elapsedRealtime() - dragStartAt >= LONG_PRESS_MS) {
+                            // A finger that stayed put is a long press (context menu, selection):
+                            // it used to do nothing at all. A stationary swipe with the press
+                            // duration is how long-press is injected on a virtual display.
+                            dragged = true
+
+                            val point = toDisplayPoint(event.x, event.y)
+
+                            if (point[0] >= 0 && point[1] >= 0) {
+                                val duration = (SystemClock.elapsedRealtime() - dragStartAt)
+                                    .coerceIn(LONG_PRESS_MS, 3_000L)
+                                    .toInt()
+
+                                lifecycleScope.launch {
+                                    runCatching {
+                                        virtualDisplayUseCase.swipe(
+                                            point[0],
+                                            point[1],
+                                            point[0],
+                                            point[1],
+                                            duration,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -651,8 +689,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         if (frameX < 0f || frameY < 0f || frameX > width || frameY > height) return intArrayOf(-1, -1)
 
-        val targetWidth = displayWidth.takeIf { it > 0 } ?: width
-        val targetHeight = displayHeight.takeIf { it > 0 } ?: height
+        val targetWidth = displayWidth
+        val targetHeight = displayHeight
+
+        // Without the real geometry a frame pixel cannot be mapped to a display pixel: the
+        // frame is at most 720 px wide while the display is usually 1080x2400, so using the
+        // frame size injected taps at ~2/3 of the intended position. Wait for the state probe
+        // (started on the first frame) instead of injecting a wrong click.
+        if (targetWidth <= 0 || targetHeight <= 0) {
+            scheduleGeometryRefresh()
+            return intArrayOf(-1, -1)
+        }
 
         return intArrayOf(
             (frameX * targetWidth / width).toInt().coerceIn(0, targetWidth - 1),
@@ -683,6 +730,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 if (allowStream) {
                     var streamedFrames = 0
                     streamActive = false
+                    val streamStartedAt = SystemClock.elapsedRealtime()
 
                     runCatching {
                         // The decoder is slower than the host on a busy screen: keep only the
@@ -701,7 +749,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     if (streamedFrames > 0) {
                         streamUnsupported = false
                         streamRetryDelayMs = STREAM_RETRY_MS
-                        delay(STREAM_RESTART_DELAY_MS)
+
+                        if (SystemClock.elapsedRealtime() - streamStartedAt >= STREAM_HEALTHY_MS) {
+                            streamRestartDelayMs = STREAM_RESTART_DELAY_MS
+                        }
+
+                        delay(streamRestartDelayMs)
+                        streamRestartDelayMs =
+                            (streamRestartDelayMs * 2).coerceAtMost(STREAM_MAX_RESTART_DELAY_MS)
                         continue
                     }
 
@@ -939,8 +994,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             )
 
             if (decoded != null && decoded.config == Bitmap.Config.ARGB_8888) {
+                val replaced = decodeBuffers[slot]
                 decodeBuffers[slot] = decoded
                 decodeBufferIndex = 1 - slot
+
+                // A geometry change (or a decode that could not reuse inBitmap) returns a new
+                // bitmap: the slot's old one used to be dropped for the GC while it is an
+                // 8 MB full-screen allocation. Recycle it unless the ImageView still draws it.
+                val shown = (binding.previewImage.drawable as? BitmapDrawable)?.bitmap
+                if (replaced != null && replaced !== decoded && replaced !== shown && !replaced.isRecycled) {
+                    replaced.recycle()
+                }
             }
 
             decoded
@@ -1033,6 +1097,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         // A (re)started display is a new host process: it may be the adaptive jar, so do not
         // keep the backoff a previous, non-streaming host earned
         streamRetryDelayMs = STREAM_RETRY_MS
+        streamRestartDelayMs = STREAM_RESTART_DELAY_MS
+        displayWidth = 0
+        displayHeight = 0
+        binding.placeholderButton.isEnabled = true
         hasFrame = false
         lastGeometryRefreshAt = 0L
         lastStatusSignature = ""
@@ -1062,6 +1130,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         streamActive = false
         streamUnsupported = false
         streamRetryDelayMs = STREAM_RETRY_MS
+        streamRestartDelayMs = STREAM_RESTART_DELAY_MS
+        binding.placeholderButton.isEnabled = true
 
         if (!fromLoop) {
             // Cancelled only; the reference stays so a later startCaptureLoop() can join its
@@ -1174,12 +1244,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private fun restartDisplay() {
         binding.statusText.text = getString(Strings.virtual_display_restarting)
 
+        // Same state as stopDisplay: while restart is suspended in stop()+start() a refresh or
+        // placeholder tap used to call startCaptureLoop(), notice no running display and call
+        // onDisplayStopped(), whose sessionGeneration++ invalidated the restart result - the
+        // page stayed on "not running" although the new display had just come up
+        displayState = DISPLAY_STOPPING
+        starting = true
         sessionGeneration++
         syncJob?.cancel()
         startJob?.cancel()
         geometryJob?.cancel()
-        starting = false
-        binding.placeholderButton.isEnabled = true
+        binding.placeholderButton.isEnabled = false
         runCatching { recorder.cancel() }
 
         captureJob?.cancel()
@@ -1189,7 +1264,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         lifecycleScope.launch {
             when (val result = safely { virtualDisplayUseCase.restart() }.getOrNull()) {
                 is VirtualDisplayUseCase.Result.Ready -> {
+                    // A newer capture/stop owns the state once the generation moved on
                     if (!isSessionCurrent(generation)) return@launch
+                    starting = false
                     val confirmed = withContext(Dispatchers.IO) {
                         runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                     }
@@ -1199,18 +1276,21 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                 is VirtualDisplayUseCase.Result.Failed -> {
                     if (!isSessionCurrent(generation)) return@launch
+                    starting = false
                     onDisplayStopped()
                     toast(getString(Strings.virtual_display_failed, result.message))
                 }
 
                 is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
                     if (!isSessionCurrent(generation)) return@launch
+                    starting = false
                     onDisplayStopped()
                     toast(getString(Strings.virtual_display_shizuku_unavailable))
                 }
 
                 null -> {
                     if (!isSessionCurrent(generation)) return@launch
+                    starting = false
                     onDisplayStopped()
                     toast(getString(Strings.virtual_display_failed, "unknown"))
                 }
@@ -1818,6 +1898,15 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         const val DISPLAY_STOP_CONFIRM_DELAY_MS = 250L
         const val CAPTURE_FAIL_RETRY_MS = 1_500L
         const val STREAM_RESTART_DELAY_MS = 800L
+
+        /** A stream that stayed alive this long counts as healthy and resets the restart delay. */
+        const val STREAM_HEALTHY_MS = 10_000L
+
+        /** Ceiling of the restart delay after a stream keeps dying right after its first frame. */
+        const val STREAM_MAX_RESTART_DELAY_MS = 15_000L
+
+        /** Press duration from which a stationary touch is injected as a long press. */
+        const val LONG_PRESS_MS = 450L
 
         /** How long polling runs before the live stream is attempted again. */
         const val STREAM_RETRY_MS = 15_000L

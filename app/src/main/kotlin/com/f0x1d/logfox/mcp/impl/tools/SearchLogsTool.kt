@@ -255,7 +255,7 @@ class SearchLogsTool(
             // against the remaining predicates, instead of one JNI match call per line.
             // Null (fast JDK pattern, missing library, small window) keeps the per-line path.
             val candidates = spec.batchMatchIndices(lines, lower, upperExclusive)
-            val candidateRest = if (candidates != null) spec.withoutRegex() else null
+            val candidateRest = if (candidates != null) spec.withoutBatched() else null
             var candidateCursor = 0
 
             for (position in lower until upperExclusive) {
@@ -359,7 +359,8 @@ class SearchLogsTool(
                 }
             }
 
-            val scanned = lines.size - start
+            // What was actually visited: the time window bounds the scan, not `start`
+            val scanned = (upperExclusive - lower).coerceAtLeast(0)
             // `returned` counts the rows actually present in text, matching `returned` to text.
             val returned = if (picked != null) emittedContext else returnedMatches
 

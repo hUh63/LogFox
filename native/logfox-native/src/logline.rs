@@ -398,6 +398,57 @@ impl<'a> Iterator for Lines<'a> {
     }
 }
 
+/// Iterates the lines of a buffer the way a Kotlin list of lines joined with '\n' reads
+/// back: always at least one line, and a trailing newline produces a final empty line
+/// (`"a\n"` is `["a", ""]`, `""` is `[""]`). The MCP batch scanners use this so their
+/// line indices line up with the `List<String>` the Kotlin caller joined.
+pub fn lines_keep_trailing(units: &[u16]) -> LinesKeepTrailing<'_> {
+    LinesKeepTrailing {
+        units,
+        start: 0,
+        done: false,
+    }
+}
+
+pub struct LinesKeepTrailing<'a> {
+    units: &'a [u16],
+    start: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for LinesKeepTrailing<'a> {
+    type Item = &'a [u16];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+
+        let units = self.units;
+
+        if self.start > units.len() {
+            self.done = true;
+            return None;
+        }
+
+        match units[self.start..].iter().position(|unit| *unit == b'\n' as u16) {
+            Some(offset) => {
+                let line = &units[self.start..self.start + offset];
+
+                self.start += offset + 1;
+
+                Some(line)
+            }
+
+            None => {
+                self.done = true;
+
+                Some(&units[self.start..])
+            }
+        }
+    }
+}
+
 /// Splits on `\n`; a trailing newline does not produce an extra line.
 pub fn split(units: &[u16]) -> Vec<&[u16]> {
     lines(units).collect()
@@ -417,6 +468,23 @@ mod tests {
         let units: Vec<u16> = line.encode_utf16().collect();
 
         String::from_utf16(&units[field.0 as usize..(field.0 + field.1) as usize]).unwrap()
+    }
+
+    #[test]
+    fn lines_keep_trailing_matches_a_joined_kotlin_list() {
+        let split = |text: &str| -> Vec<String> {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            lines_keep_trailing(&units)
+                .map(|line| String::from_utf16(line).unwrap())
+                .collect()
+        };
+
+        assert_eq!(split(""), vec![""]);
+        assert_eq!(split("a"), vec!["a"]);
+        assert_eq!(split("a\n"), vec!["a", ""]);
+        assert_eq!(split("a\nb"), vec!["a", "b"]);
+        assert_eq!(split("a\n\nb"), vec!["a", "", "b"]);
+        assert_eq!(split("\n"), vec!["", ""]);
     }
 
     #[test]
