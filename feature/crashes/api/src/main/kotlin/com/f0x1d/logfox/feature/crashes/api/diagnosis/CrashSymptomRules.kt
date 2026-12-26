@@ -61,6 +61,58 @@ object CrashSymptomRules {
         val lowerAll = allText.lowercase()
         val topFrame = relevantFrame(event)
 
+        // ── 0. 堆内存耗尽（OutOfMemoryError） ──────────────────────────────────
+        // Was left to the generic dictionary entry, whose fix list is about bitmaps and static
+        // leaks. The message itself says what is full ("<1% of heap free", "until OOM") and the
+        // stack says where the last allocation happened: a view inflater for a list row means a
+        // collection/cache grew without a bound, not an oversized image.
+        if (lowerHeadline.endsWith("outofmemoryerror") || lowerHeadline.contains("outofmemoryerror") ||
+            (lowerAll.contains("failed to allocate") && lowerAll.contains("until oom"))
+        ) {
+            val allocationFailure = lowerMessage.contains("failed to allocate") ||
+                lowerMessage.contains("until oom") || lowerMessage.contains("heap free")
+            val inflatePath = lowerAll.contains("layoutinflater") || lowerAll.contains("recyclerview") ||
+                lowerAll.contains("materialtextview") || lowerAll.contains("typeface") ||
+                lowerAll.contains("textview")
+            val collectionPath = lowerAll.contains("arraylist") || lowerAll.contains("linkedhashmap") ||
+                lowerAll.contains("hashmap") || lowerAll.contains("copyof") ||
+                lowerAll.contains("arraydeque")
+            val oomTitle = if (allocationFailure) "内存耗尽（堆已满，分配失败）" else "内存溢出（OutOfMemoryError）"
+            val oomRoot = buildString {
+                append("进程申请内存时堆已占满")
+                if (allocationFailure) {
+                    append("（日志里的 \"Failed to allocate … until OOM\" / \"<1% of heap free\" 表示最后一次分配失败，GC 已经腾不出空间）")
+                }
+                append("。")
+                when {
+                    inflatePath -> append("堆栈落在视图构建/列表布局阶段（LayoutInflater / RecyclerView / TextView），通常是某个列表、缓冲或缓存没有上限地累积，" +
+                        "给新行 inflate 时连几百字节都申请不到，而不是单张大图。")
+                    collectionPath -> append("堆栈里有集合扩容（Arrays.copyOf / ArrayList / HashMap 等），多为某个集合或缓存只增不减。")
+                    else -> append("常见成因：大图未压缩、列表/缓存无限增长、流未关闭或内存泄漏累积。")
+                }
+                append("优先检查：日志缓冲区、历史记录、图片/预览缓存、静态集合与持有 Activity 的单例。")
+            }
+            val oomSteps = mutableListOf(
+                "用 Android Studio Memory Profiler 抓取 hprof，按类排序看哪一个集合/字符串占了最多堆内存",
+                "给所有缓冲/缓存/列表加容量与内存预算：超出时淘汰最旧的数据，而不是只增不减",
+                "列表不要一次提交整份超大数据集；分页或只保留可见窗口，并避免为每一行再保存一份格式化副本",
+            )
+            if (inflatePath) {
+                oomSteps += "在列表 layout 前检查数据量；列表项布局尽量扁平、少嵌套，避免 inflate 时再分配"
+            }
+            oomSteps += "排查静态变量 / 单例是否持有 Activity、View、Context，改为 ApplicationContext 或在生命周期结束时释放"
+
+            return CrashSymptom(
+                title = oomTitle,
+                severity = 3,
+                confidenceBoost = 40,
+                rootCause = oomRoot,
+                module = moduleOfFrame(topFrame) ?: "内存占用（缓冲 / 缓存 / 集合）",
+                evidence = buildEvidence("分配失败", message.take(200), topFrame),
+                steps = oomSteps,
+            )
+        }
+
         // ── 1. Room 结构校验失败（hash 不一致） ─────────────────────────────────
         if (lowerAll.contains("room cannot verify the data integrity")) {
             val hash = roomHashRegex.find(allText)

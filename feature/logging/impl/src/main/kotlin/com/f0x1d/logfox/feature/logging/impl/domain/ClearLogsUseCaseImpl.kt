@@ -1,16 +1,14 @@
 package com.f0x1d.logfox.feature.logging.impl.domain
 
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
-import com.f0x1d.logfox.feature.logging.impl.data.LogsBufferDataSource
-import com.f0x1d.logfox.feature.logging.impl.data.LogsDataSource
+import com.f0x1d.logfox.feature.logging.impl.data.LogsPublishCoordinator
 import javax.inject.Inject
 
 internal class ClearLogsUseCaseImpl @Inject constructor(
-    private val logsBufferDataSource: LogsBufferDataSource,
-    private val logsDataSource: LogsDataSource,
+    private val logsPublishCoordinator: LogsPublishCoordinator,
 ) : ClearLogsUseCase {
     override suspend fun invoke() {
-        logsBufferDataSource.clear()
-        logsDataSource.updateLogs(emptyList())
+        // Buffer clear and UI reset under the publisher's lock: see LogsPublishCoordinator
+        logsPublishCoordinator.clear()
     }
 }

@@ -4,6 +4,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.AddLogLineUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.BroadcastLogEventUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatSilentTagUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.PublishLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.ExportLogsToUriUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.FormatLogLineUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetCaseSensitiveFlowUseCase
@@ -37,6 +38,7 @@ import com.f0x1d.logfox.feature.logging.impl.vdisplay.PlayVirtualDisplayRecordin
 import com.f0x1d.logfox.feature.logging.impl.vdisplay.RecordingVirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.impl.vdisplay.VirtualDisplayRecorderImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.AddLogLineUseCaseImpl
+import com.f0x1d.logfox.feature.logging.impl.domain.PublishLogsUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.ClearLogsUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.ExportLogsToUriUseCaseImpl
 import com.f0x1d.logfox.feature.logging.impl.domain.FormatLogLineUseCaseImpl
@@ -126,6 +128,9 @@ internal interface LoggingUseCaseModule {
 
     @Binds
     fun bindClearLogsUseCase(impl: ClearLogsUseCaseImpl): ClearLogsUseCase
+
+    @Binds
+    fun bindPublishLogsUseCase(impl: PublishLogsUseCaseImpl): PublishLogsUseCase
 
     @Binds
     fun bindGetLogsSnapshotUseCase(impl: GetLogsSnapshotUseCaseImpl): GetLogsSnapshotUseCase

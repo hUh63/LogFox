@@ -373,12 +373,18 @@ class ReadLogsTool(
         var lastKeptId: Long? = null
         var lastKeptLine: LogLine? = null
 
-        if (cursorReset) {
-            val note = buildString {
+        val cursorNote = if (cursorReset) {
+            buildString {
                 append("Note: since_id #").append(sinceId)
                 append(" is stale (the log buffer was cleared or restarted); ")
                 append("the window below starts at the oldest buffered line.\n")
             }
+        } else {
+            null
+        }
+
+        if (cursorNote != null) {
+            val note = cursorNote
 
             usedBytes += McpLogLine.jsonEscapedUtf8Length(note)
             builder.append(note)
@@ -430,6 +436,9 @@ class ReadLogsTool(
             val fitChars = McpLogLine.prefixFittingEscapedUtf8Budget(full, budget)
 
             builder.setLength(0)
+            // setLength(0) also dropped the stale-cursor note while usedBytes still counted it:
+            // keep the note (its bytes are already in usedBytes / subtracted from budget)
+            if (cursorNote != null) builder.append(cursorNote)
             builder.append(full.substring(0, fitChars))
             truncated = true
             lastKeptLine = null

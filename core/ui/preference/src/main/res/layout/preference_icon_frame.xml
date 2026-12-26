@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- M3 icon container: 40dp primaryContainer rounded box + primary-tinted 24dp glyph.
+     Keeps the ids androidx.preference binds: @+id/icon_frame and @android:id/icon.
+     A preference without android:icon has its icon_frame set to GONE by the library, so rows
+     that do not set an icon keep the compact layout. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/icon_frame"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:layout_marginEnd="12dp">
+
+    <androidx.appcompat.widget.AppCompatImageView
+        android:id="@android:id/icon"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:background="@drawable/bg_preference_icon_container"
+        android:padding="8dp"
+        android:scaleType="fitCenter"
+        app:tint="?attr/colorPrimary" />
+</FrameLayout>

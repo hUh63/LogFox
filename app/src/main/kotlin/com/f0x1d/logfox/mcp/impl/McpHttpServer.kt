@@ -421,9 +421,12 @@ internal class McpHttpServer(
             var served = 0
             // Anonymous /mcp requests (no Mcp-Session-Id) used to share one "http-anon"
             // cancellation scope for the whole server, so one client's notifications/cancelled
-            // could cancel another client's request with the same JSON-RPC id. The connection id
-            // gives every socket its own scope.
-            val connectionId = UUID.randomUUID().toString().substring(0, 8)
+            // could cancel another client's request with the same JSON-RPC id. They are scoped
+            // by peer address (see handleMcpPost) so a cancel that arrives on a new socket from
+            // the same client still finds its request; the full-length connection id keeps the
+            // per-socket fallback collision-free.
+            val connectionId = UUID.randomUUID().toString()
+            val peerHost = runCatching { client.inetAddress?.hostAddress }.getOrNull().orEmpty()
 
             // HTTP/1.1 keep-alive. Every tool call used to cost a TCP handshake, a fresh
             // coroutine and a fresh set of buffered streams - and an assistant that polls
@@ -444,7 +447,8 @@ internal class McpHttpServer(
                     break
                 }
 
-                val request = (read as? RequestReadResult.Ok)?.request?.copy(connectionId = connectionId)
+                val request = (read as? RequestReadResult.Ok)?.request
+                    ?.copy(connectionId = connectionId, peerHost = peerHost)
                     ?: break
 
                 requestsServed.incrementAndGet()
@@ -1640,7 +1644,7 @@ internal class McpHttpServer(
         // a global id map let another client's notifications/cancelled (or a same-id request)
         // abort this session's long tool call
         val sessionScope = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
-            ?.let { "http:$it" } ?: "http-anon:${request.connectionId}"
+            ?.let { "http:$it" } ?: "http-anon:${request.peerHost.ifEmpty { request.connectionId }}"
 
         val response = try {
             val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
@@ -4629,6 +4633,8 @@ internal class McpHttpServer(
         val keepAlive: Boolean = true,
         /** Per-socket id, used to scope anonymous MCP requests away from each other. */
         val connectionId: String = "",
+        /** Peer address of the socket, used as the anonymous MCP scope so a cancel on a new socket matches. */
+        val peerHost: String = "",
         /** Verdict of the token check, decided while the request was read. */
         val authorized: Boolean = true,
         /** Verdict of the Origin/Host check, decided while the request was read. */
@@ -4748,8 +4754,12 @@ internal class McpHttpServer(
             "dex_api",
         )
 
-        /** Tools that can drop data: clients should ask the user first (destructiveHint). */
-        private val DESTRUCTIVE_TOOLS = setOf("clear_logs")
+        /**
+         * Tools that can drop or change user data: clients should ask the user first
+         * (destructiveHint). Only clear_logs used to be flagged, so a client could auto-approve
+         * "notes" deletions, filter overwrites and taps injected into the device.
+         */
+        private val DESTRUCTIVE_TOOLS = setOf("clear_logs", "notes", "query", "virtual_display")
 
         private const val EVENT_ENDPOINT = "endpoint"
         private const val EVENT_MESSAGE = "message"

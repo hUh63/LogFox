@@ -7,23 +7,23 @@
     android:layout_marginStart="16dp"
     android:layout_marginEnd="16dp"
     android:layout_marginTop="16dp"
-    android:layout_marginBottom="8dp"
-    android:background="@drawable/bg_preference_mcp_header"
+    android:layout_marginBottom="4dp"
+    android:background="@drawable/bg_preference_hero"
     android:baselineAligned="false"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:padding="18dp">
+    android:padding="20dp">
 
     <androidx.appcompat.widget.AppCompatImageView
-        android:layout_width="48dp"
-        android:layout_height="48dp"
+        android:layout_width="56dp"
+        android:layout_height="56dp"
         android:layout_marginEnd="16dp"
-        android:background="@drawable/bg_preference_primary_badge"
+        android:background="@drawable/bg_preference_hero_badge"
         android:importantForAccessibility="no"
-        android:padding="10dp"
+        android:padding="14dp"
         android:scaleType="fitCenter"
-        android:src="@drawable/ic_logfox"
-        app:tint="?attr/colorOnPrimary" />
+        app:srcCompat="@drawable/ic_logfox"
+        app:tint="?attr/colorPrimary" />
 
     <LinearLayout
         android:layout_width="0dp"
@@ -36,16 +36,17 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textAppearance="?attr/textAppearanceTitleLarge"
-            android:textColor="?attr/colorOnPrimaryContainer" />
+            android:textColor="?attr/colorOnSurface"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@android:id/summary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="2dp"
             android:breakStrategy="balanced"
-            android:textAppearance="?attr/textAppearanceBodyMedium"
-            android:textColor="?attr/colorOnPrimaryContainer" />
+            android:textAppearance="?attr/textAppearanceBodySmall"
+            android:textColor="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
 
 </LinearLayout>

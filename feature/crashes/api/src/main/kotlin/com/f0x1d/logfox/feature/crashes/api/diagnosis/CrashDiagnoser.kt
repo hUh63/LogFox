@@ -28,11 +28,12 @@ object CrashDiagnoser {
             CrashDiagnosis(
                 title = "诊断未完成",
                 severity = 2,
-                confidence = 40,
+                confidence = 25,
                 rootCause = "分析过程出现异常：" + throwable.javaClass.simpleName,
                 module = "",
                 evidence = "",
                 steps = listOf("请复制原始堆栈反馈给作者"),
+                confidenceBasis = "诊断引擎内部异常，未完成规则匹配",
             )
         }
 
@@ -44,11 +45,37 @@ object CrashDiagnoser {
         val contextLog = event.contextLog
 
         var severity = 3
-        var confidence = 55
+
+        // Confidence starts low and is earned by concrete evidence. It used to start at 55 and
+        // gain a flat 30 for "has frames + has a top frame", so every crash with a stack trace
+        // ended up clamped at 92-96% and the number told the user nothing. The weights below
+        // follow what actually makes a rule more or less certain (specific sig rule > known
+        // exception class > generic stack guess), and the penalties cover the cases that make it
+        // blurrier (obfuscated frames, top frame inside the framework). Final range: 25..95.
+        var confidence = CONFIDENCE_BASE
 
         if (event.frames.isNotEmpty()) confidence += 8
-        if (event.causes.isNotEmpty()) confidence += 10
-        if (topFrame != null) confidence += 12
+        if (event.causes.isNotEmpty()) confidence += 5
+        if (topFrame != null) confidence += 10
+
+        val topFrameObfuscated = topFrame != null && CrashTranslator.isObfuscatedFrame(topFrame)
+        val hasLocatedFrame = event.frames.any { CrashTranslator.hasSourceLine(it) }
+        val hasAppFrame = packageName.isNotEmpty() &&
+            event.frames.any { it.contains(packageName.substringBefore(':')) }
+
+        if (hasLocatedFrame && !topFrameObfuscated) confidence += 6
+        if (hasAppFrame) confidence += 5
+
+        val basis = mutableListOf<String>()
+        val penalties = mutableListOf<String>()
+
+        if (event.frames.isNotEmpty()) basis += "含堆栈帧"
+        if (event.causes.isNotEmpty()) basis += "含 Caused by 异常链"
+        if (topFrame != null) {
+            basis += if (topFrameObfuscated) "存在已混淆的工程帧" else "顶层帧可定位"
+        }
+        if (hasAppFrame) basis += "含应用自身代码帧"
+        if (hasLocatedFrame && !topFrameObfuscated) basis += "堆栈带源码行号"
 
         var title = ""
         var root = ""
@@ -85,7 +112,9 @@ object CrashDiagnoser {
                     )
                 }
                 module = if (appSo) "应用 native 库（.so）" else "系统库 / 第三方 SDK so"
-                confidence = minOf(92, confidence + 15)
+                basis += if (appSo) "崩溃帧命中应用自带 so" else "崩溃帧落在系统/第三方 so"
+                confidence += if (appSo) 46 else 30
+                confidence = minOf(92, confidence)
                 evidence = if (keyFrame.isEmpty()) "见原始 tombstone 段" else "关键帧：" + CrashTranslator.shortLib(keyFrame)
                 steps += "确认 APK 是否包含全部 ABI（尤其 arm64-v8a），并核对 so 版本与加载顺序"
                 steps += "用 addr2line 解析崩溃 pc 地址，定位到具体源码行"
@@ -107,14 +136,20 @@ object CrashDiagnoser {
                     contextLog.contains("SharedPreferences") ||
                     contextLog.contains("open(")
 
+                if (reason.isNotEmpty()) {
+                    basis += "有 ANR reason"
+                    confidence += 10
+                }
                 if (lockWait) {
                     root += " 日志中出现锁等待（held by / waiting to lock），高度怀疑锁竞争或死锁。"
                     steps += "排查 synchronized / ReentrantLock 的持有时长，避免在主线程等待后台锁"
-                    confidence += 12
+                    basis += "日志存在锁等待证据"
+                    confidence += 16
                 }
                 if (mainThreadIo) {
                     root += " 日志中出现主线程 IO 调用，主线程磁盘读写是 ANR 的常见来源。"
                     steps += "把 SharedPreferences / 数据库 / 文件读写搬到子线程（apply、协程 IO 调度器）"
+                    basis += "日志存在主线程 IO 证据"
                     confidence += 12
                 }
 
@@ -123,13 +158,14 @@ object CrashDiagnoser {
                 steps += "用 StrictMode 检测主线程磁盘与网络调用"
                 steps += "检查 onReceive / onStartCommand / onCreate 中的耗时操作并异步化"
                 steps += "关注耗时曲线：可用 Perfetto / Trace 抓取主线程调用栈"
-                confidence = minOf(94, confidence + 12)
+                confidence = minOf(93, confidence + 8)
             }
 
             else -> {
                 val symptom = CrashSymptomRules.match(event)
                 if (symptom != null) {
                     symptomMatched = true
+                    basis += "命中症状规则「" + symptom.title + "」"
                     title = symptom.title
                     severity = symptom.severity
                     root = symptom.rootCause
@@ -150,8 +186,10 @@ object CrashDiagnoser {
                     if (info != null) {
                         root = info.meaning
                         steps += info.fixes
-                        confidence += 18
+                        basis += "异常类词典匹配（" + info.cn + "）"
+                        confidence += 20
                     } else {
+                        penalties += "异常类未收录（按堆栈推断）"
                         root = buildString {
                             append("内置异常词典未收录 ")
                             append(headline.ifEmpty { "该异常" })
@@ -172,6 +210,7 @@ object CrashDiagnoser {
                     when {
                         lowerHeadline.contains("outofmemory") -> {
                             root = "内存申请失败：堆内存或 native 内存耗尽。多为大图/大集合/泄漏累积导致。"
+                            basis += "堆内存耗尽特征"
                             steps.add(0, "用 Android Studio Memory Profiler / LeakCanary 抓取内存快照")
                             steps += "图片按目标尺寸采样（inSampleSize / Glide override）并及时释放"
                             steps += "避免在静态变量中长期持有 Activity / View / Context"
@@ -196,7 +235,8 @@ object CrashDiagnoser {
                         val owner = CrashTranslator.toFrame(0, topFrame, packageName).module.orEmpty()
                         if (owner.contains("系统框架") || owner.contains("ROM")) {
                             root += " 顶层帧位于系统框架，可能是 ROM 兼容问题或应用传入参数非法。"
-                            confidence = maxOf(50, confidence - 8)
+                            penalties += "顶层帧位于系统框架"
+                            confidence -= 8
                         }
                     }
                 }
@@ -221,12 +261,29 @@ object CrashDiagnoser {
             }
         }
 
-        if (steps.isEmpty()) {
-            steps += "复查崩溃前 10 秒的业务操作路径，定位触发入口"
-            steps += "在可疑代码处增加 try/catch 与日志，缩小范围"
+        if (topFrameObfuscated) {
+            penalties += "顶层帧是混淆帧"
+            confidence -= 8
+
+            if (evidence.isNotEmpty()) evidence += "（混淆后的帧，导入 mapping.txt 后可还原）"
+
+            steps += "在「崩溃详情 → 菜单 → 清除 mapping / 导入 mapping」导入构建对应的 mapping.txt，堆栈会自动还原成真实类名与方法名"
         }
 
-        confidence = maxOf(40, minOf(96, confidence))
+        if (steps.isEmpty()) {
+            steps += "复查崩溃前 10 秒的业务操作路径，定位触发入口"
+            steps += "在可疑代码处添加 try/catch 与日志，缩小范围"
+        }
+
+        confidence = maxOf(25, minOf(95, confidence))
+
+        val basisText = buildString {
+            if (basis.isNotEmpty()) append(basis.joinToString("、"))
+            if (penalties.isNotEmpty()) {
+                if (isNotEmpty()) append("；")
+                append("扣分项：").append(penalties.joinToString("、"))
+            }
+        }
 
         return CrashDiagnosis(
             title = title,
@@ -236,8 +293,11 @@ object CrashDiagnoser {
             module = module.ifEmpty { "未知模块" },
             evidence = evidence,
             steps = steps.toList(),
+            confidenceBasis = basisText,
         )
     }
+
+    private const val CONFIDENCE_BASE = 20
 
     /** 责任模块兜底：优先用顶层帧的类名判断，其次按包名，最后给通用文案。 */
     private fun inferModule(topFrame: String?, packageName: String): String {

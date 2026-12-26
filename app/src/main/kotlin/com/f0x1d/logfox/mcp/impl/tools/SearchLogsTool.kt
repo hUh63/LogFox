@@ -225,6 +225,10 @@ class SearchLogsTool(
 
         var cursorReset = false
 
+        // No more candidates than the answer can use (+1 to detect truncation): the batch scan
+        // used to allocate an IntArray as long as the whole window even for count=20
+        val batchLimit = if (countAll) Int.MAX_VALUE else count + 1
+
         val result = withContext(Dispatchers.Default) {
             val lines = getLogsSnapshotUseCase()
 
@@ -240,7 +244,7 @@ class SearchLogsTool(
             var budgetExceeded = false
             var usedBytes = 0
 
-            val builder = StringBuilder(minOf(count * 120, OUTPUT_PRESIZE_CHARS))
+            val builder = StringBuilder(minOf(count * 120, OUTPUT_PRESIZE_CHARS) + HEADER_RESERVE_CHARS)
 
             // With context the rows must come out in buffer order and without duplicates, so
             // positions are collected and emitted afterwards instead of appending inline
@@ -254,13 +258,16 @@ class SearchLogsTool(
             // the candidates are selected in a single JNI call and only those are checked
             // against the remaining predicates, instead of one JNI match call per line.
             // Null (fast JDK pattern, missing library, small window) keeps the per-line path.
-            val candidates = spec.batchMatchIndices(lines, lower, upperExclusive)
+            val candidates = spec.batchMatchIndices(lines, lower, upperExclusive, limit = batchLimit)
             val candidateRest = if (candidates != null) spec.withoutBatched() else null
             var candidateCursor = 0
+
+            var visited = 0
 
             for (position in lower until upperExclusive) {
                 if ((position and CANCEL_CHECK_MASK) == 0) currentCoroutineContext().ensureActive()
 
+                visited++
                 val line = lines[position]
 
                 val matchedLine = if (candidates != null) {
@@ -359,8 +366,9 @@ class SearchLogsTool(
                 }
             }
 
-            // What was actually visited: the time window bounds the scan, not `start`
-            val scanned = (upperExclusive - lower).coerceAtLeast(0)
+            // What was actually visited: the loop stops early once the answer is full, and
+            // reporting the whole window there overstated the work (and hid the early exit)
+            val scanned = visited
             // `returned` counts the rows actually present in text, matching `returned` to text.
             val returned = if (picked != null) emittedContext else returnedMatches
 
@@ -371,18 +379,18 @@ class SearchLogsTool(
                 builder.setLength(builder.length - 1)
             }
 
-            val header = buildString {
+            val header = StringBuilder(HEADER_RESERVE_CHARS).apply {
                 append("scanned=").append(scanned)
                 append(" matched=").append(matched)
                 append(" returned=").append(returned)
                 if (truncated) append(" truncated=true (pass count_all=true for the exact total)")
             }
 
-            if (builder.isNotEmpty()) {
-                builder.insert(0, "$header\n")
-            } else {
-                builder.insert(0, header)
-            }
+            // StringBuilder.insert(int, CharSequence) reads the header directly: the old
+            // "$header\n" interpolation allocated a second copy of the whole header on every call
+            if (builder.isNotEmpty()) header.append('\n')
+
+            builder.insert(0, header)
 
             SearchResult(
                 scanned = scanned,
@@ -460,5 +468,7 @@ class SearchLogsTool(
 
         /** Start of the output builder; it grows only when the answer is actually large. */
         const val OUTPUT_PRESIZE_CHARS = 8 * 1024
+
+        private const val HEADER_RESERVE_CHARS = 128
     }
 }

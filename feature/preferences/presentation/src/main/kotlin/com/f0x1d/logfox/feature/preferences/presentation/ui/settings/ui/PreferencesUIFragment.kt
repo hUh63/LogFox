@@ -300,7 +300,9 @@ internal class PreferencesUIFragment :
             // 0 is not a line count, it is "no limit" - showing "0" read as "the list is
             // always empty"
             summary = if (state.logsDisplayLimit <= 0) {
-                getString(Strings.logs_display_limit_unlimited)
+                // The buffer still enforces a heap budget (LogsBufferDataSourceImpl), so
+                // "unlimited" means "as many lines as fit in memory", not "until OOM"
+                getString(Strings.logs_display_limit_unlimited_memory)
             } else {
                 state.logsDisplayLimit.toString()
             }

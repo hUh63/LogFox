@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hero card at the top of the main settings page: one step stronger than the tiles, no stroke,
+     20dp radius, so it stays the only accent block on the screen. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="?attr/colorSurfaceContainerHigh" />
+    <corners android:radius="20dp" />
+</shape>

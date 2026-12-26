@@ -2,6 +2,7 @@ package com.f0x1d.logfox.mcp.impl
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import java.util.Locale
 
 /**
  * Field readers shared by every tool.
@@ -75,7 +76,9 @@ internal fun JsonObject.booleanOrNull(key: String, default: Boolean = false): Bo
     if (primitive.isBoolean) return primitive.asBoolean
 
     if (primitive.isString) {
-        return when (primitive.asString.trim().lowercase()) {
+        // Locale.ROOT: under a Turkish locale "TRUE".lowercase() is "true" but "I" maps to
+        // dotless ı, so a plain lowercase() makes parsing depend on the device language
+        return when (primitive.asString.trim().lowercase(Locale.ROOT)) {
             "true" -> true
             "false" -> false
             else -> default

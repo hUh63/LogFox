@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 无线 ADB 页改成 Stellar 风格步骤时间线（1.155） -->
+    <string name="adb_setup_hero_connected">已连接 · %1$s:%2$d</string>
+    <string name="adb_setup_hero_paired">已配对 · 未连接</string>
+    <string name="adb_setup_hero_idle">未连接</string>
+    <string name="adb_setup_hero_subtitle_idle">按下面的步骤通过 Wi-Fi 配对并连接</string>
+    <string name="adb_setup_hero_subtitle_connected">ADB 终端、内核日志、虚拟屏与 MCP 均已就绪</string>
+    <string name="adb_setup_start_flow">开始无线调试</string>
+    <string name="adb_setup_restart_flow">重新开始</string>
+    <string name="adb_setup_section_steps">设置步骤</string>
+    <string name="adb_setup_manual_title">手动设置（高级）</string>
+    <string name="adb_step_pending">等待中…</string>
+    <string name="adb_step_wireless_title">检测无线调试</string>
+    <string name="adb_step_wireless_checking">正在检查「开发者选项 → 无线调试」…</string>
+    <string name="adb_step_wireless_on">无线调试已开启</string>
+    <string name="adb_step_wireless_off_hint">请在开发者选项中开启「无线调试」，然后返回本页</string>
+    <string name="adb_step_open_dev_options">打开开发者选项</string>
+    <string name="adb_step_already_enabled">已开启，继续</string>
+    <string name="adb_step_detect_title">检测 ADB 端口</string>
+    <string name="adb_step_detect_running">正在搜索可用的调试端口…</string>
+    <string name="adb_step_detect_found">已发现 %2$s:%1$d</string>
+    <string name="adb_step_detect_none">未发现可用调试端口——请先打开「无线调试」再重新扫描</string>
+    <string name="adb_step_notification_title">通知权限</string>
+    <string name="adb_step_notification_desc">配对码在通知栏中输入，因此需要通知权限</string>
+    <string name="adb_step_notif_grant">授予通知权限</string>
+    <string name="adb_step_notif_done">已授予通知权限</string>
+    <string name="adb_step_pair_title">用配对码配对</string>
+    <string name="adb_step_pair_desc">在「开发者选项 → 无线调试 → 使用配对码配对设备」打开 6 位配对码，然后发送配对码通知并在通知栏中输入配对码</string>
+    <string name="adb_step_pair_skipped">无需配对——已完成配对</string>
+    <string name="adb_step_pair_already">已配对</string>
+    <string name="adb_step_pair_send_notification">发送配对码通知</string>
+    <string name="adb_step_pair_waiting">等待在通知中输入配对码…</string>
+    <string name="adb_step_pair_done">已与 %1$s:%2$d 配对</string>
+    <string name="adb_step_pair_failed">配对失败：%1$s</string>
+    <string name="adb_step_connect_title">连接 ADB 服务</string>
+    <string name="adb_step_connect_running">正在连接 %1$s:%2$d…</string>
+    <string name="adb_step_connect_done">已连接</string>
+    <string name="adb_step_verify_title">验证连接</string>
+    <string name="adb_step_verify_running">正在执行「echo ok」…</string>
+    <string name="adb_step_verify_done">Shell 已应答：%1$s</string>
+    <string name="adb_step_verify_failed">该地址没有应答：%1$s</string>
+    <string name="adb_step_done_title">ADB 终端已就绪</string>
+    <string name="adb_step_done_desc">日志采集、崩溃转储、虚拟屏与 MCP 现在都通过 ADB 运行</string>
+    <string name="adb_step_done_action">完成</string>
+    <string name="adb_step_retry">重试</string>
+    <string name="adb_cannot_open_dev_options">此手机无法打开开发者选项</string>
+</resources>

@@ -164,11 +164,45 @@ pub(crate) fn lower_unit(code: u32) -> u32 {
                 let mut mapped = c.to_lowercase();
                 match (mapped.next(), mapped.next()) {
                     (Some(first), None) => first as u32,
-                    _ => code,
+                    // Java does a 1:1 (simple) mapping where Rust's full mapping expands:
+                    // U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE -> 'i', and the Greek
+                    // iota-subscript letters (U+1F88.. -> U+1F80.., U+1FBC -> U+1FB3, ...).
+                    // Without this the native `contains` scan missed lines the Kotlin
+                    // engine matched.
+                    _ => simple_lower_fallback(code),
                 }
             }
             None => code,
         }
+    }
+}
+
+/// Simple (1:1) lowercase mapping of characters whose full mapping expands, matching
+/// `java.lang.Character.toLowerCase(char)`.
+fn simple_lower_fallback(code: u32) -> u32 {
+    match code {
+        0x0130 => 0x0069,             // İ -> i
+        0x1F88..=0x1F8F => code - 8,  // ᾈ..ᾏ -> ᾀ..ᾇ
+        0x1F98..=0x1F9F => code - 8,  // ᾘ..ᾟ -> ᾐ..ᾗ
+        0x1FA8..=0x1FAF => code - 8,  // ᾨ..ᾯ -> ᾠ..ᾧ
+        0x1FBC => 0x1FB3,             // ᾼ -> ᾳ
+        0x1FCC => 0x1FC3,             // ῌ -> ῃ
+        0x1FFC => 0x1FF3,             // ῼ -> ῳ
+        _ => code,
+    }
+}
+
+/// Simple (1:1) uppercase mapping of characters whose full mapping expands, matching
+/// `java.lang.Character.toUpperCase(char)`.
+fn simple_upper_fallback(code: u32) -> u32 {
+    match code {
+        0x1F80..=0x1F87 => code + 8,  // ᾀ..ᾇ -> ᾈ..ᾏ
+        0x1F90..=0x1F97 => code + 8,  // ᾐ..ᾗ -> ᾘ..ᾟ
+        0x1FA0..=0x1FA7 => code + 8,  // ᾠ..ᾧ -> ᾨ..ᾯ
+        0x1FB3 => 0x1FBC,             // ᾳ -> ᾼ
+        0x1FC3 => 0x1FCC,             // ῃ -> ῌ
+        0x1FF3 => 0x1FFC,             // ῳ -> ῼ
+        _ => code,
     }
 }
 
@@ -190,7 +224,7 @@ pub(crate) fn upper_unit(code: u32) -> u32 {
                 let mut mapped = c.to_uppercase();
                 match (mapped.next(), mapped.next()) {
                     (Some(first), None) => first as u32,
-                    _ => code,
+                    _ => simple_upper_fallback(code),
                 }
             }
             None => code,

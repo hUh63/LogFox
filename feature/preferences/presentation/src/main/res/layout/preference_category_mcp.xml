@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Highlighted MCP section header: icon badge + title + summary on a primary container card.
+<!-- MCP section header: icon box + title + summary on a surface container card.
      Keeps androidx.preference's required title/summary/icon ids. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_marginStart="16dp"
     android:layout_marginEnd="16dp"
-    android:layout_marginTop="16dp"
-    android:layout_marginBottom="6dp"
+    android:layout_marginTop="24dp"
+    android:layout_marginBottom="8dp"
     android:background="@drawable/bg_preference_mcp_header"
     android:baselineAligned="false"
     android:gravity="center_vertical"
@@ -16,12 +17,15 @@
 
     <androidx.appcompat.widget.AppCompatImageView
         android:id="@android:id/icon"
-        android:layout_width="32dp"
-        android:layout_height="32dp"
-        android:layout_marginEnd="14dp"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:layout_marginEnd="12dp"
+        android:background="@drawable/bg_preference_icon_container"
         android:importantForAccessibility="no"
+        android:padding="8dp"
         android:scaleType="fitCenter"
-        android:src="@drawable/ic_pref_mcp" />
+        app:srcCompat="@drawable/ic_pref_mcp"
+        app:tint="?attr/colorPrimary" />
 
     <LinearLayout
         android:layout_width="0dp"
@@ -34,16 +38,17 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textAppearance="?attr/textAppearanceTitleMedium"
-            android:textColor="?attr/colorOnPrimaryContainer" />
+            android:textColor="?attr/colorOnSurface"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@android:id/summary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="2dp"
             android:breakStrategy="balanced"
             android:textAppearance="?attr/textAppearanceBodySmall"
-            android:textColor="?attr/colorOnPrimaryContainer" />
+            android:textColor="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
 
 </LinearLayout>

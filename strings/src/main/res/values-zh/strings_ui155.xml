@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 1.155：无限制模式仍然保留内存预算，避免堆被日志撑爆 -->
+    <string name="logs_display_limit_unlimited_memory">无限制 · 内存不足时自动释放最早的日志</string>
+</resources>

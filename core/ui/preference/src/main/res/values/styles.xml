@@ -28,6 +28,8 @@
     <style name="Widget.LogFox.PreferenceFragmentList" parent="PreferenceFragmentList.Material">
         <item name="android:paddingStart">0dp</item>
         <item name="android:paddingEnd">0dp</item>
+        <item name="android:paddingTop">8dp</item>
+        <item name="android:paddingBottom">8dp</item>
     </style>
 
     <style name="Widget.LogFox.PreferenceCategory" parent="Preference.Category.Material">
@@ -44,6 +46,11 @@
         <item name="allowDividerBelow">false</item>
         <item name="singleLineTitle">false</item>
         <item name="iconSpaceReserved">false</item>
+    </style>
+
+    <!-- Clickable / dialog rows: trailing chevron (widget_layout of this style) -->
+    <style name="Widget.LogFox.Preference.Nav" parent="Widget.LogFox.Preference">
+        <item name="widgetLayout">@layout/preference_chevron_widget</item>
     </style>
 
     <style name="Widget.LogFox.Preference.Switch" parent="Preference.SwitchPreferenceCompat.Material">

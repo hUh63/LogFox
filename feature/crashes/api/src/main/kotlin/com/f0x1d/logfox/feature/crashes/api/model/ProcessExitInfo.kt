@@ -14,4 +14,6 @@ data class ProcessExitInfo(
     val description: String?,
     val status: Int,
     val importance: Int,
+    /** Name of the process the record belongs to (`com.example:remote`), empty when unknown. */
+    val processName: String = "",
 )

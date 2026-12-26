@@ -9,7 +9,6 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.Spannable
 import android.text.style.BackgroundColorSpan
-import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.MenuItem
 import android.view.View
@@ -557,28 +556,41 @@ internal class CrashDetailsFragment :
         }
     }
 
-    /** One line of the exit reasons card: `2026-12-20 18:01:02 · 被系统杀死（低内存）`. */
-    private fun exitReasonRow(exitInfo: ProcessExitInfo): TextView = TextView(requireContext()).apply {
-        val textColorValue = TypedValue()
+    /**
+     * One row of the exit reasons card: `2026-12-20 18:01:02 · 被系统杀死（低内存） · 进程名`
+     * with the system's free-form description on a second line.
+     *
+     * Inflated from a layout instead of building a TextView in code: the old code read the text
+     * colour from `TypedValue.data` of `android:textColorPrimary`, which in the Material3 themes
+     * is a ColorStateList rather than a colour int - the text came out invisible and the card
+     * looked blank.
+     */
+    private fun exitReasonRow(exitInfo: ProcessExitInfo): View {
+        val row = layoutInflater.inflate(R.layout.item_exit_reason, binding.exitReasonsContainer, false)
+        val title = row.findViewById<TextView>(R.id.exit_reason_title)
+        val description = row.findViewById<TextView>(R.id.exit_reason_description)
 
-        if (context.theme.resolveAttribute(android.R.attr.textColorPrimary, textColorValue, true)) {
-            setTextColor(textColorValue.data)
-        }
-
-        textSize = 13f
-        setPadding(0, 0, 0, (4 * resources.displayMetrics.density).toInt())
-        text = buildString {
+        title.text = buildString {
             append(exitReasonTimeFormat.format(Date(exitInfo.timestamp)))
             append(" · ")
             append(exitInfo.reasonLabel)
 
-            val description = exitInfo.description?.trim().orEmpty()
+            val processName = exitInfo.processName.trim()
 
-            if (description.isNotEmpty()) {
-                append("\n")
-                append(description)
+            if (processName.isNotEmpty()) {
+                append(" · ")
+                append(processName)
             }
         }
+
+        val descriptionText = exitInfo.description?.trim().orEmpty()
+
+        if (descriptionText.isNotEmpty()) {
+            description.text = descriptionText
+            description.isVisible = true
+        }
+
+        return row
     }
 
     private fun FragmentCrashDetailsBinding.setupFor(

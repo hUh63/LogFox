@@ -26,7 +26,12 @@ internal class GetCrashAndLogByIdFlowUseCaseImpl @Inject constructor(
             .distinctUntilChanged()
             .map { appCrash ->
             appCrash?.let {
+                // Retrace the raw log too: the diagnosis (and the MCP crash tool) parse this text,
+                // and with an imported mapping.txt the un-retraced copy still contained `a.b(...)`
+                // frames, so the evidence pointed at an obfuscated `uk.<init>` instead of the
+                // real method the user can fix
                 val rawLog = runCatching { crashLogRepository.readRawCrashLog(it) }.getOrNull()
+                    ?.let { raw -> runCatching { crashesRetraceRepository.retrace(raw) }.getOrDefault(raw) }
 
                 val log = runCatching {
                     val formatted = crashLogRepository

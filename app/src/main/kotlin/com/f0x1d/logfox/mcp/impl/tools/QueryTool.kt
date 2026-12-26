@@ -81,7 +81,16 @@ class QueryTool(
                     )
                 }
 
-                val query = params.stringOrNull("query").orEmpty()
+                // Only a JSON string is accepted: stringOrNull() -> orEmpty() turned an array,
+                // object, boolean or number into "" (wiping the user's filter) or into "true"
+                if (!element.isJsonPrimitive || !element.asJsonPrimitive.isString) {
+                    return ToolResult.Error(
+                        "'query' must be a string (e.g. {\"query\": \"level:ERROR\"}).",
+                        badRequest = true,
+                    )
+                }
+
+                val query = element.asJsonPrimitive.asString
 
                 updateQueryUseCase(query)
 

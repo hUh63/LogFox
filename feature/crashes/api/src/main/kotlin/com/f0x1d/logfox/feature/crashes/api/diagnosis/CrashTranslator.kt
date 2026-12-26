@@ -16,6 +16,36 @@ object CrashTranslator {
 
     private val signalRegex = Regex("""signal (\d+)""")
 
+    /** R8 内联帧的伪源文件（`at a.b(r8-map-id-xxxx:12)`）。 */
+    private val r8SourceRegex = Regex("""\(r8-map-id-[0-9a-fA-F]+:""")
+
+    /** 帧的类名前缀（`at com.foo.Bar.baz(` 的 `com.foo.Bar`）。 */
+    private val frameClassPrefixRegex = Regex("""^at\s+([\p{L}\p{N}_$.\-]+)\.""")
+
+    /** 真实源文件行号（`Foo.kt:12` / `Bar.java:34`）。 */
+    private val sourceLineRegex = Regex("""\([^()\s]+\.(?:kt|java):\d+\)""")
+
+    /**
+     * 该帧是否已被 R8/ProGuard 混淆：伪源文件标记 `r8-map-id-…`、`Unknown Source`，或类名只剩
+     * 1~3 个小写字母/数字（R8 默认把类重命名为 `a` / `b` / `uk` / `a0`）。
+     *
+     * 用于两件事：降低置信度（看不清真实位置），以及在诊断里提示导入 mapping.txt 还原。
+     */
+    fun isObfuscatedFrame(frame: String): Boolean {
+        val trimmed = frame.trim()
+
+        if (r8SourceRegex.containsMatchIn(trimmed) || trimmed.contains("(Unknown Source")) return true
+
+        val className = frameClassPrefixRegex.find(trimmed)?.groupValues?.get(1) ?: return false
+        val simple = className.substringAfterLast('.')
+
+        return simple.length in 1..3 && simple.all { it.isLowerCase() || it.isDigit() }
+    }
+
+    /** 该帧是否带真实源码行号（排除混淆帧与无行号的系统帧）。 */
+    fun hasSourceLine(frame: String): Boolean =
+        !isObfuscatedFrame(frame) && sourceLineRegex.containsMatchIn(frame)
+
     private const val MAX_MESSAGE_CHARS = 300
     private const val MAX_CAUSE_CHARS = 220
     private const val SHORT_ROW_LIMIT = 12

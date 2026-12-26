@@ -215,6 +215,14 @@ public class VdMain {
     static volatile Frame lastFrame;
     static volatile long lastFrameAt = 0L;
     static final long CACHE_INTERVAL_MS = 400L;
+
+    /**
+     * Cache refresh interval while the live stream owns frame acquisition.
+     *
+     * The stream scaler runs at display rate, and a cacheFrame copies the whole RGBA frame; at
+     * 400 ms that was tens of MB/s of memory bandwidth for a cache only one-shot captures read.
+     */
+    static final long STREAM_CACHE_INTERVAL_MS = 1000L;
     static final long STALE_CAPTURE_MS = 250L;
 
     /**
@@ -630,6 +638,10 @@ public class VdMain {
          */
         private final Object fdLock = new Object();
 
+        /** Makes close() idempotent without taking the stream monitor the writer used to hold. */
+        private final java.util.concurrent.atomic.AtomicBoolean closeOnce =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+
         FdOutputStream(FileDescriptor fd) {
             this.fd = fd;
         }
@@ -704,10 +716,12 @@ public class VdMain {
 
         @Override
         public void close() {
-            synchronized (this) {
-                if (closed) return;
-                closed = true;
-            }
+            // No `synchronized (this)`: callers closing a FIFO waited on the stream monitor that
+            // the writer thread used to hold for up to FIFO_WRITE_TIMEOUT_MS while retrying a
+            // full pipe - which froze the display pipeline for that long. Only the descriptor
+            // needs guarding (fdLock, held across Os.write and Os.close).
+            if (!closeOnce.compareAndSet(false, true)) return;
+            closed = true;
             // Waits for an in-flight Os.write (which re-checks `closed` under the lock) before
             // the descriptor number can be handed to a new Os.open
             synchronized (fdLock) {
@@ -767,9 +781,11 @@ public class VdMain {
 
     /** Closes the current and pending FIFO fds, bumps the writer generation and clears the queue. */
     static void closeFifo() {
+        final FdOutputStream out;
+        final FdOutputStream pending;
         synchronized (FIFO_LOCK) {
-            FdOutputStream out = fifoOut instanceof FdOutputStream ? (FdOutputStream) fifoOut : null;
-            FdOutputStream pending = pendingFifo instanceof FdOutputStream
+            out = fifoOut instanceof FdOutputStream ? (FdOutputStream) fifoOut : null;
+            pending = pendingFifo instanceof FdOutputStream
                     ? (FdOutputStream) pendingFifo : null;
             fifoOut = null;
             pendingFifo = null;
@@ -779,9 +795,11 @@ public class VdMain {
                 pendingFifoJpeg = null;
                 FIFO_WRITE_LOCK.notifyAll();
             }
-            if (out != null) out.close();
-            if (pending != null) pending.close();
         }
+        // Closed outside FIFO_LOCK: close() waits for an in-flight Os.write (fdLock), and
+        // holding FIFO_LOCK across that parked every FIFO user behind a slow write
+        if (out != null) out.close();
+        if (pending != null) pending.close();
     }
 
     /**
@@ -791,6 +809,7 @@ public class VdMain {
      * connection established just after the old reader died.
      */
     static void closeFifoIfCurrent(FdOutputStream myOut, int gen) {
+        boolean close = false;
         synchronized (FIFO_LOCK) {
             if (gen != fifoWriterGen.get() || fifoOut != myOut) return;
             fifoOut = null;
@@ -800,8 +819,10 @@ public class VdMain {
                 pendingFifoJpeg = null;
                 FIFO_WRITE_LOCK.notifyAll();
             }
-            myOut.close();
+            close = true;
         }
+        // Outside FIFO_LOCK, same reason as closeFifo()
+        if (close) myOut.close();
     }
 
     /** Starts the dedicated FIFO writer for the current fifoOut (one per opened FIFO). */
@@ -862,13 +883,14 @@ public class VdMain {
             System.arraycopy(jpeg, 0, frameBuf, 4, jpeg.length);
 
             try {
-                synchronized (myOut) {
-                    if (gen != fifoWriterGen.get() || fifoOut != myOut || myOut.isClosed()) return;
-                    fifoWriteStartedAt = SystemClock.uptimeMillis();
-                    myOut.writeWithDeadline(
-                            frameBuf, 0, frameLen, fifoWriteStartedAt + FIFO_WRITE_TIMEOUT_MS);
-                    fifoWriteStartedAt = 0L;
-                }
+                // Not synchronized on myOut: writeWithDeadline already guards the fd with
+                // fdLock, and holding the stream monitor across a retrying write blocked
+                // close()/closeFifo() for up to FIFO_WRITE_TIMEOUT_MS
+                if (gen != fifoWriterGen.get() || fifoOut != myOut || myOut.isClosed()) return;
+                fifoWriteStartedAt = SystemClock.uptimeMillis();
+                myOut.writeWithDeadline(
+                        frameBuf, 0, frameLen, fifoWriteStartedAt + FIFO_WRITE_TIMEOUT_MS);
+                fifoWriteStartedAt = 0L;
             } catch (Throwable t) {
                 // Timeout or non-EAGAIN error: drop this FIFO so the reader sees EOF and can
                 // resynchronise, instead of leaving a half-frame in the pipe.
@@ -1057,7 +1079,7 @@ public class VdMain {
                 if (backpressured) {
                     Image drop = acquire(reader);
                     if (drop != null) {
-                        if (now - lastFrameAt >= CACHE_INTERVAL_MS) cacheFrame(drop);
+                        if (now - lastFrameAt >= STREAM_CACHE_INTERVAL_MS) cacheFrame(drop);
                         drop.close();
                     }
                     Thread.sleep(STREAM_BACKOFF_SLEEP_MS);
@@ -1074,7 +1096,7 @@ public class VdMain {
                         // Keep the cached frame fresh here too: this branch skipped cacheFrame,
                         // so while the stream was visibly moving a one-shot capture (whose
                         // fallback is the cached frame) returned a picture from seconds ago
-                        if (now - lastFrameAt >= CACHE_INTERVAL_MS) cacheFrame(drop);
+                        if (now - lastFrameAt >= STREAM_CACHE_INTERVAL_MS) cacheFrame(drop);
                         drop.close();
                     }
                     Thread.sleep(STREAM_BACKOFF_SLEEP_MS);
@@ -1104,7 +1126,7 @@ public class VdMain {
                             // Keep the cached frame fresh while streaming too: the listener
                             // returns early during streaming, so a one-shot capture on a still
                             // screen would otherwise encode a frame from before the stream
-                            if (SystemClock.uptimeMillis() - lastFrameAt >= CACHE_INTERVAL_MS) {
+                            if (SystemClock.uptimeMillis() - lastFrameAt >= STREAM_CACHE_INTERVAL_MS) {
                                 cacheFrame(img);
                             }
 
@@ -1118,6 +1140,11 @@ public class VdMain {
                             STREAM_READY.offer(job);
                             lastStreamEnqueuedAt = SystemClock.uptimeMillis();
                             handed = true;
+                        } else if (SystemClock.uptimeMillis() - lastFrameAt >= STREAM_CACHE_INTERVAL_MS) {
+                            // Stream reconnect window (streaming requested, FIFO not open yet):
+                            // the frame used to be dropped without caching, so a one-shot capture
+                            // in this window encoded the stale frame from before the stream
+                            cacheFrame(img);
                         }
                     } else {
                         // Static screen (no new frame): replay the last streamed frame - or the

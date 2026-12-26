@@ -289,7 +289,7 @@ class AdbStartupCheck @Inject constructor(
      * value (releases before Android 11 have no such setting) counts as "on", so the check
      * falls through to discovery instead of blaming a setting that does not exist.
      */
-    private fun isWirelessDebuggingEnabled(): Boolean = runCatching {
+    fun isWirelessDebuggingEnabled(): Boolean = runCatching {
         Settings.Global.getInt(context.contentResolver, SETTING_ADB_WIFI_ENABLED, SETTING_UNKNOWN)
     }.getOrDefault(SETTING_UNKNOWN) != 0
 

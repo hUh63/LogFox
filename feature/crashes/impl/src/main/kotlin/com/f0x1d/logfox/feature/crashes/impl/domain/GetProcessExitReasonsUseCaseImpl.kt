@@ -35,6 +35,7 @@ internal class GetProcessExitReasonsUseCaseImpl @Inject constructor(
                     description = info.description,
                     status = info.status,
                     importance = info.importance,
+                    processName = info.processName.orEmpty(),
                 )
             }
             .sortedByDescending { it.timestamp }

@@ -11,13 +11,17 @@
         <Preference
             android:title="@string/terminal"
             android:key="pref_selected_terminal_index"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_terminal"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <Preference
             android:title="@string/adb_wireless_setup"
             android:summary="@string/adb_wireless_setup_desc"
             android:key="pref_adb_pairing"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_adb"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <SwitchPreferenceCompat
             android:title="@string/fallback_to_default_terminal"
@@ -26,7 +30,8 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_terminal"
+            />
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -41,7 +46,8 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_settings_service"
+            />
 
         <SwitchPreferenceCompat
             android:title="@string/stop_logging_on_back_exit"
@@ -49,7 +55,8 @@
             android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_stop"
+            />
 
         <SwitchPreferenceCompat
             android:title="@string/broadcast_log_events"
@@ -58,7 +65,8 @@
             android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_share"
+            />
 
         <SwitchPreferenceCompat
             android:title="@string/show_logs_from_app_launch"
@@ -66,13 +74,16 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_play"
+            />
 
         <Preference
             android:title="@string/logcat_buffer_size"
             android:summary="@string/logcat_buffer_size_desc"
             android:key="pref_logcat_buffer_size"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_save"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <!-- Summary is replaced on resume with the real whitelist state: the value here is only
              the initial text before the first refresh -->
@@ -80,7 +91,9 @@
             android:title="@string/battery_optimization"
             android:summary="@string/battery_optimization_summary_not_ignored"
             android:key="pref_battery_optimization"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_alert"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -95,7 +108,8 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_android"
+            />
 
         <SwitchPreferenceCompat
             android:title="@string/include_app_information_in_exports"
@@ -103,7 +117,8 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_info"
+            />
 
         <SwitchPreferenceCompat
             android:title="@string/export_logs_as_txt"
@@ -111,21 +126,25 @@
             android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_export"
+            />
         <SwitchPreferenceCompat
             android:title="@string/export_logs_gzipped"
             android:key="pref_export_logs_gzipped"
             android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_archive"
+            />
 
         <EditTextPreference
             android:title="@string/logs_pid_filter_title"
             android:summary="@string/logs_pid_filter_desc"
             android:key="pref_logs_pid_filter"
             app:singleLineTitle="false"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_filter"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
     </PreferenceCategory>
 
     <!-- MCP section: highlighted M3 header + icon-badged tiles + copy affordances.
@@ -160,7 +179,8 @@
             android:title="@string/server_port"
             android:key="pref_mcp_server_port"
             android:icon="@drawable/ic_pref_port"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <!-- What the server actually offers: a client can call exactly these tools -->
         <Preference
@@ -196,7 +216,8 @@
             android:key="pref_mcp_server_token_regenerate"
             android:icon="@drawable/ic_pref_refresh"
             android:selectable="true"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <Preference
             android:title="@string/mcp_token_custom"
@@ -204,7 +225,8 @@
             android:key="pref_mcp_server_token_custom"
             android:icon="@drawable/ic_pref_edit"
             android:selectable="true"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <Preference
             android:title="@string/local_link"

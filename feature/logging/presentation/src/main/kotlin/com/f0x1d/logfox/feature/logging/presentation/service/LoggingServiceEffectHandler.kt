@@ -13,10 +13,9 @@ import com.f0x1d.logfox.feature.logging.api.domain.ClearLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.CrashBufferDump
 import com.f0x1d.logfox.feature.logging.api.domain.GetLastLogUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsPidFilterUseCase
-import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.PublishLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.StartLoggingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.SurvivalLogSink
-import com.f0x1d.logfox.feature.logging.api.domain.UpdateLogsUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.preferences.api.domain.logs.GetLogsUpdateIntervalUseCase
 import com.f0x1d.logfox.feature.preferences.api.domain.terminal.ShouldFallbackToDefaultTerminalUseCase
@@ -47,9 +46,8 @@ internal class LoggingServiceEffectHandler @Inject constructor(
     private val startLoggingUseCase: StartLoggingUseCase,
     private val addLogLineUseCase: AddLogLineUseCase,
     private val clearLogsUseCase: ClearLogsUseCase,
-    private val getLogsSnapshotUseCase: GetLogsSnapshotUseCase,
+    private val publishLogsUseCase: PublishLogsUseCase,
     private val getLastLogUseCase: GetLastLogUseCase,
-    private val updateLogsUseCase: UpdateLogsUseCase,
     private val processLogLineCrashesUseCase: ProcessLogLineCrashesUseCase,
     private val flushPendingCrashesUseCase: FlushPendingCrashesUseCase,
     private val backfillCrashesUseCase: BackfillCrashesUseCase,
@@ -86,7 +84,6 @@ internal class LoggingServiceEffectHandler @Inject constructor(
      * Last snapshot handed to the UI. The buffer returns the very same instance while nothing
      * arrived, so an identity check skips the whole update path on an idle tick.
      */
-    private var lastPushedSnapshot: List<LogLine>? = null
 
     override suspend fun handle(
         effect: LoggingServiceSideEffect,
@@ -556,19 +553,15 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                 delay(interval)
 
                 step("snapshot") {
-                    val logs = getLogsSnapshotUseCase()
                     // Never log here: this loop runs every ~300 ms and logcat has no
                     // pid exclusion, so a line written here is collected right back,
                     // updates the list, and produces another line - a self-feeding
                     // loop that floods the log list and starves the UI.
                     //
-                    // The buffer hands out the same instance while nothing changed (its
-                    // cached snapshot), so this identity check turns an idle tick into no
-                    // work at all: no StateFlow write, no main-thread hop, no reducer pass
-                    if (logs !== lastPushedSnapshot) {
-                        lastPushedSnapshot = logs
-                        updateLogsUseCase(logs)
-                    }
+                    // Snapshot + publish run under the coordinator's lock together with
+                    // "clear logs" (a pre-clear snapshot could otherwise be written back
+                    // right after the clear) and skip idle ticks by snapshot identity.
+                    publishLogsUseCase()
                 }
 
                 // A crash whose process died and nothing else logged stayed

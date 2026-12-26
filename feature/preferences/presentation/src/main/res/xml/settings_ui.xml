@@ -8,12 +8,16 @@
         <Preference
             android:title="@string/night_theme"
             android:key="pref_night_theme"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_theme"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <Preference
             android:title="@string/screen_orientation"
             android:key="pref_orientation_mode"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_orientation"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
 
         <SwitchPreferenceCompat
             android:title="@string/monet"
@@ -21,7 +25,8 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_settings_ui"
+            />
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -33,11 +38,15 @@
         <Preference
             android:title="@string/date_format"
             android:key="pref_date_format"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_date_format"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/time_format"
             android:key="pref_time_format"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_time_format"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -51,44 +60,56 @@
             android:key="pref_open_crashes_page_on_startup"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_bug"
+            />
 
         <Preference
             android:title="@string/logs_format"
             android:key="pref_logs_format"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_list"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <SwitchPreferenceCompat
             android:title="@string/export_logs_in_original_format"
             android:key="pref_export_logs_in_original_format"
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_export"
+            />
         <SwitchPreferenceCompat
             android:title="@string/wrap_log_lines_in_details"
             android:key="pref_wrap_crash_log_lines"
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_text_fields"
+            />
         <Preference
             android:title="@string/logs_update_interval"
             android:key="pref_logs_update_interval"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_timer"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/logs_text_size"
             android:key="pref_logs_text_size"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_text_larger"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/logs_display_limit"
             android:key="pref_logs_display_limit"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_dialog_eye"
+                app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <SwitchPreferenceCompat
             android:title="@string/expanded_logs"
             android:key="pref_logs_expanded"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_eye"
+            />
         <!-- Moved out of the log page overflow menu: both are "set once" options, and the menu
              check marks could not be found again. The preference framework stores them under
              exactly the key LogsSettingsRepository reads, so the log screen follows the switch
@@ -99,21 +120,24 @@
             android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_android"
+            />
         <SwitchPreferenceCompat
             android:title="@string/logs_secrets_only"
             android:key="pref_secrets_only"
             android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_block"
+            />
         <SwitchPreferenceCompat
             android:title="@string/resume_logging_with_bottom_edge_touch"
             android:key="pref_resume_logs_with_touch"
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="false" />
+            app:iconSpaceReserved="true"     android:icon="@drawable/ic_android"
+            />
     </PreferenceCategory>
 
 </PreferenceScreen>

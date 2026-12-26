@@ -109,6 +109,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var streamActive = false
 
     /**
+     * True while a stream is open but its first frame has not arrived yet.
+     *
+     * [refreshNow] treats a stream without frames as "not streaming" and restarts the capture
+     * loop; while the host was still opening the FIFO / decoding the first frame, every action
+     * (each tap, key or script calls refreshNow) cancelled that stream and paid the first-frame
+     * wait again, so rapid actions kept the preview on "Capturing..." indefinitely.
+     */
+    @Volatile
+    private var streamConnecting = false
+
+    /**
      * The host could not stream (legacy jar or a stream that produced no frame). Remembered
      * while polling is running so that every refreshNow() (each tap/key/script) does not start a
      * new 2.5 s first-frame wait before falling back to polling.
@@ -174,6 +185,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private var hasFrame = false
     private var lastStatusSignature = ""
+
+    /** When the first frame of the current display session arrived (geometry grace fallback). */
+    private var firstFrameAt = 0L
 
     private var frameWidth = 0
     private var frameHeight = 0
@@ -360,6 +374,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         // here let a quick stop/start race the cleanup and orphan two FIFO readers.
         captureJob?.cancel()
         streamActive = false
+        streamConnecting = false
 
         super.onStop()
     }
@@ -377,6 +392,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         // framework gives a destroyed scope)
         captureJob?.cancel()
         streamActive = false
+        streamConnecting = false
         starting = false
 
         binding.previewImage.setImageDrawable(null)
@@ -689,16 +705,27 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         if (frameX < 0f || frameY < 0f || frameX > width || frameY > height) return intArrayOf(-1, -1)
 
-        val targetWidth = displayWidth
-        val targetHeight = displayHeight
+        var targetWidth = displayWidth
+        var targetHeight = displayHeight
 
         // Without the real geometry a frame pixel cannot be mapped to a display pixel: the
         // frame is at most 720 px wide while the display is usually 1080x2400, so using the
         // frame size injected taps at ~2/3 of the intended position. Wait for the state probe
         // (started on the first frame) instead of injecting a wrong click.
+        //
+        // A host that never reports a geometry (the bundled legacy jar: fixed 720x1280, the
+        // frame is the whole display) would leave that probe empty forever and every tap was
+        // dropped silently. After a short grace the frame geometry is used instead.
         if (targetWidth <= 0 || targetHeight <= 0) {
             scheduleGeometryRefresh()
-            return intArrayOf(-1, -1)
+
+            val graceOver = firstFrameAt > 0L &&
+                SystemClock.elapsedRealtime() - firstFrameAt >= GEOMETRY_FALLBACK_GRACE_MS
+
+            if (!graceOver) return intArrayOf(-1, -1)
+
+            targetWidth = width
+            targetHeight = height
         }
 
         return intArrayOf(
@@ -730,6 +757,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 if (allowStream) {
                     var streamedFrames = 0
                     streamActive = false
+                    streamConnecting = true
                     val streamStartedAt = SystemClock.elapsedRealtime()
 
                     runCatching {
@@ -742,6 +770,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         }
                     }
 
+                    streamConnecting = false
                     streamActive = false
 
                     if (!isActive || !displayRunning) break
@@ -802,6 +831,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         // While the live stream delivers frames an action's effect arrives on its own; the
         // polling fallback restarts the loop.
         if (!streamActive) {
+            // A stream still waiting for its first frame counts as live unless the caller
+            // forced a refresh: see streamConnecting
+            if (streamConnecting && !force) return
+
             startCaptureLoop()
             return
         }
@@ -878,6 +911,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         binding.previewImage.setImageBitmap(bitmap)
 
         val now = SystemClock.elapsedRealtime()
+
+        if (firstFrameAt == 0L) firstFrameAt = now
 
         // Geometry/display-id probing needs two privileged calls; running them synchronously on
         // the main thread blocked the preview stream and caused FIFO back-pressure frame drops.
@@ -1100,6 +1135,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         streamRestartDelayMs = STREAM_RESTART_DELAY_MS
         displayWidth = 0
         displayHeight = 0
+        firstFrameAt = 0L
         binding.placeholderButton.isEnabled = true
         hasFrame = false
         lastGeometryRefreshAt = 0L
@@ -1128,6 +1164,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         geometryJob?.cancel()
         displayState = DISPLAY_STOPPED
         streamActive = false
+        streamConnecting = false
         streamUnsupported = false
         streamRetryDelayMs = STREAM_RETRY_MS
         streamRestartDelayMs = STREAM_RESTART_DELAY_MS
@@ -1140,6 +1177,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         }
 
         hasFrame = false
+        firstFrameAt = 0L
         cachedDisplayId = null
         displayWidth = 0
         displayHeight = 0
@@ -1179,6 +1217,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         sessionGeneration++
         syncJob?.cancel()
         startJob?.cancel()
+        startGeneration++
         geometryJob?.cancel()
         starting = false
 
@@ -1189,6 +1228,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         captureJob?.cancel()
         streamActive = false
+        streamConnecting = false
 
         val generation = sessionGeneration
         stopJob?.cancel()
@@ -1253,12 +1293,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         sessionGeneration++
         syncJob?.cancel()
         startJob?.cancel()
+        startGeneration++
         geometryJob?.cancel()
         binding.placeholderButton.isEnabled = false
         runCatching { recorder.cancel() }
 
         captureJob?.cancel()
         streamActive = false
+        streamConnecting = false
 
         val generation = sessionGeneration
         lifecycleScope.launch {
@@ -1933,6 +1975,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         const val STREAM_WIDTH = 720
         const val MAX_PREVIEW_WIDTH = 1080
         const val GEOMETRY_REFRESH_MS = 750L
+
+        /** How long taps wait for the geometry probe before falling back to the frame size. */
+        const val GEOMETRY_FALLBACK_GRACE_MS = 1_500L
         const val FPS_WINDOW_MS = 1_000L
 
         const val PREFS_NAME = "vdisplay_preview"

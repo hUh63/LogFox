@@ -5,21 +5,31 @@ import android.content.Intent
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import android.widget.EditText
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.f0x1d.logfox.core.context.hasNotificationsPermission
+import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.databinding.ActivityAdbSetupBinding
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.terminals.api.adb.AdbConnectionController
+import com.f0x1d.logfox.feature.terminals.api.adb.AdbStatus
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -29,6 +39,12 @@ import javax.inject.Inject
 /**
  * Wireless ADB setup: pair with the code from «Developer options → Wireless debugging», then
  * connect to the debugging port.
+ *
+ * Reworked (1.155) after Stellar's starter screen: instead of a wall of text fields the screen
+ * walks through a step timeline - check the «Wireless debugging» switch, detect the advertised
+ * port, take the notification permission, pair (code typed in the notification), connect and
+ * verify - with the old manual controls folded into a collapsible "advanced" card. The manual ids
+ * are unchanged: the pairing notification extras and the self-check screen still target them.
  *
  * The connection it drives is the one the `ADB` terminal backend uses, so once this screen has
  * paired and connected, log collection, the `--pid` filter, crash/dmesg dumps, the virtual
@@ -48,6 +64,15 @@ class AdbSetupActivity : AppCompatActivity() {
 
         const val PORT_MIN = 1
         const val PORT_MAX = 65535
+
+        /** How often the flow re-reads the «Wireless debugging» switch while it waits for the user. */
+        const val WIRELESS_POLL_MS = 1_000L
+
+        /** Upper bound on the wait for that switch, so an abandoned screen does not poll forever. */
+        const val WIRELESS_WAIT_MAX_MS = 120_000L
+
+        /** A pairing emitted by the receiver shortly after the notification was sent counts as ours. */
+        const val PAIR_WAIT_MS = 120_000L
     }
 
     @Inject
@@ -58,8 +83,15 @@ class AdbSetupActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityAdbSetupBinding
 
-    /** One network action at a time: a second tap must not start a second handshake. */
+    private val stepAdapter = AdbStepAdapter()
+
+    private val steps = ArrayList<AdbSetupStep>()
+
+    /** One network action at a time for the manual buttons: a second tap must not start a second handshake. */
     private var actionJob: Job? = null
+
+    /** The guided flow (timeline) job. */
+    private var flowJob: Job? = null
 
     private var scanJob: Job? = null
 
@@ -67,11 +99,25 @@ class AdbSetupActivity : AppCompatActivity() {
 
     private val foundDevices = LinkedHashMap<String, FoundDevice>()
 
+    /** Address found on a previous run of the flow: re-running it does not have to scan again. */
+    private var discoveredHost: String = ""
+    private var discoveredPort: Int = 0
+
+    private var waitingForWireless = false
+    private var waitingForPairing = false
+    private var pairingRequestedAt = 0L
+    private var pairingFailureShown: String? = null
+    private var manualExpanded = false
+
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (!granted) {
-            setStatus(getString(Strings.adb_pairing_notification_permission_denied))
+        if (granted) {
+            resumeFlow()
+        } else {
+            val denied = getString(Strings.adb_pairing_notification_permission_denied)
+            setStatus(denied)
+            setStep(AdbStepId.NOTIFICATION, AdbStepStatus.WARNING, denied)
         }
     }
 
@@ -90,8 +136,12 @@ class AdbSetupActivity : AppCompatActivity() {
 
         binding.adbSetupToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
-        prefill()
-        handleIncomingIntent(intent)
+        binding.adbSetupSteps.layoutManager = LinearLayoutManager(this)
+        binding.adbSetupSteps.adapter = stepAdapter
+        binding.adbSetupSteps.isNestedScrollingEnabled = false
+
+        binding.adbSetupStart.setOnClickListener { startFlow() }
+        binding.adbSetupManualHeader.setOnClickListener { setManualExpanded(!manualExpanded) }
 
         binding.adbSetupPairNotification.setOnClickListener { onPairNotificationClicked() }
         binding.adbSetupPair.setOnClickListener { pair() }
@@ -99,7 +149,11 @@ class AdbSetupActivity : AppCompatActivity() {
         binding.adbSetupTest.setOnClickListener { test() }
         binding.adbSetupScan.setOnClickListener { scan() }
 
-        autoCheck()
+        prefill()
+        handleIncomingIntent(intent)
+        observeAdbStatus()
+        updateHero(adbConnectionController.status.value)
+        startFlow()
     }
 
     /**
@@ -164,6 +218,413 @@ class AdbSetupActivity : AppCompatActivity() {
         }
     }
 
+    // ---- Step timeline ----------------------------------------------------------------------
+
+    private fun initialSteps(): List<AdbSetupStep> = listOf(
+        AdbSetupStep(
+            id = AdbStepId.WIRELESS,
+            title = getString(Strings.adb_step_wireless_title),
+            description = getString(Strings.adb_step_pending),
+            iconRes = Icons.ic_adb,
+        ),
+        AdbSetupStep(
+            id = AdbStepId.DETECT_PORT,
+            title = getString(Strings.adb_step_detect_title),
+            description = getString(Strings.adb_step_pending),
+            iconRes = Icons.ic_search,
+        ),
+        AdbSetupStep(
+            id = AdbStepId.NOTIFICATION,
+            title = getString(Strings.adb_step_notification_title),
+            description = getString(Strings.adb_step_notification_desc),
+            iconRes = Icons.ic_notifications,
+        ),
+        AdbSetupStep(
+            id = AdbStepId.PAIR,
+            title = getString(Strings.adb_step_pair_title),
+            description = getString(Strings.adb_step_pair_desc),
+            iconRes = Icons.ic_add_link,
+        ),
+        AdbSetupStep(
+            id = AdbStepId.CONNECT,
+            title = getString(Strings.adb_step_connect_title),
+            description = getString(Strings.adb_step_pending),
+            iconRes = Icons.ic_adb,
+        ),
+        AdbSetupStep(
+            id = AdbStepId.VERIFY,
+            title = getString(Strings.adb_step_verify_title),
+            description = getString(Strings.adb_step_pending),
+            iconRes = Icons.ic_check_circle,
+        ),
+        AdbSetupStep(
+            id = AdbStepId.DONE,
+            title = getString(Strings.adb_step_done_title),
+            description = getString(Strings.adb_step_done_desc),
+            iconRes = Icons.ic_check_circle,
+        ),
+    )
+
+    private fun setStep(
+        id: AdbStepId,
+        status: AdbStepStatus,
+        description: String,
+        primary: AdbStepAction? = null,
+        secondary: AdbStepAction? = null,
+    ) {
+        val index = steps.indexOfFirst { it.id == id }
+        if (index < 0) return
+
+        steps[index] = steps[index].copy(
+            status = status,
+            description = description,
+            primaryAction = primary,
+            secondaryAction = secondary,
+        )
+        stepAdapter.submit(steps)
+    }
+
+    private fun setManualExpanded(expanded: Boolean) {
+        manualExpanded = expanded
+        binding.adbSetupManualContent.isVisible = expanded
+        binding.adbSetupManualChevron.rotation = if (expanded) 180f else 0f
+    }
+
+    private fun observeAdbStatus() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                adbConnectionController.status.collect { status -> onAdbStatus(status) }
+            }
+        }
+    }
+
+    private fun onAdbStatus(status: AdbStatus) {
+        updateHero(status)
+
+        if (!waitingForPairing) return
+
+        val now = SystemClock.elapsedRealtime()
+
+        when {
+            status.connected -> {
+                waitingForPairing = false
+                pairingRequestedAt = 0L
+                resumeFlow()
+            }
+
+            status.paired && pairingRequestedAt > 0 && now - pairingRequestedAt <= PAIR_WAIT_MS -> {
+                waitingForPairing = false
+                pairingRequestedAt = 0L
+                setStep(
+                    AdbStepId.PAIR,
+                    AdbStepStatus.COMPLETED,
+                    getString(Strings.adb_step_pair_done, discoveredHost, discoveredPort),
+                )
+                resumeFlow()
+            }
+
+            status.lastError != null && status.lastError != pairingFailureShown -> {
+                pairingFailureShown = status.lastError
+                waitingForPairing = false
+                setStep(
+                    AdbStepId.PAIR,
+                    AdbStepStatus.ERROR,
+                    getString(Strings.adb_step_pair_failed, status.lastError),
+                    primary = AdbStepAction(getString(Strings.adb_step_pair_send_notification)) {
+                        sendPairingNotification()
+                    },
+                    secondary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                        openDeveloperOptions()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun updateHero(status: AdbStatus) {
+        val title = when {
+            status.connected -> getString(Strings.adb_setup_hero_connected, status.host, status.port)
+            status.paired -> getString(Strings.adb_setup_hero_paired)
+            else -> getString(Strings.adb_setup_hero_idle)
+        }
+        if (binding.adbSetupHeroTitle.text?.toString() != title) binding.adbSetupHeroTitle.text = title
+
+        val subtitle = when {
+            status.connected -> getString(Strings.adb_setup_hero_subtitle_connected)
+            !status.lastError.isNullOrBlank() -> status.lastError
+            else -> getString(Strings.adb_setup_hero_subtitle_idle)
+        }
+        if (binding.adbSetupHeroSubtitle.text?.toString() != subtitle) {
+            binding.adbSetupHeroSubtitle.text = subtitle
+        }
+    }
+
+    private fun startFlow() {
+        flowJob?.cancel()
+        flowJob = null
+
+        waitingForWireless = false
+        waitingForPairing = false
+        pairingRequestedAt = 0L
+        pairingFailureShown = null
+
+        steps.clear()
+        steps.addAll(initialSteps())
+        stepAdapter.submit(steps)
+
+        binding.adbSetupStart.setText(Strings.adb_setup_restart_flow)
+
+        launchFlow()
+    }
+
+    /** Re-runs the flow from the top without resetting the timeline (after the user acted). */
+    private fun resumeFlow() {
+        flowJob?.cancel()
+        flowJob = null
+        launchFlow()
+    }
+
+    private fun launchFlow() {
+        flowJob = lifecycleScope.launch {
+            try {
+                runFlow()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                setStatus(getString(Strings.adb_setup_status_failed, throwable.readableMessage()))
+            }
+
+            updateHero(adbConnectionController.status.value)
+        }
+    }
+
+    private suspend fun runFlow() {
+        // ── Fast path: the saved link already answers ───────────────────────────────────────
+        val initialStatus = adbConnectionController.status.value
+        if (initialStatus.connected) {
+            val probe = adbConnectionController.probe()
+
+            if (probe.isSuccess) {
+                completeAllSteps(initialStatus.host, initialStatus.port, probe.getOrDefault("ok"))
+                return
+            }
+        }
+
+        // ── 1. «Wireless debugging» switch ──────────────────────────────────────────────────
+        setStep(AdbStepId.WIRELESS, AdbStepStatus.RUNNING, getString(Strings.adb_step_wireless_checking))
+
+        if (!adbStartupCheck.isWirelessDebuggingEnabled()) {
+            setStep(
+                AdbStepId.WIRELESS,
+                AdbStepStatus.WARNING,
+                getString(Strings.adb_step_wireless_off_hint),
+                primary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                    openDeveloperOptions()
+                },
+                secondary = AdbStepAction(getString(Strings.adb_step_already_enabled)) {
+                    resumeFlow()
+                },
+            )
+            setStatus(getString(Strings.adb_step_wireless_off_hint))
+
+            // Like Stellar: keep checking while the screen is open, so flipping the switch in the
+            // system settings lets the flow continue without coming back to tap anything.
+            waitingForWireless = true
+            val deadline = SystemClock.elapsedRealtime() + WIRELESS_WAIT_MAX_MS
+
+            while (isActive) {
+                delay(WIRELESS_POLL_MS)
+                if (adbStartupCheck.isWirelessDebuggingEnabled()) break
+                if (SystemClock.elapsedRealtime() >= deadline) break
+            }
+
+            waitingForWireless = false
+
+            if (!adbStartupCheck.isWirelessDebuggingEnabled()) return
+        }
+
+        setStep(AdbStepId.WIRELESS, AdbStepStatus.COMPLETED, getString(Strings.adb_step_wireless_on))
+
+        // ── 2. Detect the debug port ────────────────────────────────────────────────────────
+        setStep(AdbStepId.DETECT_PORT, AdbStepStatus.RUNNING, getString(Strings.adb_step_detect_running))
+
+        val saved = adbConnectionController.status.value
+        var host = discoveredHost.takeIf { it.isNotBlank() } ?: saved.host.trim()
+        var port = discoveredPort.takeIf { it in PORT_MIN..PORT_MAX } ?: saved.port
+
+        if (host.isBlank() || port !in PORT_MIN..PORT_MAX) {
+            val devices = runCatching { adbStartupCheck.discoverDevices() }.getOrNull().orEmpty()
+            val ownAddress = localWifiAddress()
+            val pick = devices.firstOrNull { saved.host.isNotBlank() && it.host == saved.host.trim() }
+                ?: devices.firstOrNull { ownAddress != null && it.host == ownAddress }
+                ?: devices.firstOrNull()
+
+            if (pick != null) {
+                host = pick.host
+                port = pick.port
+            }
+        }
+
+        if (host.isBlank() || port !in PORT_MIN..PORT_MAX) {
+            setStep(
+                AdbStepId.DETECT_PORT,
+                AdbStepStatus.WARNING,
+                getString(Strings.adb_step_detect_none),
+                primary = AdbStepAction(getString(Strings.adb_startup_rescan)) { startFlow() },
+                secondary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                    openDeveloperOptions()
+                },
+            )
+            setStatus(getString(Strings.adb_step_detect_none))
+            return
+        }
+
+        discoveredHost = host
+        discoveredPort = port
+        binding.adbSetupHost.setText(host)
+        binding.adbSetupConnectPort.setText(port.toString())
+        setStep(
+            AdbStepId.DETECT_PORT,
+            AdbStepStatus.COMPLETED,
+            getString(Strings.adb_step_detect_found, port, host),
+        )
+
+        // ── 3. Connect: an already authorised key works without pairing ─────────────────────
+        setStep(
+            AdbStepId.CONNECT,
+            AdbStepStatus.RUNNING,
+            getString(Strings.adb_step_connect_running, host, port),
+        )
+
+        val connection = adbConnectionController.connect(host, port)
+
+        if (connection.isSuccess) {
+            setStep(
+                AdbStepId.NOTIFICATION,
+                AdbStepStatus.COMPLETED,
+                getString(Strings.adb_step_pair_skipped),
+            )
+            setStep(AdbStepId.PAIR, AdbStepStatus.COMPLETED, getString(Strings.adb_step_pair_already))
+            setStep(AdbStepId.CONNECT, AdbStepStatus.COMPLETED, getString(Strings.adb_step_connect_done))
+            verifyConnection(host, port)
+            return
+        }
+
+        setStep(AdbStepId.CONNECT, AdbStepStatus.PENDING, getString(Strings.adb_step_pending))
+
+        // ── 4. Notification permission: the pairing code is typed in the notification ───────
+        if (!hasNotificationsPermission()) {
+            setStep(
+                AdbStepId.NOTIFICATION,
+                AdbStepStatus.RUNNING,
+                getString(Strings.adb_step_notification_desc),
+                primary = AdbStepAction(getString(Strings.adb_step_notif_grant)) {
+                    requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                },
+            )
+            setStatus(getString(Strings.adb_step_notification_desc))
+            return
+        }
+
+        setStep(AdbStepId.NOTIFICATION, AdbStepStatus.COMPLETED, getString(Strings.adb_step_notif_done))
+
+        // ── 5. Pair ─────────────────────────────────────────────────────────────────────────
+        showPairingStep()
+        setStatus(getString(Strings.adb_step_pair_desc))
+    }
+
+    private fun showPairingStep() {
+        waitingForPairing = true
+        pairingRequestedAt = 0L
+        // The connect attempt above stored its own error; that one is not a pairing failure
+        pairingFailureShown = adbConnectionController.status.value.lastError
+
+        setStep(
+            AdbStepId.PAIR,
+            AdbStepStatus.RUNNING,
+            getString(Strings.adb_step_pair_desc),
+            primary = AdbStepAction(getString(Strings.adb_step_pair_send_notification)) {
+                sendPairingNotification()
+            },
+            secondary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                openDeveloperOptions()
+            },
+        )
+    }
+
+    private fun sendPairingNotification() {
+        if (!hasNotificationsPermission()) {
+            requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+
+        waitingForPairing = true
+        pairingRequestedAt = SystemClock.elapsedRealtime()
+        scanForPairingNotification()
+    }
+
+    private suspend fun verifyConnection(host: String, port: Int) {
+        setStep(AdbStepId.VERIFY, AdbStepStatus.RUNNING, getString(Strings.adb_step_verify_running))
+
+        val probe = adbConnectionController.probe()
+
+        probe.fold(
+            onSuccess = { answer -> completeAllSteps(host, port, answer) },
+            onFailure = { throwable ->
+                val message = throwable.readableMessage()
+
+                setStep(
+                    AdbStepId.VERIFY,
+                    AdbStepStatus.ERROR,
+                    getString(Strings.adb_step_verify_failed, message),
+                    primary = AdbStepAction(getString(Strings.adb_step_retry)) { resumeFlow() },
+                )
+                setStatus(getString(Strings.adb_setup_status_failed, message))
+            },
+        )
+    }
+
+    private fun completeAllSteps(host: String, port: Int, answer: String) {
+        setStep(AdbStepId.WIRELESS, AdbStepStatus.COMPLETED, getString(Strings.adb_step_wireless_on))
+        setStep(
+            AdbStepId.DETECT_PORT,
+            AdbStepStatus.COMPLETED,
+            getString(Strings.adb_step_detect_found, port, host),
+        )
+        setStep(
+            AdbStepId.NOTIFICATION,
+            AdbStepStatus.COMPLETED,
+            getString(Strings.adb_step_notif_done),
+        )
+        setStep(AdbStepId.PAIR, AdbStepStatus.COMPLETED, getString(Strings.adb_step_pair_already))
+        setStep(AdbStepId.CONNECT, AdbStepStatus.COMPLETED, getString(Strings.adb_step_connect_done))
+        setStep(
+            AdbStepId.VERIFY,
+            AdbStepStatus.COMPLETED,
+            getString(Strings.adb_step_verify_done, answer),
+        )
+        setStep(
+            AdbStepId.DONE,
+            AdbStepStatus.COMPLETED,
+            getString(Strings.adb_step_done_desc),
+            primary = AdbStepAction(getString(Strings.adb_step_done_action)) { finish() },
+        )
+
+        setStatus(getString(Strings.adb_setup_status_connected, host, port))
+        binding.adbSetupHost.setText(host)
+        binding.adbSetupConnectPort.setText(port.toString())
+    }
+
+    private fun openDeveloperOptions() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+        }.onFailure {
+            setStatus(getString(Strings.adb_cannot_open_dev_options))
+        }
+    }
+
+    // ---- Manual controls --------------------------------------------------------------------
+
     private fun pair() {
         val host = hostInput() ?: return
         val port = portInput(binding.adbSetupPairPort) ?: return
@@ -212,84 +673,6 @@ class AdbSetupActivity : AppCompatActivity() {
                     setStatus(getString(Strings.adb_setup_status_failed, throwable.readableMessage()))
                 },
             )
-        }
-    }
-
-    /**
-     * Start-up check (see [AdbStartupCheck]): the address saved last session is probed and, when
-     * wireless debugging is advertising a *different* port now, that port is connected and
-     * written back. Without it the screen - and the ADB terminal behind it - kept using the port
-     * of a session that ended when «Wireless debugging» was toggled or the phone rebooted.
-     *
-     * Only runs when an address is already stored: on a fresh install the fields are prefilled
-     * with this phone's own Wi-Fi address and there is nothing to check yet.
-     */
-    private fun autoCheck() {
-        val status = adbConnectionController.status.value
-
-        if (status.host.isBlank() || status.port <= 0) {
-            setStatus(getString(Strings.adb_startup_no_address))
-            return
-        }
-
-        runAction(Strings.adb_startup_checking) {
-            handleStartupResult(adbStartupCheck.run())
-        }
-    }
-
-    private fun handleStartupResult(result: AdbStartupResult) {
-        when (result) {
-            is AdbStartupResult.Ready -> {
-                binding.adbSetupHost.setText(result.host)
-                binding.adbSetupConnectPort.setText(result.port.toString())
-
-                setStatus(getString(Strings.adb_setup_status_connected, result.host, result.port))
-            }
-
-            is AdbStartupResult.PortUpdated -> {
-                binding.adbSetupHost.setText(result.host)
-                binding.adbSetupConnectPort.setText(result.newPort.toString())
-
-                setStatus(
-                    getString(
-                        Strings.adb_startup_port_updated,
-                        result.host,
-                        result.newPort,
-                        result.oldPort,
-                    ),
-                )
-            }
-
-            AdbStartupResult.NeedPairing -> setStatus(getString(Strings.adb_startup_need_pairing))
-
-            AdbStartupResult.DebugOff -> setStatus(getString(Strings.adb_startup_debug_off))
-
-            is AdbStartupResult.NotReachable -> setStatus(startupFailureText(result))
-        }
-    }
-
-    private fun startupFailureText(result: AdbStartupResult.NotReachable): String {
-        val head = when (result.reason) {
-            AdbStartupReason.NOT_CONFIGURED -> getString(Strings.adb_startup_no_address)
-            AdbStartupReason.NO_NETWORK -> getString(Strings.adb_startup_no_network)
-            AdbStartupReason.WIRELESS_DEBUGGING_OFF -> getString(Strings.adb_startup_debug_off)
-            AdbStartupReason.NO_PAIRED_DEVICE -> getString(Strings.adb_startup_need_pairing)
-            AdbStartupReason.SCAN_TIMEOUT -> getString(Strings.adb_startup_scan_timeout)
-            AdbStartupReason.SCAN_FAILED -> getString(Strings.adb_startup_scan_failed, result.detail.orEmpty())
-            AdbStartupReason.CONNECT_FAILED ->
-                getString(Strings.adb_startup_connect_failed, result.detail.orEmpty())
-        }
-
-        val detail = result.detail
-
-        // SCAN_FAILED / CONNECT_FAILED already carry the detail inside the sentence
-        return if (detail.isNullOrBlank() ||
-            result.reason == AdbStartupReason.SCAN_FAILED ||
-            result.reason == AdbStartupReason.CONNECT_FAILED
-        ) {
-            head
-        } else {
-            head + "\n" + getString(Strings.adb_startup_detail, detail)
         }
     }
 
@@ -387,6 +770,20 @@ class AdbSetupActivity : AppCompatActivity() {
 
         setStatus(getString(Strings.adb_pairing_notification_scanning))
 
+        if (steps.any { it.id == AdbStepId.PAIR }) {
+            setStep(
+                AdbStepId.PAIR,
+                AdbStepStatus.RUNNING,
+                getString(Strings.adb_step_pair_desc),
+                primary = AdbStepAction(getString(Strings.adb_step_pair_send_notification)) {
+                    sendPairingNotification()
+                },
+                secondary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                    openDeveloperOptions()
+                },
+            )
+        }
+
         startDiscovery(manager, SERVICE_TYPE_PAIRING, pairing = true) { device ->
             if (notified) return@startDiscovery
 
@@ -411,6 +808,20 @@ class AdbSetupActivity : AppCompatActivity() {
                         "${device.host}:${device.port}",
                     ),
                 )
+
+                if (steps.any { it.id == AdbStepId.PAIR }) {
+                    setStep(
+                        AdbStepId.PAIR,
+                        AdbStepStatus.RUNNING,
+                        getString(Strings.adb_step_pair_waiting),
+                        primary = AdbStepAction(getString(Strings.adb_step_pair_send_notification)) {
+                            sendPairingNotification()
+                        },
+                        secondary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                            openDeveloperOptions()
+                        },
+                    )
+                }
             }
         }
 
@@ -505,6 +916,7 @@ class AdbSetupActivity : AppCompatActivity() {
                 }
 
                 setStatus(getString(Strings.adb_setup_status_idle))
+                setManualExpanded(true)
             }
             .setNegativeButton(Strings.close, null)
             .show()

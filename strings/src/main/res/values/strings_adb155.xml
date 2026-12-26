@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wireless ADB page reworked into a Stellar-style step timeline (1.155) -->
+    <string name="adb_setup_hero_connected">Connected · %1$s:%2$d</string>
+    <string name="adb_setup_hero_paired">Paired · not connected</string>
+    <string name="adb_setup_hero_idle">Not connected</string>
+    <string name="adb_setup_hero_subtitle_idle">Follow the steps below to pair and connect over Wi-Fi</string>
+    <string name="adb_setup_hero_subtitle_connected">ADB terminal, dmesg, virtual display and MCP are ready</string>
+    <string name="adb_setup_start_flow">Start wireless setup</string>
+    <string name="adb_setup_restart_flow">Restart</string>
+    <string name="adb_setup_section_steps">Setup steps</string>
+    <string name="adb_setup_manual_title">Manual setup (advanced)</string>
+    <string name="adb_step_pending">Waiting…</string>
+    <string name="adb_step_wireless_title">Wireless debugging</string>
+    <string name="adb_step_wireless_checking">Checking «Developer options → Wireless debugging»…</string>
+    <string name="adb_step_wireless_on">Wireless debugging is on</string>
+    <string name="adb_step_wireless_off_hint">Turn on «Wireless debugging» in the developer options, then come back</string>
+    <string name="adb_step_open_dev_options">Open developer options</string>
+    <string name="adb_step_already_enabled">It is on — continue</string>
+    <string name="adb_step_detect_title">Detect the debug port</string>
+    <string name="adb_step_detect_running">Looking for an advertised debug port…</string>
+    <string name="adb_step_detect_found">Found %2$s:%1$d</string>
+    <string name="adb_step_detect_none">No debug port advertised — open «Wireless debugging» and rescan</string>
+    <string name="adb_step_notification_title">Notification permission</string>
+    <string name="adb_step_notification_desc">The pairing code is typed in the notification shade, which needs the notification permission</string>
+    <string name="adb_step_notif_grant">Grant permission</string>
+    <string name="adb_step_notif_done">Notification permission granted</string>
+    <string name="adb_step_pair_title">Pair with the code</string>
+    <string name="adb_step_pair_desc">In «Developer options → Wireless debugging → Pair device with pairing code» show the 6-digit code, then send the pairing notification and type the code there</string>
+    <string name="adb_step_pair_skipped">Not needed — already paired</string>
+    <string name="adb_step_pair_already">Already paired</string>
+    <string name="adb_step_pair_send_notification">Send pairing notification</string>
+    <string name="adb_step_pair_waiting">Waiting for the pairing code in the notification…</string>
+    <string name="adb_step_pair_done">Paired with %1$s:%2$d</string>
+    <string name="adb_step_pair_failed">Pairing failed: %1$s</string>
+    <string name="adb_step_connect_title">Connect to the debug port</string>
+    <string name="adb_step_connect_running">Connecting to %1$s:%2$d…</string>
+    <string name="adb_step_connect_done">Connected</string>
+    <string name="adb_step_verify_title">Verify the connection</string>
+    <string name="adb_step_verify_running">Running «echo ok»…</string>
+    <string name="adb_step_verify_done">The shell answers: %1$s</string>
+    <string name="adb_step_verify_failed">The address does not answer: %1$s</string>
+    <string name="adb_step_done_title">ADB terminal is ready</string>
+    <string name="adb_step_done_desc">Log collection, crash dumps, virtual display and MCP now run over ADB</string>
+    <string name="adb_step_done_action">Done</string>
+    <string name="adb_step_retry">Retry</string>
+    <string name="adb_cannot_open_dev_options">Cannot open the developer options on this phone</string>
+</resources>

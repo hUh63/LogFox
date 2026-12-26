@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 1.155: the log buffer keeps a memory budget even in "unlimited" mode -->
+    <string name="logs_display_limit_unlimited_memory">Unlimited · oldest lines are released automatically when memory runs low</string>
+</resources>

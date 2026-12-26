@@ -725,5 +725,12 @@ private const val TAG_CONTENT_SEPARATOR_LENGTH = 2
 /** Entries the item cache may hold on top of the buffered lines before it is swept. */
 private const val CACHE_SLACK = 1_024
 
-/** Hard cap on cached [LogLineItem]s (see the sweep in [LogsViewStateMapper.map]). */
-private const val CACHE_MAX_ENTRIES = 32_768
+/**
+ * Hard cap on cached [LogLineItem]s (see the sweep in [LogsViewStateMapper.map]).
+ *
+ * Each cached item keeps the formatted text of its line alive, so 32k entries were tens of
+ * megabytes of a second copy right next to the buffer. The incremental pass only ever needs
+ * the newest rows (the ones the user is looking at), so a few thousand entries are enough to
+ * keep the hot path free of formatting work without pinning the whole window in memory.
+ */
+private const val CACHE_MAX_ENTRIES = 4_096

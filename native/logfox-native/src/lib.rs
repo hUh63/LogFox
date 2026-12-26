@@ -113,6 +113,8 @@ const MAX_UNITS: usize = 4_000_000;
 /// so one huge request used to pin tens of MB per worker thread for the life of the process.
 const PINNED_UNITS: usize = 1 << 18;
 const PINNED_RECORDS: usize = 1 << 16;
+/// A search needle is short; anything bigger is released after the call.
+const NEEDLE_PINNED_UNITS: usize = 256;
 
 fn release_large<T>(buffer: &mut Vec<T>, limit: usize) {
     if buffer.capacity() > limit {
@@ -124,6 +126,8 @@ fn release_large<T>(buffer: &mut Vec<T>, limit: usize) {
 thread_local! {
     /// UTF-16 expansion of the last string passed in, reused across calls.
     static UNITS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The `needle` argument of the last contains scan, reused instead of a fresh Vec per call.
+    static NEEDLE: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Simulation scratch buffers, one per calling thread.
     static RUNNER: std::cell::RefCell<Runner> = std::cell::RefCell::new(Runner::new());
     /// Flat parse records, reused across calls.
@@ -274,7 +278,13 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeCom
                 return 0;
             }
 
-            compile_units_handle(&units, ignore_case != 0) as jlong
+            let handle = compile_units_handle(&units, ignore_case != 0) as jlong;
+
+            // A pattern is usually short, but a huge one must not stay pinned per thread for the
+            // life of the process (the other entry points all release large scratch)
+            release_large(&mut units, PINNED_UNITS);
+
+            handle
         })
     })
 }
@@ -451,42 +461,50 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
     ignore_case: jboolean,
 ) -> jintArray {
     guarded(std::ptr::null_mut(), || {
-        let mut needle_units: Vec<u16> = Vec::new();
+        // Thread-local needle scratch: the previous code allocated a fresh Vec on every call
+        // (the scanner is called once per poll tick), then another for the indices and a third
+        // for the packed result
+        NEEDLE.with(|needle_cell| {
+            let mut needle_units = needle_cell.borrow_mut();
 
-        if !read_utf16(&mut env, &needle, &mut needle_units) || needle_units.is_empty() {
-            return std::ptr::null_mut();
-        }
-
-        let matched = UNITS.with(|units| {
-            let mut units = units.borrow_mut();
-
-            if !read_utf16(&mut env, &text, &mut units) {
-                return None;
+            if !read_utf16(&mut env, &needle, &mut needle_units) || needle_units.is_empty() {
+                release_large(&mut needle_units, NEEDLE_PINNED_UNITS);
+                return std::ptr::null_mut();
             }
 
-            let mut matched: Vec<jint> = Vec::new();
+            let matched = UNITS.with(|units| {
+                let mut units = units.borrow_mut();
 
-            for (index, line) in logline::lines_keep_trailing(&units).enumerate() {
-                if contains::contains_units(line, &needle_units, ignore_case != 0) {
-                    matched.push(index as jint);
+                if !read_utf16(&mut env, &text, &mut units) {
+                    return None;
                 }
-            }
 
-            release_large(&mut units, PINNED_UNITS);
+                let mut matched: Vec<jint> = Vec::new();
 
-            Some(matched)
-        });
+                for (index, line) in logline::lines_keep_trailing(&units).enumerate() {
+                    if contains::contains_units(line, &needle_units, ignore_case != 0) {
+                        matched.push(index as jint);
+                    }
+                }
 
-        let matched = match matched {
-            Some(matched) => matched,
-            None => return std::ptr::null_mut(),
-        };
+                release_large(&mut units, PINNED_UNITS);
 
-        let mut values: Vec<jint> = Vec::with_capacity(matched.len() + 1);
-        values.push(matched.len() as jint);
-        values.extend_from_slice(&matched);
+                Some(matched)
+            });
 
-        new_int_array(&mut env, &values)
+            release_large(&mut needle_units, NEEDLE_PINNED_UNITS);
+
+            let mut matched = match matched {
+                Some(matched) => matched,
+                None => return std::ptr::null_mut(),
+            };
+
+            // Pack in place: insert the count in front instead of copying into a second Vec
+            let count = matched.len() as jint;
+            matched.insert(0, count);
+
+            new_int_array(&mut env, &matched)
+        })
     })
 }
 

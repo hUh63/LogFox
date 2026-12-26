@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Group heading container: slightly stronger surface than the tiles below it -->
+<!-- Group heading: no fill anymore. The old surfaceContainer fill was DARKER than the tiles
+     below it, so headings outweighed their own content. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
-    <solid android:color="?attr/colorSurfaceContainer" />
-    <corners android:radius="12dp" />
+    <solid android:color="@android:color/transparent" />
 </shape>

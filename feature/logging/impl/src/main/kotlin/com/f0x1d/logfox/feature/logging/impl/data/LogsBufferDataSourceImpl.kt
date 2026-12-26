@@ -37,7 +37,30 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
     private var total = 0
 
     /**
-     * Lines appended in this session, never decremented by an eviction; only [clear] resets it.
+     * Estimated heap footprint of the lines currently in the window, in bytes.
+     *
+     * The default display limit is "unlimited", so without this the buffer grew for the whole
+     * lifetime of the foreground service and one session of a chatty logcat filled the 256 MB
+     * heap: coming back to the list then re-mapped every line and the inflater died with
+     * OutOfMemoryError. The budget below is a safety valve on top of the line-count limit: a
+     * user who asks for unlimited lines still gets as many as fit, but the buffer can no longer
+     * starve the rest of the app.
+     */
+    private var estimatedBytes = 0L
+
+    /**
+     * Raw-line budget: an eighth of the maximum heap (32 MB on a 256 MB heap, 64 MB on 512 MB),
+     * clamped so tiny heaps still keep a few thousand lines and big ones do not over-reserve.
+     *
+     * The rendered side keeps a formatted copy of every visible line (displayText), so the
+     * whole app footprint is roughly twice this number plus the row objects - well inside the
+     * heap, which is the point of the budget.
+     */
+    private val memoryBudgetBytes: Long =
+        (Runtime.getRuntime().maxMemory() / 8L)
+            .coerceIn(MIN_MEMORY_BUDGET_BYTES, MAX_MEMORY_BUDGET_BYTES)
+
+    /** Lines appended in this session, never decremented by an eviction; only [clear] resets it.
      *
      * The "N new lines" chip is a difference of two samples of this counter, so it stays exact
      * when the buffer is full (and therefore evicts as many lines as it appends).
@@ -87,8 +110,9 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             total++
             sessionAppendedTotal++
             revision++
+            estimatedBytes += estimatedLineBytes(logLine)
 
-            while (total > effectiveLimit && blocks.isNotEmpty()) {
+            while ((total > effectiveLimit || estimatedBytes > memoryBudgetBytes) && blocks.isNotEmpty()) {
                 var first = blocks[0]
 
                 // A live snapshot still reads the slots about to be evicted - not only when
@@ -103,6 +127,12 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
 
                 // Release the evicted line: keeping the reference pinned up to BLOCK_SIZE-1
                 // dead lines (a multi-line stack trace can be hundreds of KB)
+                val evicted = first[headSkip]
+
+                if (evicted != null) {
+                    estimatedBytes -= estimatedLineBytes(evicted)
+                }
+
                 first[headSkip] = null
                 headSkip++
                 total--
@@ -137,6 +167,7 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             headSkip = 0
             tailFill = 0
             total = 0
+            estimatedBytes = 0L
             // A cleared buffer starts a new session: the "N new lines" counter has to start
             // over as well, otherwise everything counted before the clear would look "new"
             sessionAppendedTotal = 0L
@@ -233,7 +264,36 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
         override fun hashCode(): Int = System.identityHashCode(this)
     }
 
+    /**
+     * Rough heap cost of one [LogLine], in bytes.
+     *
+     * Deliberately on the generous side (it also reserves room for the formatted copy the list
+     * mapper keeps for visible rows): over-estimating trims a little earlier, under-estimating
+     * would let the OOM back in. ART strings use 2-byte chars for anything non-Latin-1, so
+     * the character cost is taken as 2 bytes.
+     */
+    private fun estimatedLineBytes(line: LogLine): Long {
+        var bytes = LINE_OBJECT_BYTES
+        bytes += line.content.length * 2L
+        bytes += line.tag.length * 2L
+        bytes += line.uid.length * 2L
+        bytes += line.pid.length * 2L
+        bytes += line.tid.length * 2L
+        bytes += (line.packageName?.length ?: 0) * 2L
+
+        // Same instance unless a ShowLogValues replacement rewrote the content
+        if (line.originalContent !== line.content) bytes += line.originalContent.length * 2L
+
+        return bytes
+    }
+
     private companion object {
         const val BLOCK_SIZE = 256
+
+        /** Object header + the ten fields of a LogLine. */
+        const val LINE_OBJECT_BYTES = 160L
+
+        const val MIN_MEMORY_BUDGET_BYTES = 6L * 1024L * 1024L
+        const val MAX_MEMORY_BUDGET_BYTES = 64L * 1024L * 1024L
     }
 }

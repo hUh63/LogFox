@@ -485,7 +485,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         // A host that never reports a size (the bundled legacy one) would otherwise be probed
         // on every preview capture - one privileged `cat` per second
-        if (sizeProbedFor == id) return@withContext null
+        if (sizeProbedFor == id) return@withContext LEGACY_GEOMETRY
 
         val probe = probeState()
         val size = (probe as? StateProbe.Running)?.size
@@ -494,10 +494,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // starting) used to be remembered forever, leaving the size unknown and every tap offset
         if (probe is StateProbe.Running) {
             sizeProbedFor = id
-            if (size != null) knownSize = size
+
+            // A running host that reports no size is the bundled legacy one, whose geometry is
+            // fixed: without this fallback callers got null and dropped every tap
+            val resolved = size ?: LEGACY_GEOMETRY
+            knownSize = resolved
+
+            return@withContext resolved
         }
 
-        size
+        null
     }
 
     /** Probes the state once more when the first query failed (a single binder blip). */
@@ -558,7 +564,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         VirtualDisplayUseCase.State(
             displayId = displayId,
-            geometry = probe.size ?: knownSize,
+            // A running host with no `size=` line is the bundled legacy host (fixed 720x1280):
+            // reporting null left the preview without geometry, so every tap was dropped
+            geometry = probe.size ?: knownSize ?: LEGACY_GEOMETRY,
             logWindowVisible = window == LogWindowProbe.VISIBLE,
             logWindowKnown = window != LogWindowProbe.UNKNOWN,
         )
@@ -787,7 +795,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 knownDisplayId = legacyId
                 knownDisplayIdVerifiedAt = SystemClock.elapsedRealtime()
-                knownSize = null
+                // The bundled host has a fixed 720x1280@320 geometry and writes no `size=` line
+                knownSize = LEGACY_GEOMETRY
                 sizeProbedFor = null
                 hostCaptureBlockedUntil = 0L
                 captureFailures = 0
@@ -1391,7 +1400,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             withContext(NonCancellable + ioDispatcher) {
                 val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
 
-                if (isLatest) runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+                // Another stream of this process is already opening a FIFO (it bumps the
+                // generation, then increments activeStreams before it writes the marker):
+                // removing the marker here would delete the new stream's request in the
+                // cross-process window between its `echo > vdisplay.stream` and this `rm`
+                if (isLatest && activeStreams.get() == 0) {
+                    runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+                }
             }
         }
     }
@@ -2917,6 +2932,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         const val BASE_PATH = "/data/local/tmp"
         const val LEGACY_JAR_PATH = "$BASE_PATH/vd.jar"
+
+        /** Fixed geometry of the bundled legacy host (it never writes a `size=` line). */
+        const val LEGACY_GEOMETRY = "720x1280@320"
         const val ADAPTIVE_JAR_PATH = "$BASE_PATH/vd-adaptive.jar"
         const val STATE_PATH = "$BASE_PATH/vdisplay.state"
         const val STOP_PATH = "$BASE_PATH/vdisplay.stop"

@@ -22,31 +22,36 @@
             android:summary="@string/night_theme"
             android:key="pref_settings_ui"
             android:icon="@drawable/ic_settings_ui"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/service"
             android:summary="@string/terminal"
             android:key="pref_settings_service"
             android:icon="@drawable/ic_settings_service"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/crashes"
             android:summary="@string/collect_java_crashes"
             android:key="pref_settings_crashes"
             android:icon="@drawable/ic_settings_crashes"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/notifications"
             android:summary="@string/logging_notification"
             android:key="pref_settings_notifications"
             android:icon="@drawable/ic_settings_notifications"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/data_viewer"
             android:summary="@string/logs"
             android:key="pref_settings_data_viewer"
             android:icon="@drawable/ic_settings_code"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -59,7 +64,8 @@
             android:summary="@string/source_code"
             android:key="pref_settings_links"
             android:icon="@drawable/ic_add_link"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
         <Preference
             android:title="@string/app_name"
             android:key="pref_settings_app_version"
@@ -70,7 +76,8 @@
             android:title="@string/share_logs"
             android:key="pref_settings_share_logs"
             android:icon="@drawable/ic_pref_share"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="true"     app:widgetLayout="@layout/preference_chevron_widget"
+            />
     </PreferenceCategory>
 
 </PreferenceScreen>

@@ -97,7 +97,8 @@ data class ParsedCrashEvent(
  *
  * @property title 诊断结论标题（如「空指针异常」「主线程阻塞导致 ANR」）
  * @property severity 严重级别：3 严重 / 2 警告 / 1 提示
- * @property confidence 置信度百分比（40..96）
+ * @property confidence 置信度百分比（25..95）
+ * @property confidenceBasis 置信度的判定依据（命中哪条规则、有哪些证据 / 扣分项）
  * @property rootCause 根因分析
  * @property module 责任模块
  * @property evidence 关键证据（可能为空串）
@@ -111,7 +112,16 @@ data class CrashDiagnosis(
     val module: String = "",
     val evidence: String = "",
     val steps: List<String> = emptyList(),
+    val confidenceBasis: String = "",
 ) {
+
+    /** 置信度的定性档位：≥80 高，≥55 中，其余低。 */
+    val confidenceLevelText: String
+        get() = when {
+            confidence >= 80 -> "高"
+            confidence >= 55 -> "中"
+            else -> "低"
+        }
 
     /** 严重级别中文（CrashLens：3 严重 / 2 警告 / 其他 提示）。 */
     val severityText: String
@@ -128,7 +138,10 @@ data class CrashDiagnosis(
     fun toReportText(): String = buildString {
         append("诊断结论：").append(title).append('\n')
         append("严重级别：").append(severityText).append('\n')
-        append("置信度：").append(confidence).append("%\n")
+        append("置信度：").append(confidence).append("%（").append(confidenceLevelText).append("）\n")
+        if (confidenceBasis.isNotEmpty()) {
+            append("置信度依据：").append(confidenceBasis).append('\n')
+        }
         append("根因分析：").append(rootCause).append('\n')
         append("责任模块：").append(module).append('\n')
         if (evidence.isNotEmpty()) {

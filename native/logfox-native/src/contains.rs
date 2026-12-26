@@ -104,6 +104,17 @@ mod tests {
     }
 
     #[test]
+    fn expanding_characters_follow_javas_simple_mapping() {
+        // 'İ' (U+0130): java.lang.Character.toLowerCase gives 'i' (1:1), while Rust's full
+        // lowercase expands to "i\u{307}". The native scan used to miss this line.
+        assert!(found("\u{0130}stanbul", "istanbul", true));
+        assert!(found("istanbul", "\u{0130}STANBUL", true));
+        // Greek iota-subscript letters: ᾈ (U+1F88) folds to ᾀ (U+1F80) in Java's 1:1 mapping
+        assert!(found("\u{1f88}", "\u{1f80}", true));
+        assert!(found("\u{1f80}", "\u{1f88}", true));
+    }
+
+    #[test]
     fn needle_spans_the_whole_buffer_case_folded() {
         // exhaustive agreement with a naive per-position reference implementation
         let haystack = to_units("A b C \u{00df} \u{00e9}\u{00c9} x");
