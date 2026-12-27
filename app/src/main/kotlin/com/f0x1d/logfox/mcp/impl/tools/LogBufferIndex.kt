@@ -207,12 +207,18 @@ internal fun List<LogLine>.resolveSince(
     val lastLine = last()
     val previousLine = if (start in 1..size) this[start - 1] else null
 
-    synchronized(cursorStampLock) {
-        if (!reset || lastLine.id != sinceId) {
-            cursorStamps[lastLine.id] = lastLine.toCursorAnchor(currentGen)
-        }
-        if (previousLine != null && (!reset || previousLine.id != sinceId)) {
-            cursorStamps[previousLine.id] = previousLine.toCursorAnchor(currentGen)
+    // Only stateless callers (anchor == null) depend on this bounded LRU. Anchored streams and
+    // long-polls call resolveSince on every buffer tick; writing their fresh tail ids evicted
+    // every real client cursor within seconds on a busy device, so a stateless client's
+    // cross-generation reset detection silently stopped working.
+    if (anchor == null) {
+        synchronized(cursorStampLock) {
+            if (!reset || lastLine.id != sinceId) {
+                cursorStamps[lastLine.id] = lastLine.toCursorAnchor(currentGen)
+            }
+            if (previousLine != null && (!reset || previousLine.id != sinceId)) {
+                cursorStamps[previousLine.id] = previousLine.toCursorAnchor(currentGen)
+            }
         }
     }
 

@@ -16,6 +16,7 @@ pub mod contains;
 pub mod crashlog;
 pub mod logline;
 pub mod regex;
+pub mod secret;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -627,6 +628,33 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeStr
     })
 }
 
+/// `LogFoxNative.nativeContainsSecret(text: String): Int`
+///
+/// 1 when the text matches the «only secrets» filter (JWT, labelled secret, 32..128 hex run,
+/// 40+ base64 blob), 0 when it does not, -1 when the string could not be read (fall back).
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeContainsSecret<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+) -> jint {
+    guarded(-1, || {
+        UNITS.with(|units| {
+            let mut units = units.borrow_mut();
+
+            if !read_utf16(&mut env, &text, &mut units) {
+                return -1;
+            }
+
+            let hit = secret::contains_secret(&units);
+
+            release_large(&mut units, PINNED_UNITS);
+
+            if hit { 1 } else { 0 }
+        })
+    })
+}
+
 /// Reads the JNI string and parses its lines into `out`; false when it cannot be read.
 fn fill_records(env: &mut JNIEnv, text: &JString, out: &mut Vec<i64>) -> bool {
     UNITS.with(|units| {
@@ -760,5 +788,64 @@ mod contains_scan_tests {
         assert_eq!(scan(&["\u{00c9}cole"], "\u{00e9}COLE", true), vec![0]);
         // longer than the line, no match
         assert_eq!(scan(&["ab"], "abc", true), Vec::<usize>::new());
+    }
+}
+
+#[cfg(test)]
+mod secret_bench_tests {
+    use crate::regex::to_units;
+    use crate::secret::contains_secret;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn bench_secret_contains() {
+        let mut lines: Vec<String> = (0..60_000)
+            .map(|i| {
+                format!(
+                    "12-27 07:00:{:02}.{:03}  1000  2000 D Tag{}: ordinary log line payload #{}",
+                    i % 60,
+                    i % 1000,
+                    i % 40,
+                    i
+                )
+            })
+            .collect();
+
+        // Every 100th line carries one of the secrets the filter is looking for.
+        for i in (0..lines.len()).step_by(100) {
+            lines[i] = format!(
+                "12-27 07:01:00.000  1000  2000 W Auth: authorization: Bearer eyJabcdef.ghijkl.mnopqr {}",
+                i
+            );
+        }
+
+        let units: Vec<Vec<u16>> = lines.iter().map(|line| to_units(line)).collect();
+
+        let rounds: u32 = 3;
+        let mut matched = 0usize;
+        let start = Instant::now();
+
+        for _ in 0..rounds {
+            matched = 0;
+
+            for line in &units {
+                if contains_secret(line) {
+                    matched += 1;
+                }
+            }
+        }
+
+        let elapsed = start.elapsed();
+        let ns_per_line = elapsed.as_nanos() as f64 / (units.len() as f64 * rounds as f64);
+
+        println!(
+            "BENCH secret_contains ns_per_line={:.1} lines={} matched={}",
+            ns_per_line,
+            units.len(),
+            matched
+        );
+
+        assert!(matched > 0);
     }
 }

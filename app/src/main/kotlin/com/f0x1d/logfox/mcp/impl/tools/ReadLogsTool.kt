@@ -441,7 +441,11 @@ class ReadLogsTool(
             if (cursorNote != null) builder.append(cursorNote)
             builder.append(full.substring(0, fitChars))
             truncated = true
-            lastKeptLine = null
+            // The prefix is all the caller will get for this line, but the cursor must still
+            // advance past it: leaving last_id null made since_id polling select the same
+            // oversized line again and again (a livelock with no progress).
+            lastKeptId = lines.first().id
+            lastKeptLine = lines.first()
         }
 
         return FormattedWindow(

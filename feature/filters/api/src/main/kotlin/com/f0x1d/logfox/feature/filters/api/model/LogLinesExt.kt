@@ -513,16 +513,71 @@ private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boole
 
     if (!regex) return { other -> other.contains(pattern) }
 
+    // Native linear-time engine first: user filter regexes ran java.util.regex on every line
+    // (and exponential shapes were downgraded to plain text). A compiled handle gives the same
+    // match set in bounded time; 0 means unavailable / unsupported, keep the Kotlin engine.
+    val expensive = isExpensiveRegex(pattern)
+    val nativeHandle = filterNativeHandle(pattern)
+
+    if (nativeHandle != 0L) {
+        val fallback = if (expensive) null else cachedRegex(pattern)
+
+        return { other ->
+            when (LogFoxNative.containsMatchIn(nativeHandle, other)) {
+                LogFoxNative.MatchResult.MATCHED -> true
+                LogFoxNative.MatchResult.NO_MATCH -> false
+                LogFoxNative.MatchResult.BUDGET_EXCEEDED,
+                LogFoxNative.MatchResult.UNAVAILABLE,
+                -> fallback?.containsMatchIn(other) ?: other.contains(pattern)
+            }
+        }
+    }
+
     // A nested-quantifier pattern (e.g. (a+)+, (x|xx)+) backtracks exponentially in
     // java.util.regex: one long line (a merged crash dump is tens of KB) can freeze the whole
-    // list pass for minutes. Refuse to run it as an expression and search for it literally.
-    if (isExpensiveRegex(pattern)) return { other -> other.contains(pattern) }
+    // list pass for minutes. Without the native engine refuse to run it as an expression and
+    // search for it literally.
+    if (expensive) return { other -> other.contains(pattern) }
 
     // null means "this filter is unusable": the caller drops the whole filter instead of
     // treating a broken pattern as a match (see filterByExtendedFilters)
     val compiled = cachedRegex(pattern) ?: return null
 
     return { other -> compiled.containsMatchIn(other) }
+}
+
+/**
+ * Compiled filter regex handles, bounded like the Kotlin regex cache. An evicted handle is
+ * released; a matcher still holding it gets UNAVAILABLE from the bridge and falls back to its
+ * Kotlin regex, so eviction can never produce a wrong answer.
+ */
+private const val MAX_CACHED_FILTER_HANDLES = 64
+
+private val filterHandleCache = object : LinkedHashMap<String, Long>(MAX_CACHED_FILTER_HANDLES, 0.75f, true) {}
+
+@Synchronized
+private fun filterNativeHandle(pattern: String): Long {
+    filterHandleCache[pattern]?.let { return it }
+
+    if (!LogFoxNative.available || pattern.length > MAX_REGEX_LENGTH) return 0L
+
+    val handle = LogFoxNative.compile(pattern, ignoreCase = false)
+
+    if (handle == 0L) return 0L
+
+    if (filterHandleCache.size >= MAX_CACHED_FILTER_HANDLES) {
+        val iterator = filterHandleCache.entries.iterator()
+
+        if (iterator.hasNext()) {
+            val oldest = iterator.next()
+            iterator.remove()
+            LogFoxNative.free(oldest.value)
+        }
+    }
+
+    filterHandleCache[pattern] = handle
+
+    return handle
 }
 
 /** Longest pattern still compiled: anything longer is treated as literal text. */

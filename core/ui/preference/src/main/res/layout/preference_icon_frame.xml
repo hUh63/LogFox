@@ -1,19 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Row icon: a bare 24dp tinted glyph (no filled container), used only on first-level rows
-     and a few special settings, so the card keeps its compact layout.
-     Keeps the ids androidx.preference binds: @+id/icon_frame and @android:id/icon.
-     A preference without android:icon has its icon_frame set to GONE by the library. -->
+<!-- Row icon: a 22dp tinted glyph centred in a 28dp box so it has optical breathing room
+     instead of feeling cramped against the title. Used only on first-level rows and a few
+     special settings. Keeps the ids androidx.preference binds: @+id/icon_frame and
+     @android:id/icon. A preference without android:icon has its icon_frame set to GONE. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/icon_frame"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:layout_marginEnd="14dp">
+    android:layout_width="28dp"
+    android:layout_height="28dp"
+    android:layout_marginEnd="10dp">
 
     <androidx.appcompat.widget.AppCompatImageView
         android:id="@android:id/icon"
-        android:layout_width="24dp"
-        android:layout_height="24dp"
+        android:layout_width="22dp"
+        android:layout_height="22dp"
+        android:layout_gravity="center"
         android:scaleType="fitCenter"
         app:tint="?attr/colorOnSurfaceVariant" />
 </FrameLayout>

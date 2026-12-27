@@ -1,10 +1,8 @@
 package com.f0x1d.logfox.adb
 
 import android.content.Context
-import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
-import com.f0x1d.logfox.R
 import com.f0x1d.logfox.core.context.ADB_PAIRING_OPEN_SETUP_INTENT_ID
 import com.f0x1d.logfox.core.context.ADB_PAIRING_REMOTE_INPUT_INTENT_ID
 import com.f0x1d.logfox.core.context.doIfNotificationsAllowed
@@ -15,12 +13,14 @@ import com.f0x1d.logfox.feature.notifications.api.ADB_PAIRING_CHANNEL_ID
 import com.f0x1d.logfox.feature.strings.Strings
 
 /**
- * Full-width wireless ADB pairing notification.
+ * Wireless ADB pairing notification, styled after Shizuku's pairing notification.
  *
- * Android forbids EditText in RemoteViews, so the 6-digit pairing code is collected through a
- * [RemoteInput] on the «Enter pairing code» action. Per platform requirement (API 31+) the
- * PendingIntent attached to an action with a RemoteInput MUST be mutable; all other intents here
- * stay immutable.
+ * The pairing code is entered through a [RemoteInput] action labelled «Enter pairing code»
+ * with generated replies enabled: the shade shows the action collapsed (a single button) and
+ * expands it into the inline input field with a send button when tapped. The old decorated
+ * custom RemoteViews content could not host the input and hid the action on several OEM
+ * shades, so the notification is a plain BigTextStyle notification now. Per platform
+ * requirement (API 31+) the PendingIntent attached to a RemoteInput action must be mutable.
  */
 object AdbPairingNotifier {
 
@@ -42,7 +42,7 @@ object AdbPairingNotifier {
         host: String,
         pairingPort: Int,
         connectPort: Int? = null,
-        useBigTextFallback: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") useBigTextFallback: Boolean = false,
     ) {
         if (host.isBlank() || pairingPort !in 1..65535) return
 
@@ -51,63 +51,35 @@ object AdbPairingNotifier {
         val subtitle = context.getString(Strings.adb_pairing_notification_subtitle)
         val addressLine = context.getString(Strings.adb_pairing_notification_address, address)
         val hint = context.getString(Strings.adb_pairing_notification_hint)
-        val actionHint = context.getString(Strings.adb_pairing_notification_action_hint)
 
         val openSetup = openSetupPendingIntent(context, host, pairingPort, connectPort)
         val inputAction = buildInputAction(context, host, pairingPort, connectPort)
-        val openAction = NotificationCompat.Action.Builder(
-            Icons.ic_logfox,
-            context.getString(Strings.adb_pairing_action_open),
-            openSetup,
-        ).build()
 
         val builder = NotificationCompat.Builder(context, ADB_PAIRING_CHANNEL_ID)
             .setSmallIcon(Icons.ic_logfox)
             .setContentTitle(title)
-            .setContentText(addressLine)
+            .setContentText(subtitle)
             .setContentIntent(openSetup)
             .setOngoing(false)
             .setAutoCancel(false)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(false)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_SYSTEM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .addAction(inputAction)
-            .addAction(openAction)
-
-        if (useBigTextFallback) {
-            // Compatibility path for OEM notification shade implementations that cannot inflate
-            // decorated custom content. Same actions, same RemoteInput, plain BigTextStyle.
-            builder.setStyle(
+            .setStyle(
                 NotificationCompat.BigTextStyle()
                     .setBigContentTitle(title)
-                    .setSummaryText(subtitle)
-                    .bigText("$addressLine\n\n$hint\n\n$actionHint"),
+                    .bigText("$subtitle\n$addressLine\n$hint"),
             )
-        } else {
-            val views = RemoteViews(context.packageName, R.layout.notification_adb_pairing).apply {
-                setTextViewText(R.id.adb_pairing_notification_title, title)
-                setTextViewText(R.id.adb_pairing_notification_subtitle, subtitle)
-                setTextViewText(R.id.adb_pairing_notification_address, addressLine)
-                setTextViewText(R.id.adb_pairing_notification_hint, hint)
-                setTextViewText(R.id.adb_pairing_notification_action_hint, actionHint)
-            }
-
-            builder.setStyle(NotificationCompat.DecoratedCustomViewStyle())
-                .setCustomContentView(views)
-                .setCustomBigContentView(views)
-        }
 
         context.doIfNotificationsAllowed { notify(NOTIFICATION_ID, builder.build()) }
     }
 
     /**
-     * Immediate feedback for the «Send pairing notification» button, before mDNS has found the
-     * `_adb-tls-pairing._tcp` service.
-     *
-     * The button used to post nothing until discovery resolved, so tapping it while the pairing
-     * dialog was not open yet looked like a dead button. When the pairing port is already known
-     * the full pairing notification is posted right away; otherwise a «searching» notification
-     * explains what to open (and the discovered one replaces it under the same id).
+     * Immediate feedback for the «Enter code in notification» button, before mDNS has found
+     * the `_adb-tls-pairing._tcp` service. Replaced by [notifyDiscovered] under the same id
+     * as soon as the service appears.
      */
     fun notifyWaiting(
         context: Context,
@@ -122,6 +94,7 @@ object AdbPairingNotifier {
 
         val title = context.getString(Strings.adb_pairing_waiting_title)
         val text = context.getString(Strings.adb_pairing_waiting_text)
+        val hint = context.getString(Strings.adb_pairing_notification_hint)
         val openSetup = openSetupPendingIntent(context, host, pairingPort, connectPort)
 
         val notification = NotificationCompat.Builder(context, ADB_PAIRING_CHANNEL_ID)
@@ -130,27 +103,49 @@ object AdbPairingNotifier {
             .setContentText(text)
             .setContentIntent(openSetup)
             .setOngoing(false)
-            .setAutoCancel(true)
+            .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_SYSTEM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setStyle(
                 NotificationCompat.BigTextStyle()
                     .setBigContentTitle(title)
-                    .bigText("$text\n\n" + context.getString(Strings.adb_pairing_notification_hint)),
+                    .bigText("$text\n\n$hint"),
             )
             .build()
 
         context.doIfNotificationsAllowed { notify(NOTIFICATION_ID, notification) }
     }
 
-    /** Semantic alias used while a remote pairing attempt is in progress. */
+    /** Shows the pairing attempt in progress; replaces the input action with a spinner. */
     fun notifyPairing(
         context: Context,
         host: String,
         pairingPort: Int,
         connectPort: Int? = null,
-    ) = notifyDiscovered(context, host, pairingPort, connectPort)
+    ) {
+        val address = "$host:$pairingPort"
+        val title = context.getString(Strings.adb_pairing_pairing_title)
+        val text = context.getString(Strings.adb_pairing_pairing_text, address)
+        val openSetup = openSetupPendingIntent(context, host, pairingPort, connectPort)
+
+        val notification = NotificationCompat.Builder(context, ADB_PAIRING_CHANNEL_ID)
+            .setSmallIcon(Icons.ic_logfox)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openSetup)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setProgress(0, 0, true)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .build()
+
+        context.doIfNotificationsAllowed { notify(NOTIFICATION_ID, notification) }
+    }
 
     /** Replaces the pairing notification with an auto-cancelling result notification. */
     fun notifySuccess(
@@ -242,7 +237,10 @@ object AdbPairingNotifier {
             resultIntent,
         )
             .addRemoteInput(remoteInput)
-            .setAllowGeneratedReplies(false)
+            // Generates the collapsed «Enter pairing code» action that expands into the inline
+            // input field with its send button when tapped, exactly like Shizuku's notification.
+            .setAllowGeneratedReplies(true)
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
             .build()
     }
 

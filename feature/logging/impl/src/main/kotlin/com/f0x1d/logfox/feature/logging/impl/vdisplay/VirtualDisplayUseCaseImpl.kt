@@ -2186,16 +2186,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val deadline = SystemClock.elapsedRealtime() + STOP_WAIT_MS
         var acquired = false
 
-        while (true) {
-            if (lifecycleMutex.tryLock()) {
-                acquired = true
+        try {
+            while (true) {
+                if (lifecycleMutex.tryLock()) {
+                    acquired = true
 
-                break
+                    break
+                }
+
+                if (SystemClock.elapsedRealtime() >= deadline) break
+
+                delay(STOP_WAIT_POLL_MS)
             }
-
-            if (SystemClock.elapsedRealtime() >= deadline) break
-
-            delay(STOP_WAIT_POLL_MS)
+        } catch (cancellation: CancellationException) {
+            // The stop request raised above must not linger: a cancelled stop (leaving the
+            // preview page while a start holds the lock) left pendingStopRequestAt set and made
+            // the next start within 10 s immediately fail with «cancelled by a stop request».
+            clearStopRequest()
+            throw cancellation
         }
 
         if (!acquired) {
@@ -2221,7 +2229,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         try {
-            withContext(ioDispatcher) { stopLocked() }
+            // Teardown must finish even when the caller is cancelled (preview page destroyed,
+            // MCP request disconnected): a cancellation mid-stopLocked used to skip stopHost(),
+            // leaving the hidden display and its shell host running while the UI said stopped.
+            withContext(NonCancellable + ioDispatcher) { stopLocked() }
         } finally {
             clearStopRequest()
             lifecycleMutex.unlock()

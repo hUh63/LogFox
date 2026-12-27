@@ -421,7 +421,12 @@ private inline fun batchIndices(
     scan: (String) -> IntArray?,
 ): IntArray? {
     val capacity = minOf(endExclusive - start, limit)
-    val result = IntArray(capacity)
+    if (capacity <= 0) return IntArray(0)
+
+    // A count_all scan used to allocate IntArray(windowSize) up front even when only a handful
+    // of lines matched (400 KB per call on a 100k buffer). Start small and double on demand,
+    // still stopping at `capacity`.
+    var result = IntArray(minOf(capacity, 1024))
     var found = 0
     var chunkStart = start
 
@@ -441,6 +446,9 @@ private inline fun batchIndices(
             if (index < chunkStart || index >= chunkEnd) continue
             if (!rest.matches(lines[index])) continue
 
+            if (found == result.size) {
+                result = result.copyOf(minOf(capacity, result.size * 2))
+            }
             result[found++] = index
 
             if (found >= capacity) break
@@ -449,7 +457,7 @@ private inline fun batchIndices(
         chunkStart = chunkEnd
     }
 
-    return if (found == capacity) result else result.copyOf(found)
+    return if (found == result.size) result else result.copyOf(found)
 }
 
 /**

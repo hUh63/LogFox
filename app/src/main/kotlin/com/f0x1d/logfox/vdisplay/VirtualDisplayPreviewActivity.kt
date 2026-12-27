@@ -195,6 +195,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var frameHeight = 0
     private val decodeBuffers = arrayOfNulls<Bitmap>(2)
     private var decodeBufferIndex = 0
+    /** Replaced buffers waiting to be recycled on the main thread (see decodePreview). */
+    private val staleDecodeBitmaps = ArrayList<Bitmap>()
 
     /** Reused by [decodePreview]: it decoded every frame three times, allocating Options each time. */
     private val boundsOptions = BitmapFactory.Options()
@@ -427,6 +429,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             // two full-size bitmaps (several MB each) for the GC to find later.
             decodeBuffers.forEach { bitmap -> bitmap?.recycle() }
             decodeBuffers.fill(null)
+            staleDecodeBitmaps.forEach { bitmap -> if (!bitmap.isRecycled) bitmap.recycle() }
+            staleDecodeBitmaps.clear()
             decodeBufferIndex = 0
         }
 
@@ -1055,6 +1059,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         binding.placeholderBox.isVisible = false
         binding.previewImage.isVisible = true
         binding.previewImage.setImageBitmap(bitmap)
+        recycleStaleBitmaps()
 
         val now = SystemClock.elapsedRealtime()
 
@@ -1129,6 +1134,21 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         }
     }
 
+    /** Recycles buffers replaced by a later decode; only called on the main thread. */
+    private fun recycleStaleBitmaps() {
+        val stale = synchronized(decodeLock) {
+            if (staleDecodeBitmaps.isEmpty()) return
+            val copy = ArrayList(staleDecodeBitmaps)
+            staleDecodeBitmaps.clear()
+            copy
+        }
+        val shown = (binding.previewImage.drawable as? BitmapDrawable)?.bitmap
+
+        stale.forEach { bitmap ->
+            if (bitmap !== shown && !bitmap.isRecycled) bitmap.recycle()
+        }
+    }
+
     private fun updateResolutionText() {
         binding.resolutionText.text = if (displayWidth > 0 && displayHeight > 0) {
             getString(Strings.virtual_display_resolution, displayWidth, displayHeight)
@@ -1189,12 +1209,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 decodeBufferIndex = 1 - slot
 
                 // A geometry change (or a decode that could not reuse inBitmap) returns a new
-                // bitmap: the slot's old one used to be dropped for the GC while it is an
-                // 8 MB full-screen allocation. Recycle it unless the ImageView still draws it.
-                val shown = (binding.previewImage.drawable as? BitmapDrawable)?.bitmap
-                if (replaced != null && replaced !== decoded && replaced !== shown && !replaced.isRecycled) {
-                    replaced.recycle()
-                }
+                // bitmap: queue the slot's old one for recycling. It must NOT be recycled (or
+                // the ImageView's drawable read) here - decodePreview runs on Dispatchers.Default
+                // and that raced setImageBitmap() on the main thread, occasionally recycling the
+                // bitmap that had just been displayed.
+                if (replaced != null && replaced !== decoded) staleDecodeBitmaps.add(replaced)
             }
 
             decoded

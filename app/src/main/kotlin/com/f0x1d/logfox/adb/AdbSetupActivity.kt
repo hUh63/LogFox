@@ -32,6 +32,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Collections
@@ -79,6 +81,10 @@ class AdbSetupActivity : AppCompatActivity() {
         const val PENDING_NONE = 0
         const val PENDING_PAIR_NOTIFICATION = 1
         const val PENDING_SEND_PAIRING = 2
+
+        /** Persisted form + flow so leaving the screen and coming back keeps the session. */
+        const val SESSION_PREFS = "adb_setup_session"
+        const val SESSION_KEY = "session"
     }
 
     @Inject
@@ -123,6 +129,9 @@ class AdbSetupActivity : AppCompatActivity() {
 
     /** Action to resume after the notification permission dialog is granted. */
     private var pendingAfterPermission: Int = PENDING_NONE
+
+    /** True when the timeline and fields came from a previous visit to this screen. */
+    private var sessionRestored = false
 
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -173,12 +182,18 @@ class AdbSetupActivity : AppCompatActivity() {
         binding.adbSetupConnect.setOnClickListener { connect() }
         binding.adbSetupTest.setOnClickListener { test() }
         binding.adbSetupScan.setOnClickListener { scan() }
+        binding.adbSetupFillLocalIp.setOnClickListener { fillLocalIp() }
 
-        prefill()
+        val restored = restoreSession()
+        if (!restored) prefill()
         handleIncomingIntent(intent)
         observeAdbStatus()
         updateHero(adbConnectionController.status.value)
-        startFlow()
+        if (restored) {
+            resumeRestoredSession()
+        } else {
+            startFlow()
+        }
     }
 
     /**
@@ -247,10 +262,22 @@ class AdbSetupActivity : AppCompatActivity() {
     private fun notificationsEnabled(): Boolean =
         androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled()
 
+    override fun onPause() {
+        saveSession()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        saveSession()
         pairTimeoutJob?.cancel()
         stopScan()
         super.onDestroy()
+    }
+
+    private fun stopPairingScan() {
+        stopScan()
+        scanJob?.cancel()
+        scanJob = null
     }
 
     /** Shows the address from the last session, or this phone's own Wi-Fi address as a hint. */
@@ -333,6 +360,20 @@ class AdbSetupActivity : AppCompatActivity() {
             secondaryAction = secondary,
         )
         stepAdapter.submit(steps)
+        scrollToStep(index)
+        saveSession()
+    }
+
+    /** Keeps the current stage visible: the timeline scrolls to the step that just changed. */
+    private fun scrollToStep(index: Int) {
+        binding.adbSetupSteps.post {
+            val child = binding.adbSetupSteps.findViewHolderForAdapterPosition(index)?.itemView
+                ?: binding.adbSetupSteps.getChildAt(index)
+                ?: return@post
+            val y = binding.adbSetupStepsCard.top + binding.adbSetupSteps.top + child.top
+            val margin = (12 * resources.displayMetrics.density).toInt()
+            binding.adbSetupScroll.smoothScrollTo(0, (y - margin).coerceAtLeast(0))
+        }
     }
 
     private fun setManualExpanded(expanded: Boolean) {
@@ -360,6 +401,7 @@ class AdbSetupActivity : AppCompatActivity() {
             status.connected -> {
                 waitingForPairing = false
                 pairingRequestedAt = 0L
+                stopPairingScan()
                 resumeFlow()
             }
 
@@ -369,6 +411,7 @@ class AdbSetupActivity : AppCompatActivity() {
             status.paired && (pairingRequestedAt == 0L || now - pairingRequestedAt <= PAIR_WAIT_MS) -> {
                 waitingForPairing = false
                 pairingRequestedAt = 0L
+                stopPairingScan()
                 pairTimeoutJob?.cancel()
                 pairTimeoutJob = null
                 setStep(
@@ -643,10 +686,10 @@ class AdbSetupActivity : AppCompatActivity() {
     }
 
     /** After PAIR_WAIT_MS without a code the step explains what to check instead of spinning. */
-    private fun armPairTimeout() {
+    private fun armPairTimeout(delayMs: Long = PAIR_WAIT_MS) {
         pairTimeoutJob?.cancel()
         pairTimeoutJob = lifecycleScope.launch {
-            delay(PAIR_WAIT_MS)
+            delay(delayMs)
 
             if (!waitingForPairing) return@launch
 
@@ -735,19 +778,51 @@ class AdbSetupActivity : AppCompatActivity() {
         val code = binding.adbSetupPairCode.text?.toString()?.trim().orEmpty()
 
         if (code.isEmpty()) {
+            setStatus(getString(Strings.adb_setup_pair_code_required))
+            return
+        }
+
+        if (!AdbPairingNotifier.isValidPairingCode(code)) {
             setStatus(getString(Strings.adb_setup_invalid_code))
             return
         }
 
+        val connectPort = binding.adbSetupConnectPort.text?.toString()?.trim()?.toIntOrNull()
+            ?.takeIf { it in PORT_MIN..PORT_MAX }
+
         runAction(Strings.adb_setup_status_pairing) {
-            adbConnectionController.pair(host = host, pairingPort = port, code = code).fold(
-                onSuccess = {
-                    setStatus(getString(Strings.adb_setup_status_paired, "$host:$port"))
-                },
-                onFailure = { throwable ->
-                    setStatus(getString(Strings.adb_setup_status_failed, throwable.readableMessage()))
-                },
-            )
+            val pairing = adbConnectionController.pair(host = host, pairingPort = port, code = code)
+
+            if (pairing.isFailure) {
+                setStatus(getString(Strings.adb_setup_status_failed, pairing.exceptionOrNull().readableMessage()))
+                return@runAction
+            }
+
+            if (connectPort == null) {
+                setStatus(getString(Strings.adb_setup_status_paired, "$host:$port"))
+                return@runAction
+            }
+
+            // More useful for beginners: one tap pairs and then connects to the debug port
+            setStatus(getString(Strings.adb_setup_status_connecting))
+            val connection = adbConnectionController.connect(host = host, port = connectPort)
+
+            if (connection.isSuccess) {
+                setStatus(getString(Strings.adb_setup_status_pair_connected, host, connectPort))
+            } else {
+                setStatus(getString(Strings.adb_setup_status_pair_only, "$host:$port"))
+            }
+        }
+    }
+
+    private fun fillLocalIp() {
+        val local = localWifiAddress()
+
+        if (local.isNullOrBlank()) {
+            setStatus(getString(Strings.adb_setup_fill_local_ip_failed))
+        } else {
+            binding.adbSetupHost.setText(local)
+            setStatus(getString(Strings.adb_setup_fill_local_ip_done, local))
         }
     }
 
@@ -807,6 +882,7 @@ class AdbSetupActivity : AppCompatActivity() {
         binding.adbSetupConnect.isEnabled = enabled
         binding.adbSetupTest.isEnabled = enabled
         binding.adbSetupScan.isEnabled = enabled
+        binding.adbSetupFillLocalIp.isEnabled = enabled
     }
 
     private fun hostInput(): String? {
@@ -951,8 +1027,11 @@ class AdbSetupActivity : AppCompatActivity() {
             }
         }
 
+        // Keep listening for the pairing service for the same window the flow waits for the
+        // code: a 4 s scan ended before most users finished opening the system «Pair device with
+        // pairing code» dialog, so the waiting notification never updated to the code input.
         scanJob = lifecycleScope.launch {
-            delay(SCAN_DURATION_MS)
+            delay(PAIR_WAIT_MS)
 
             stopScan()
 
@@ -1059,6 +1138,235 @@ class AdbSetupActivity : AppCompatActivity() {
             name = serviceName.orEmpty().ifBlank { host },
             pairing = pairing,
         )
+    }
+
+    // ---- Session persistence ----------------------------------------------------------------
+
+    /**
+     * Keeps the whole flow (steps, inputs, waiting state) across leaving the screen: pressing
+     * back and reopening used to reset the timeline to "Waiting…" and forget everything the
+     * user had already typed or paired.
+     */
+    private fun saveSession() {
+        if (!::binding.isInitialized) return
+
+        val json = runCatching {
+            JSONObject().apply {
+                put("host", binding.adbSetupHost.text?.toString().orEmpty())
+                put("connectPort", binding.adbSetupConnectPort.text?.toString().orEmpty())
+                put("pairPort", binding.adbSetupPairPort.text?.toString().orEmpty())
+                put("pairCode", binding.adbSetupPairCode.text?.toString().orEmpty())
+                put("manualExpanded", manualExpanded)
+                put("discoveredHost", discoveredHost)
+                put("discoveredPort", discoveredPort)
+                put("waitingForPairing", waitingForPairing)
+                put(
+                    "pairingRequestedAtWall",
+                    if (pairingRequestedAt > 0L) {
+                        System.currentTimeMillis() - (SystemClock.elapsedRealtime() - pairingRequestedAt)
+                    } else {
+                        0L
+                    },
+                )
+                put("pendingAutoPair", pendingAutoPair)
+                put("status", binding.adbSetupStatus.text?.toString().orEmpty())
+
+                val array = JSONArray()
+                steps.forEach { step ->
+                    array.put(
+                        JSONObject()
+                            .put("id", step.id.name)
+                            .put("status", step.status.name)
+                            .put("description", step.description),
+                    )
+                }
+                put("steps", if (array.length() > 0) array else JSONArray())
+            }
+        }.getOrNull() ?: return
+
+        getSharedPreferences(SESSION_PREFS, MODE_PRIVATE)
+            .edit()
+            .putString(SESSION_KEY, json.toString())
+            .apply()
+    }
+
+    private fun restoreSession(): Boolean {
+        val raw = getSharedPreferences(SESSION_PREFS, MODE_PRIVATE).getString(SESSION_KEY, null)
+            ?.takeIf { it.isNotBlank() } ?: return false
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return false
+        val array = json.optJSONArray("steps") ?: return false
+        if (array.length() == 0) return false
+
+        val templates = initialSteps().associateBy { it.id }
+        val restoredSteps = ArrayList<AdbSetupStep>()
+
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val id = runCatching { AdbStepId.valueOf(item.optString("id")) }.getOrNull() ?: continue
+            val status = runCatching { AdbStepStatus.valueOf(item.optString("status")) }
+                .getOrDefault(AdbStepStatus.PENDING)
+            val template = templates[id] ?: continue
+            val description = item.optString("description", template.description)
+            restoredSteps += restoreStepActions(template.copy(status = status, description = description))
+        }
+
+        if (restoredSteps.isEmpty()) return false
+
+        val status = adbConnectionController.status.value
+        val savedHost = json.optString("host", "")
+        binding.adbSetupHost.setText(
+            savedHost.ifEmpty { status.host.ifEmpty { localWifiAddress().orEmpty() } },
+        )
+        val savedConnectPort = json.optString("connectPort", "")
+        binding.adbSetupConnectPort.setText(
+            savedConnectPort.ifEmpty {
+                (status.port.takeIf { it > 0 } ?: DEFAULT_CONNECT_PORT).toString()
+            },
+        )
+        binding.adbSetupPairPort.setText(json.optString("pairPort", ""))
+        binding.adbSetupPairCode.setText(json.optString("pairCode", ""))
+
+        discoveredHost = json.optString("discoveredHost", "")
+        discoveredPort = json.optInt("discoveredPort", 0)
+        pendingAutoPair = json.optBoolean("pendingAutoPair", false)
+
+        val savedWaiting = json.optBoolean("waitingForPairing", false)
+        val requestedWall = json.optLong("pairingRequestedAtWall", 0L)
+        val age = if (requestedWall > 0L) System.currentTimeMillis() - requestedWall else -1L
+
+        if (savedWaiting && (requestedWall <= 0L || age < PAIR_WAIT_MS)) {
+            waitingForPairing = true
+            pairingRequestedAt = if (requestedWall > 0L) {
+                SystemClock.elapsedRealtime() - age.coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        } else {
+            waitingForPairing = false
+            pairingRequestedAt = 0L
+
+            if (savedWaiting) {
+                val pairIndex = restoredSteps.indexOfFirst { it.id == AdbStepId.PAIR }
+                if (pairIndex >= 0) {
+                    restoredSteps[pairIndex] = restoredSteps[pairIndex].copy(
+                        status = AdbStepStatus.WARNING,
+                        description = getString(
+                            Strings.adb_step_pair_timeout,
+                            (PAIR_WAIT_MS / 1000L).toInt(),
+                        ),
+                    )
+                }
+            }
+        }
+
+        steps.clear()
+        steps.addAll(restoredSteps)
+        stepAdapter.submit(steps)
+        val activeIndex = restoredSteps.indexOfLast { it.status != AdbStepStatus.PENDING }
+        if (activeIndex >= 0) scrollToStep(activeIndex)
+        setManualExpanded(json.optBoolean("manualExpanded", false))
+        binding.adbSetupStart.setText(Strings.adb_setup_restart_flow)
+
+        val savedStatus = json.optString("status", "")
+        if (savedStatus.isNotEmpty()) setStatus(savedStatus)
+
+        sessionRestored = true
+        return true
+    }
+
+    /** Re-attaches the click handlers the persisted step descriptions cannot carry. */
+    private fun restoreStepActions(step: AdbSetupStep): AdbSetupStep {
+        val openDev = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+            openDeveloperOptions()
+        }
+        val sendNotification = AdbStepAction(getString(Strings.adb_step_pair_send_notification)) {
+            sendPairingNotification()
+        }
+
+        return when (step.id) {
+            AdbStepId.WIRELESS -> if (step.status == AdbStepStatus.WARNING) {
+                step.copy(
+                    primaryAction = openDev,
+                    secondaryAction = AdbStepAction(getString(Strings.adb_step_already_enabled)) {
+                        resumeFlow()
+                    },
+                )
+            } else {
+                step
+            }
+
+            AdbStepId.DETECT_PORT -> if (step.status == AdbStepStatus.WARNING) {
+                step.copy(
+                    primaryAction = AdbStepAction(getString(Strings.adb_startup_rescan)) {
+                        startFlow()
+                    },
+                    secondaryAction = openDev,
+                )
+            } else {
+                step
+            }
+
+            AdbStepId.NOTIFICATION -> if (step.status == AdbStepStatus.RUNNING) {
+                step.copy(
+                    primaryAction = AdbStepAction(getString(Strings.adb_step_notif_grant)) {
+                        requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                )
+            } else {
+                step
+            }
+
+            AdbStepId.PAIR -> if (step.status == AdbStepStatus.RUNNING ||
+                step.status == AdbStepStatus.WARNING || step.status == AdbStepStatus.ERROR
+            ) {
+                step.copy(primaryAction = sendNotification, secondaryAction = openDev)
+            } else {
+                step
+            }
+
+            AdbStepId.VERIFY -> if (step.status == AdbStepStatus.ERROR) {
+                step.copy(
+                    primaryAction = AdbStepAction(getString(Strings.adb_step_retry)) {
+                        resumeFlow()
+                    },
+                )
+            } else {
+                step
+            }
+
+            AdbStepId.DONE -> if (step.status == AdbStepStatus.COMPLETED) {
+                step.copy(
+                    primaryAction = AdbStepAction(getString(Strings.adb_step_done_action)) {
+                        finish()
+                    },
+                )
+            } else {
+                step
+            }
+
+            else -> step
+        }
+    }
+
+    private fun resumeRestoredSession() {
+        val done = steps.lastOrNull()?.let {
+            it.id == AdbStepId.DONE && it.status == AdbStepStatus.COMPLETED
+        } == true
+
+        if (done) return
+
+        if (waitingForPairing && pairingRequestedAt > 0L) {
+            val remaining = (PAIR_WAIT_MS - (SystemClock.elapsedRealtime() - pairingRequestedAt))
+                .coerceIn(1_000L, PAIR_WAIT_MS)
+            armPairTimeout(remaining)
+
+            if (hasNotificationsPermission() && notificationsEnabled()) {
+                scanForPairingNotification()
+            }
+        } else if (!waitingForPairing) {
+            // Continue the guided flow from the restored timeline without wiping it
+            resumeFlow()
+        }
     }
 
     // ---- Helpers --------------------------------------------------------------------------

@@ -118,6 +118,9 @@ object LogFoxNative {
     /** Body start index after a standard logcat line prefix, or -1 when there is none. */
     private external fun nativeStripPrefixBodyStart(line: String): Int
 
+    /** 1 = contains a secret, 0 = no, -1 = could not read the string (fall back). */
+    private external fun nativeContainsSecret(text: String): Int
+
     // ---- high level ------------------------------------------------------------------------
 
     /** Number of `long`s one parsed line occupies in the array [nativeParseLines] returns. */
@@ -171,6 +174,26 @@ object LogFoxNative {
             nativeStripPrefixBodyStart(line)
         } catch (error: Throwable) {
             -1
+        }
+    }
+
+    /**
+     * Verdict of the «only secrets» line filter (JWT, labelled secret, 32..128 hex digest,
+     * 40+ base64 blob) as one native pass instead of four regex engines per line.
+     *
+     * null means the native library is missing or failed: the Kotlin regexes take over.
+     */
+    fun containsSecret(text: String): Boolean? {
+        if (!available || text.length < 16) return if (available) false else null
+
+        return try {
+            when (nativeContainsSecret(text)) {
+                1 -> true
+                0 -> false
+                else -> null
+            }
+        } catch (error: Throwable) {
+            null
         }
     }
 

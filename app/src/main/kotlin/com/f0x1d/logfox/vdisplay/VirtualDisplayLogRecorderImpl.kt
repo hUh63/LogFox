@@ -263,6 +263,20 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             }
             started
         } catch (cancellation: CancellationException) {
+            // Resources (output stream, empty recording file, state) were already acquired
+            // before the baseline read's flow collection suspended and got cancelled here:
+            // rethrowing without cleanup leaked the fd and left a ghost file that a later
+            // stop() turned into an empty database row.
+            withContext(NonCancellable) {
+                runCatching { writer?.close() }
+                synchronized(writeLock) {
+                    writer = null
+                    pending.reset()
+                }
+                runCatching { recordingFile?.delete() }
+                recordingFile = null
+                stateValue.value = VirtualDisplayLogRecordingState.IDLE
+            }
             throw cancellation
         } catch (throwable: Throwable) {
             Log.w(TAG, "could not start virtual display log recording", throwable)

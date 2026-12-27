@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.logging.presentation.list
 
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 
 /**
  * "Only credentials / secrets" filter: keeps lines that carry a JWT, a hex digest, or a
@@ -30,6 +31,10 @@ internal object LogSecretFocus {
     fun matches(line: LogLine): Boolean {
         val content = line.content
         if (content.length < 16) return false
+
+        // One Rust pass replaces the four regex engines below on every line; null means the
+        // native library is missing and the regex implementation keeps the same verdict.
+        LogFoxNative.containsSecret(content)?.let { return it }
 
         // Cheap character guards run before each (much more expensive) regex
         if (content.contains("eyJ") && jwtRegex.containsMatchIn(content)) return true

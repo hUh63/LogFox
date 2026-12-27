@@ -2617,6 +2617,10 @@ internal class McpHttpServer(
         // (`event: dropped` in the stream, `logs_stream_dropped` in /health).
         val lines = Channel<Any>(capacity = LOGS_STREAM_BUFFER_LINES)
         val dropped = java.util.concurrent.atomic.AtomicLong()
+        // The reset marker must never be lost when the bounded channel is full: a sticky flag
+        // is emitted by the writer before the next data line, so a client can never receive
+        // new-generation lines without seeing `event: reset` first.
+        val resetPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
         val collecting = scope.launch {
             // Cursor is anchored by the last row's identity (id + dateAndTime + contentHash) plus
@@ -2633,9 +2637,14 @@ internal class McpHttpServer(
                 getLogsFlowUseCase().collect { batch ->
                     if (batch.isEmpty()) {
                         // Buffer cleared / collection restarted from id 0: keeping the old anchor
-                        // made the new ids 0..previous disappear (only the tail above it was sent)
-                        if (lastSeenId != -1L || anchor != null) clearedSinceLastBatch = true
-                        lastSeenId = -1L
+                        // made the new ids 0..previous disappear (only the tail above it was sent).
+                        // A client that has not seen any data yet keeps its "from now on"
+                        // baseline (lastSeenId stays null): an empty first snapshot used to set
+                        // it to -1 and replay the whole next window with a bogus reset event.
+                        if (lastSeenId != null) {
+                            if (lastSeenId != -1L || anchor != null) clearedSinceLastBatch = true
+                            lastSeenId = -1L
+                        }
                         anchor = null
                         return@collect
                     }
@@ -2671,8 +2680,7 @@ internal class McpHttpServer(
                         val sent = lines.trySend(LOGS_RESET_SENTINEL)
                         if (sent.isFailure) {
                             if (lines.isClosedForSend) return@collect
-                            dropped.incrementAndGet()
-                            logsStreamDropped.incrementAndGet()
+                            resetPending.set(true)
                         }
                     }
 
@@ -2728,6 +2736,13 @@ internal class McpHttpServer(
                     onTimeout(wait) { null }
                 }
 
+                if (resetPending.getAndSet(false)) {
+                    writer.write(EVENT_RESET_TEXT)
+                    writer.flush()
+                    watchdog.progress()
+                    pendingEvents = 0
+                }
+
                 if (item == null) {
                     if (pendingEvents > 0) {
                         writer.flush()
@@ -2741,6 +2756,7 @@ internal class McpHttpServer(
                 } else if (item === LOGS_RESET_SENTINEL) {
                     // Flushed immediately so it is guaranteed to arrive before any replayed
                     // window line written below.
+                    resetPending.set(false)
                     writer.write(EVENT_RESET_TEXT)
                     writer.flush()
                     watchdog.progress()

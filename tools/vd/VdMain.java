@@ -950,13 +950,16 @@ public class VdMain {
             System.out.println("STREAM_FRAME_TOO_LARGE " + jpeg.length);
             return;
         }
+        // The null check and the publish must be atomic with closeFifo() (which takes
+        // FIFO_LOCK then FIFO_WRITE_LOCK): checking outside let a frame slip into
+        // pendingFifoJpeg after close, and the next preview connection received that stale
+        // frame as its first image.
         synchronized (FIFO_LOCK) {
             if (fifoOut == null) return;
-        }
-
-        synchronized (FIFO_WRITE_LOCK) {
-            pendingFifoJpeg = jpeg;
-            FIFO_WRITE_LOCK.notifyAll();
+            synchronized (FIFO_WRITE_LOCK) {
+                pendingFifoJpeg = jpeg;
+                FIFO_WRITE_LOCK.notifyAll();
+            }
         }
     }
 
