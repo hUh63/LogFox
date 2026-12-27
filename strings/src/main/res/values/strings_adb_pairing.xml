@@ -45,7 +45,6 @@
     <string name="adb_selfcheck_section_actions">Actions</string>
     <string name="adb_pairing_pairing_title">Pairing…</string>
     <string name="adb_pairing_pairing_text">Pairing with %1$s…</string>
-    <string name="adb_setup_manual_title">Manual setup</string>
     <string name="adb_setup_manual_help">Not sure what to type? Use «Start wireless setup» above — it detects the address and guides you step by step. The fields below are only for manually connecting to a specific device.</string>
     <string name="adb_setup_fill_local_ip">Use this phone Wi-Fi IP</string>
     <string name="adb_setup_fill_local_ip_done">Filled this phone Wi-Fi IP: %1$s</string>

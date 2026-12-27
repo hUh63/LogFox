@@ -45,7 +45,6 @@
     <string name="adb_selfcheck_section_actions">操作</string>
     <string name="adb_pairing_pairing_title">正在配对…</string>
     <string name="adb_pairing_pairing_text">正在与 %1$s 配对…</string>
-    <string name="adb_setup_manual_title">手动设置</string>
     <string name="adb_setup_manual_help">不确定怎么填？直接点上方「开始无线调试」即可自动检测并一步步引导。下面的输入框仅用于手动连接指定设备。</string>
     <string name="adb_setup_fill_local_ip">填入本机 Wi-Fi IP</string>
     <string name="adb_setup_fill_local_ip_done">已填入本机 IP：%1$s</string>

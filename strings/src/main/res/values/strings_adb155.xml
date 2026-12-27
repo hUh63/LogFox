@@ -9,7 +9,7 @@
     <string name="adb_setup_start_flow">Start wireless setup</string>
     <string name="adb_setup_restart_flow">Restart</string>
     <string name="adb_setup_section_steps">Setup steps</string>
-    <string name="adb_setup_manual_title">Manual setup (advanced)</string>
+    <string name="adb_setup_manual_title">Manual setup</string>
     <string name="adb_step_pending">Waiting…</string>
     <string name="adb_step_wireless_title">Wireless debugging</string>
     <string name="adb_step_wireless_checking">Checking «Developer options → Wireless debugging»…</string>
