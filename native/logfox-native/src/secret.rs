@@ -314,12 +314,14 @@ mod tests {
 
     #[test]
     fn long_base64_needs_40_and_valid_padding() {
-        assert!(hit(&format!("INFO {}!!", "A".repeat(40))));
+        // Use 'Z' (a base64 letter that is not a hex digit): 'A'..'F' would also trigger the
+        // hex-digest rule, which would hide whether the base64 rule itself matched.
+        assert!(hit(&format!("INFO {}!!", "Z".repeat(40))));
         assert!(hit(&format!("INFO {}== tail", "QUJD".repeat(10))));
-        assert!(!hit(&format!("INFO {}", "A".repeat(39))));
-        assert!(!hit(&format!("INFO {}===", "A".repeat(40))));
-        assert!(!hit(&format!("INFO {}==x", "A".repeat(40))));
+        assert!(!hit(&format!("INFO {}", "Z".repeat(39))));
+        assert!(!hit(&format!("INFO {}===", "Z".repeat(40))));
+        assert!(!hit(&format!("INFO {}==x", "Z".repeat(40))));
         // The Kotlin lookbehind only excludes [A-Za-z0-9+/], so a preceding '=' is allowed.
-        assert!(hit(&format!("INFO ={}", "B".repeat(40))));
+        assert!(hit(&format!("INFO ={}", "Z".repeat(40))));
     }
 }
