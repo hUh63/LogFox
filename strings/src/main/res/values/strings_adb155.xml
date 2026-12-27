@@ -33,6 +33,7 @@
     <string name="adb_step_pair_waiting">Waiting for the pairing code in the notification…</string>
     <string name="adb_step_pair_done">Paired with %1$s:%2$d</string>
     <string name="adb_step_pair_failed">Pairing failed: %1$s</string>
+    <string name="adb_step_pair_timeout">No pairing code arrived in %1$d seconds — check that the «Pair device with pairing code» dialog is still open</string>
     <string name="adb_step_connect_title">Connect to the debug port</string>
     <string name="adb_step_connect_running">Connecting to %1$s:%2$d…</string>
     <string name="adb_step_connect_done">Connected</string>

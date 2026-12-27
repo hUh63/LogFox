@@ -13,6 +13,7 @@ import com.f0x1d.logfox.mcp.impl.batchMatchIndices
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.compileRegexPattern
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.lowerBound
 import com.f0x1d.logfox.mcp.impl.parseLevelField
 import com.f0x1d.logfox.mcp.impl.parseLogLevel
@@ -185,7 +186,7 @@ class SearchLogsTool(
         val pattern = regexString ?: query
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val countAll = params.booleanOrNull("count_all", false)
-        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val sinceId = params.strictLongOrNull("since_id")
         val contextLines = (params.intOrNull("context") ?: 0).coerceIn(0, MAX_CONTEXT)
 
         val level = levelText?.let { text ->

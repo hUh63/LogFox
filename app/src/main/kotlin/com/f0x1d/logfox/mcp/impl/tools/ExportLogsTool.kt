@@ -14,6 +14,7 @@ import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.lowerBound
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
@@ -207,7 +208,7 @@ class ExportLogsTool(
         }
 
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
-        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val sinceId = params.strictLongOrNull("since_id")
         val requestedName = params.stringOrNull("name")?.trim()?.takeIf { it.isNotEmpty() }
 
         // The file shape the app itself exports (feature/logging/api writers): a file downloaded

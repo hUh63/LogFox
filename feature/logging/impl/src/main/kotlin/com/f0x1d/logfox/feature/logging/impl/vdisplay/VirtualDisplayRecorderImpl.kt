@@ -216,7 +216,15 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         return try {
             block()
         } finally {
-            if (captureSuppressed.decrementAndGet() == 0) capturing = true
+            if (captureSuppressed.decrementAndGet() == 0) {
+                synchronized(stateLock) {
+                    capturing = true
+                    // The time spent replaying is not a pause the user made: without this reset
+                    // the first step after a replay stored a bogus 30 s Wait, because append()
+                    // returns early while capturing is false and lastStepAt stayed behind
+                    lastStepAt = 0L
+                }
+            }
         }
     }
 

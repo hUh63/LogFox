@@ -355,6 +355,32 @@ pub fn lines(units: &[u16]) -> Lines<'_> {
     }
 }
 
+/// Finds the next `\n` unit in `units[from..]`; `None` when there is none.
+///
+/// `slice::iter().position(...)` on `u16` cannot use a byte `memchr`, and every batch scan
+/// walks the whole buffer line by line, so the search runs two units per step.
+fn find_newline(units: &[u16], from: usize) -> Option<usize> {
+    let len = units.len();
+    let needle = b'\n' as u16;
+    let mut index = from;
+
+    while index + 1 < len {
+        if units[index] == needle {
+            return Some(index);
+        }
+        if units[index + 1] == needle {
+            return Some(index + 1);
+        }
+        index += 2;
+    }
+
+    if index < len && units[index] == needle {
+        return Some(index);
+    }
+
+    None
+}
+
 pub struct Lines<'a> {
     units: &'a [u16],
     start: usize,
@@ -376,11 +402,11 @@ impl<'a> Iterator for Lines<'a> {
             return None;
         }
 
-        match units[self.start..].iter().position(|unit| *unit == b'\n' as u16) {
-            Some(offset) => {
-                let line = &units[self.start..self.start + offset];
+        match find_newline(units, self.start) {
+            Some(position) => {
+                let line = &units[self.start..position];
 
-                self.start += offset + 1;
+                self.start = position + 1;
 
                 Some(line)
             }
@@ -431,11 +457,11 @@ impl<'a> Iterator for LinesKeepTrailing<'a> {
             return None;
         }
 
-        match units[self.start..].iter().position(|unit| *unit == b'\n' as u16) {
-            Some(offset) => {
-                let line = &units[self.start..self.start + offset];
+        match find_newline(units, self.start) {
+            Some(position) => {
+                let line = &units[self.start..position];
 
-                self.start += offset + 1;
+                self.start = position + 1;
 
                 Some(line)
             }

@@ -94,6 +94,12 @@ class AdbSetupActivity : AppCompatActivity() {
     /** The guided flow (timeline) job. */
     private var flowJob: Job? = null
 
+    /** Shows the «no pairing code arrived» warning when the user never types the code. */
+    private var pairTimeoutJob: Job? = null
+
+    /** A pairing code came with the intent; consumed once the flow reaches the PAIR step. */
+    private var pendingAutoPair = false
+
     private var scanJob: Job? = null
 
     private val discoveryListeners = mutableListOf<NsdManager.DiscoveryListener>()
@@ -165,6 +171,17 @@ class AdbSetupActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+
+        if (pendingAutoPair) {
+            if (waitingForPairing) {
+                pendingAutoPair = false
+                pair()
+            } else {
+                // Not at the pairing step yet (first run, or already connected): re-run the flow
+                // so it reaches the PAIR step and consumes the code there, in order
+                startFlow()
+            }
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -185,7 +202,11 @@ class AdbSetupActivity : AppCompatActivity() {
             pairPort in PORT_MIN..PORT_MAX
         ) {
             binding.adbSetupPairCode.setText(pairCode)
-            pair()
+            // Not pair() here: in onCreate this ran concurrently with startFlow()'s connect and
+            // the two network actions fought over the same connect mutex; the error of the
+            // connect that lost was then displayed as "Pairing failed". The flow reaches the
+            // PAIR step and pairs there, after the connect attempt has finished.
+            pendingAutoPair = true
         }
     }
 
@@ -199,6 +220,7 @@ class AdbSetupActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pairTimeoutJob?.cancel()
         stopScan()
         super.onDestroy()
     }
@@ -313,9 +335,14 @@ class AdbSetupActivity : AppCompatActivity() {
                 resumeFlow()
             }
 
-            status.paired && pairingRequestedAt > 0 && now - pairingRequestedAt <= PAIR_WAIT_MS -> {
+            // pairingRequestedAt == 0 means the pairing was triggered from the manual card or
+            // the intent's code (not from the notification), so there is no timestamp to bound:
+            // requiring one left the PAIR step RUNNING forever in that case
+            status.paired && (pairingRequestedAt == 0L || now - pairingRequestedAt <= PAIR_WAIT_MS) -> {
                 waitingForPairing = false
                 pairingRequestedAt = 0L
+                pairTimeoutJob?.cancel()
+                pairTimeoutJob = null
                 setStep(
                     AdbStepId.PAIR,
                     AdbStepStatus.COMPLETED,
@@ -454,7 +481,16 @@ class AdbSetupActivity : AppCompatActivity() {
         var port = discoveredPort.takeIf { it in PORT_MIN..PORT_MAX } ?: saved.port
 
         if (host.isBlank() || port !in PORT_MIN..PORT_MAX) {
-            val devices = runCatching { adbStartupCheck.discoverDevices() }.getOrNull().orEmpty()
+            // No runCatching around a suspend call: it swallowed CancellationException, so a
+            // flow cancelled by Restart went on to overwrite the new flow's DETECT_PORT step
+            // with "no port found".
+            val devices = try {
+                adbStartupCheck.discoverDevices()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                emptyList()
+            }
             val ownAddress = localWifiAddress()
             val pick = devices.firstOrNull { saved.host.isNotBlank() && it.host == saved.host.trim() }
                 ?: devices.firstOrNull { ownAddress != null && it.host == ownAddress }
@@ -551,6 +587,13 @@ class AdbSetupActivity : AppCompatActivity() {
                 openDeveloperOptions()
             },
         )
+
+        if (pendingAutoPair) {
+            pendingAutoPair = false
+            // The pairing code arrived with the intent (or an earlier session): pair right away
+            // on the prefilled fields now that the connect attempt above has finished
+            pair()
+        }
     }
 
     private fun sendPairingNotification() {
@@ -561,7 +604,33 @@ class AdbSetupActivity : AppCompatActivity() {
 
         waitingForPairing = true
         pairingRequestedAt = SystemClock.elapsedRealtime()
+        armPairTimeout()
         scanForPairingNotification()
+    }
+
+    /** After PAIR_WAIT_MS without a code the step explains what to check instead of spinning. */
+    private fun armPairTimeout() {
+        pairTimeoutJob?.cancel()
+        pairTimeoutJob = lifecycleScope.launch {
+            delay(PAIR_WAIT_MS)
+
+            if (!waitingForPairing) return@launch
+
+            waitingForPairing = false
+            pairingRequestedAt = 0L
+            setStep(
+                AdbStepId.PAIR,
+                AdbStepStatus.WARNING,
+                getString(Strings.adb_step_pair_timeout, (PAIR_WAIT_MS / 1000L).toInt()),
+                primary = AdbStepAction(getString(Strings.adb_step_pair_send_notification)) {
+                    sendPairingNotification()
+                },
+                secondary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                    openDeveloperOptions()
+                },
+            )
+            setStatus(getString(Strings.adb_step_pair_timeout, (PAIR_WAIT_MS / 1000L).toInt()))
+        }
     }
 
     private suspend fun verifyConnection(host: String, port: Int) {
@@ -684,9 +753,17 @@ class AdbSetupActivity : AppCompatActivity() {
         setButtonsEnabled(false)
 
         actionJob = lifecycleScope.launch {
-            block()
-
-            setButtonsEnabled(true)
+            try {
+                block()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                setStatus(getString(Strings.adb_setup_status_failed, throwable.readableMessage()))
+            } finally {
+                // Without the finally an exception left the five manual buttons disabled for
+                // good (there is no other place that re-enables them)
+                setButtonsEnabled(true)
+            }
         }
     }
 

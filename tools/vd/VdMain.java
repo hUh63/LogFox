@@ -980,7 +980,9 @@ public class VdMain {
                 Bitmap out = job.out;
                 byte[] jpeg = null;
 
-                if (out != null) {
+                // Skip the JPEG work when the reader is gone by now: writeFifoFrame would drop
+                // the frame anyway
+                if (out != null && fifoOut != null) {
                     STREAM_JPEG_BUFFER.reset();
 
                     if (out.compress(Bitmap.CompressFormat.JPEG, STREAM_JPEG_QUALITY, STREAM_JPEG_BUFFER)) {
@@ -1050,8 +1052,14 @@ public class VdMain {
                 }
 
                 if (fifoOut == null) {
+                    // No reader attached yet: retry at 20/s (it used to retry every 5 ms, i.e.
+                    // ~200 failed Os.open per second) and do not decode/encode frames. A stale
+                    // `vdisplay.stream` marker (LogFox killed while previewing) used to keep the
+                    // host compressing ~15 JPEG frames per second that writeFifoFrame then
+                    // dropped on the floor, because fifoOut stayed null.
                     ensureFifoOpened();
-                    Thread.sleep(5);
+                    Thread.sleep(50);
+                    continue;
                 } else if (fifoWriteStalled(SystemClock.uptimeMillis())) {
                     // Reader stopped draining: drop the wedged FIFO instead of letting a full
                     // pipe freeze the frame pipeline (the next iteration re-opens it while a

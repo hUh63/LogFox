@@ -7,6 +7,7 @@ import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.api.model.McpLogLine
 import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
 import com.google.gson.JsonArray
@@ -175,7 +176,7 @@ class SearchAndStatsTool(
         val sampleLimit = (params.intOrNull("sample") ?: DEFAULT_SAMPLE).coerceIn(0, MAX_SAMPLE)
         val errorLimit = (params.intOrNull("errors") ?: DEFAULT_ERRORS).coerceIn(0, MAX_ERRORS)
         val topLimit = (params.intOrNull("top") ?: DEFAULT_TOP).coerceIn(1, MAX_TOP)
-        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val sinceId = params.strictLongOrNull("since_id")
 
         var cursorReset = false
 

@@ -4,6 +4,7 @@ import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.f0x1d.logfox.net.dns.DnsCategory
 import com.f0x1d.logfox.net.dns.DnsCodec
@@ -273,9 +274,7 @@ class DnsEventsTool(
 
         val summary = params.booleanOrNull("summary", false)
 
-        val sinceMs = params.get("since_ms")
-            ?.let { element -> runCatching { element.asLong }.getOrNull() }
-            ?.takeIf { it > 0 }
+        val sinceMs = params.strictLongOrNull("since_ms")?.takeIf { it > 0 }
 
         val buffered = withContext(Dispatchers.Default) { eventStore.eventsSnapshot() }
 
@@ -316,6 +315,8 @@ class DnsEventsTool(
         ToolResult.text(describe(matched.size, buffered.size, selected), json)
     } catch (e: CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP dns_events failed")
 

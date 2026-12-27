@@ -26,6 +26,74 @@ internal fun JsonObject.stringOrNull(key: String): String? {
     }
 }
 
+/**
+ * A `long` argument that must really be an integer when present.
+ *
+ * `runCatching { element.asLong }.getOrNull()` turned `since_id: "abc"` into "no filter",
+ * which silently returned the whole buffer (or the wrong window) as if the filter had matched
+ * everything. A present, non-integer value now throws [IllegalArgumentException]; the tools map
+ * that to `ToolResult.Error(badRequest = true)` (HTTP 400) with the message naming the field.
+ * Whole-valued floats (`60.0`) and numeric strings (`"60"`) are still accepted.
+ */
+internal fun JsonObject.strictLongOrNull(key: String): Long? {
+    val element = get(key) ?: return null
+
+    if (element.isJsonNull) return null
+
+    if (!element.isJsonPrimitive) {
+        throw IllegalArgumentException("'$key' must be an integer")
+    }
+
+    val primitive = element.asJsonPrimitive
+
+    if (primitive.isBoolean) {
+        throw IllegalArgumentException("'$key' must be an integer")
+    }
+
+    val text = primitive.asString.trim()
+
+    text.toLongOrNull()?.let { return it }
+
+    if (primitive.isNumber) {
+        val asDouble = text.toDoubleOrNull()
+        if (asDouble != null && asDouble.isFinite() && asDouble == Math.floor(asDouble) &&
+            asDouble >= Long.MIN_VALUE.toDouble() && asDouble <= Long.MAX_VALUE.toDouble()
+        ) {
+            return asDouble.toLong()
+        }
+    }
+
+    throw IllegalArgumentException("'$key' must be an integer, got '${text.take(32)}'")
+}
+
+/** An `int` argument that must really be an integer when present (see [strictLongOrNull]). */
+internal fun JsonObject.strictIntOrNull(key: String): Int? {
+    val value = strictLongOrNull(key) ?: return null
+
+    if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) {
+        throw IllegalArgumentException("'$key' is out of range for a 32-bit integer: $value")
+    }
+
+    return value.toInt()
+}
+
+/**
+ * Like [stringOrNull] but a present, non-string value (array / object / null) is an error
+ * instead of "the field was not sent": `notes action=update` with `title: {"a": 1}` used to keep
+ * the old title silently and answer "updated".
+ */
+internal fun JsonObject.strictStringOrNull(key: String): String? {
+    val element = get(key) ?: return null
+
+    if (element.isJsonNull) return null
+
+    if (!element.isJsonPrimitive) {
+        throw IllegalArgumentException("'$key' must be a string")
+    }
+
+    return element.asJsonPrimitive.asString
+}
+
 internal fun JsonObject.intOrNull(key: String): Int? {
     val element = get(key) ?: return null
 

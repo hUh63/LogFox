@@ -4,6 +4,7 @@ import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.f0x1d.logfox.net.proxy.HttpTransaction
 import com.f0x1d.logfox.net.proxy.HttpTransactionStore
@@ -191,9 +192,7 @@ class HttpTransactionsTool(
         }
 
         val withBody = params.booleanOrNull("with_body", false)
-        val sinceMs = runCatching {
-            params.get("since_ms")?.takeIf { element -> element.isJsonPrimitive }?.asLong
-        }.getOrNull()
+        val sinceMs = params.strictLongOrNull("since_ms")
 
         val snapshot = store.snapshot()
 
@@ -230,6 +229,8 @@ class HttpTransactionsTool(
         ToolResult.text(summarize(matched.size, returned), json)
     } catch (cancellation: CancellationException) {
         throw cancellation
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP http_transactions failed")
 

@@ -1514,7 +1514,7 @@ internal class McpHttpServer(
                             // RpcOutcome keeps "completed with no response" (a notification) apart from
                             // "timed out": withTimeoutOrNull returns null for both, so every notification
                             // was answered with a -32603 Request timed out error
-                            val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                            val outcome = withTimeoutOrNull(toolTimeoutMs(rpcToolName(message))) {
                                 RpcOutcome(withCancellable("sse:$sessionId", message.get("id")) { handleJsonRpc(message, "sse:$sessionId") })
                             }
                             if (outcome == null) {
@@ -1647,7 +1647,7 @@ internal class McpHttpServer(
             ?.let { "http:$it" } ?: "http-anon:${request.peerHost.ifEmpty { request.connectionId }}"
 
         val response = try {
-            val outcome = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+            val outcome = withTimeoutOrNull(toolTimeoutMs(rpcToolName(message))) {
                 RpcOutcome(withCancellable(sessionScope, message.get("id")) { handleJsonRpc(message, sessionScope) })
             }
             if (outcome == null) {
@@ -2988,7 +2988,7 @@ internal class McpHttpServer(
         }
 
         val result = try {
-            withTimeoutOrNull(REQUEST_TIMEOUT_MS) { tool.call(arguments) }
+            withTimeoutOrNull(toolTimeoutMs(name)) { tool.call(arguments) }
                 ?: ToolResult.Error("Tool timed out")
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -4670,6 +4670,7 @@ internal class McpHttpServer(
 
         private const val TOOL_SERVER_INFO = "server_info"
         private const val TOOL_NOTES = "notes"
+        private const val TOOL_VIRTUAL_DISPLAY = "virtual_display"
 
         private const val CONTENT_TYPE_JSON_MIME = "application/json"
 
@@ -4752,6 +4753,7 @@ internal class McpHttpServer(
             "dex_classes",
             "dex_strings",
             "dex_api",
+            "crashes",
         )
 
         /**
@@ -4902,8 +4904,26 @@ internal class McpHttpServer(
         /** Whole-request budget; a stuck tool must not pin a request permit forever. */
         private const val REQUEST_TIMEOUT_MS = 30_000L
 
-        /** Above the tool budget: a client that stops reading cannot pin a permit forever. */
-        private const val WRITE_DEADLINE_MS = 35_000L
+        /**
+         * `virtual_display` start deploys the host jar over Shizuku, launches it, waits for its
+         * state file and may fall back to the legacy jar; on a slow device that takes longer
+         * than the default budget, and a timeout cancels the start (stopping the host it just
+         * launched). 120 s covers the worst case measured on the adaptive -> legacy path.
+         */
+        private const val VIRTUAL_DISPLAY_TIMEOUT_MS = 120_000L
+
+        /** Above the longest tool budget: a client that stops reading cannot pin a permit forever. */
+        private const val WRITE_DEADLINE_MS = 125_000L
+
+        private fun toolTimeoutMs(name: String?): Long =
+            if (name == TOOL_VIRTUAL_DISPLAY) VIRTUAL_DISPLAY_TIMEOUT_MS else REQUEST_TIMEOUT_MS
+
+        /** JSON-RPC `tools/call` name, for the per-tool timeout (null for every other method). */
+        private fun rpcToolName(message: JsonObject): String? {
+            val params = message.get("params") as? JsonObject ?: return null
+            val name = params.get("name") ?: return null
+            return if (name.isJsonPrimitive) name.asString else null
+        }
 
         /** Total bytes of request line + headers; 100 headers of 8 KB would be 800 KB per request. */
         private const val MAX_HEADER_BYTES = 32 * 1024

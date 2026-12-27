@@ -234,6 +234,10 @@ class CrashesTool(
         // Cancellation is rethrown above; one bad log file / row must not kill the request
         if (throwable is CancellationException) throw throwable
 
+        if (throwable is IllegalArgumentException) {
+            return ToolResult.Error(throwable.message ?: "Invalid arguments", badRequest = true)
+        }
+
         Timber.e(throwable, "MCP crashes failed")
         ToolResult.Error("Failed to read crashes: ${throwable.message ?: throwable.javaClass.simpleName}")
     }

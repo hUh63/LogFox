@@ -9,6 +9,7 @@ import com.f0x1d.logfox.mcp.impl.addSourceFilterSchema
 import com.f0x1d.logfox.mcp.impl.addTimeRangeSchema
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -109,7 +110,7 @@ class LogTimelineTool(
 
     override suspend fun call(params: JsonObject): ToolResult = try {
         val buckets = (params.intOrNull("buckets") ?: DEFAULT_BUCKETS).coerceIn(1, MAX_BUCKETS)
-        val sinceId = params.get("since_id")?.let { runCatching { it.asLong }.getOrNull() }
+        val sinceId = params.strictLongOrNull("since_id")
         val spec = params.toLogQuerySpec()
 
         val snapshot = getLogsSnapshotUseCase()

@@ -13,6 +13,8 @@ import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.feature.notes.model.NoteSummary
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
+import com.f0x1d.logfox.mcp.impl.strictStringOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -175,6 +177,8 @@ class NotesTool(
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP notes failed")
         ToolResult.Error("Notes operation failed: ${e.message}")
@@ -287,14 +291,8 @@ class NotesTool(
         return true
     }
 
-    /** A `long` argument: absent/null → null, present but not a number → null as well (callers validate). */
-    private fun JsonObject.longOrNull(key: String): Long? {
-        val element = get(key) ?: return null
-
-        if (element.isJsonNull || !element.isJsonPrimitive) return null
-
-        return runCatching { element.asLong }.getOrNull()
-    }
+    /** A `long` argument: absent/null → null, present but not an integer → IllegalArgumentException. */
+    private fun JsonObject.longOrNull(key: String): Long? = strictLongOrNull(key)
 
     /**
      * Full-text search, executed by SQLite.
@@ -501,8 +499,8 @@ class NotesTool(
     }
 
     private suspend fun get(params: JsonObject): ToolResult {
-        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
-            ?: return ToolResult.Error("'id' is required for action=get.")
+        val id = params.strictLongOrNull("id")
+            ?: return ToolResult.Error("'id' is required for action=get.", badRequest = true)
 
         val note = withContext(Dispatchers.IO) { getNoteOnceUseCase(id) }
             ?: return ToolResult.text(
@@ -535,8 +533,8 @@ class NotesTool(
     }
 
     private suspend fun getLine(params: JsonObject): ToolResult {
-        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
-            ?: return ToolResult.Error("'id' is required for action=get_line (the note id from list_lines).")
+        val id = params.strictLongOrNull("id")
+            ?: return ToolResult.Error("'id' is required for action=get_line (the note id from list_lines).", badRequest = true)
 
         val note = withContext(Dispatchers.IO) { getLogNoteOnceUseCase(id) }
             ?: return ToolResult.text(
@@ -621,8 +619,8 @@ class NotesTool(
     }
 
     private suspend fun update(params: JsonObject): ToolResult {
-        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
-            ?: return ToolResult.Error("'id' is required for action=update.")
+        val id = params.strictLongOrNull("id")
+            ?: return ToolResult.Error("'id' is required for action=update.", badRequest = true)
 
         // Fixed 64-bucket Mutex array keyed by id hash: serialises the whole read -> merge -> save
         // transaction for this id (across IO dispatcher hops too, because withLock wraps
@@ -635,9 +633,10 @@ class NotesTool(
                     ?: return@withContext ToolResult.Error("No note with id=$id", badRequest = true)
 
                 // Missing fields keep their current value, so a caller can replace just the body without
-                // resending the title
-                val title = params.stringOrNull("title") ?: existing.title
-                val body = params.stringOrNull("body") ?: existing.body
+                // resending the title. A field that IS sent with a non-string value is an error now:
+                // `title: {"a": 1}` used to keep the old title silently and answer "updated".
+                val title = params.strictStringOrNull("title") ?: existing.title
+                val body = params.strictStringOrNull("body") ?: existing.body
 
                 validateNoteSize(title, body)?.let { return@withContext it }
 
@@ -657,8 +656,8 @@ class NotesTool(
     }
 
     private suspend fun delete(params: JsonObject): ToolResult {
-        val id = params.get("id")?.let { runCatching { it.asLong }.getOrNull() }
-            ?: return ToolResult.Error("'id' is required for action=delete.")
+        val id = params.strictLongOrNull("id")
+            ?: return ToolResult.Error("'id' is required for action=delete.", badRequest = true)
 
         // Same per-id bucket lock as update: "exists?" -> delete is one atomic step, so two
         // concurrent deletes can never both observe `existing != null` and report deleted=true.

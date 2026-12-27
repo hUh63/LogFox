@@ -319,6 +319,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 StateProbe.None -> {
                     lastEmptyStateAt = now
+                    // The cached geometry belongs to the host that just vanished; keeping it
+                    // let runningDisplaySize() answer with a size for a display that is gone
+                    knownSize = null
+                    sizeProbedFor = null
                     // A host that vanished on its own must not leave the display's log
                     // recording open for the rest of the process
                     finishLogRecordingIfActive()
@@ -334,6 +338,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                     StateProbe.None -> {
                         lastEmptyStateAt = now
+                        knownSize = null
+                        sizeProbedFor = null
                         finishLogRecordingIfActive()
                         null
                     }
@@ -435,6 +441,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             knownDisplayId = null
             knownDisplayIdVerifiedAt = 0L
+            knownSize = null
+            sizeProbedFor = null
             hostSuspectDead = false
             lastEmptyStateAt = now
             sessionEpoch.incrementAndGet()
@@ -479,9 +487,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun runningDisplaySize(): String? = withContext(ioDispatcher) {
-        knownSize?.let { return@withContext it }
-
+        // The cached size is only valid while the same display is still the running one
         val id = knownDisplayId ?: return@withContext null
+
+        knownSize?.let { return@withContext it }
 
         // A host that never reports a size (the bundled legacy one) would otherwise be probed
         // on every preview capture - one privileged `cat` per second
@@ -846,7 +855,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         knownDisplayId = null
         knownDisplayIdVerifiedAt = 0L
-        lastHostFailure = null
+        // lastHostFailure is kept on purpose: a start that was cancelled (e.g. an MCP call that
+        // timed out) should still explain why the host was not there
         sizeProbedFor = null
         knownSize = null
         logWindowVisible = false
@@ -1468,12 +1478,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private suspend fun clearStaleStreamMarker() {
         if (activeStreams.get() > 0) return
 
+        // Reserve a stream slot for the duration of the rm: a previewStream() starting right
+        // after the check above used to have its fresh marker deleted by this rm, stopping the
+        // live stream until its retry window.
+        activeStreams.incrementAndGet()
+
         try {
             shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH")
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
             Timber.w(throwable, "Clearing a stale virtual display stream request failed")
+        } finally {
+            activeStreams.decrementAndGet()
         }
     }
 
@@ -2190,7 +2207,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             val confirmed = withContext(ioDispatcher) { confirmHostGone() }
 
-            if (confirmed) clearStopRequest()
+            // Always clear: the timestamp only exists to cancel the start that was holding the
+            // lock, and that start has already unwound. Leaving it behind made a restart()
+            // (stop -> start) inside STOP_REQUEST_TTL_MS stop the new display and report
+            // "start cancelled" even though the user asked for a restart.
+            clearStopRequest()
 
             return if (confirmed) {
                 VirtualDisplayUseCase.StopResult.HandedOff

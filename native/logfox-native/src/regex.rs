@@ -47,6 +47,11 @@ const WORK_CHECK_EVERY: usize = 64;
 /// native stack, which a `panic`/SIGSEGV in an `extern "system"` function cannot survive.
 const MAX_NESTING_DEPTH: usize = 64;
 
+/// Deepest state chain [`Compiler::clone_state`] walks recursively. A chain this long would
+/// overflow the calling thread's native stack, which an `extern "system"` entry point cannot
+/// survive (SIGSEGV, not catchable); such patterns are reported as unsupported instead.
+const MAX_CLONE_DEPTH: usize = 512;
+
 /// A pattern construct the linear engine cannot express, or a pattern too large to compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported(pub String);
@@ -1466,12 +1471,12 @@ impl<'a> Parser<'a> {
     fn clone_fragment(&mut self, atom: &Fragment) -> Result<Fragment, Unsupported> {
         let mut mapping: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
 
-        let start = self.clone_state(atom.start, &mut mapping)?;
+        let start = self.clone_state(atom.start, &mut mapping, 0)?;
 
         let mut outs = Vec::with_capacity(atom.outs.len());
 
         for out in atom.outs.iter() {
-            outs.push(self.clone_state(*out, &mut mapping)?);
+            outs.push(self.clone_state(*out, &mut mapping, 0)?);
         }
 
         Ok(Fragment { start, outs })
@@ -1481,9 +1486,14 @@ impl<'a> Parser<'a> {
         &mut self,
         state: i32,
         mapping: &mut std::collections::HashMap<i32, i32>,
+        depth: usize,
     ) -> Result<i32, Unsupported> {
         if state == ACCEPT || state == NO_STATE {
             return Ok(state);
+        }
+
+        if depth > MAX_CLONE_DEPTH {
+            return Err(Unsupported::new("fragment too deep to clone"));
         }
 
         if let Some(copy) = mapping.get(&state) {
@@ -1498,8 +1508,8 @@ impl<'a> Parser<'a> {
         let first = self.out1[state as usize];
         let second = self.out2[state as usize];
 
-        let first_copy = self.clone_state(first, mapping)?;
-        let second_copy = self.clone_state(second, mapping)?;
+        let first_copy = self.clone_state(first, mapping, depth + 1)?;
+        let second_copy = self.clone_state(second, mapping, depth + 1)?;
 
         self.out1[copy as usize] = first_copy;
         self.out2[copy as usize] = second_copy;

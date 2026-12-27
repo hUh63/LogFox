@@ -84,28 +84,51 @@ internal class LogLineParserImpl @Inject constructor(
         if (lines.isEmpty()) return emptyList()
 
         val result = ArrayList<LogLine?>(lines.size)
+        val nativeAvailable = LogFoxNative.available
 
         var index = 0
         while (index < lines.size) {
-            val end = minOf(index + NATIVE_BATCH_LINES, lines.size)
-            val block = if (end - index >= NATIVE_MIN_LINES && LogFoxNative.available) {
-                lines.subList(index, end).joinToString("\n")
+            // Chunk by line count AND by total characters. The native entry point refuses a
+            // buffer above MAX_UNITS (4 000 000 UTF-16 units) and the caller then parsed the
+            // whole chunk in Kotlin: one 100 KB merged-dump line inside a 4096-line chunk
+            // tripped that and silently cost the fast path for all 4095 innocent lines.
+            val batchStart = index
+            var characters = 0
+            var end = index
+            while (end < lines.size && end - batchStart < NATIVE_BATCH_LINES) {
+                val length = lines[end].length + 1 // + the '\n' separator
+                if (end > batchStart && characters + length > NATIVE_BATCH_CHARS) break
+                characters += length
+                end++
+            }
+
+            val block = if (nativeAvailable &&
+                end - batchStart >= NATIVE_MIN_LINES &&
+                characters <= NATIVE_BATCH_CHARS
+            ) {
+                // One pre-sized StringBuilder instead of joinToString's per-element iterator
+                StringBuilder(characters).apply {
+                    for (lineIndex in batchStart until end) {
+                        if (lineIndex > batchStart) append('\n')
+                        append(lines[lineIndex])
+                    }
+                }.toString()
             } else {
                 null
             }
             val parsed = block?.let { LogFoxNative.parseLines(it) }
 
-            if (parsed != null && parsed.size == end - index) {
-                for (offset in index until end) {
+            if (parsed != null && parsed.size == end - batchStart) {
+                for (offset in batchStart until end) {
                     val line = lines[offset]
-                    val native = parsed[offset - index]
+                    val native = parsed[offset - batchStart]
                     result.add(
                         native?.let { toLogLine(startId + offset, line, it) }
                             ?: parse(startId + offset, line),
                     )
                 }
             } else {
-                for (offset in index until end) {
+                for (offset in batchStart until end) {
                     result.add(parse(startId + offset, lines[offset]))
                 }
             }
@@ -276,6 +299,12 @@ internal class LogLineParserImpl @Inject constructor(
     private companion object {
         /** Rust batch size: amortises JNI without a huge temporary joined string. */
         const val NATIVE_BATCH_LINES = 4096
+
+        /**
+         * Character budget of one native chunk, below the crate's MAX_UNITS (4 000 000): the
+         * entry point answers "not available" above it and the whole chunk fell back to Kotlin.
+         */
+        const val NATIVE_BATCH_CHARS = 3_500_000
         /** Below this many lines the Kotlin scanner is cheaper than one JNI crossing. */
         const val NATIVE_MIN_LINES = 16
         /** Index into this array is the level number returned by the Rust bridge. */

@@ -24,10 +24,88 @@ impl Folded {
     }
 }
 
-/// True when [`haystack`] contains [`needle`], the way
-/// `String.contains(needle, ignoreCase)` answers it.
-pub fn contains_units(haystack: &[u16], needle: &[u16], ignore_case: bool) -> bool {
+/// A needle with its case folding computed once. A batch scan calls the matcher once per
+/// line; folding the needle inside the matcher rebuilt two `Vec`s per line, which dominated
+/// the cost of scanning a joined buffer (60k lines = 120k allocations).
+#[derive(Debug, Clone, Default)]
+pub struct FoldedNeedle {
+    raw: Vec<u16>,
+    folded: Vec<Folded>,
+    lower: Vec<u32>,
+    ascii_only: bool,
+}
+
+impl FoldedNeedle {
+    pub fn new(needle: &[u16]) -> FoldedNeedle {
+        let mut result = FoldedNeedle::default();
+        result.prepare(needle);
+        result
+    }
+
+    /// Refills an existing needle in place (reusing the allocations across calls).
+    pub fn prepare(&mut self, needle: &[u16]) {
+        self.raw.clear();
+        self.raw.extend_from_slice(needle);
+        self.folded.clear();
+        self.lower.clear();
+
+        for unit in needle.iter() {
+            let folded = Folded::of(*unit);
+            self.lower.push(lower_unit(folded.upper));
+            self.folded.push(folded);
+        }
+
+        self.ascii_only = needle.iter().all(|unit| *unit < 0x80);
+    }
+}
+
+#[inline]
+fn ascii_lower(unit: u16) -> u16 {
+    if unit >= b'A' as u16 && unit <= b'Z' as u16 {
+        unit + 32
+    } else {
+        unit
+    }
+}
+
+/// ASCII-only haystack + ASCII-only needle: plain lower-cased comparison, no Unicode table.
+/// Returns `None` when the haystack has any non-ASCII unit (then the exact folding path runs,
+/// because e.g. U+212A KELVIN SIGN folds to `k` in Java's `regionMatches`).
+fn contains_ascii(haystack: &[u16], needle: &[u16]) -> Option<bool> {
+    if !haystack.iter().all(|unit| *unit < 0x80) {
+        return None;
+    }
+
     let length = needle.len();
+    let first = ascii_lower(needle[0]);
+    let last_start = haystack.len() - length;
+
+    for start in 0..=last_start {
+        if ascii_lower(haystack[start]) != first {
+            continue;
+        }
+
+        let mut matched = true;
+
+        for offset in 1..length {
+            if ascii_lower(haystack[start + offset]) != ascii_lower(needle[offset]) {
+                matched = false;
+                break;
+            }
+        }
+
+        if matched {
+            return Some(true);
+        }
+    }
+
+    Some(false)
+}
+
+/// True when [`haystack`] contains the pre-folded [`needle`], the way
+/// `String.contains(needle, ignoreCase)` answers it.
+pub fn contains_units_folded(haystack: &[u16], needle: &FoldedNeedle, ignore_case: bool) -> bool {
+    let length = needle.raw.len();
 
     if length == 0 {
         return true;
@@ -40,28 +118,37 @@ pub fn contains_units(haystack: &[u16], needle: &[u16], ignore_case: bool) -> bo
     if !ignore_case {
         return haystack
             .windows(length)
-            .any(|window| window == needle);
+            .any(|window| window == needle.raw.as_slice());
     }
 
-    let needle_folded: Vec<Folded> = needle.iter().map(|unit| Folded::of(*unit)).collect();
-    let needle_lower: Vec<u32> = needle_folded
-        .iter()
-        .map(|folded| lower_unit(folded.upper))
-        .collect();
+    if needle.ascii_only {
+        if let Some(answer) = contains_ascii(haystack, &needle.raw) {
+            return answer;
+        }
+    }
 
+    let first_upper = needle.folded[0].upper;
+    let first_lower = needle.lower[0];
     let last_start = haystack.len() - length;
 
     for start in 0..=last_start {
+        let hay_first = upper_unit(haystack[start] as u32);
+
+        // First character screening: most start positions fail here.
+        if hay_first != first_upper && lower_unit(hay_first) != first_lower {
+            continue;
+        }
+
         let mut matched = true;
 
-        for offset in 0..length {
+        for offset in 1..length {
             let hay_upper = upper_unit(haystack[start + offset] as u32);
 
-            if hay_upper == needle_folded[offset].upper {
+            if hay_upper == needle.folded[offset].upper {
                 continue;
             }
 
-            if lower_unit(hay_upper) != needle_lower[offset] {
+            if lower_unit(hay_upper) != needle.lower[offset] {
                 matched = false;
                 break;
             }
@@ -73,6 +160,12 @@ pub fn contains_units(haystack: &[u16], needle: &[u16], ignore_case: bool) -> bo
     }
 
     false
+}
+
+/// True when [`haystack`] contains [`needle`], the way
+/// `String.contains(needle, ignoreCase)` answers it.
+pub fn contains_units(haystack: &[u16], needle: &[u16], ignore_case: bool) -> bool {
+    contains_units_folded(haystack, &FoldedNeedle::new(needle), ignore_case)
 }
 
 #[cfg(test)]
@@ -112,6 +205,38 @@ mod tests {
         // Greek iota-subscript letters: ᾈ (U+1F88) folds to ᾀ (U+1F80) in Java's 1:1 mapping
         assert!(found("\u{1f88}", "\u{1f80}", true));
         assert!(found("\u{1f80}", "\u{1f88}", true));
+    }
+
+    #[test]
+    fn folded_needle_agrees_with_the_reference_on_every_shape() {
+        let haystacks = [
+            "",
+            "abc",
+            "ERROR here",
+            "\u{00df} stra\u{00df}e",
+            "\u{1f88} \u{1f80} greek",
+            "kelvin \u{212a} sign",
+            "dotted \u{0130} I",
+            "\u{00e9}\u{00c9} accents",
+            "mixed ASCII and \u{0130} needle",
+        ];
+        let needles = ["", "a", "A", "abc", "error", "\u{00df}", "\u{1f80}", "k", "i", "\u{00e9}", "\u{0130}", "xx"];
+
+        for haystack in haystacks.iter() {
+            for needle in needles.iter() {
+                for ignore_case in [false, true] {
+                    let hay_units = to_units(haystack);
+                    let needle_units = to_units(needle);
+                    let folded = FoldedNeedle::new(&needle_units);
+
+                    assert_eq!(
+                        contains_units_folded(&hay_units, &folded, ignore_case),
+                        contains_units(&hay_units, &needle_units, ignore_case),
+                        "haystack={haystack:?} needle={needle:?} ignore_case={ignore_case}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

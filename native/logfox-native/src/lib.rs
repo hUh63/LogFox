@@ -17,7 +17,7 @@ pub mod logline;
 pub mod regex;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use regex::{CompiledRegex, Outcome, Runner};
 
@@ -38,11 +38,11 @@ struct Registry {
     entries: HashMap<u64, Arc<CompiledRegex>>,
 }
 
-fn registry() -> &'static Mutex<Registry> {
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+fn registry() -> &'static RwLock<Registry> {
+    static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
 
     REGISTRY.get_or_init(|| {
-        Mutex::new(Registry {
+        RwLock::new(Registry {
             // 0 means "this engine cannot handle that pattern", so handles start at 1
             next_handle: 1,
             entries: HashMap::new(),
@@ -50,9 +50,16 @@ fn registry() -> &'static Mutex<Registry> {
     })
 }
 
-fn lock_registry() -> std::sync::MutexGuard<'static, Registry> {
-    // A poisoned registry (a panic while it was locked) must not take the engine down
-    registry().lock().unwrap_or_else(|error| error.into_inner())
+/// Writing side: compile / release. A poisoned registry (a panic while it was locked) must
+/// not take the engine down.
+fn write_registry() -> std::sync::RwLockWriteGuard<'static, Registry> {
+    registry().write().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Reading side: every scan looks its handle up; concurrent scans no longer serialize on one
+/// mutex.
+fn read_registry() -> std::sync::RwLockReadGuard<'static, Registry> {
+    registry().read().unwrap_or_else(|error| error.into_inner())
 }
 
 /// Compiles `pattern` and returns its handle, or 0 when this engine cannot handle it
@@ -69,7 +76,7 @@ pub fn compile_units_handle(pattern: &[u16], ignore_case: bool) -> u64 {
         Err(_) => return 0,
     };
 
-    let mut registry = lock_registry();
+    let mut registry = write_registry();
 
     let handle = registry.next_handle;
 
@@ -85,7 +92,7 @@ pub fn release_handle(handle: u64) {
         return;
     }
 
-    lock_registry().entries.remove(&handle);
+    write_registry().entries.remove(&handle);
 }
 
 fn lookup(handle: u64) -> Option<Arc<CompiledRegex>> {
@@ -93,7 +100,7 @@ fn lookup(handle: u64) -> Option<Arc<CompiledRegex>> {
         return None;
     }
 
-    lock_registry().entries.get(&handle).cloned()
+    read_registry().entries.get(&handle).cloned()
 }
 
 /// Number of NFA states of a handle (0 when the handle is unknown).
@@ -128,6 +135,11 @@ thread_local! {
     static UNITS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The `needle` argument of the last contains scan, reused instead of a fresh Vec per call.
     static NEEDLE: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The folded form of `NEEDLE`, computed once per scan instead of once per line.
+    static NEEDLE_FOLDED: std::cell::RefCell<contains::FoldedNeedle> =
+        std::cell::RefCell::new(contains::FoldedNeedle::default());
+    /// Packed `int[]` scratch of the scan entry points, reused across calls.
+    static MATCHED: std::cell::RefCell<Vec<jint>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Simulation scratch buffers, one per calling thread.
     static RUNNER: std::cell::RefCell<Runner> = std::cell::RefCell::new(Runner::new());
     /// Flat parse records, reused across calls.
@@ -213,6 +225,7 @@ fn guarded<R>(on_panic: R, body: impl FnOnce() -> R) -> R {
 /// the cheapest way to get a JNI string into Rust: one `memcpy` from the JVM heap.
 fn read_utf16(env: &mut JNIEnv, text: &JString, out: &mut Vec<u16>) -> bool {
     let raw = env.get_native_interface();
+    let mut length: usize = 0;
 
     unsafe {
         // `raw` points at the JNIEnv variable, which holds the pointer to the function table
@@ -230,33 +243,47 @@ fn read_utf16(env: &mut JNIEnv, text: &JString, out: &mut Vec<u16>) -> bool {
 
         let string = text.as_raw();
 
-        let length = get_length(raw, string);
+        let raw_length = get_length(raw, string);
 
-        if length < 0 {
+        if raw_length < 0 {
             return false;
         }
 
-        let length = length as usize;
+        let raw_length = raw_length as usize;
 
-        if length > MAX_UNITS {
+        if raw_length > MAX_UNITS {
             // Too large to copy safely: the caller falls back to the Kotlin path
             return false;
         }
 
+        length = raw_length;
+
+        // `reserve` + copy into the spare capacity instead of `resize`: no zero-fill pass
+        // over a buffer that `GetStringRegion` overwrites right away. The length is only
+        // published after the pending-exception check below.
         out.clear();
-        out.resize(length, 0);
+        out.reserve(length);
 
         if length > 0 {
-            get_region(raw, string, 0, length as jsize, out.as_mut_ptr());
+            let buffer = std::slice::from_raw_parts_mut(out.as_mut_ptr(), length);
+            get_region(raw, string, 0, length as jsize, buffer.as_mut_ptr());
         }
     }
 
     // GetStringRegion has no return value: a failure (a pending OutOfMemoryError) leaves
-    // `out` full of zeros, and scanning zeros would answer "no match" as if it succeeded.
-    // A pending exception means the copy did not happen, so report unreadable instead.
+    // the buffer uninitialised, and scanning garbage would answer "no match" as if it
+    // succeeded. A pending exception means the copy did not happen, so report unreadable
+    // instead (the length stays 0, so the buffer is never read).
     if env.exception_check().unwrap_or(true) {
         let _ = env.exception_clear();
         return false;
+    }
+
+    if length > 0 {
+        // SAFETY: GetStringRegion filled exactly `length` units and no exception is pending.
+        unsafe {
+            out.set_len(length);
+        }
     }
 
     true
@@ -374,24 +401,32 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
             None => return std::ptr::null_mut(),
         };
 
-        let mut values: Vec<jint> = Vec::with_capacity(scan.matched.len() + 4);
+        MATCHED.with(|cell| {
+            let mut values = cell.borrow_mut();
+            values.clear();
+            values.reserve(scan.matched.len() + 4);
 
-        values.push(match scan.budget_exceeded_line {
-            Some(_) => STATUS_BUDGET_EXCEEDED,
-            None => STATUS_OK,
-        });
-        values.push(scan.state_count as jint);
-        values.push(scan.matched.len() as jint);
-        values.push(match scan.budget_exceeded_line {
-            Some(line) => line as jint,
-            None => -1,
-        });
+            values.push(match scan.budget_exceeded_line {
+                Some(_) => STATUS_BUDGET_EXCEEDED,
+                None => STATUS_OK,
+            });
+            values.push(scan.state_count as jint);
+            values.push(scan.matched.len() as jint);
+            values.push(match scan.budget_exceeded_line {
+                Some(line) => line as jint,
+                None => -1,
+            });
 
-        for line in scan.matched.iter() {
-            values.push(*line as jint);
-        }
+            for line in scan.matched.iter() {
+                values.push(*line as jint);
+            }
 
-        new_int_array(&mut env, &values)
+            let array = new_int_array(&mut env, &values);
+
+            release_large(&mut values, PINNED_RECORDS);
+
+            array
+        })
     })
 }
 
@@ -472,38 +507,52 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
                 return std::ptr::null_mut();
             }
 
-            let matched = UNITS.with(|units| {
-                let mut units = units.borrow_mut();
+            let result = NEEDLE_FOLDED.with(|folded_cell| {
+                // Fold the needle once for the whole batch (not once per line)
+                let mut folded = folded_cell.borrow_mut();
+                folded.prepare(&needle_units);
 
-                if !read_utf16(&mut env, &text, &mut units) {
-                    return None;
-                }
+                MATCHED.with(|matched_cell| {
+                    let mut matched = matched_cell.borrow_mut();
+                    matched.clear();
+                    // Slot 0 is the count placeholder, filled in below: no O(n) insert(0)
+                    matched.push(0);
 
-                let mut matched: Vec<jint> = Vec::new();
+                    let readable = UNITS.with(|units| {
+                        let mut units = units.borrow_mut();
 
-                for (index, line) in logline::lines_keep_trailing(&units).enumerate() {
-                    if contains::contains_units(line, &needle_units, ignore_case != 0) {
-                        matched.push(index as jint);
+                        if !read_utf16(&mut env, &text, &mut units) {
+                            return false;
+                        }
+
+                        for (index, line) in logline::lines_keep_trailing(&units).enumerate() {
+                            if contains::contains_units_folded(line, &folded, ignore_case != 0) {
+                                matched.push(index as jint);
+                            }
+                        }
+
+                        release_large(&mut units, PINNED_UNITS);
+
+                        true
+                    });
+
+                    if !readable {
+                        return std::ptr::null_mut();
                     }
-                }
 
-                release_large(&mut units, PINNED_UNITS);
+                    matched[0] = (matched.len() - 1) as jint;
 
-                Some(matched)
+                    let array = new_int_array(&mut env, &matched);
+
+                    release_large(&mut matched, PINNED_RECORDS);
+
+                    array
+                })
             });
 
             release_large(&mut needle_units, NEEDLE_PINNED_UNITS);
 
-            let mut matched = match matched {
-                Some(matched) => matched,
-                None => return std::ptr::null_mut(),
-            };
-
-            // Pack in place: insert the count in front instead of copying into a second Vec
-            let count = matched.len() as jint;
-            matched.insert(0, count);
-
-            new_int_array(&mut env, &matched)
+            result
         })
     })
 }
@@ -563,6 +612,70 @@ mod contains_scan_tests {
 
         let single = [""];
         assert_eq!(scan(&single, "x", false), Vec::<usize>::new());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_scan_contains() {
+        use crate::contains::{contains_units, contains_units_folded, FoldedNeedle};
+        use std::time::Instant;
+
+        let lines: Vec<String> = (0..60_000)
+            .map(|i| {
+                format!(
+                    "12-27 07:00:{:02}.{:03}  1000  2000 D Tag{}: some log line payload error-ish message #{}",
+                    i % 60,
+                    i % 1000,
+                    i % 40,
+                    i
+                )
+            })
+            .collect();
+        let joined = lines.join("\n");
+        let units = to_units(&joined);
+        let needle = to_units("Tag17");
+        let folded = FoldedNeedle::new(&needle);
+
+        let rounds: u32 = 3;
+
+        let mut start = Instant::now();
+        let mut matched_slow = 0usize;
+        for _ in 0..rounds {
+            matched_slow = 0;
+            for line in lines_keep_trailing(&units) {
+                if contains_units(line, &needle, true) {
+                    matched_slow += 1;
+                }
+            }
+        }
+        let slow = start.elapsed() / rounds;
+
+        start = Instant::now();
+        let mut matched_fast = 0usize;
+        for _ in 0..rounds {
+            matched_fast = 0;
+            for line in lines_keep_trailing(&units) {
+                if contains_units_folded(line, &folded, true) {
+                    matched_fast += 1;
+                }
+            }
+        }
+        let fast = start.elapsed() / rounds;
+
+        assert_eq!(matched_slow, matched_fast);
+        assert!(matched_fast > 0);
+
+        let slow_ns = slow.as_nanos() as f64 / lines.len() as f64;
+        let fast_ns = fast.as_nanos() as f64 / lines.len() as f64;
+
+        println!(
+            "BENCH scan_contains slow_ns_per_line={:.1} fast_ns_per_line={:.1} speedup={:.2}x lines={} matched={}",
+            slow_ns,
+            fast_ns,
+            slow_ns / fast_ns.max(1.0),
+            lines.len(),
+            matched_fast
+        );
     }
 
     #[test]

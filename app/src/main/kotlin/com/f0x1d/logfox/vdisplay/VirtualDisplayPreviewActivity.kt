@@ -174,6 +174,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var syncJob: Job? = null
     private var startJob: Job? = null
     private var stopJob: Job? = null
+    private var restartJob: Job? = null
     private var geometryJob: Job? = null
 
     private fun isSessionCurrent(generation: Int): Boolean =
@@ -367,6 +368,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         sessionGeneration++
         syncJob?.cancel()
         startJob?.cancel()
+        restartJob?.cancel()
         geometryJob?.cancel()
 
         // Keep the reference: startCaptureLoop() joins the previous job so its stream cleanup
@@ -384,6 +386,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         syncJob?.cancel()
         startJob?.cancel()
         stopJob?.cancel()
+        restartJob?.cancel()
         geometryJob?.cancel()
 
         // Cancelled explicitly instead of waiting for lifecycleScope to do it in onDestroy: the
@@ -1163,6 +1166,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         stopJob = null
         geometryJob?.cancel()
         displayState = DISPLAY_STOPPED
+        // A restart that was invalidated by a generation change returned before resetting
+        // `starting`; leaving it true made every later Start tap a no-op
+        starting = false
+        restartJob = null
         streamActive = false
         streamConnecting = false
         streamUnsupported = false
@@ -1282,6 +1289,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun restartDisplay() {
+        // Already restarting/stopping: two restarts in a row ran stop+deploy+start twice each,
+        // 20-30 s of privileged work for one visible button
+        if (displayState == DISPLAY_STOPPING) return
+
         binding.statusText.text = getString(Strings.virtual_display_restarting)
 
         // Same state as stopDisplay: while restart is suspended in stop()+start() a refresh or
@@ -1303,38 +1314,55 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         streamConnecting = false
 
         val generation = sessionGeneration
-        lifecycleScope.launch {
-            when (val result = safely { virtualDisplayUseCase.restart() }.getOrNull()) {
-                is VirtualDisplayUseCase.Result.Ready -> {
-                    // A newer capture/stop owns the state once the generation moved on
-                    if (!isSessionCurrent(generation)) return@launch
-                    starting = false
-                    val confirmed = withContext(Dispatchers.IO) {
-                        runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val myStartGeneration = startGeneration
+        restartJob?.cancel()
+        restartJob = lifecycleScope.launch {
+            try {
+                when (val result = safely { virtualDisplayUseCase.restart() }.getOrNull()) {
+                    is VirtualDisplayUseCase.Result.Ready -> {
+                        // A newer capture/stop owns the state once the generation moved on
+                        if (!isSessionCurrent(generation)) return@launch
+                        starting = false
+                        val confirmed = withContext(Dispatchers.IO) {
+                            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                        }
+                        if (!isSessionCurrent(generation)) return@launch
+                        if (confirmed != null) onDisplayStarted(confirmed) else onDisplayStopped()
                     }
-                    if (!isSessionCurrent(generation)) return@launch
-                    if (confirmed != null) onDisplayStarted(confirmed) else onDisplayStopped()
-                }
 
-                is VirtualDisplayUseCase.Result.Failed -> {
-                    if (!isSessionCurrent(generation)) return@launch
-                    starting = false
-                    onDisplayStopped()
-                    toast(getString(Strings.virtual_display_failed, result.message))
-                }
+                    is VirtualDisplayUseCase.Result.Failed -> {
+                        if (!isSessionCurrent(generation)) return@launch
+                        starting = false
+                        onDisplayStopped()
+                        toast(getString(Strings.virtual_display_failed, result.message))
+                    }
 
-                is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
-                    if (!isSessionCurrent(generation)) return@launch
-                    starting = false
-                    onDisplayStopped()
-                    toast(getString(Strings.virtual_display_shizuku_unavailable))
-                }
+                    is VirtualDisplayUseCase.Result.ShizukuUnavailable -> {
+                        if (!isSessionCurrent(generation)) return@launch
+                        starting = false
+                        onDisplayStopped()
+                        toast(getString(Strings.virtual_display_shizuku_unavailable))
+                    }
 
-                null -> {
-                    if (!isSessionCurrent(generation)) return@launch
+                    null -> {
+                        if (!isSessionCurrent(generation)) return@launch
+                        starting = false
+                        onDisplayStopped()
+                        toast(getString(Strings.virtual_display_failed, "unknown"))
+                    }
+                }
+            } finally {
+                // Same rule as startDisplay(): only the latest restart resets the flag; an
+                // invalidated/cancelled restart must not leave `starting` true - that made the
+                // Start button dead until a rotation
+                if (myStartGeneration == startGeneration) {
                     starting = false
-                    onDisplayStopped()
-                    toast(getString(Strings.virtual_display_failed, "unknown"))
+                    restartJob = null
+                    if (displayState != DISPLAY_STOPPING &&
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                    ) {
+                        binding.placeholderButton.isEnabled = true
+                    }
                 }
             }
         }
