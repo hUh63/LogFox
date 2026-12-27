@@ -27,6 +27,7 @@ dependencies {
     implementation(projects.core.coroutines)
     implementation(projects.core.context)
     implementation(projects.core.copy)
+    implementation(projects.core.nativelib)
     implementation(projects.feature.datetime.impl)
     implementation(projects.feature.navigation.api)
     implementation(projects.feature.notes)
