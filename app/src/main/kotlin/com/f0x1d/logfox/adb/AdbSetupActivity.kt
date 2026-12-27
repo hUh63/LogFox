@@ -794,7 +794,7 @@ class AdbSetupActivity : AppCompatActivity() {
             val pairing = adbConnectionController.pair(host = host, pairingPort = port, code = code)
 
             if (pairing.isFailure) {
-                setStatus(getString(Strings.adb_setup_status_failed, pairing.exceptionOrNull().readableMessage()))
+                setStatus(getString(Strings.adb_setup_status_failed, pairing.exceptionOrNull()?.readableMessage() ?: ""))
                 return@runAction
             }
 
