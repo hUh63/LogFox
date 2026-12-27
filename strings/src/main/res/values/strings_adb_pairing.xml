@@ -12,7 +12,10 @@
     <string name="adb_pairing_action_input">Enter pairing code</string>
     <string name="adb_pairing_action_open">Open pairing page</string>
     <string name="adb_pairing_notification_button">Pairing notification</string>
-    <string name="adb_pairing_notification_scanning">Searching for a wireless ADB pairing service…</string>
+    <string name="adb_pairing_waiting_title">Waiting for the pairing service</string>
+    <string name="adb_pairing_waiting_text">Open «Developer options → Wireless debugging → Pair device with pairing code» so the pairing service appears; this notification updates with the code input field as soon as it is found.</string>
+    <string name="adb_pairing_notifications_disabled">Notifications are turned off for LogFox — enable them in the system settings to see the pairing notification</string>
+        <string name="adb_pairing_notification_scanning">Searching for a wireless ADB pairing service…</string>
     <string name="adb_pairing_notification_discovered">Pairing service found at %1$s — enter the code in the notification</string>
     <string name="adb_pairing_notification_not_found">No pairing service found. Keep «Wireless debugging» open and try again.</string>
     <string name="adb_pairing_notification_permission_denied">Notification permission denied: the pairing notification cannot be shown</string>

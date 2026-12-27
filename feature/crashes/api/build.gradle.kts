@@ -9,5 +9,7 @@ dependencies {
     implementation(projects.feature.database.api)
     implementation(projects.feature.notifications.api)
 
+    implementation(projects.core.nativelib)
+
     implementation(libs.bundles.androidx)
 }

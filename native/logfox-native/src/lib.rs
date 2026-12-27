@@ -13,6 +13,7 @@
 //! that was already released all mean "fall back to the Kotlin implementation", never "crash".
 
 pub mod contains;
+pub mod crashlog;
 pub mod logline;
 pub mod regex;
 
@@ -138,8 +139,10 @@ thread_local! {
     /// The folded form of `NEEDLE`, computed once per scan instead of once per line.
     static NEEDLE_FOLDED: std::cell::RefCell<contains::FoldedNeedle> =
         std::cell::RefCell::new(contains::FoldedNeedle::default());
-    /// Packed `int[]` scratch of the scan entry points, reused across calls.
+    /// Packed `int[]` scratch of the contains scan entry point, reused across calls.
     static MATCHED: std::cell::RefCell<Vec<jint>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Matching line indices of the regex batch scan, written straight into the JVM array.
+    static MATCHED_UNITS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Simulation scratch buffers, one per calling thread.
     static RUNNER: std::cell::RefCell<Runner> = std::cell::RefCell::new(Runner::new());
     /// Flat parse records, reused across calls.
@@ -161,6 +164,22 @@ pub fn scan_units(handle: u64, units: &[u16]) -> Option<ScanOutput> {
             matched: result.matched,
             budget_exceeded_line: result.budget_exceeded_at,
         })
+    })
+}
+
+/// Scans every line of `units` and appends the matching line indices to `out`.
+/// Returns `(nfa state count, budget-exceeded line)`; `None` when the handle is unknown.
+pub fn scan_units_into(
+    handle: u64,
+    units: &[u16],
+    out: &mut Vec<u32>,
+) -> Option<(u32, Option<u32>)> {
+    let compiled = lookup(handle)?;
+
+    RUNNER.with(|runner| {
+        let budget_exceeded_at = compiled.scan_lines_into(units, &mut runner.borrow_mut(), out);
+
+        Some((compiled.state_count() as u32, budget_exceeded_at))
     })
 }
 
@@ -381,51 +400,71 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
     text: JString<'local>,
 ) -> jintArray {
     guarded(std::ptr::null_mut(), || {
-        let scan = UNITS.with(|units| {
-            let mut units = units.borrow_mut();
+        MATCHED_UNITS.with(|matched_cell| {
+            let mut matched = matched_cell.borrow_mut();
+            matched.clear();
 
-            if !read_utf16(&mut env, &text, &mut units) {
-                return None;
-            }
+            let info = UNITS.with(|units| {
+                let mut units = units.borrow_mut();
 
-            let scan = scan_units(handle as u64, &units);
+                if !read_utf16(&mut env, &text, &mut units) {
+                    return None;
+                }
 
-            release_large(&mut units, PINNED_UNITS);
+                let info = scan_units_into(handle as u64, &units, &mut matched);
 
-            scan
-        });
+                release_large(&mut units, PINNED_UNITS);
 
-        let scan = match scan {
-            Some(scan) => scan,
-            // The handle was released under us: the caller falls back to the Kotlin engine
-            None => return std::ptr::null_mut(),
-        };
-
-        MATCHED.with(|cell| {
-            let mut values = cell.borrow_mut();
-            values.clear();
-            values.reserve(scan.matched.len() + 4);
-
-            values.push(match scan.budget_exceeded_line {
-                Some(_) => STATUS_BUDGET_EXCEEDED,
-                None => STATUS_OK,
-            });
-            values.push(scan.state_count as jint);
-            values.push(scan.matched.len() as jint);
-            values.push(match scan.budget_exceeded_line {
-                Some(line) => line as jint,
-                None => -1,
+                info
             });
 
-            for line in scan.matched.iter() {
-                values.push(*line as jint);
+            let (state_count, budget_exceeded_line) = match info {
+                Some(info) => info,
+                // The handle was released under us: the caller falls back to the Kotlin engine
+                None => return std::ptr::null_mut(),
+            };
+
+            let count = matched.len();
+
+            // Zero-copy write: the header and the indices go straight into the JVM array,
+            // without a second Vec<jint> and its per-element push loop.
+            let array = match env.new_int_array((count + 4) as jsize) {
+                Ok(array) => array,
+                Err(_) => return std::ptr::null_mut(),
+            };
+
+            let header: [jint; 4] = [
+                match budget_exceeded_line {
+                    Some(_) => STATUS_BUDGET_EXCEEDED,
+                    None => STATUS_OK,
+                },
+                state_count as jint,
+                count as jint,
+                match budget_exceeded_line {
+                    Some(line) => line as jint,
+                    None => -1,
+                },
+            ];
+
+            if env.set_int_array_region(&array, 0, &header).is_err() {
+                return std::ptr::null_mut();
             }
 
-            let array = new_int_array(&mut env, &values);
+            if count > 0 {
+                // SAFETY: u32 and jint (i32) have the same size and alignment, and every index
+                // is a line index < count, which new_int_array above already accepted as jsize.
+                let indices: &[jint] = unsafe {
+                    std::slice::from_raw_parts(matched.as_ptr() as *const jint, count)
+                };
 
-            release_large(&mut values, PINNED_RECORDS);
+                if env.set_int_array_region(&array, 4, indices).is_err() {
+                    return std::ptr::null_mut();
+                }
+            }
 
-            array
+            release_large(&mut matched, PINNED_RECORDS);
+
+            array.into_raw()
         })
     })
 }
@@ -553,6 +592,37 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
             release_large(&mut needle_units, NEEDLE_PINNED_UNITS);
 
             result
+        })
+    })
+}
+
+/// `LogFoxNative.nativeStripPrefixBodyStart(line: String): Int`
+///
+/// Index in `line` where the crash-log body starts after a standard logcat prefix
+/// (threadtime / epoch, with or without uid; brief / brief pid), or -1 when the line has no
+/// such prefix. `CrashLogAnalyzer.bodyOf` used six regexes for this on every line of every pass.
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeStripPrefixBodyStart<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    line: JString<'local>,
+) -> jint {
+    guarded(-1, || {
+        UNITS.with(|units| {
+            let mut units = units.borrow_mut();
+
+            if !read_utf16(&mut env, &line, &mut units) {
+                return -1;
+            }
+
+            let start = match crashlog::strip_prefix_body_start(&units) {
+                Some(index) => index as jint,
+                None => -1,
+            };
+
+            release_large(&mut units, PINNED_UNITS);
+
+            start
         })
     })
 }

@@ -391,6 +391,23 @@ impl CompiledRegex {
     /// exceeds the work budget, reporting it as [`ScanResult::budget_exceeded_at`].
     pub fn scan_lines(&self, units: &[u16], runner: &mut Runner) -> ScanResult {
         let mut matched = Vec::new();
+        let budget_exceeded_at = self.scan_lines_into(units, runner, &mut matched);
+
+        ScanResult {
+            matched,
+            budget_exceeded_at,
+        }
+    }
+
+    /// Same as [`CompiledRegex::scan_lines`], but appends the matching line indices to
+    /// `matched` instead of allocating a `Vec`: the batch scanner keeps one thread-local
+    /// buffer and copies straight into the JVM `int[]` (no intermediate `Vec<jint>`).
+    pub fn scan_lines_into(
+        &self,
+        units: &[u16],
+        runner: &mut Runner,
+        matched: &mut Vec<u32>,
+    ) -> Option<u32> {
         let mut budget_exceeded_at = None;
 
         for (index, line) in crate::logline::lines_keep_trailing(units).enumerate() {
@@ -404,10 +421,7 @@ impl CompiledRegex {
             }
         }
 
-        ScanResult {
-            matched,
-            budget_exceeded_at,
-        }
+        budget_exceeded_at
     }
 }
 

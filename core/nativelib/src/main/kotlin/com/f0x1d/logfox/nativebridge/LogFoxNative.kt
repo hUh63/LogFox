@@ -115,6 +115,9 @@ object LogFoxNative {
     /** `[count, ...matchedLineIndices]` of the lines of `text` containing `needle`, or null. */
     private external fun nativeScanContains(text: String, needle: String, ignoreCase: Boolean): IntArray?
 
+    /** Body start index after a standard logcat line prefix, or -1 when there is none. */
+    private external fun nativeStripPrefixBodyStart(line: String): Int
+
     // ---- high level ------------------------------------------------------------------------
 
     /** Number of `long`s one parsed line occupies in the array [nativeParseLines] returns. */
@@ -153,6 +156,21 @@ object LogFoxNative {
             nativeStateCount(handle)
         } catch (error: Throwable) {
             0
+        }
+    }
+
+    /**
+     * Index in [line] where the body starts after a standard logcat prefix (threadtime / epoch,
+     * with or without uid; brief / brief pid), or -1 when the line has no such prefix or the
+     * library is missing. The regex fast path of `CrashLogAnalyzer.bodyOf` as one linear scan.
+     */
+    fun stripPrefixBodyStart(line: String): Int {
+        if (!available || line.isEmpty()) return -1
+
+        return try {
+            nativeStripPrefixBodyStart(line)
+        } catch (error: Throwable) {
+            -1
         }
     }
 

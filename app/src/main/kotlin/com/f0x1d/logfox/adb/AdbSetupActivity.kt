@@ -74,6 +74,11 @@ class AdbSetupActivity : AppCompatActivity() {
 
         /** A pairing emitted by the receiver shortly after the notification was sent counts as ours. */
         const val PAIR_WAIT_MS = 120_000L
+
+        /** What to continue once the notification permission dialog is answered. */
+        const val PENDING_NONE = 0
+        const val PENDING_PAIR_NOTIFICATION = 1
+        const val PENDING_SEND_PAIRING = 2
     }
 
     @Inject
@@ -116,11 +121,24 @@ class AdbSetupActivity : AppCompatActivity() {
     private var pairingFailureShown: String? = null
     private var manualExpanded = false
 
+    /** Action to resume after the notification permission dialog is granted. */
+    private var pendingAfterPermission: Int = PENDING_NONE
+
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val pending = pendingAfterPermission
+        pendingAfterPermission = PENDING_NONE
+
         if (granted) {
-            resumeFlow()
+            when (pending) {
+                // Continue the tap that asked for the permission: it used to call resumeFlow()
+                // instead, so «Send pairing notification» right after granting the dialog did
+                // nothing visible until the user tapped the button a second time
+                PENDING_PAIR_NOTIFICATION -> scanForPairingNotification()
+                PENDING_SEND_PAIRING -> sendPairingNotification()
+                else -> resumeFlow()
+            }
         } else {
             val denied = getString(Strings.adb_pairing_notification_permission_denied)
             setStatus(denied)
@@ -212,12 +230,22 @@ class AdbSetupActivity : AppCompatActivity() {
 
     private fun onPairNotificationClicked() {
         if (!hasNotificationsPermission()) {
+            pendingAfterPermission = PENDING_PAIR_NOTIFICATION
             requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+
+        if (!notificationsEnabled()) {
+            setStatus(getString(Strings.adb_pairing_notifications_disabled))
             return
         }
 
         scanForPairingNotification()
     }
+
+    /** The runtime permission can be granted while the app-level notification switch is off. */
+    private fun notificationsEnabled(): Boolean =
+        androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled()
 
     override fun onDestroy() {
         pairTimeoutJob?.cancel()
@@ -598,7 +626,13 @@ class AdbSetupActivity : AppCompatActivity() {
 
     private fun sendPairingNotification() {
         if (!hasNotificationsPermission()) {
+            pendingAfterPermission = PENDING_SEND_PAIRING
             requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+
+        if (!notificationsEnabled()) {
+            setStatus(getString(Strings.adb_pairing_notifications_disabled))
             return
         }
 
@@ -847,6 +881,20 @@ class AdbSetupActivity : AppCompatActivity() {
         var notified = false
 
         setStatus(getString(Strings.adb_pairing_notification_scanning))
+
+        // Always show something right away: the notification used to appear only after mDNS
+        // resolved a `_adb-tls-pairing._tcp` service, so tapping the button while the pairing
+        // dialog was not open yet looked like it did nothing at all
+        val waitingHost = binding.adbSetupHost.text?.toString()?.trim().orEmpty()
+            .ifEmpty { localWifiAddress().orEmpty() }
+        val waitingPort = binding.adbSetupPairPort.text?.toString()?.trim()?.toIntOrNull()
+            ?.takeIf { it in PORT_MIN..PORT_MAX }
+        AdbPairingNotifier.notifyWaiting(
+            context = this,
+            host = waitingHost,
+            pairingPort = waitingPort,
+            connectPort = adbConnectionController.status.value.port.takeIf { it in PORT_MIN..PORT_MAX },
+        )
 
         if (steps.any { it.id == AdbStepId.PAIR }) {
             setStep(

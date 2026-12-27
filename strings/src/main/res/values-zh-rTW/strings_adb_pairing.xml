@@ -87,7 +87,10 @@
     <string name="adb_pairing_action_input">輸入配對碼</string>
     <string name="adb_pairing_action_open">開啟配對頁</string>
     <string name="adb_pairing_notification_button">通欄配對通知</string>
-    <string name="adb_pairing_notification_scanning">正在搜尋無線 ADB 配對服務…</string>
+    <string name="adb_pairing_waiting_title">等待配對服務</string>
+    <string name="adb_pairing_waiting_text">請開啟「開發人員選項 → 無線偵錯 → 使用配對碼配對裝置」，配對服務出現後本通知會更新為可輸入配對碼的樣式。</string>
+    <string name="adb_pairing_notifications_disabled">LogFox 的通知已由系統關閉——請在系統設定中開啟後才能顯示配對通知</string>
+        <string name="adb_pairing_notification_scanning">正在搜尋無線 ADB 配對服務…</string>
     <string name="adb_pairing_notification_discovered">已在 %1$s 發現配對服務，請在通知欄輸入配對碼</string>
     <string name="adb_pairing_notification_not_found">找不到配對服務。請保持「無線除錯」頁面開啟後重試。</string>
     <string name="adb_pairing_notification_permission_denied">通知權限遭拒絕，無法顯示配對通知</string>

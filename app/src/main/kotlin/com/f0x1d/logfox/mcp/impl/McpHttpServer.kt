@@ -688,7 +688,7 @@ internal class McpHttpServer(
             if (request.method == "DELETE") return Admission.META
             if (request.method != "POST") return Admission.REQUEST
 
-            val json = parseJson(request.body) ?: return Admission.REQUEST
+            val json = request.parsedJson.value.value ?: return Admission.REQUEST
             val method = json.stringOrNull("method")
 
             if (method != METHOD_TOOLS_CALL && method != METHOD_RESOURCES_READ) return Admission.META
@@ -703,7 +703,7 @@ internal class McpHttpServer(
 
         if (path.startsWith("/tools/") && path.endsWith("/call")) {
             val toolName = path.removePrefix("/tools/").removeSuffix("/call")
-            val json = parseJson(request.body) ?: return Admission.REQUEST
+            val json = request.parsedJson.value.value ?: return Admission.REQUEST
 
             return if (isLongPollCall(toolName, json)) Admission.LONG_POLL else Admission.REQUEST
         }
@@ -1143,7 +1143,8 @@ internal class McpHttpServer(
             //
             // These are thin aliases over the tools: one implementation, one response shape
             // ({ok, content, data}).
-            path == "/logs/clear" && request.method == "POST" -> handleToolByName("clear_logs", request.body, output)
+            path == "/logs/clear" && request.method == "POST" ->
+                handleToolByName("clear_logs", request.body, output, parsed = request.parsedJson.value)
 
             path == "/query" -> handleToolByName("query", QUERY_GET_BODY, output)
 
@@ -1181,6 +1182,7 @@ internal class McpHttpServer(
                     path.removePrefix("/tools/").removeSuffix("/call"),
                     request.body,
                     output,
+                    parsed = request.parsedJson.value,
                 )
 
             else -> writeJson(
@@ -1419,8 +1421,8 @@ internal class McpHttpServer(
             return
         }
 
-        // One pass over the body: the nesting guard used to run here and again inside parseJson
-        val parsedBody = parseJsonBody(request.body)
+        // Parsed at most once per request: admission and routing already share this result
+        val parsedBody = request.parsedJson.value
 
         if (parsedBody.tooDeep) {
             writeJson(
@@ -1591,8 +1593,8 @@ internal class McpHttpServer(
             return
         }
 
-        // One pass over the body: the nesting guard used to run here and again inside parseJson
-        val parsedBody = parseJsonBody(request.body)
+        // Parsed at most once per request: admission and routing already share this result
+        val parsedBody = request.parsedJson.value
 
         if (parsedBody.tooDeep) {
             writeJson(
@@ -2950,6 +2952,8 @@ internal class McpHttpServer(
         name: String,
         body: String,
         output: OutputStream,
+        /** Pre-parsed body (the request's shared lazy), or null to parse [body]. */
+        parsed: JsonBody? = null,
     ) {
         val tool = tools[name]
 
@@ -2968,10 +2972,10 @@ internal class McpHttpServer(
         val arguments = if (body.isBlank()) {
             JsonObject()
         } else {
-            val parsed = parseJson(body)
+            val parsedBody = (parsed ?: parseJsonBody(body)).value
 
             when {
-                parsed == null -> {
+                parsedBody == null -> {
                     writeJson(
                         output,
                         JsonObject().apply {
@@ -2983,7 +2987,7 @@ internal class McpHttpServer(
                     return
                 }
 
-                else -> parsed
+                else -> parsedBody
             }
         }
 
@@ -4373,61 +4377,6 @@ internal class McpHttpServer(
 
     private fun parseJson(body: String): JsonObject? = parseJsonBody(body).value
 
-    /**
-     * A parsed request body, or the reason it was rejected.
-     *
-     * The nesting guard ([jsonNestingTooDeep]) and the parse are one pass over the text now:
-     * every caller ran the guard itself and then called [parseJson], which ran the very same
-     * character scan a second time on a body of up to [MAX_BODY_BYTES].
-     */
-    private class JsonBody(val value: JsonObject?, val tooDeep: Boolean)
-
-    private fun parseJsonBody(body: String): JsonBody {
-        if (jsonNestingTooDeep(body)) return JsonBody(null, true)
-
-        val value = runCatching {
-            JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
-        }.getOrNull()
-
-        return JsonBody(value, false)
-    }
-
-    /**
-     * Linear scan for JSON nested deeper than [MAX_JSON_DEPTH].
-     *
-     * A deeply nested body makes Gson's recursive parser (and a later `toString()` of the parsed
-     * tree) overflow the stack; a StackOverflowError is an `Error`, so it escapes every
-     * `catch (Exception)` in this file and used to kill the whole app process. Text inside a
-     * string is skipped - a `{` in a log message is not nesting.
-     */
-    private fun jsonNestingTooDeep(raw: String): Boolean {
-        var depth = 0
-        var inString = false
-        var escaped = false
-
-        for (char in raw) {
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    char == '\\' -> escaped = true
-                    char == '"' -> inString = false
-                }
-
-                continue
-            }
-
-            when (char) {
-                '"' -> inString = true
-
-                '{', '[' -> if (++depth > MAX_JSON_DEPTH) return true
-
-                '}', ']' -> if (depth > 0) depth--
-            }
-        }
-
-        return false
-    }
-
     private fun successResponse(id: JsonElement?, result: JsonElement): JsonObject = JsonObject().apply {
         addProperty("jsonrpc", "2.0")
         add("id", id ?: com.google.gson.JsonNull.INSTANCE)
@@ -4639,6 +4588,12 @@ internal class McpHttpServer(
         val authorized: Boolean = true,
         /** Verdict of the Origin/Host check, decided while the request was read. */
         val originAllowed: Boolean = true,
+        /**
+         * The body parsed once per request: admission, routing and the tool handlers share it
+         * instead of each running the nesting scan and Gson parse again. Copies of the request
+         * (authorization, keep-alive tweaks) carry the same lazy, so they share the result too.
+         */
+        val parsedJson: Lazy<JsonBody> = lazy { parseJsonBody(body) },
     )
 
     private data class McpResource(
@@ -4650,6 +4605,62 @@ internal class McpHttpServer(
     companion object {
 
         const val HOST = "0.0.0.0"
+
+    /**
+     * A parsed request body, or the reason it was rejected.
+     *
+     * The nesting guard ([jsonNestingTooDeep]) and the parse are one pass over the text now:
+     * every caller ran the guard itself and then called [parseJson], which ran the very same
+     * character scan a second time on a body of up to [MAX_BODY_BYTES].
+     */
+    private class JsonBody(val value: JsonObject?, val tooDeep: Boolean)
+
+    private fun parseJsonBody(body: String): JsonBody {
+        if (jsonNestingTooDeep(body)) return JsonBody(null, true)
+
+        val value = runCatching {
+            JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
+        }.getOrNull()
+
+        return JsonBody(value, false)
+    }
+
+    /**
+     * Linear scan for JSON nested deeper than [MAX_JSON_DEPTH].
+     *
+     * A deeply nested body makes Gson's recursive parser (and a later `toString()` of the parsed
+     * tree) overflow the stack; a StackOverflowError is an `Error`, so it escapes every
+     * `catch (Exception)` in this file and used to kill the whole app process. Text inside a
+     * string is skipped - a `{` in a log message is not nesting.
+     */
+    private fun jsonNestingTooDeep(raw: String): Boolean {
+        var depth = 0
+        var inString = false
+        var escaped = false
+
+        for (char in raw) {
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+
+                continue
+            }
+
+            when (char) {
+                '"' -> inString = true
+
+                '{', '[' -> if (++depth > MAX_JSON_DEPTH) return true
+
+                '}', ']' -> if (depth > 0) depth--
+            }
+        }
+
+        return false
+    }
+
 
         // Private ranges only: matches() is a full match, no anchors needed
         private val LAN_HOST = Regex(

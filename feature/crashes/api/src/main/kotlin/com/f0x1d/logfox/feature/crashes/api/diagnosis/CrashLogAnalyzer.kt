@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.crashes.api.diagnosis
 
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -366,6 +367,12 @@ object CrashLogAnalyzer {
         val first = cleaned[0]
         when {
             first in '0'..'9' -> {
+                // The Rust prefix scanner answers the six standard formats in one linear scan
+                // (the JNI call is cheaper than six regex attempts per line); the regexes stay
+                // as the fallback when the library is missing
+                val nativeStart = LogFoxNative.stripPrefixBodyStart(cleaned)
+                if (nativeStart >= 0) return cleaned.substring(nativeStart)
+
                 if (cleaned.length > 2 && cleaned[1] in '0'..'9' && cleaned[2] == '-') {
                     threadTimeUidPrefix.matchEntire(cleaned)?.let { return it.groupValues[2] }
                     threadTimePrefix.matchEntire(cleaned)?.let { return it.groupValues[2] }
@@ -376,6 +383,9 @@ object CrashLogAnalyzer {
             }
             // `^\s*[VDIWEFAS]` can only start with one of these characters.
             first in " \t\u000B\u000C\rVDIWEFAS" -> {
+                val nativeStart = LogFoxNative.stripPrefixBodyStart(cleaned)
+                if (nativeStart >= 0) return cleaned.substring(nativeStart)
+
                 briefPrefix.matchEntire(cleaned)?.let { return it.groupValues[1] }
                 briefPidPrefix.matchEntire(cleaned)?.let { return it.groupValues[1] }
             }

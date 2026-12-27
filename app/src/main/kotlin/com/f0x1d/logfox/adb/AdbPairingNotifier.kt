@@ -100,6 +100,50 @@ object AdbPairingNotifier {
         context.doIfNotificationsAllowed { notify(NOTIFICATION_ID, builder.build()) }
     }
 
+    /**
+     * Immediate feedback for the «Send pairing notification» button, before mDNS has found the
+     * `_adb-tls-pairing._tcp` service.
+     *
+     * The button used to post nothing until discovery resolved, so tapping it while the pairing
+     * dialog was not open yet looked like a dead button. When the pairing port is already known
+     * the full pairing notification is posted right away; otherwise a «searching» notification
+     * explains what to open (and the discovered one replaces it under the same id).
+     */
+    fun notifyWaiting(
+        context: Context,
+        host: String,
+        pairingPort: Int?,
+        connectPort: Int? = null,
+    ) {
+        if (host.isNotBlank() && pairingPort != null && pairingPort in 1..65535) {
+            notifyDiscovered(context, host, pairingPort, connectPort)
+            return
+        }
+
+        val title = context.getString(Strings.adb_pairing_waiting_title)
+        val text = context.getString(Strings.adb_pairing_waiting_text)
+        val openSetup = openSetupPendingIntent(context, host, pairingPort, connectPort)
+
+        val notification = NotificationCompat.Builder(context, ADB_PAIRING_CHANNEL_ID)
+            .setSmallIcon(Icons.ic_logfox)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openSetup)
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SYSTEM)
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(title)
+                    .bigText("$text\n\n" + context.getString(Strings.adb_pairing_notification_hint)),
+            )
+            .build()
+
+        context.doIfNotificationsAllowed { notify(NOTIFICATION_ID, notification) }
+    }
+
     /** Semantic alias used while a remote pairing attempt is in progress. */
     fun notifyPairing(
         context: Context,

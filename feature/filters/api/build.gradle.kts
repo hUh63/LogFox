@@ -10,4 +10,6 @@ dependencies {
     api(projects.feature.logging.api)
 
     implementation(libs.bundles.androidx)
+
+    implementation(projects.core.nativelib)
 }

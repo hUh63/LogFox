@@ -5,6 +5,7 @@ import android.text.Spanned
 import android.text.style.BackgroundColorSpan
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 
 /** Text above this length is only matched on its prefix by user regexes. */
 private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
@@ -53,17 +54,82 @@ private fun CharSequence.truncatedTo(limit: Int): CharSequence =
  *  * REGEX - [Regex.containsMatchIn] over at most [MAX_REGEX_TEXT_CHARS] of tag and content;
  *    a pattern that does not compile, is too long or backtracks exponentially
  *    ([isExpensiveRegex]) falls back to the literal search instead of hiding every line.
+ *
+ * The hit test itself runs on the Rust linear-time engine ([LogFoxNative]) whenever it compiled
+ * the pattern, which removes the exponential-backtracking ceiling (a pattern [isExpensiveRegex]
+ * flags now matches correctly instead of being searched as plain text) and is faster per line;
+ * the Kotlin [Regex] stays compiled as the highlight engine and as the fallback when the native
+ * library is missing, the handle was released or the work budget ran out. The handle lives as
+ * long as this object and is freed when the query is evicted from the [cache].
  */
 class CompiledLogQuery private constructor(
     private val mode: LogSearchMode,
     private val query: String?,
     private val caseSensitive: Boolean,
     private val regex: Regex?,
+    /** Registry handle of the pattern in the native engine, 0 when there is none. */
+    initialNativeHandle: Long,
     /** REGEX mode, but the pattern did not compile: searched as plain text instead. */
     val invalidRegex: Boolean,
-    /** REGEX mode, but the pattern is exponential (or too long): searched as plain text. */
+    /** REGEX mode, but the pattern is exponential (or too long) and no native engine exists: searched as plain text. */
     val expensiveFallback: Boolean,
 ) {
+
+    @Volatile
+    private var nativeHandle: Long = initialNativeHandle
+
+    /** Frees the native handle; called when this query leaves the cache. Safe to call twice. */
+    @Synchronized
+    fun releaseNative() {
+        val handle = nativeHandle
+
+        if (handle != 0L) {
+            nativeHandle = 0L
+
+            LogFoxNative.free(handle)
+        }
+    }
+
+    /**
+     * One regex hit test: the native linear-time engine first (bounded to [MAX_REGEX_TEXT_CHARS]
+     * like the Kotlin engine), the Kotlin [Regex] when it is unavailable or out of budget, and
+     * the literal search for an exponential pattern that has no Kotlin engine at all.
+     */
+    private fun regexContains(text: String): Boolean {
+        val handle = nativeHandle
+
+        if (handle != 0L) {
+            val bounded = if (text.length <= MAX_REGEX_TEXT_CHARS) {
+                text
+            } else {
+                text.substring(0, MAX_REGEX_TEXT_CHARS)
+            }
+
+            when (LogFoxNative.containsMatchIn(handle, bounded)) {
+                LogFoxNative.MatchResult.MATCHED -> return true
+                LogFoxNative.MatchResult.NO_MATCH -> return false
+                LogFoxNative.MatchResult.BUDGET_EXCEEDED,
+                LogFoxNative.MatchResult.UNAVAILABLE,
+                -> {}
+            }
+        }
+
+        val engine = regex
+
+        if (engine != null) {
+            // Bound the text handed to the engine: a single merged dump line can be tens of
+            // KB, and backtracking cost grows with the input length
+            return engine.containsMatchIn(text.truncatedTo(MAX_REGEX_TEXT_CHARS))
+        }
+
+        val pattern = query?.takeIf { it.isNotEmpty() } ?: return false
+
+        return text.contains(pattern, ignoreCase = !caseSensitive)
+    }
+
+    /** True when REGEX mode has an engine to run: the native one, the Kotlin one, or both. */
+    private val hasRegexEngine: Boolean
+        get() = nativeHandle != 0L || regex != null
 
     /** True when there is something to search for; without it every line matches. */
     val hasQuery: Boolean get() = !query.isNullOrEmpty()
@@ -77,11 +143,8 @@ class CompiledLogQuery private constructor(
         // copy/export saw zero lines.
         val pattern = query?.takeIf { it.isNotEmpty() } ?: return true
 
-        val matched = if (mode == LogSearchMode.REGEX && regex != null) {
-            // Bound the text handed to the engine: a single merged dump line can be tens of
-            // KB, and backtracking cost grows with the input length
-            regex.containsMatchIn(logLine.tag.truncatedTo(MAX_REGEX_TEXT_CHARS)) ||
-                regex.containsMatchIn(logLine.content.truncatedTo(MAX_REGEX_TEXT_CHARS))
+        val matched = if (mode == LogSearchMode.REGEX && hasRegexEngine) {
+            regexContains(logLine.tag) || regexContains(logLine.content)
         } else {
             val ignoreCase = !caseSensitive
             logLine.tag.contains(pattern, ignoreCase = ignoreCase) ||
@@ -168,15 +231,23 @@ class CompiledLogQuery private constructor(
             cache[key]?.let { return it }
 
             var compiled: Regex? = null
+            var handle = 0L
             var invalid = false
             var expensive = false
 
             if (normalized != null && mode == LogSearchMode.REGEX) {
+                // The native linear-time engine handles every pattern shape in bounded time,
+                // so it is compiled first; 0 means "unavailable or unsupported pattern".
+                if (normalized.length <= MAX_REGEX_LENGTH) {
+                    handle = LogFoxNative.compile(normalized, ignoreCase = !caseSensitive)
+                }
+
                 // A user-typed pattern runs against every buffered line on every tick. Refuse
-                // to compile exponential shapes and cap the length; an unused regex cannot be
-                // interrupted by cancelling the coroutine.
+                // to compile exponential shapes in the backtracking engine and cap the length;
+                // an unused regex cannot be interrupted by cancelling the coroutine. With the
+                // native engine in charge such a pattern is matched (not downgraded to text).
                 if (isExpensiveRegex(normalized)) {
-                    expensive = true
+                    expensive = handle == 0L
                 } else {
                     val result = runCatching {
                         Regex(normalized, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
@@ -184,7 +255,15 @@ class CompiledLogQuery private constructor(
 
                     compiled = result.getOrNull()
 
-                    if (compiled == null) invalid = true
+                    if (compiled == null) {
+                        invalid = true
+
+                        // Never run a pattern the Kotlin parser rejects on the native engine
+                        if (handle != 0L) {
+                            LogFoxNative.free(handle)
+                            handle = 0L
+                        }
+                    }
                 }
             }
 
@@ -193,6 +272,7 @@ class CompiledLogQuery private constructor(
                 query = normalized,
                 caseSensitive = caseSensitive,
                 regex = compiled,
+                initialNativeHandle = handle,
                 invalidRegex = invalid,
                 expensiveFallback = expensive,
             )
@@ -201,7 +281,8 @@ class CompiledLogQuery private constructor(
                 val oldest = cache.entries.iterator()
 
                 if (oldest.hasNext()) {
-                    oldest.next()
+                    val entry = oldest.next()
+                    entry.value.releaseNative()
                     oldest.remove()
                 }
             }

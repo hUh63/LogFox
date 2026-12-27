@@ -69,9 +69,8 @@
         <Preference
             android:title="@string/app_name"
             android:key="pref_settings_app_version"
-            android:icon="@drawable/ic_settings_info"
             android:selectable="false"
-            app:iconSpaceReserved="true" />
+            app:iconSpaceReserved="false" />
         <Preference
             android:title="@string/share_logs"
             android:key="pref_settings_share_logs"

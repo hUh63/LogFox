@@ -14,7 +14,7 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="true"     android:icon="@drawable/ic_bug"
+            app:iconSpaceReserved="false"
             />
         <SwitchPreferenceCompat
             android:title="@string/collect_jni_crashes"
@@ -22,7 +22,7 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="true"     android:icon="@drawable/ic_bug_notification"
+            app:iconSpaceReserved="false"
             />
         <SwitchPreferenceCompat
             android:title="@string/collect_anr"
@@ -30,7 +30,7 @@
             android:defaultValue="true"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="true"     android:icon="@drawable/ic_settings_warning"
+            app:iconSpaceReserved="false"
             />
         <SwitchPreferenceCompat
             android:title="@string/crashes_dropbox_auto_sync"
@@ -39,7 +39,7 @@
             android:defaultValue="false"
             app:singleLineTitle="false"
             app:widgetLayout="@layout/preference_material_switch"
-            app:iconSpaceReserved="true"     android:icon="@drawable/ic_refresh"
+            app:iconSpaceReserved="false"
             />
     </PreferenceCategory>
 </PreferenceScreen>

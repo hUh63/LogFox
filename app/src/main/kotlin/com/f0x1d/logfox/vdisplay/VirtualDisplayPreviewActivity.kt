@@ -15,6 +15,7 @@ import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -195,6 +196,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private val decodeBuffers = arrayOfNulls<Bitmap>(2)
     private var decodeBufferIndex = 0
 
+    /** Reused by [decodePreview]: it decoded every frame three times, allocating Options each time. */
+    private val boundsOptions = BitmapFactory.Options()
+    private val decodeOptions = BitmapFactory.Options()
+    private val decodeFallbackOptions = BitmapFactory.Options()
+
     private var fpsWindowStart = 0L
     private var fpsFrames = 0
     private var currentFps = 0
@@ -219,6 +225,22 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var dragStartAt = 0L
     private var dragHandledByFling = false
     private var gestureDetector: GestureDetector? = null
+
+    /**
+     * Pinch zoom of the preview. The ImageView is scaled/translated around its centre (a view
+     * transform only, the streamed frame is untouched) and [toDisplayPoint] inverts it before
+     * the fitCenter mapping, so taps and swipes still land where the zoomed image shows.
+     */
+    private var zoomScale = 1f
+    private var zoomPanX = 0f
+    private var zoomPanY = 0f
+    private var scaleDetector: ScaleGestureDetector? = null
+
+    /** True while a pinch is in progress. */
+    private var pinching = false
+
+    /** Set once a pinch changed the zoom during the current gesture, so its lift is not a tap. */
+    private var scaledDuringGesture = false
 
     private var fullscreen = false
 
@@ -422,6 +444,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         // The preview size is expressed in weights / dp: re-apply it after a rotation
         restorePreviewSize()
+
+        // A zoomed view's pan limits depend on the view size: start a rotation at 1:1
+        resetZoom()
     }
 
     // ---------------------------------------------------------------------------------------
@@ -559,6 +584,52 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             },
         )
 
+        scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    pinching = true
+                    scaledDuringGesture = true
+                    dragStart = -1f to -1f
+                    // A pinch is not a tap: the click that follows the last finger must not tap
+                    suppressNextClick = true
+
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val view = binding.previewImage
+                    val viewWidth = view.width.toFloat()
+                    val viewHeight = view.height.toFloat()
+
+                    if (viewWidth <= 0f || viewHeight <= 0f) return true
+
+                    val oldScale = zoomScale
+                    val newScale = (oldScale * detector.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    val ratio = newScale / oldScale
+
+                    // Keep the point under the pinch focus fixed: the view transforms around its
+                    // centre (scale then translation), so the focus stays put when
+                    // pan' = focus - ratio * (focus - pan), focus relative to the view centre.
+                    val focusX = detector.focusX - viewWidth / 2f
+                    val focusY = detector.focusY - viewHeight / 2f
+
+                    zoomPanX = focusX - ratio * (focusX - zoomPanX)
+                    zoomPanY = focusY - ratio * (focusY - zoomPanY)
+                    zoomScale = newScale
+
+                    clampZoom(viewWidth, viewHeight)
+                    applyZoom()
+
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    pinching = false
+                }
+            },
+        )
+
         binding.previewImage.setOnClickListener {
             if (suppressNextClick) {
                 suppressNextClick = false
@@ -594,10 +665,25 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     dragStartAt = SystemClock.elapsedRealtime()
                     dragHandledByFling = false
                     suppressNextClick = false
+                    scaledDuringGesture = false
+                    pinching = false
+                }
+
+                // A second finger means a pinch: drop the drag tracking so lifting the fingers
+                // does not inject a tap, a swipe or a long press
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    dragStart = -1f to -1f
+                    suppressNextClick = true
                 }
             }
 
-            gestureDetector?.onTouchEvent(event)
+            // The scale detector sees every event (it needs both pointers of the gesture); the
+            // drag/fling detector only sees a single-finger gesture that is not a pinch
+            scaleDetector?.onTouchEvent(event)
+
+            if (event.pointerCount <= 1 && !scaledDuringGesture) {
+                gestureDetector?.onTouchEvent(event)
+            }
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_UP -> {
@@ -613,7 +699,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     // inside an app on the display needs exactly this path
                     var dragged = dragHandledByFling
 
-                    if (!dragHandledByFling && start.first >= 0f) {
+                    if (!dragHandledByFling && !scaledDuringGesture && start.first >= 0f) {
                         val dx = event.x - start.first
                         val dy = event.y - start.second
                         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -671,12 +757,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         }
                     }
 
-                    suppressNextClick = dragged
+                    suppressNextClick = dragged || scaledDuringGesture
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
                     dragStart = -1f to -1f
                     suppressNextClick = false
+                    scaledDuringGesture = false
+                    pinching = false
                 }
             }
 
@@ -699,12 +787,29 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         if (viewWidth <= 0f || viewHeight <= 0f) return intArrayOf(-1, -1)
 
+        // Undo the pinch-zoom transform first (scale + translation around the view centre): the
+        // fitCenter mapping below works on the untransformed view rectangle
+        val zoom = zoomScale
+        val zoomedX: Float
+        val zoomedY: Float
+
+        if (zoom == MIN_ZOOM) {
+            zoomedX = viewX
+            zoomedY = viewY
+        } else {
+            val centerX = viewWidth / 2f
+            val centerY = viewHeight / 2f
+
+            zoomedX = (viewX - centerX - zoomPanX) / zoom + centerX
+            zoomedY = (viewY - centerY - zoomPanY) / zoom + centerY
+        }
+
         val scale = minOf(viewWidth / width, viewHeight / height)
         val offsetX = (viewWidth - width * scale) / 2f
         val offsetY = (viewHeight - height * scale) / 2f
 
-        val frameX = (viewX - offsetX) / scale
-        val frameY = (viewY - offsetY) / scale
+        val frameX = (zoomedX - offsetX) / scale
+        val frameY = (zoomedY - offsetY) / scale
 
         if (frameX < 0f || frameY < 0f || frameX > width || frameY > height) return intArrayOf(-1, -1)
 
@@ -735,6 +840,44 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             (frameX * targetWidth / width).toInt().coerceIn(0, targetWidth - 1),
             (frameY * targetHeight / height).toInt().coerceIn(0, targetHeight - 1),
         )
+    }
+
+    private fun clampZoom(viewWidth: Float, viewHeight: Float) {
+        if (zoomScale <= MIN_ZOOM) {
+            zoomScale = MIN_ZOOM
+            zoomPanX = 0f
+            zoomPanY = 0f
+            return
+        }
+
+        // Keep the scaled image covering the view: the pan may not pull an edge inside
+        val maxPanX = viewWidth * (zoomScale - 1f) / 2f
+        val maxPanY = viewHeight * (zoomScale - 1f) / 2f
+
+        zoomPanX = zoomPanX.coerceIn(-maxPanX, maxPanX)
+        zoomPanY = zoomPanY.coerceIn(-maxPanY, maxPanY)
+    }
+
+    private fun applyZoom() {
+        binding.previewImage.apply {
+            scaleX = zoomScale
+            scaleY = zoomScale
+            translationX = zoomPanX
+            translationY = zoomPanY
+        }
+    }
+
+    /** Back to 1:1: the frame fills the fitCenter rect again. */
+    private fun resetZoom() {
+        pinching = false
+        scaledDuringGesture = false
+
+        if (zoomScale == MIN_ZOOM && zoomPanX == 0f && zoomPanY == 0f) return
+
+        zoomScale = MIN_ZOOM
+        zoomPanX = 0f
+        zoomPanY = 0f
+        applyZoom()
     }
 
     private fun startCaptureLoop() {
@@ -996,8 +1139,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private fun decodePreview(bytes: ByteArray): Bitmap? = synchronized(decodeLock) {
         runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            // The three Options instances are fields reused across frames: every field the
+            // decodes read is reset explicitly, so a previous frame's inBitmap/sample cannot leak
+            boundsOptions.inJustDecodeBounds = true
+            boundsOptions.inSampleSize = 1
+            boundsOptions.inBitmap = null
+            boundsOptions.inMutable = false
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOptions)
+            val bounds = boundsOptions
 
             var sample = 1
             while (bounds.outWidth / (sample * 2) >= MAX_PREVIEW_WIDTH) sample *= 2
@@ -1008,28 +1157,31 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             val slot = decodeBufferIndex
             val buffer = decodeBuffers[slot]
 
-            val options = BitmapFactory.Options().apply {
-                inSampleSize = sample
+            decodeOptions.inJustDecodeBounds = false
+            decodeOptions.inSampleSize = sample
+            decodeOptions.inBitmap = null
+            decodeOptions.inMutable = false
 
-                if (buffer != null &&
-                    !buffer.isRecycled &&
-                    buffer.width == targetWidth &&
-                    buffer.height == targetHeight &&
-                    buffer.config == Bitmap.Config.ARGB_8888
-                ) {
-                    inMutable = true
-                    inBitmap = buffer
-                }
+            if (buffer != null &&
+                !buffer.isRecycled &&
+                buffer.width == targetWidth &&
+                buffer.height == targetHeight &&
+                buffer.config == Bitmap.Config.ARGB_8888
+            ) {
+                decodeOptions.inMutable = true
+                decodeOptions.inBitmap = buffer
             }
 
             val decoded = runCatching {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-            }.getOrNull() ?: BitmapFactory.decodeByteArray(
-                bytes,
-                0,
-                bytes.size,
-                BitmapFactory.Options().apply { inSampleSize = sample },
-            )
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
+            }.getOrNull() ?: run {
+                decodeFallbackOptions.inJustDecodeBounds = false
+                decodeFallbackOptions.inSampleSize = sample
+                decodeFallbackOptions.inBitmap = null
+                decodeFallbackOptions.inMutable = false
+
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeFallbackOptions)
+            }
 
             if (decoded != null && decoded.config == Bitmap.Config.ARGB_8888) {
                 val replaced = decodeBuffers[slot]
@@ -1139,6 +1291,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         displayWidth = 0
         displayHeight = 0
         firstFrameAt = 0L
+        resetZoom()
         binding.placeholderButton.isEnabled = true
         hasFrame = false
         lastGeometryRefreshAt = 0L
@@ -1192,6 +1345,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         frameHeight = 0
         lastGeometryRefreshAt = 0L
         lastStatusSignature = ""
+        resetZoom()
 
         binding.previewImage.setImageDrawable(null)
         binding.statusText.text = getString(Strings.virtual_display_not_running)
@@ -2022,5 +2176,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         /** Custom preview height may use at most this share of the screen height. */
         const val MAX_CUSTOM_HEIGHT_FRACTION = 0.8f
+
+        /** Pinch zoom limits of the preview (1 = fitCenter, 4x = a quarter of the frame visible). */
+        const val MIN_ZOOM = 1f
+        const val MAX_ZOOM = 4f
     }
 }
