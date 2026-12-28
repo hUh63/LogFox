@@ -256,7 +256,7 @@ internal class LogcatBufferDialog(
         binding.dialogLogcatStatus.setTextColor(
             MaterialColors.getColor(
                 binding.root,
-                if (error) com.google.android.material.R.attr.colorError
+                if (error) androidx.appcompat.R.attr.colorError
                 else com.google.android.material.R.attr.colorOnSurfaceVariant,
                 0xFF888888.toInt(),
             ),
