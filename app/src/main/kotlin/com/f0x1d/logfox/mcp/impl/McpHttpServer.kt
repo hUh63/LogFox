@@ -39,6 +39,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
@@ -1284,6 +1285,9 @@ internal class McpHttpServer(
                             session.channel.send(refusal)
                         } != null
                     }
+                } catch (closed: ClosedSendChannelException) {
+                    // The SSE stream closed between the isClosedForSend check and send()
+                    queued = false
                 } finally {
                     // The SSE reader releases the cost only after it takes an element off the
                     // channel, so release here exactly when the handoff did not happen.
@@ -1300,6 +1304,9 @@ internal class McpHttpServer(
             if (!session.channel.isClosedForSend) {
                 queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) { session.channel.send(payload) } != null
             }
+        } catch (closed: ClosedSendChannelException) {
+            // Same TOCTOU as the refusal path: treat a closed stream as "nothing was queued"
+            queued = false
         } finally {
             if (!queued) session.release(cost)
         }
@@ -1845,6 +1852,12 @@ internal class McpHttpServer(
                 currentCoroutineContext().ensureActive()
 
                 throw RequestCancelledException()
+            } finally {
+                // The slot is a child Job of this coroutineScope: a Job() stays Active until it
+                // is completed, so without this the scope never returned after a successful
+                // await and every id-carrying RPC hung until the request timeout. Completing it
+                // also fires invokeOnCompletion and removes the map entry.
+                slot.complete()
             }
         }
     }
@@ -2680,7 +2693,21 @@ internal class McpHttpServer(
                         val sent = lines.trySend(LOGS_RESET_SENTINEL)
                         if (sent.isFailure) {
                             if (lines.isClosedForSend) return@collect
-                            resetPending.set(true)
+
+                            // The channel is full of old-generation lines. A sticky resetPending
+                            // flag written by the consumer before the next dequeued item used to
+                            // emit `event: reset` and then one of those stale lines, breaking the
+                            // "what follows reset is the current window" contract. This collector
+                            // is the only producer, so draining the queue here cannot lose a
+                            // current-generation line and guarantees only the marker stays ahead.
+                            while (lines.tryReceive().isSuccess) {
+                                // discard stale generation
+                            }
+
+                            if (lines.trySend(LOGS_RESET_SENTINEL).isFailure) {
+                                if (lines.isClosedForSend) return@collect
+                                resetPending.set(true)
+                            }
                         }
                     }
 

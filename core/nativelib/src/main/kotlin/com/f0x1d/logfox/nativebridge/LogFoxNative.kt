@@ -34,9 +34,10 @@ object LogFoxNative {
         System.loadLibrary("logfox_native")
 
         true
-    } catch (error: UnsatisfiedLinkError) {
-        false
-    } catch (error: SecurityException) {
+    } catch (error: Throwable) {
+        // Missing ABI, denied load, or a broken native initializer: every failure means the
+        // Kotlin fallbacks stay in charge. Catching only UnsatisfiedLinkError/SecurityException
+        // let an ExceptionInInitializerError escape into LogSecretFocus and crash the list.
         false
     }
 

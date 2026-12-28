@@ -81,9 +81,7 @@ internal class LogsViewStateMapper @Inject constructor(
         val searchMode: LogSearchMode,
     )
 
-    private data class CacheKey(val line: LogLine, val format: FormatKey)
-
-    private class CacheEntry(val key: CacheKey, val item: LogLineItem)
+    private class CacheEntry(val line: LogLine, val format: FormatKey, val item: LogLineItem)
 
     /**
      * The filter/query/level predicate, compiled once per change instead of once per pass.
@@ -415,6 +413,16 @@ internal class LogsViewStateMapper @Inject constructor(
 
         val mapped = ArrayList<LogLineItem>(lines.size)
 
+        // The post-pass sweep is too late: a full pass over 100k lines inserted all 100k cache
+        // entries (plus CacheEntry/CHM nodes) and then deleted 96% of them. Only the newest
+        // CACHE_MAX_ENTRIES rows can survive the sweep, so do not allocate entries for older ids
+        // in the first place. On an incremental tick the new lines are at the tail and all pass.
+        val cacheFloor = if (input.size > CACHE_MAX_ENTRIES) {
+            input[input.size - CACHE_MAX_ENTRIES].id
+        } else {
+            Long.MIN_VALUE
+        }
+
         // On an incremental tick whose flags also change, flagsTransform below walks the final
         // window once and counts all selected rows; everywhere else the count is accumulated
         // right here (kept rows by applyDelta's onKept, new rows in this loop).
@@ -423,7 +431,7 @@ internal class LogsViewStateMapper @Inject constructor(
         for (line in lines) {
             if (!currentVisibility.matches(line)) continue
 
-            val item = mapLine(line, state, currentVisibility, formatKey)
+            val item = mapLine(line, state, currentVisibility, formatKey, cacheFloor)
 
             mapped.add(item)
 
@@ -593,6 +601,7 @@ internal class LogsViewStateMapper @Inject constructor(
         state: LogsState,
         visibility: Visibility,
         formatKey: FormatKey,
+        cacheFloor: Long,
     ): LogLineItem {
         val expanded = expandedOf(state, line.id)
         val selected = isSelected(state, line.id)
@@ -607,11 +616,12 @@ internal class LogsViewStateMapper @Inject constructor(
         // Selection, expansion and text size are deliberately *not* part of the key: none of
         // them changes the rendered text, and "select all" or a text-size change used to
         // re-format every line (buildString per row) instead of copying a small item object.
-        val key = CacheKey(line, formatKey)
-
+        // Identity + FormatKey instead of allocating a CacheKey and doing a deep data-class
+        // comparison before every lookup. A cached entry for a different LogLine instance (e.g.
+        // after a tail replacement) is simply re-formatted.
         val cached = itemCache[line.id]
 
-        if (cached != null && cached.key == key) {
+        if (cached != null && cached.line === line && cached.format == formatKey) {
             val item = cached.item
 
             return if (item.selected == selected &&
@@ -639,7 +649,9 @@ internal class LogsViewStateMapper @Inject constructor(
             expanded = expanded,
             selected = selected,
             textSize = textSize,
-        ).also { item -> itemCache[line.id] = CacheEntry(key, item) }
+        ).also { item ->
+            if (line.id >= cacheFloor) itemCache[line.id] = CacheEntry(line, formatKey, item)
+        }
     }
 
     /** The compiled predicate for [state], reused while its inputs are unchanged. */

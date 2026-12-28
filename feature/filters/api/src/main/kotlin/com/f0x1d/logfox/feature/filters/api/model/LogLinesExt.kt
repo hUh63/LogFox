@@ -124,6 +124,16 @@ class CompiledLogQuery private constructor(
 
         val pattern = query?.takeIf { it.isNotEmpty() } ?: return false
 
+        // An expensive pattern that had a native handle but whose handle was freed by the
+        // bounded cache must not silently turn into a literal search. Re-acquire it through the
+        // cache (same key -> same query, or a fresh compile after eviction); only patterns with
+        // no native engine at all keep the documented literal fallback.
+        if (mode == LogSearchMode.REGEX && !invalidRegex && !expensiveFallback) {
+            val fresh = of(mode, query, caseSensitive)
+
+            if (fresh !== this) return fresh.regexContains(text)
+        }
+
         return text.contains(pattern, ignoreCase = !caseSensitive)
     }
 
@@ -143,7 +153,7 @@ class CompiledLogQuery private constructor(
         // copy/export saw zero lines.
         val pattern = query?.takeIf { it.isNotEmpty() } ?: return true
 
-        val matched = if (mode == LogSearchMode.REGEX && hasRegexEngine) {
+        val matched = if (mode == LogSearchMode.REGEX) {
             regexContains(logLine.tag) || regexContains(logLine.content)
         } else {
             val ignoreCase = !caseSensitive
@@ -185,6 +195,13 @@ class CompiledLogQuery private constructor(
 
         // Never re-span: spans handed in again would stack a second layer on the same text
         if (displayText is Spanned) return displayText
+
+        // A native-only expensive pattern has no Kotlin Regex to find highlight ranges with.
+        // Falling through to HighlightMarks would search for the regex SOURCE as a literal and
+        // paint unrelated text; no highlight is honest, a wrong highlight is not.
+        if (mode == LogSearchMode.REGEX && regex == null && !invalidRegex && !expensiveFallback) {
+            return displayText
+        }
 
         val marks = HighlightMarks(
             target = displayText,
@@ -526,9 +543,31 @@ private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boole
             when (LogFoxNative.containsMatchIn(nativeHandle, other)) {
                 LogFoxNative.MatchResult.MATCHED -> true
                 LogFoxNative.MatchResult.NO_MATCH -> false
-                LogFoxNative.MatchResult.BUDGET_EXCEEDED,
-                LogFoxNative.MatchResult.UNAVAILABLE,
-                -> fallback?.containsMatchIn(other) ?: other.contains(pattern)
+                LogFoxNative.MatchResult.BUDGET_EXCEEDED ->
+                    fallback?.containsMatchIn(other) ?: other.contains(pattern)
+                LogFoxNative.MatchResult.UNAVAILABLE -> {
+                    if (fallback != null) {
+                        fallback.containsMatchIn(other)
+                    } else {
+                        // The only way here for an expensive pattern is that its handle was
+                        // evicted from the bounded cache (or the native registry released it).
+                        // Recompile once through the same cache instead of silently matching the
+                        // regex source as literal text; nested re-entry is not allowed.
+                        val fresh = if (LogFoxNative.available) filterNativeHandle(pattern) else 0L
+
+                        when {
+                            fresh == 0L -> other.contains(pattern)
+                            fresh == nativeHandle -> other.contains(pattern)
+                            else -> when (LogFoxNative.containsMatchIn(fresh, other)) {
+                                LogFoxNative.MatchResult.MATCHED -> true
+                                LogFoxNative.MatchResult.NO_MATCH -> false
+                                LogFoxNative.MatchResult.BUDGET_EXCEEDED,
+                                LogFoxNative.MatchResult.UNAVAILABLE,
+                                -> other.contains(pattern)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

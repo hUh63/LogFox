@@ -387,11 +387,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        // Invalidate in-flight sync/start/geometry work before cancelling: a probe that was
-        // already suspended must not finish after onStop and start a capture loop in background.
+        // Invalidate in-flight sync/geometry work before cancelling: a probe that was already
+        // suspended must not finish after onStop and start a capture loop in background.
+        //
+        // startJob is deliberately NOT cancelled here: cancelling it reached
+        // VirtualDisplayUseCase.start()'s CancellationException handler, which tore down the
+        // host it had just spawned - merely backgrounding the page (Home, screen off) silently
+        // lost a start the user had just requested and reported "not running" on return. The
+        // job keeps running; sessionGeneration makes it skip the UI/capture update while
+        // stopped, and onStart's syncDisplayState() picks the running display up again.
         sessionGeneration++
         syncJob?.cancel()
-        startJob?.cancel()
         restartJob?.cancel()
         geometryJob?.cancel()
 

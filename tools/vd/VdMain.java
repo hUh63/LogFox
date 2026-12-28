@@ -1060,6 +1060,20 @@ public class VdMain {
                     // `vdisplay.stream` marker (LogFox killed while previewing) used to keep the
                     // host compressing ~15 JPEG frames per second that writeFifoFrame then
                     // dropped on the floor, because fifoOut stayed null.
+                    //
+                    // The listener returns early while streamingRequested is true, so this loop
+                    // is the ONLY ImageReader consumer. Not acquiring here filled the 3-buffer
+                    // ImageReader and froze the display's producer (SurfaceFlinger stops
+                    // composing) until a reader attached or the marker disappeared. Drain one
+                    // frame (keep the capture cache fresh) before retrying the FIFO.
+                    Image drop = acquire(reader);
+                    if (drop != null) {
+                        if (SystemClock.uptimeMillis() - lastFrameAt >= STREAM_CACHE_INTERVAL_MS) {
+                            cacheFrame(drop);
+                        }
+                        drop.close();
+                    }
+
                     ensureFifoOpened();
                     Thread.sleep(50);
                     continue;

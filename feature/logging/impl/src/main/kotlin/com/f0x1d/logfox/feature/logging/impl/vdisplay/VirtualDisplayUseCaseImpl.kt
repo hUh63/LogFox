@@ -122,6 +122,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private var streamGeneration = 0
 
     /**
+     * Serialises every mutation of the host's stream request file (`vdisplay.stream`):
+     * previewStream's synchronous marker write, its cleanup `rm`, and clearStaleStreamMarker.
+     * Without a common lock the old stream's generation check and its `rm` were a TOCTOU
+     * window: a new stream could write its marker after the check and before the `rm` ran.
+     */
+    private val streamMarkerMutex = Mutex()
+
+    /**
      * Readers for [streamCommand]. A single privileged capture needs a thread the timeout can
      * abandon (a blocking pipe read ignores coroutine cancellation), but creating a fresh
      * executor per frame spawned a thread for every polled preview frame. One cached pool reuses
@@ -1320,24 +1328,39 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // minimum and every default call got a blurry stream
         val streamWidth = if (width <= 0) CAPTURE_WIDTH else width.coerceIn(120, MAX_PREVIEW_STREAM_WIDTH)
 
-        val generation = synchronized(streamGenerationLock) { ++streamGeneration }
-
-        // Counted BEFORE the script starts: start()'s clearStaleStreamMarker() checks this
-        // counter, and if the script had written vdisplay.stream before the increment it could
-        // delete the marker of the stream that is starting right now.
+        // Generation + active counter + marker write and the cleanup rm all happen under
+        // streamMarkerMutex, so an old stream can never delete a newer stream's marker.
         // Everything after the increment lives inside one try/finally so cancellation between
         // the increment and the script launch cannot leak the counter.
-        activeStreams.incrementAndGet()
+        val generation = streamMarkerMutex.withLock {
+            val next = synchronized(streamGenerationLock) { ++streamGeneration }
+            activeStreams.incrementAndGet()
+            next
+        }
         try {
-            // One long-lived shell reader on the FIFO; the host sees vdisplay.stream and starts
-            // encoding frames into it. `exec cat` replaces the shell so destroying the process
-            // closes the only reader.
-            val script =
-                "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
-                    "echo $streamWidth > $STREAM_PATH; exec cat $FIFO_PATH"
-
+            // Two short privileged calls instead of one background script: the marker write is
+            // synchronous (executeNow) so it has completed before this lock is released, then
+            // the long-lived `cat` reader is started. `exec cat` replaces the shell so
+            // destroying the process closes the only reader.
             val process = withContext(ioDispatcher) {
-                runCatching { shizukuTerminal.execute("sh", "-c", script) }.getOrNull()
+                streamMarkerMutex.withLock {
+                    val marked = runCatching {
+                        shizukuTerminal.executeNow(
+                            "sh",
+                            "-c",
+                            "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
+                                "echo $streamWidth > $STREAM_PATH",
+                        )
+                    }.isSuccess
+
+                    if (!marked) {
+                        null
+                    } else {
+                        runCatching {
+                            shizukuTerminal.execute("sh", "-c", "exec cat $FIFO_PATH")
+                        }.getOrNull()
+                    }
+                }
             }
 
             if (process == null) return@channelFlow
@@ -1406,16 +1429,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // to stop streaming. Only the latest generation may remove the marker - a stale
             // flow finishing late must not cancel its successor's stream. Decrement first so
             // [clearStaleStreamMarker] never races with our own marker removal.
-            activeStreams.decrementAndGet()
             withContext(NonCancellable + ioDispatcher) {
-                val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
+                streamMarkerMutex.withLock {
+                    activeStreams.decrementAndGet()
+                    val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
 
-                // Another stream of this process is already opening a FIFO (it bumps the
-                // generation, then increments activeStreams before it writes the marker):
-                // removing the marker here would delete the new stream's request in the
-                // cross-process window between its `echo > vdisplay.stream` and this `rm`
-                if (isLatest && activeStreams.get() == 0) {
-                    runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+                    if (isLatest && activeStreams.get() == 0) {
+                        runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
+                    }
                 }
             }
         }
@@ -1476,21 +1497,23 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * the live preview.
      */
     private suspend fun clearStaleStreamMarker() {
-        if (activeStreams.get() > 0) return
+        streamMarkerMutex.withLock {
+            if (activeStreams.get() > 0) return@withLock
 
-        // Reserve a stream slot for the duration of the rm: a previewStream() starting right
-        // after the check above used to have its fresh marker deleted by this rm, stopping the
-        // live stream until its retry window.
-        activeStreams.incrementAndGet()
+            // Reserve a stream slot for the duration of the rm: a previewStream() starting right
+            // after the check above used to have its fresh marker deleted by this rm, stopping
+            // the live stream until its retry window.
+            activeStreams.incrementAndGet()
 
-        try {
-            shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH")
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (throwable: Throwable) {
-            Timber.w(throwable, "Clearing a stale virtual display stream request failed")
-        } finally {
-            activeStreams.decrementAndGet()
+            try {
+                shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH")
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                Timber.w(throwable, "Clearing a stale virtual display stream request failed")
+            } finally {
+                activeStreams.decrementAndGet()
+            }
         }
     }
 

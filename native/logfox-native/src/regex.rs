@@ -93,12 +93,46 @@ pub(crate) struct Matcher {
     ascii: u128,
 }
 
+/// The line terminators `java.util.regex` excludes from `.` and accepts before at `$`.
+#[inline]
+fn is_line_terminator(code: u32) -> bool {
+    matches!(code, 0x0A | 0x0D | 0x85 | 0x2028 | 0x2029)
+}
+
+/// Whether `$` (non-MULTILINE) may match at `position`: end of input, before a single final
+/// line terminator, or before a final CRLF pair (at the CR, never between CR and LF).
+fn end_anchor_allowed(anchored_end: bool, text: &[u16], position: usize) -> bool {
+    if !anchored_end {
+        return true;
+    }
+
+    let length = text.len();
+
+    if position == length {
+        return true;
+    }
+
+    if length >= 1 && position == length - 1 {
+        let last = text[length - 1] as u32;
+
+        return is_line_terminator(last)
+            && !(last == 0x0A && length >= 2 && text[length - 2] == b'\r' as u16);
+    }
+
+    if length >= 2 && position == length - 2 {
+        return text[position] == b'\r' as u16 && text[position + 1] == b'\n' as u16;
+    }
+
+    false
+}
+
 impl Matcher {
     #[inline]
     fn matches(&self, code: u32, ranges: &[u32], ignore_case: bool) -> bool {
         if self.any {
-            // `.` is "any character except a line feed" in both engines
-            return code != 10;
+            // `.` is "any character except a line terminator" in java.util.regex (LF, CR, NEL,
+            // U+2028, U+2029), not only LF.
+            return !is_line_terminator(code);
         }
 
         let mut hit = self.hit(code, ranges);
@@ -548,11 +582,7 @@ impl Runner {
         let mut start_merged = true;
 
         loop {
-            let accept_allowed = if re.anchored_end {
-                position == length || (position == length - 1 && text[length - 1] == b'\n' as u16)
-            } else {
-                true
-            };
+            let accept_allowed = end_anchor_allowed(re.anchored_end, text, position);
 
             if accept_allowed && current_accept {
                 return Outcome::Matched;
@@ -1115,6 +1145,48 @@ impl<'a> Parser<'a> {
 
             if self.starts_with("?:", self.index) {
                 self.index += 2;
+            } else if self.starts_with("?<", self.index) {
+                // (?<name>...) is a named capturing group. Lookbehind is (?<=...) / (?<!...).
+                let after = self.index + 2;
+
+                if self.pat.get(after) == Some(&(b'=' as u16))
+                    || self.pat.get(after) == Some(&(b'!' as u16))
+                {
+                    return Err(Unsupported::new("lookaround"));
+                }
+
+                let mut cursor = after;
+                let first = match self.pat.get(cursor) {
+                    Some(unit) => *unit,
+                    None => return Err(Unsupported::new("named group without '>'")),
+                };
+
+                let is_ascii_letter = |unit: u16| {
+                    (unit >= b'a' as u16 && unit <= b'z' as u16)
+                        || (unit >= b'A' as u16 && unit <= b'Z' as u16)
+                };
+
+                if !is_ascii_letter(first) {
+                    return Err(Unsupported::new("invalid named group name"));
+                }
+
+                cursor += 1;
+
+                while cursor < self.pat.len() && self.pat[cursor] != b'>' as u16 {
+                    let unit = self.pat[cursor];
+
+                    if !is_ascii_letter(unit) && !(unit >= b'0' as u16 && unit <= b'9' as u16) {
+                        return Err(Unsupported::new("invalid named group name"));
+                    }
+
+                    cursor += 1;
+                }
+
+                if cursor >= self.pat.len() {
+                    return Err(Unsupported::new("named group without '>'"));
+                }
+
+                self.index = cursor + 1;
             } else if self.peek() == Some(b'?' as u16) {
                 return Err(Unsupported::new("group modifiers"));
             }
@@ -1655,6 +1727,35 @@ mod tests {
     }
 
     #[test]
+    fn dot_and_dollar_follow_java_line_terminators() {
+        for terminator in ["\r", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            assert!(!matched(".", true, terminator), "dot must exclude {terminator:?}");
+            assert!(matched("a$", true, &format!("a{terminator}")));
+        }
+
+        // CRLF is one terminator: `$` is before the CR and at the end, never between CR and LF.
+        assert!(matched("a$", true, "a\r\n"));
+        assert!(!matched("a\r$", true, "a\r\n"));
+        assert!(matched("a\r\n$", true, "a\r\n"));
+        assert!(!matched("a.$", true, "a\r\n"));
+    }
+
+    #[test]
+    fn named_groups_compile_like_capturing_groups() {
+        assert!(matched(r"(?<ts>\d{2}):\s(?<msg>.*)", true, "12: boom"));
+        assert!(matched("(?<x>a)+b", true, "aaab"));
+        assert!(matched("(?<x>a+)+$", true, "aaaa"));
+        assert!(!matched("(?<x>a+)+$", true, "aaaab"));
+
+        // Named groups are still plain capturing groups for the risk analyzer; lookbehind and
+        // invalid names stay unsupported.
+        assert!(CompiledRegex::compile("(?<=abc)x", true).is_err());
+        assert!(CompiledRegex::compile("(?<!abc)x", true).is_err());
+        assert!(CompiledRegex::compile("(?<1bad>a)", true).is_err());
+        assert!(CompiledRegex::compile("(?<missing", true).is_err());
+    }
+
+    #[test]
     fn anchors_inside_a_pattern_are_unsupported() {
         assert!(CompiledRegex::compile("a^b", true).is_err());
         assert!(CompiledRegex::compile("a$b", true).is_err());
@@ -1672,7 +1773,7 @@ mod tests {
 
     #[test]
     fn unsupported_constructs_are_rejected_not_guessed() {
-        for pattern in [r"(a)\1", "(?=abc)", "(?!abc)", "(?<name>a)", r"\p{L}", "a^b"] {
+        for pattern in [r"(a)\1", "(?=abc)", "(?!abc)", "(?<=abc)", "(?<!abc)", r"\p{L}", "a^b"] {
             assert!(
                 CompiledRegex::compile(pattern, true).is_err(),
                 "{pattern} must be rejected"

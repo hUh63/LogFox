@@ -23,6 +23,36 @@ private const val MAX_STATES = 10_000
 private const val MAX_NESTING_DEPTH = 64
 
 /**
+ * The line terminators `java.util.regex` excludes from `.` and accepts before at `$`:
+ * LF, CR, NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR (not only LF).
+ */
+internal fun isLineTerminator(char: Char): Boolean =
+    char == '\n' || char == '\r' || char == '\u0085' || char == '\u2028' || char == '\u2029'
+
+/**
+ * Whether `$` (non-MULTILINE) may match at [position]: end of input, before a single final
+ * line terminator, or before a final CRLF pair (at the CR, never between CR and LF).
+ */
+private fun isFinalTerminatorPosition(text: String, position: Int): Boolean {
+    val length = text.length
+
+    if (position == length) return true
+
+    if (position == length - 1) {
+        val last = text[length - 1]
+
+        if (!isLineTerminator(last)) return false
+
+        // A CRLF pair is one terminator: `$` matches before the CR, not between CR and LF.
+        if (last == '\n' && length >= 2 && text[length - 2] == '\r') return false
+
+        return true
+    }
+
+    return position == length - 2 && text[position] == '\r' && text[position + 1] == '\n'
+}
+
+/**
  * Work one `containsMatchIn` call may do before the pattern is called too expensive.
  *
  * Linear means `O(length x states)` - but a 10 character pattern such as `(a{64}){64}` compiles
@@ -324,7 +354,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
 
             while (true) {
                 val acceptAllowed = if (anchoredEnd) {
-                    position == length || (position == length - 1 && text[length - 1] == '\n')
+                    isFinalTerminatorPosition(text, position)
                 } else {
                     true
                 }
@@ -454,7 +484,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
         val anyChar: Boolean = false,
     ) {
         fun matches(char: Char, ignoreCase: Boolean): Boolean {
-            if (anyChar) return char != '\n'
+            if (anyChar) return !isLineTerminator(char)
 
             var hit = inRanges(char.code)
 
@@ -607,6 +637,24 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
 
                 if (pattern.startsWith("?:", index)) {
                     index += 2
+                } else if (pattern.startsWith("?<", index)) {
+                    if (pattern.getOrNull(index + 2) == '=' || pattern.getOrNull(index + 2) == '!') {
+                        throw unsupported("lookaround")
+                    }
+
+                    val close = pattern.indexOf('>', index + 2)
+
+                    if (close < 0) throw unsupported("named group without '>'")
+
+                    val name = pattern.substring(index + 2, close)
+
+                    if (name.isEmpty() || !(name[0] in 'a'..'z' || name[0] in 'A'..'Z') ||
+                        name.any { !(it in 'a'..'z' || it in 'A'..'Z') && it !in '0'..'9' }
+                    ) {
+                        throw unsupported("invalid named group name")
+                    }
+
+                    index = close + 1
                 } else if (peek() == '?') {
                     throw unsupported("group modifiers")
                 }

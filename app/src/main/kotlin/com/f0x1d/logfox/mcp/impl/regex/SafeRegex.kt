@@ -220,14 +220,33 @@ internal object RegexSafety {
                     if (modifier == '?') {
                         val kind = pattern.getOrNull(index + 2)
 
-                        if (kind == '=' || kind == '!' || kind == '<') {
+                        if (kind == '=' || kind == '!') {
                             return Verdict.Unsupported(
                                 "lookaround (${pattern.substring(index, minOf(index + 4, pattern.length))}) " +
                                     "needs a backtracking engine, which cannot run in bounded time",
                             )
                         }
 
-                        if (kind == ':') {
+                        if (kind == '<') {
+                            // (?<name>...) is a named capturing group, not lookbehind. Lookbehind
+                            // is (?<=...) / (?<!...), handled above. Java requires the name to
+                            // start with a Latin letter and continue with Latin letters/digits.
+                            val close = pattern.indexOf('>', index + 3)
+
+                            if (close < 0) {
+                                return Verdict.Unsupported("named group without '>'")
+                            }
+
+                            val name = pattern.substring(index + 3, close)
+
+                            if (name.isEmpty() || !name[0].isLatinLetter() ||
+                                name.any { !it.isLatinLetter() && it !in '0'..'9' }
+                            ) {
+                                return Verdict.Unsupported("invalid named group name")
+                            }
+
+                            index = close + 1
+                        } else if (kind == ':') {
                             index += 3
                         } else {
                             return Verdict.Unsupported("group modifier (?$kind")
@@ -314,6 +333,8 @@ internal object RegexSafety {
 
         return if (found != null) Verdict.NeedsLinearEngine(found) else Verdict.Safe
     }
+
+    private fun Char.isLatinLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
 
     /** `MutableList.removeLastOrNull` is shadowed by the API 35 `List` method on some builds. */
     private fun popLast(values: ArrayList<Boolean>): Boolean =

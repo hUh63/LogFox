@@ -22,6 +22,7 @@ import com.f0x1d.logfox.feature.strings.Strings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -37,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -117,6 +119,12 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 
         /** Reported through [VirtualDisplayLogRecorder.lastWriteError]. */
         const val WRITE_FAILED_MESSAGE = "could not write the virtual display log recording"
+
+        /** Delay before re-subscribing to the enabled-filters flow after a failure. */
+        const val FILTER_RETRY_DELAY_MS = 1_000L
+
+        /** How long the first log batch waits for the initial enabled-filter snapshot. */
+        const val FILTER_READY_TIMEOUT_MS = 2_000L
     }
 
     private val stateValue = MutableStateFlow(VirtualDisplayLogRecordingState.IDLE)
@@ -302,12 +310,6 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         private set
 
     override suspend fun stop(): VirtualDisplayLogRecording? = withContext(NonCancellable) {
-        // Reset at the entry of the stop, not at the entry of the start: [lastWriteError] is what
-        // a caller reads right after stop() to tell "nothing matched" from "the file could not be
-        // written", and the failure of an *earlier* session used to be reported again for this
-        // one - a session that had nothing to record was reported as a write failure.
-        lastWriteError = null
-
         sessionMutex.withLock { stopLocked() }
     }
 
@@ -319,14 +321,16 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         val file = recordingFile
         if (file == null && stateValue.value != VirtualDisplayLogRecordingState.RECORDING) {
             // Nothing was running: this call has nothing to say and must not clear
-            // [lastStoppedRecording]. It used to, so a stop that came right after the automatic
-            // one (the display going away, then the user's own stop) erased the recording the
-            // first stop had just saved and the caller reported "no recording".
+            // [lastStoppedRecording] or [lastWriteError]. It used to, so a stop that came right
+            // after the automatic one (the display going away, then the user's own stop) erased
+            // the recording the first stop had just saved and reported "no recording" - or
+            // cleared a real write failure from the first stop.
             return null
         }
 
         // A session ends here: whatever comes out of it below is the new last stopped recording
         lastStoppedRecording = null
+        lastWriteError = null
 
         val job = recordingJob
         recordingJob = null
@@ -488,17 +492,29 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             emptyList<UserFilter>() to null,
         )
 
+        // The first log batch must not bypass enabled user filters just because the filters
+        // flow has not emitted yet (or failed once and stopped collecting forever).
+        val filtersReady = CompletableDeferred<Unit>()
+
         val filtersJob = launch {
-            try {
-                getAllEnabledFiltersFlowUseCase().collect { filters ->
-                    filtersHolder.set(filters to filters.compileMatcher())
+            while (isActive) {
+                try {
+                    getAllEnabledFiltersFlowUseCase().collect { filters ->
+                        filtersHolder.set(filters to filters.compileMatcher())
+                        filtersReady.complete(Unit)
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (throwable: Throwable) {
+                    Log.w(TAG, "virtual display user filters stream failed", throwable)
+                    filtersReady.complete(Unit)
                 }
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (throwable: Throwable) {
-                Log.w(TAG, "virtual display user filters stream failed", throwable)
+
+                delay(FILTER_RETRY_DELAY_MS)
             }
         }
+
+        withTimeoutOrNull(FILTER_READY_TIMEOUT_MS) { filtersReady.await() }
 
         var lastId = baselineId
 
@@ -562,8 +578,10 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                     // could not be buffered (no stream) is the only case that still has to be
                     // dropped here. A later write failure aborts the whole session visibly
                     // instead of losing lines silently
-                    if (appendChunk(chunk + "\n")) {
-                        writtenLines += count
+                    val droppedLines = appendChunk(chunk + "\n")
+
+                    if (droppedLines >= 0) {
+                        writtenLines = writtenLines + count - droppedLines
                         lastId = chunkLastId
                     }
                 } else {
@@ -613,9 +631,10 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
      * (bounded by [BUFFER_FLUSH_BYTES]) and are written by the size check here and by the ticker
      * of [runRecording], which also fsyncs them.
      */
-    private fun appendChunk(text: String): Boolean = synchronized(writeLock) {
+    /** Returns -1 when there is no writer, otherwise the number of whole lines dropped by the cap. */
+    private fun appendChunk(text: String): Int = synchronized(writeLock) {
         if (writer == null) {
-            false
+            -1
         } else {
             pending.write(text.toByteArray(Charsets.UTF_8))
 
@@ -628,9 +647,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
             // (a chatty log fills it in a second), and an OOM of the whole app is a worse answer
             // than a recording that is missing the oldest lines. What is dropped is counted and
             // reported with the recording.
-            if (pending.size() > MAX_PENDING_BYTES) trimPendingLocked()
-
-            true
+            if (pending.size() > MAX_PENDING_BYTES) trimPendingLocked() else 0
         }
     }
 
@@ -638,11 +655,11 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
      * Drops the oldest bytes of [pending] down to [MAX_PENDING_BYTES], cutting at a line
      * boundary when there is one so no half line is kept or counted. Caller must hold [writeLock].
      */
-    private fun trimPendingLocked() {
+    private fun trimPendingLocked(): Int {
         val all = pending.toByteArray()
         val excess = all.size - MAX_PENDING_BYTES
 
-        if (excess <= 0) return
+        if (excess <= 0) return 0
 
         var start = excess
 
@@ -651,13 +668,24 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 
         if (start < all.size) start++
 
+        var droppedLines = 0
+        for (index in 0 until start) {
+            if (all[index] == '\n'.code.toByte()) droppedLines++
+        }
+
         pending.reset()
 
         if (start < all.size) pending.write(all, start, all.size - start)
 
         droppedBytesValue.addAndGet(start.toLong())
 
-        Log.w(TAG, "dropped $start bytes of the virtual display log recording: the buffer is full")
+        Log.w(
+            TAG,
+            "dropped $start bytes ($droppedLines lines) of the virtual display log recording: " +
+                "the buffer is full",
+        )
+
+        return droppedLines
     }
 
     /** Writes [pending] to the file. Caller must hold [writeLock]. */

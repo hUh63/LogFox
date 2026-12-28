@@ -59,11 +59,33 @@ fn is_digit(unit: u16) -> bool {
     (b'0' as u16..=b'9' as u16).contains(&unit)
 }
 
-/// Kotlin's `String.trim()` strips every code unit `<= U+0020` (ASCII control + space).
-/// Using `char::is_whitespace` here would disagree on U+00A0 and other non-ASCII blanks.
+/// Kotlin/JVM `String.trim()` strips characters where
+/// `Character.isWhitespace(c) || Character.isSpaceChar(c)`: the ASCII controls, ALL Unicode
+/// space separators (including U+00A0, U+2007 and U+202F) and the line/paragraph separators.
+/// Java's `String.trim()` (only `<= U+0020`) would disagree on those non-ASCII blanks.
 #[inline]
 fn is_trim_unit(unit: u16) -> bool {
-    unit <= 0x20
+    matches!(
+        unit,
+        0x0009
+            | 0x000A
+            | 0x000B
+            | 0x000C
+            | 0x000D
+            | 0x001C
+            | 0x001D
+            | 0x001E
+            | 0x001F
+            | 0x0020
+            | 0x00A0
+            | 0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+    )
 }
 
 #[inline]
@@ -337,9 +359,17 @@ pub fn parse_lines(units: &[u16]) -> Vec<i64> {
 /// Same as [`parse_lines`], appending into a reusable buffer.
 pub fn parse_lines_into(units: &[u16], out: &mut Vec<i64>) {
     out.clear();
-    out.reserve(units.len() / 16 * RECORD_STRIDE + RECORD_STRIDE);
 
-    for line in lines(units) {
+    // Count the actual lines first: the old units.len()/16 estimate reserved ~3-4x more than a
+    // typical batch needs (21 MB for a 3.5M-unit chunk) only to shrink it afterwards. The line
+    // count also lets us split with lines_keep_trailing: a batch whose last element is an empty
+    // line ends in '\n', and `lines()` dropped that empty line, which made the Kotlin caller
+    // reject the whole chunk and fall back to per-line parsing.
+    let line_count = units.iter().filter(|&&unit| unit == b'\n' as u16).count() + 1;
+
+    out.reserve(line_count * RECORD_STRIDE);
+
+    for line in lines_keep_trailing(units) {
         write_record(line, out);
     }
 }
@@ -608,12 +638,15 @@ mod tests {
 
     #[test]
     fn trims_like_kotlin_string_trim() {
-        // Kotlin's trim() strips <= U+0020 on both ends; CRLF files and indented lines are
-        // common in exported logs. Slices must point into the ORIGINAL line.
+        // Kotlin's trim() strips Character.isWhitespace OR Character.isSpaceChar: ASCII controls,
+        // all Unicode space separators (including NBSP) and the line/paragraph separators.
+        // Slices must point into the ORIGINAL line.
         for raw in [
             "  1701850000 1 2 3 E Tag: boom\r\n",
             "\t1701850000 1 2 3 E Tag: boom  ",
             "\r1701850000 1 2 3 E Tag: boom\r",
+            "\u{00A0}1701850000 1 2 3 E Tag: boom\u{00A0}",
+            "\u{3000}1701850000 1 2 3 E Tag: boom\u{2028}",
         ] {
             let parsed = parse(raw).expect("trims and parses");
             assert_eq!(parsed.date_and_time, 1701850000000);
@@ -624,16 +657,25 @@ mod tests {
             assert_eq!(slice(raw, parsed.tag), "Tag");
             assert_eq!(slice(raw, parsed.content), "boom");
         }
-
-        // U+00A0 is NOT stripped by Kotlin's trim(); the epoch check must reject it.
-        assert!(parse("\u{00A0}1701850000 1 2 3 E Tag: boom").is_none());
     }
 
     #[test]
-    fn tag_trailing_non_ascii_blank_is_kept_like_kotlin_trim_end() {
+    fn tag_trailing_non_ascii_blank_is_trimmed_like_kotlin_trim_end() {
         let line = "1701850000 1 2 3 I Tag\u{00A0}  : msg";
         let parsed = parse(line).expect("parses");
-        assert_eq!(slice(line, parsed.tag), "Tag\u{00A0}");
+        assert_eq!(slice(line, parsed.tag), "Tag");
+    }
+
+    #[test]
+    fn parse_lines_keeps_a_trailing_empty_line() {
+        // "a\n" joined from a Kotlin List<String> of two lines ("a", "") must produce two
+        // records so the native batch path stays aligned with the caller's index.
+        let units: Vec<u16> = "1701850000 1 2 3 I Tag: a\n".encode_utf16().collect();
+        let records = parse_lines(&units);
+
+        assert_eq!(records.len(), 2 * RECORD_STRIDE);
+        assert!(records[0] > 0);
+        assert_eq!(records[RECORD_STRIDE], -1);
     }
 
     /// Host-side throughput measurement (run with `cargo test --release -- --ignored --nocapture`).

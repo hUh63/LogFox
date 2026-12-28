@@ -422,7 +422,10 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
             let (state_count, budget_exceeded_line) = match info {
                 Some(info) => info,
                 // The handle was released under us: the caller falls back to the Kotlin engine
-                None => return std::ptr::null_mut(),
+                None => {
+                    release_large(&mut matched, PINNED_RECORDS);
+                    return std::ptr::null_mut();
+                }
             };
 
             let count = matched.len();
@@ -431,7 +434,10 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
             // without a second Vec<jint> and its per-element push loop.
             let array = match env.new_int_array((count + 4) as jsize) {
                 Ok(array) => array,
-                Err(_) => return std::ptr::null_mut(),
+                Err(_) => {
+                    release_large(&mut matched, PINNED_RECORDS);
+                    return std::ptr::null_mut();
+                }
             };
 
             let header: [jint; 4] = [
@@ -448,6 +454,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
             ];
 
             if env.set_int_array_region(&array, 0, &header).is_err() {
+                release_large(&mut matched, PINNED_RECORDS);
                 return std::ptr::null_mut();
             }
 
@@ -459,6 +466,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
                 };
 
                 if env.set_int_array_region(&array, 4, indices).is_err() {
+                    release_large(&mut matched, PINNED_RECORDS);
                     return std::ptr::null_mut();
                 }
             }
