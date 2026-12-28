@@ -23,6 +23,23 @@ internal fun List<LogLine>.indexOfLogId(id: Long): Int {
 }
 
 /**
+ * Index of the first line whose id is `>= [id]` (or `size` when every line is older).
+ * Used by `read_logs(before_id=...)` to page backwards through the buffer in O(log n).
+ */
+internal fun List<LogLine>.firstIndexAtLeastId(id: Long): Int {
+    var low = 0
+    var high = size
+
+    while (low < high) {
+        val middle = (low + high) ushr 1
+
+        if (this[middle].id < id) low = middle + 1 else high = middle
+    }
+
+    return low
+}
+
+/**
  * Index of the first line with `id > [sinceId]`, assuming strictly increasing ids.
  *
  * Returns `size` when nothing is newer - the same O(log n) lookup `read_logs` uses for

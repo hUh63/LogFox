@@ -15,6 +15,7 @@ import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.longOrNull
 import com.f0x1d.logfox.mcp.impl.takeLastMatching
+import com.f0x1d.logfox.mcp.impl.takeLastMatchingBefore
 import com.f0x1d.logfox.mcp.impl.takeMatchingFrom
 import com.f0x1d.logfox.mcp.impl.toLogQuerySpec
 import com.f0x1d.logfox.mcp.impl.stringOrNull
@@ -53,6 +54,7 @@ class ReadLogsTool(
             "With since_id, a backlog larger than count is returned from its oldest unseen line, " +
             "so repeated polls see every line in order (use the returned last_id as the next since_id). " +
             "Pass id (+context) to read one specific line with its surroundings instead of a window. " +
+            "Pass before_id (snapshot mode) to page backwards through older lines. " +
             "level/tag/contains/regex filter server-side; compact drops uid/pid/tid/package from the text. " +
             "Line format: #id UID PID TID Package Level/Tag: Content"
 
@@ -97,6 +99,18 @@ class ReadLogsTool(
                             "description",
                             "Only return lines with an id greater than this. Pass the highest id you " +
                                 "have already seen to poll incrementally instead of re-reading the tail.",
+                        )
+                    },
+                )
+                add(
+                    "before_id",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "Snapshot mode only: return up to count matching lines strictly older " +
+                                "than this id, in normal order (backwards paging: pass the page's " +
+                                "first_id as the next before_id). Mutually exclusive with since_id.",
                         )
                     },
                 )
@@ -199,6 +213,23 @@ class ReadLogsTool(
         }
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
         val sinceId = params.longOrNull("since_id")
+        val beforeId = params.longOrNull("before_id")
+
+        if (beforeId != null) {
+            if (sinceId != null) {
+                return ToolResult.Error(
+                    "since_id and before_id cannot be combined: use since_id to read forwards, before_id to page backwards.",
+                    badRequest = true,
+                )
+            }
+            if (mode != MODE_SNAPSHOT) {
+                return ToolResult.Error(
+                    "before_id is only supported in snapshot mode.",
+                    badRequest = true,
+                )
+            }
+        }
+
         val spec = params.toLogQuerySpec()
         val compact = params.booleanOrNull("compact")
         val waitMs = (params.intOrNull("wait_ms") ?: 0).coerceIn(0, MAX_WAIT_MS)
@@ -208,6 +239,13 @@ class ReadLogsTool(
         val lineId = params.longOrNull("id")
 
         if (lineId != null) {
+            if (beforeId != null) {
+                return ToolResult.Error(
+                    "id and before_id cannot be combined: id already selects one line.",
+                    badRequest = true,
+                )
+            }
+
             return readById(
                 id = lineId,
                 contextLines = (params.intOrNull("context") ?: DEFAULT_CONTEXT).coerceIn(0, MAX_CONTEXT),
@@ -222,6 +260,7 @@ class ReadLogsTool(
                 mode = mode,
                 count = count,
                 sinceId = sinceId,
+                beforeId = beforeId,
                 waitMs = waitMs,
                 spec = spec,
                 compact = compact,
@@ -251,6 +290,7 @@ class ReadLogsTool(
         mode: String,
         count: Int,
         sinceId: Long?,
+        beforeId: Long?,
         waitMs: Int,
         spec: LogQuerySpec,
         compact: Boolean,
@@ -278,7 +318,9 @@ class ReadLogsTool(
                 val snapshot = getLogsSnapshotUseCase()
                 generation = snapshot.sessionGenerationOrNull()
 
-                if (sinceId == null) {
+                if (sinceId == null && beforeId != null) {
+                    snapshot.takeLastMatchingBefore(beforeId, count, spec)
+                } else if (sinceId == null) {
                     snapshot.takeLastMatching(count, spec)
                 } else if (waitMs > 0) {
                     val awaited = awaitAfter(sinceId, count, spec, waitMs)

@@ -6,6 +6,7 @@ import com.f0x1d.logfox.mcp.impl.regex.RegexBudgetExceededException
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.nativebridge.LogFoxNative
 import com.f0x1d.logfox.mcp.impl.tools.firstIndexAfterTime
+import com.f0x1d.logfox.mcp.impl.tools.firstIndexAtLeastId
 import com.f0x1d.logfox.mcp.impl.tools.firstIndexAtOrAfter
 import com.f0x1d.logfox.mcp.impl.tools.resolveSince
 import com.google.gson.JsonArray
@@ -566,6 +567,44 @@ internal suspend fun List<LogLine>.takeMatchingFrom(
 
         if (result.size >= count) break
     }
+
+    return result
+}
+
+/**
+ * Up to [count] matching lines strictly older than [beforeId], in buffer order.
+ *
+ * This is the backwards companion of [takeMatchingFrom] for `read_logs(before_id=...)`:
+ * start at the binary-searched position of [beforeId] and walk back until [count] matches are
+ * found, then restore chronological order. Time bounds in [spec] are checked per line by
+ * [LogQuerySpec.matches], so the page never crosses the requested window.
+ */
+internal suspend fun List<LogLine>.takeLastMatchingBefore(
+    beforeId: Long,
+    count: Int,
+    spec: LogQuerySpec,
+): List<LogLine> {
+    if (count <= 0) return emptyList()
+
+    val endExclusive = firstIndexAtLeastId(beforeId)
+
+    if (endExclusive <= 0) return emptyList()
+
+    val result = ArrayList<LogLine>(minOf(count, endExclusive))
+    var position = endExclusive - 1
+    var inspected = 0
+
+    while (position >= 0 && result.size < count) {
+        if ((inspected++ and 0xFF) == 0) currentCoroutineContext().ensureActive()
+
+        val line = this[position]
+
+        if (spec.matches(line)) result.add(line)
+
+        position--
+    }
+
+    result.reverse()
 
     return result
 }
