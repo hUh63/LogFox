@@ -69,6 +69,10 @@ internal val searchOutputSchema: JsonObject = objectSchema(
 
 internal val queryOutputSchema: JsonObject = objectSchema(
     "query" to prop("string"),
+    // action=logcat_buffer: buffer name -> size in KiB after the call, plus the request outcome
+    "buffers" to prop("object"),
+    "applied" to prop("boolean"),
+    "size_kib" to prop("integer"),
 )
 
 internal val clearedOutputSchema: JsonObject = objectSchema(

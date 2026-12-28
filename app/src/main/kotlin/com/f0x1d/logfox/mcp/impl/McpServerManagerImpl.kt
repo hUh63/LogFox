@@ -57,6 +57,8 @@ import com.f0x1d.logfox.mcp.impl.tools.UiDumpTool
 import com.f0x1d.logfox.mcp.impl.tools.VirtualDisplayTool
 import com.f0x1d.logfox.net.dns.DnsEventStore
 import com.f0x1d.logfox.net.proxy.HttpTransactionStore
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatBufferSizesUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.SetLogcatBufferSizeUseCase
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
 import com.f0x1d.logfox.mcp.impl.tools.LogSnapshotScan
 import androidx.preference.PreferenceManager
@@ -107,6 +109,8 @@ class McpServerManagerImpl @Inject constructor(
     private val dexApkIndex: DexApkIndex,
     private val apkAnalyzer: ApkAnalyzer,
     private val getSelectedTerminalUseCase: GetSelectedTerminalUseCase,
+    private val getLogcatBufferSizesUseCase: GetLogcatBufferSizesUseCase,
+    private val setLogcatBufferSizeUseCase: SetLogcatBufferSizeUseCase,
     private val gson: Gson,
     @ApplicationContext private val context: Context,
 ) : McpServerManager {
@@ -376,6 +380,8 @@ class McpServerManagerImpl @Inject constructor(
             QueryTool(
                 getQueryFlowUseCase = getQueryFlowUseCase,
                 updateQueryUseCase = updateQueryUseCase,
+                getLogcatBufferSizesUseCase = getLogcatBufferSizesUseCase,
+                setLogcatBufferSizeUseCase = setLogcatBufferSizeUseCase,
             ),
             ClearLogsTool(clearLogsUseCase = clearLogsUseCase),
             CrashesTool(

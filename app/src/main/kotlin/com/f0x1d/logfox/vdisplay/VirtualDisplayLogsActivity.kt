@@ -446,30 +446,44 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private fun scheduleRender(lines: List<LogLine>) {
         latestLines = lines
 
+        if (isFinishing || isDestroyed) return
+
         val now = SystemClock.uptimeMillis()
         val since = now - lastRenderAt
+        val job = pendingRenderJob
 
-        if (since >= MIN_RENDER_INTERVAL_MS && pendingRenderJob?.isActive != true) {
-            lastRenderAt = now
-            pendingRenderJob = lifecycleScope.launch { renderAsync() }
-
-            return
-        }
-
-        if (pendingRenderJob?.isActive == true) {
-            // A render is already running and has read its snapshot: the lines that just arrived
-            // stay unrendered until some later emission happens to schedule another render - a
-            // producer that goes quiet (logcat idle, recording stopped) left the window frozen
-            // one update behind. Remember that the picture on screen is stale.
+        if (job?.isActive == true) {
+            // A render is already running and has read its snapshot: remember that the picture
+            // on screen is stale. The running job re-checks this flag in its finally block, so
+            // an emission that lands while it is finishing is never lost.
             renderDirty = true
 
             return
         }
 
+        val delayMs = (MIN_RENDER_INTERVAL_MS - since).coerceAtLeast(0L)
+        if (delayMs == 0L) lastRenderAt = now
+
         pendingRenderJob = lifecycleScope.launch {
-            delay((MIN_RENDER_INTERVAL_MS - since).coerceAtLeast(0L))
-            lastRenderAt = SystemClock.uptimeMillis()
-            renderAsync()
+            try {
+                if (delayMs > 0L) {
+                    delay(delayMs)
+                    lastRenderAt = SystemClock.uptimeMillis()
+                }
+
+                renderAsync()
+            } finally {
+                // Clear the reference before looking at renderDirty: a producer that emitted
+                // in the window between renderAsync's last check and this finally saw this job
+                // as active and only set the flag, so this is the only place that can schedule
+                // the catch-up render for it.
+                pendingRenderJob = null
+
+                if (renderDirty && !isFinishing && !isDestroyed) {
+                    renderDirty = false
+                    scheduleRender(latestLines)
+                }
+            }
         }
     }
 

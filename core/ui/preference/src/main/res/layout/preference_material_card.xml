@@ -14,13 +14,16 @@
     android:gravity="center_vertical"
     android:minHeight="60dp"
     android:orientation="horizontal"
-    android:paddingStart="16dp"
+    android:paddingStart="12dp"
     android:paddingEnd="16dp">
 
+    <!-- Layout params must be repeated on <include>: they replace (not merge with) the
+         included root's params, so omit them and the icon ends up flush against the title. -->
     <include
         layout="@layout/preference_icon_frame"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content" />
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:layout_marginEnd="14dp" />
 
     <LinearLayout
         android:layout_width="0dp"

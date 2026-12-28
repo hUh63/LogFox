@@ -44,4 +44,14 @@
     <string name="logcat_buffer_keep">Do not change</string>
     <string name="logcat_buffer_size_set_ok">Buffer size set to %1$s</string>
     <string name="logcat_buffer_size_set_failed">Could not set the buffer size: %1$s</string>
+    <string name="logcat_buffer_pick">Choose a new buffer size</string>
+    <string name="logcat_buffer_apply">Apply</string>
+    <string name="logcat_buffer_custom">Custom…</string>
+    <string name="logcat_buffer_custom_hint">Custom size (KiB)</string>
+    <string name="logcat_buffer_invalid_size">Enter a whole number greater than 0</string>
+    <string name="logcat_buffer_reading">Reading the current sizes…</string>
+    <string name="logcat_buffer_applying">Setting the buffer size to %1$s…</string>
+    <string name="logcat_buffer_applied">Buffer size applied: %1$s</string>
+    <string name="logcat_buffer_refresh">Refresh</string>
+    <string name="logcat_buffer_permission_message">The current terminal is not allowed to change logcat buffers. Switch «Terminal» above to Root, Shizuku or ADB, or pair wireless ADB first, then try again.</string>
 </resources>

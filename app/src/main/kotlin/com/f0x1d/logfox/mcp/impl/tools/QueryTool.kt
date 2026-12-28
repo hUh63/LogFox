@@ -1,7 +1,11 @@
 package com.f0x1d.logfox.mcp.impl.tools
 
+import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatBufferSizesUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
+import com.f0x1d.logfox.feature.logging.api.domain.SetLogcatBufferSizeUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateQueryUseCase
+import com.f0x1d.logfox.feature.logging.api.exception.LogcatBufferException
+import com.f0x1d.logfox.feature.logging.api.exception.LogcatBufferFailure
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.impl.stringOrNull
@@ -21,13 +25,16 @@ import java.util.Locale
 class QueryTool(
     private val getQueryFlowUseCase: GetQueryFlowUseCase,
     private val updateQueryUseCase: UpdateQueryUseCase,
+    private val getLogcatBufferSizesUseCase: GetLogcatBufferSizesUseCase,
+    private val setLogcatBufferSizeUseCase: SetLogcatBufferSizeUseCase,
 ) : McpTool {
 
     override val name: String = "query"
 
     override val description: String =
-        "Read or set the log filter query the app is using. action=get (default) returns it, " +
-            "action=set applies the 'query' argument. Setting it changes what the app shows too."
+        "Read or set the log filter query the app is using (action=get/set), or read/resize the " +
+            "logcat ring buffers (action=logcat_buffer with optional size_kib and buffers). " +
+            "Resizing goes through the selected terminal and needs Root, Shizuku or ADB."
 
     override val inputSchema: JsonObject = JsonObject().apply {
         addProperty("type", "object")
@@ -48,6 +55,27 @@ class QueryTool(
                     JsonObject().apply {
                         addProperty("type", "string")
                         addProperty("description", "Filter query string, required for action=set")
+                    },
+                )
+                add(
+                    "size_kib",
+                    JsonObject().apply {
+                        addProperty("type", "integer")
+                        addProperty(
+                            "description",
+                            "action=logcat_buffer: new size per buffer in KiB; omit to only read the current sizes",
+                        )
+                    },
+                )
+                add(
+                    "buffers",
+                    JsonObject().apply {
+                        addProperty("type", "array")
+                        add("items", JsonObject().apply { addProperty("type", "string") })
+                        addProperty(
+                            "description",
+                            "action=logcat_buffer: optional buffer names (main, system, crash); default all",
+                        )
                     },
                 )
             },
@@ -102,7 +130,9 @@ class QueryTool(
                 )
             }
 
-            else -> ToolResult.Error("Unknown action '$action'. Use get or set.")
+            ACTION_LOGCAT_BUFFER -> handleLogcatBuffer(params)
+
+            else -> ToolResult.Error("Unknown action '$action'. Use get, set or logcat_buffer.")
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
@@ -111,8 +141,91 @@ class QueryTool(
         ToolResult.Error("Failed to access the query: ${e.message}")
     }
 
+    private suspend fun handleLogcatBuffer(params: JsonObject): ToolResult {
+        val sizeElement = params.get("size_kib")
+        val requestedSize = if (sizeElement == null || sizeElement.isJsonNull) {
+            null
+        } else if (sizeElement.isJsonPrimitive) {
+            val primitive = sizeElement.asJsonPrimitive
+            when {
+                primitive.isNumber -> primitive.asInt
+                primitive.isString -> primitive.asString.trim().toIntOrNull()
+                else -> null
+            } ?: return ToolResult.Error("'size_kib' must be a positive integer")
+        } else {
+            return ToolResult.Error("'size_kib' must be a positive integer")
+        }
+
+        val buffersElement = params.get("buffers")
+        val buffers = when {
+            buffersElement == null || buffersElement.isJsonNull -> emptyList()
+            buffersElement.isJsonArray -> buffersElement.asJsonArray.mapNotNull { element ->
+                element.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                    ?.asString?.trim()?.takeIf { it.isNotEmpty() }
+            }.ifEmpty { return ToolResult.Error("'buffers' must be a non-empty array of strings") }
+            else -> return ToolResult.Error("'buffers' must be an array of strings (main, system, crash)")
+        }
+
+        if (requestedSize == null) {
+            val read = getLogcatBufferSizesUseCase()
+            val sizes = read.getOrElse { throwable ->
+                return ToolResult.Error(bufferFailureMessage(throwable))
+            }
+            return ToolResult.text(
+                "Logcat buffers:\n" + formatBuffers(sizes),
+                buffersJson(sizes),
+            )
+        }
+
+        if (requestedSize <= 0) return ToolResult.Error("'size_kib' must be positive")
+
+        val applied = setLogcatBufferSizeUseCase(buffers, requestedSize)
+        val sizes = applied.getOrElse { throwable ->
+            return ToolResult.Error(bufferFailureMessage(throwable))
+        }
+
+        return ToolResult.text(
+            "Logcat buffers resized to $requestedSize KiB:\n" + formatBuffers(sizes),
+            buffersJson(sizes).apply {
+                addProperty("applied", true)
+                addProperty("size_kib", requestedSize)
+            },
+        )
+    }
+
+    private fun bufferFailureMessage(throwable: Throwable): String {
+        val exception = throwable as? LogcatBufferException
+        val detail = exception?.message?.takeIf { it.isNotBlank() } ?: throwable.message.orEmpty()
+
+        return if (exception?.reason == LogcatBufferFailure.PERMISSION) {
+            "Permission denied by the current terminal ($detail). Switch «Terminal» to Root, " +
+                "Shizuku or ADB, or pair wireless ADB first, then retry."
+        } else {
+            "Logcat buffer operation failed: $detail"
+        }
+    }
+
+    private fun buffersJson(sizes: Map<String, Int>): JsonObject = JsonObject().apply {
+        val buffersObject = JsonObject()
+
+        sizes.toSortedMap().forEach { (name, sizeKiB) -> buffersObject.addProperty(name, sizeKiB) }
+
+        add("buffers", buffersObject)
+    }
+
+    private fun formatBuffers(sizes: Map<String, Int>): String =
+        sizes.toSortedMap().entries.joinToString("\n") { (name, sizeKiB) ->
+            val readable = if (sizeKiB >= 1024 && sizeKiB % 1024 == 0) {
+                "${sizeKiB / 1024} MiB ($sizeKiB KiB)"
+            } else {
+                "$sizeKiB KiB"
+            }
+            "$name: $readable"
+        }
+
     private companion object {
         const val ACTION_GET = "get"
         const val ACTION_SET = "set"
+        const val ACTION_LOGCAT_BUFFER = "logcat_buffer"
     }
 }

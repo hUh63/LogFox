@@ -66,11 +66,17 @@ class AdbStepAdapter : RecyclerView.Adapter<AdbStepAdapter.StepViewHolder>() {
             val running = step.status == AdbStepStatus.RUNNING
 
             binding.adbStepProgress.isVisible = running
+            binding.adbStepProgress.setIndicatorColor(
+                MaterialColors.getColor(binding.root, androidx.appcompat.R.attr.colorPrimary, 0xFF888888.toInt()),
+            )
             binding.adbStepIcon.isVisible = !running
+
+            binding.adbStepBadge.setCardBackgroundColor(badgeBackgroundFor(step.status))
+            binding.adbStepTitle.setTextColor(titleColorFor(step.status))
 
             if (!running) {
                 if (step.iconRes != 0) binding.adbStepIcon.setImageResource(step.iconRes)
-                binding.adbStepIcon.imageTintList = ColorStateList.valueOf(tintFor(step.status))
+                binding.adbStepIcon.imageTintList = ColorStateList.valueOf(iconTintFor(step.status))
             }
 
             val primary = step.primaryAction
@@ -87,13 +93,30 @@ class AdbStepAdapter : RecyclerView.Adapter<AdbStepAdapter.StepViewHolder>() {
             binding.adbStepSecondary.setOnClickListener { secondary?.onClick?.invoke() }
         }
 
-        private fun tintFor(status: AdbStepStatus): Int = when (status) {
+        private fun badgeBackgroundFor(status: AdbStepStatus): Int = when (status) {
             AdbStepStatus.COMPLETED, AdbStepStatus.RUNNING ->
-                color(androidx.appcompat.R.attr.colorPrimary)
+                color(com.google.android.material.R.attr.colorPrimaryContainer)
 
             AdbStepStatus.ERROR, AdbStepStatus.WARNING ->
-                color(androidx.appcompat.R.attr.colorError)
+                color(com.google.android.material.R.attr.colorErrorContainer)
 
+            AdbStepStatus.PENDING -> color(com.google.android.material.R.attr.colorSurfaceVariant)
+        }
+
+        private fun iconTintFor(status: AdbStepStatus): Int = when (status) {
+            AdbStepStatus.COMPLETED, AdbStepStatus.RUNNING ->
+                color(com.google.android.material.R.attr.colorOnPrimaryContainer)
+
+            AdbStepStatus.ERROR, AdbStepStatus.WARNING ->
+                color(com.google.android.material.R.attr.colorOnErrorContainer)
+
+            AdbStepStatus.PENDING -> color(com.google.android.material.R.attr.colorOnSurfaceVariant)
+        }
+
+        private fun titleColorFor(status: AdbStepStatus): Int = when (status) {
+            AdbStepStatus.COMPLETED -> color(com.google.android.material.R.attr.colorOnSurface)
+            AdbStepStatus.RUNNING -> color(androidx.appcompat.R.attr.colorPrimary)
+            AdbStepStatus.ERROR, AdbStepStatus.WARNING -> color(androidx.appcompat.R.attr.colorError)
             AdbStepStatus.PENDING -> color(com.google.android.material.R.attr.colorOnSurfaceVariant)
         }
 

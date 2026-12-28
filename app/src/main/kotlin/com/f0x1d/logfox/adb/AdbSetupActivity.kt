@@ -22,8 +22,10 @@ import com.f0x1d.logfox.core.context.hasNotificationsPermission
 import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.databinding.ActivityAdbSetupBinding
 import com.f0x1d.logfox.feature.strings.Strings
+import com.f0x1d.logfox.feature.preferences.api.domain.terminal.SetSelectedTerminalTypeUseCase
 import com.f0x1d.logfox.feature.terminals.api.adb.AdbConnectionController
 import com.f0x1d.logfox.feature.terminals.api.adb.AdbStatus
+import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
@@ -92,6 +94,9 @@ class AdbSetupActivity : AppCompatActivity() {
 
     @Inject
     lateinit var adbStartupCheck: AdbStartupCheck
+
+    @Inject
+    lateinit var setSelectedTerminalTypeUseCase: SetSelectedTerminalTypeUseCase
 
     private lateinit var binding: ActivityAdbSetupBinding
 
@@ -173,6 +178,7 @@ class AdbSetupActivity : AppCompatActivity() {
         binding.adbSetupSteps.layoutManager = LinearLayoutManager(this)
         binding.adbSetupSteps.adapter = stepAdapter
         binding.adbSetupSteps.isNestedScrollingEnabled = false
+        binding.adbSetupSteps.addItemDecoration(AdbTimelineDecoration(this))
 
         binding.adbSetupStart.setOnClickListener { startFlow() }
         binding.adbSetupManualHeader.setOnClickListener { setManualExpanded(!manualExpanded) }
@@ -732,6 +738,12 @@ class AdbSetupActivity : AppCompatActivity() {
     }
 
     private fun completeAllSteps(host: String, port: Int, answer: String) {
+        // Like Stellar's «service started»: a successful wireless connection is only useful if
+        // the app actually runs through it. Switching the selected terminal here means log
+        // collection, dumps, virtual display and MCP use ADB right away instead of silently
+        // staying on the Default (unprivileged) backend until the user finds the picker.
+        runCatching { setSelectedTerminalTypeUseCase(TerminalType.Adb) }
+
         setStep(AdbStepId.WIRELESS, AdbStepStatus.COMPLETED, getString(Strings.adb_step_wireless_on))
         setStep(
             AdbStepId.DETECT_PORT,

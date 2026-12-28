@@ -130,4 +130,14 @@
     <string name="adb_setup_status_pair_only">已與 %1$s 配對，請點「連線」完成</string>
     <string name="adb_setup_pair_code_required">請輸入 6 位配對碼</string>
     <string name="adb_setup_pair_and_connect">配對並連線</string>
+    <string name="logcat_buffer_pick">選擇新的緩衝區大小</string>
+    <string name="logcat_buffer_apply">套用</string>
+    <string name="logcat_buffer_custom">自訂…</string>
+    <string name="logcat_buffer_custom_hint">自訂大小（KiB）</string>
+    <string name="logcat_buffer_invalid_size">請輸入大於 0 的整數</string>
+    <string name="logcat_buffer_reading">正在讀取目前大小…</string>
+    <string name="logcat_buffer_applying">正在設定為 %1$s…</string>
+    <string name="logcat_buffer_applied">已套用：%1$s</string>
+    <string name="logcat_buffer_refresh">重新整理</string>
+    <string name="logcat_buffer_permission_message">目前的終端機沒有修改 logcat 緩衝區的權限。請在上方「終端機」切換到 Root、Shizuku 或 ADB，或先完成無線 ADB 配對後再試。</string>
 </resources>

@@ -916,7 +916,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     streamConnecting = true
                     val streamStartedAt = SystemClock.elapsedRealtime()
 
-                    runCatching {
+                    try {
                         // The decoder is slower than the host on a busy screen: keep only the
                         // newest frame instead of letting a 64-frame backlog build up
                         virtualDisplayUseCase.previewStream(STREAM_WIDTH).conflate().collect { frame ->
@@ -924,6 +924,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                             streamActive = true
                             onStreamFrame(frame)
                         }
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        // Host ended the stream (display gone, FIFO closed, decode error): fall
+                        // through to the retry / polling path below. Previously runCatching also
+                        // swallowed CancellationException here.
+                        android.util.Log.w("VdPreview", "virtual display stream ended", throwable)
                     }
 
                     streamConnecting = false

@@ -153,6 +153,7 @@ internal class LoggingRepositoryImpl @Inject constructor(
             // of being dropped
             var pending: LogLine? = null
             val continuation = StringBuilder()
+            val batch = ArrayList<String>(PARSE_BATCH_LINES)
             var idleWaits = 0
 
             // Continuation lines only extend the text of the pending record. Building that text
@@ -180,20 +181,50 @@ internal class LoggingRepositoryImpl @Inject constructor(
                 }
             }
 
+            // Applies one parsed line to the record state machine. Kept local so the receive
+            // loop can hand it a whole batch from the native parser, line by line, with exactly
+            // the same continuation / internal-line rules as before.
+            suspend fun accept(line: String, logLine: LogLine?) {
+                if (logLine == null) {
+                    // `--------- beginning of main` and friends are separators, not content
+                    if (pending != null && !line.startsWith("---------")) {
+                        continuation.append('\n').append(line)
+                    }
+
+                    return
+                }
+
+                // Drop our own diagnostic lines. logcat has no pid exclusion, so everything
+                // LogFox writes to logcat comes right back through this stream: a log call in
+                // render() produced a new line, which produced a new render, and so on - a
+                // self-feeding loop that flooded the list. Filter by our own pid as well:
+                // Timber and printStackTrace lines use tags that keep changing with the call
+                // site, so a tag list alone let them through
+                if (logLine.pid == ownPid || logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
+                    flushPending()
+
+                    return
+                }
+
+                flushPending()
+
+                pending = logLine
+            }
+
             // A dump (tail/sh) or a survival-sink gap can take a moment before its first line
             // arrives. The same short idle budget used for a live stream ended the flow after
             // ~1 s and silently dropped the whole dump
             var firstLineSeen = false
 
             while (true) {
-                val line: String?
+                val firstLine: String?
 
                 if (pending == null) {
-                    line = withTimeoutOrNull(readLineTimeout) {
+                    firstLine = withTimeoutOrNull(readLineTimeout) {
                         lines.receiveCatching().getOrNull()
                     }
 
-                    if (line == null) {
+                    if (firstLine == null) {
                         // EOF (process gone / pipe closed) ends the flow immediately.
                         if (lines.isClosedForReceive) break
 
@@ -213,47 +244,39 @@ internal class LoggingRepositoryImpl @Inject constructor(
                     // continuation would delay the last line of a quiet logcat by that much.
                     // tryReceive first: a withTimeoutOrNull per line used to schedule a timer
                     // coroutine for every single logcat line even when it was already queued
-                    line = lines.tryReceive().getOrNull()
+                    firstLine = lines.tryReceive().getOrNull()
                         ?: withTimeoutOrNull(CONTINUATION_WINDOW) {
                             lines.receiveCatching().getOrNull()
                         }
 
-                    if (line == null) {
+                    if (firstLine == null) {
                         flushPending()
 
                         continue
                     }
                 }
 
-                val logLine = logLineParser.parse(
-                    id = idsCounter++,
-                    line = line,
-                )
+                // Logcat writes a dump or a burst as a block of lines that are already sitting
+                // in the channel. Draining them in one batch lets `parseAll` hand the whole
+                // chunk to the Rust line parser in one JNI call instead of one Kotlin scan per
+                // line; a lone live line still goes through the cheap single-line path.
+                batch.clear()
+                batch.add(firstLine)
+                var batchChars = firstLine.length
 
-                if (logLine == null) {
-                    // `--------- beginning of main` and friends are separators, not content
-                    if (pending != null && !line.startsWith("---------")) {
-                        continuation.append('\n').append(line)
-                    }
+                while (batch.size < PARSE_BATCH_LINES && batchChars < PARSE_BATCH_CHARS) {
+                    val next = lines.tryReceive().getOrNull() ?: break
 
-                    continue
+                    batch.add(next)
+                    batchChars += next.length
                 }
 
-                // Drop our own diagnostic lines. logcat has no pid exclusion, so
-                // everything LogFox writes to logcat comes right back through this
-                // stream: a log call in render() produced a new line, which produced a
-                // new render, and so on - a self-feeding loop that flooded the list.
-                // Filter by our own pid as well: Timber and printStackTrace lines use tags
-                // that keep changing with the call site, so a tag list alone let them through
-                if (logLine.pid == ownPid || logLine.tag in INTERNAL_DIAGNOSTIC_TAGS) {
-                    flushPending()
+                val parsedLines = logLineParser.parseAll(idsCounter, batch)
+                idsCounter += batch.size
 
-                    continue
+                for (index in batch.indices) {
+                    accept(batch[index], parsedLines.getOrNull(index))
                 }
-
-                flushPending()
-
-                pending = logLine
             }
 
             // Do not lose the last record when the stream simply ends
@@ -317,6 +340,10 @@ internal class LoggingRepositoryImpl @Inject constructor(
     private companion object {
         // How long a parsed record is held back waiting for possible continuation lines
         val CONTINUATION_WINDOW = 150.milliseconds
+
+        /** Lines / characters drained per native parse batch (channel capacity is [READER_BUFFER]). */
+        const val PARSE_BATCH_LINES = 256
+        const val PARSE_BATCH_CHARS = 128 * 1024
 
         /** Beyond this age the last buffered line is no longer a useful resume point. */
         const val MAX_BACKFILL_WINDOW_MS = 120_000L

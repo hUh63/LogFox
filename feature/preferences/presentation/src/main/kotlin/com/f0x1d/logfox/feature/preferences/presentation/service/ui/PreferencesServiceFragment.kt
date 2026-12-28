@@ -77,6 +77,9 @@ internal class PreferencesServiceFragment :
      */
     private val pendingMcpRefreshes = mutableListOf<Runnable>()
 
+    /** The open logcat buffer dialog, dismissed in [onDestroyView] so rotation cannot leak it. */
+    private var logcatBufferDialog: LogcatBufferDialog? = null
+
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(requireContext())
 
@@ -125,14 +128,20 @@ internal class PreferencesServiceFragment :
      */
     private fun setupWirelessAdbPreference() {
         findPreference<Preference>(PREF_ADB_PAIRING)?.setOnPreferenceClickListener {
-            val intent = Intent().setClassName(requireContext().packageName, ADB_SETUP_ACTIVITY)
-
-            // No manifest entry yet: a toast beats an ActivityNotFoundException
-            runCatching { startActivity(intent) }
-                .onFailure { requireContext().toast(Strings.adb_setup_unavailable) }
+            openWirelessAdbSetup()
 
             true
         }
+    }
+
+    /** Opens the wireless ADB screen, which lives in the app module (addressed by class name). */
+    private fun openWirelessAdbSetup() {
+        val ctx = context ?: return
+        val intent = Intent().setClassName(ctx.packageName, ADB_SETUP_ACTIVITY)
+
+        // No manifest entry yet: a toast beats an ActivityNotFoundException
+        runCatching { startActivity(intent) }
+            .onFailure { ctx.toast(Strings.adb_setup_unavailable) }
     }
 
     private fun setupLogcatBufferPreference() {
@@ -193,76 +202,33 @@ internal class PreferencesServiceFragment :
     }
 
     /**
-     * Reads `logcat -g` first and lets the user pick the new size from the dialog.
-     *
-     * The read is started here, on the click, and never while the screen is being built: asking
-     * the terminal forks a shell, and doing that from onCreatePreferences made opening the
-     * settings page wait for a timeout when the backend is unavailable.
+     * Shows [LogcatBufferDialog]: it reads `logcat -g` on the click (never while the screen is
+     * being built, that would fork a shell on open), offers presets and a custom KiB value, and
+     * explains a permission failure with the next step instead of a raw shell message.
      */
     private fun showLogcatBufferSizeDialog() {
-        lifecycleScope.launch {
-            val sizes = withContext(Dispatchers.IO) { getLogcatBufferSizesUseCase() }
+        val ctx = context ?: return
 
-            val ctx = context ?: return@launch
+        logcatBufferDialog?.dismiss()
 
-            val currentText = sizes.fold(
-                onSuccess = { map ->
-                    map.entries.joinToString("\n") { (name, sizeKiB) -> "$name: ${formatBufferSize(sizeKiB)}" }
-                        .ifEmpty { ctx.getString(Strings.logcat_buffer_unknown) }
-                },
-                onFailure = { throwable ->
-                    ctx.getString(Strings.logcat_buffer_read_failed, throwable.readableMessage())
-                },
-            )
-
-            val labels = listOf(ctx.getString(Strings.logcat_buffer_keep)) +
-                LOGCAT_BUFFER_OPTIONS_KIB.map { formatBufferSize(it) }
-
-            MaterialAlertDialogBuilder(ctx)
-                .setTitle(Strings.logcat_buffer_size)
-                // The list is prefixed with a newline by the format string, so the sizes end up
-                // under the "Current:" line instead of next to it
-                .setMessage(ctx.getString(Strings.logcat_buffer_current, "\n$currentText"))
-                .setSingleChoiceItems(labels.toTypedArray(), 0) { dialog, which ->
-                    dialog.dismiss()
-
-                    // Index 0 is "do not change": the dialog is a viewer in that case
-                    if (which > 0) applyLogcatBufferSize(LOGCAT_BUFFER_OPTIONS_KIB[which - 1])
-                }
-                .setNegativeButton(Strings.close, null)
-                .show()
-        }
-    }
-
-    private fun applyLogcatBufferSize(sizeKiB: Int) {
-        lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                setLogcatBufferSizeUseCase(
-                    buffers = SetLogcatBufferSizeUseCase.DEFAULT_BUFFERS,
-                    sizeKiB = sizeKiB,
+        val dialog = LogcatBufferDialog(
+            context = ctx,
+            scope = viewLifecycleOwner.lifecycleScope,
+            getSizes = { getLogcatBufferSizesUseCase() },
+            setSize = { buffers, sizeKiB -> setLogcatBufferSizeUseCase(buffers, sizeKiB) },
+            onOpenWirelessAdb = { openWirelessAdbSetup() },
+            onSizesChanged = { sizes ->
+                findPreference<Preference>(PREF_LOGCAT_BUFFER_SIZE)?.summary = ctx.getString(
+                    Strings.logcat_buffer_current,
+                    sizes.entries.joinToString(" · ") { (name, sizeKiB) ->
+                        "$name ${LogcatBufferDialog.formatSize(sizeKiB)}"
+                    }.ifEmpty { ctx.getString(Strings.logcat_buffer_unknown) },
                 )
-            }
-
-            val ctx = context ?: return@launch
-
-            result.fold(
-                onSuccess = {
-                    ctx.toast(ctx.getString(Strings.logcat_buffer_size_set_ok, formatBufferSize(sizeKiB)))
-                },
-                onFailure = { throwable ->
-                    ctx.toast(
-                        ctx.getString(Strings.logcat_buffer_size_set_failed, throwable.readableMessage()),
-                    )
-                },
-            )
-        }
+            },
+        )
+        logcatBufferDialog = dialog
+        dialog.show()
     }
-
-    private fun formatBufferSize(sizeKiB: Int): String =
-        if (sizeKiB >= 1024 && sizeKiB % 1024 == 0) "${sizeKiB / 1024} MiB" else "$sizeKiB KiB"
-
-    private fun Throwable.readableMessage(): String =
-        message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
 
     private fun setupMcpPreferences() {
         findPreference<SwitchPreferenceCompat>(PREF_MCP_SERVER_ENABLED)?.apply {
@@ -582,6 +548,8 @@ internal class PreferencesServiceFragment :
         if (view != null) pendingMcpRefreshes.forEach { refresh -> view.removeCallbacks(refresh) }
 
         pendingMcpRefreshes.clear()
+        logcatBufferDialog?.dismiss()
+        logcatBufferDialog = null
 
         super.onDestroyView()
     }

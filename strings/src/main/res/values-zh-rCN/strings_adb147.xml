@@ -44,4 +44,14 @@
     <string name="logcat_buffer_keep">不修改</string>
     <string name="logcat_buffer_size_set_ok">缓冲区大小已设为 %1$s</string>
     <string name="logcat_buffer_size_set_failed">设置缓冲区大小失败：%1$s</string>
+    <string name="logcat_buffer_pick">选择新的缓冲区大小</string>
+    <string name="logcat_buffer_apply">应用</string>
+    <string name="logcat_buffer_custom">自定义…</string>
+    <string name="logcat_buffer_custom_hint">自定义大小（KiB）</string>
+    <string name="logcat_buffer_invalid_size">请输入大于 0 的整数</string>
+    <string name="logcat_buffer_reading">正在读取当前大小…</string>
+    <string name="logcat_buffer_applying">正在设置为 %1$s…</string>
+    <string name="logcat_buffer_applied">已应用：%1$s</string>
+    <string name="logcat_buffer_refresh">刷新</string>
+    <string name="logcat_buffer_permission_message">当前终端没有修改 logcat 缓冲区的权限。请在上方「终端」切换到 Root、Shizuku 或 ADB，或先完成无线 ADB 配对后再试。</string>
 </resources>
