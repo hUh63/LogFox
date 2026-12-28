@@ -690,7 +690,12 @@ mod tests {
             text.push_str(&i.to_string());
             text.push_str(" foreground\n");
         }
-        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        // parse_lines_into keeps a trailing empty line (like a joined Kotlin list); drop the
+        // generator's final newline so the benchmark measures exactly the 50k log lines.
+        if units.last() == Some(&(b'\n' as u16)) {
+            units.pop();
+        }
         let mut records = Vec::new();
         let rounds = 5u32;
         let start = std::time::Instant::now();
