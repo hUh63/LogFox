@@ -13,6 +13,7 @@ import com.f0x1d.logfox.mcp.impl.LOG_TEXT_FORMAT_BUDGET_BYTES
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.takeLastMatching
 import com.f0x1d.logfox.mcp.impl.takeLastMatchingBefore
 import com.f0x1d.logfox.mcp.impl.takeMatchingFrom
