@@ -14,6 +14,14 @@ private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
 private const val MAX_HIGHLIGHT_SPANS = 64
 
 /**
+ * Lines joined into one native batch scan at most.
+ *
+ * Same chunk size the MCP batch scanner uses: bounds the joined string (and its UTF-16 copy
+ * inside Rust) while cutting the number of JNI round trips by three orders of magnitude.
+ */
+private const val BATCH_QUERY_LINES = 4096
+
+/**
  * A zero-copy view of the first [length] characters of [source].
  *
  * The regex engine only needs a [CharSequence], so capping the text it sees no longer has to
@@ -162,6 +170,85 @@ class CompiledLogQuery private constructor(
         }
 
         return if (mode == LogSearchMode.INVERT) !matched else matched
+    }
+
+    /**
+     * Batch verdicts of the REGEX query for [lines]: `1` matched, `0` rejected, `-1` unknown
+     * (the caller must fall back to [matches] for that row). null when batch scanning does not
+     * apply at all: not REGEX mode, no query, or the native engine is unavailable.
+     *
+     * [matches] runs two JNI calls per line (tag, then content) - at 100k buffered lines that is
+     * 200k round trips and 200k UTF-16 copies on every keystroke in the search box. Joining the
+     * tags (and separately the contents) of a chunk into one string and using the engine's
+     * line-index scanner answers the same question in one call per field and chunk. Tag and
+     * content are never joined together: a match could otherwise start in the tag and end in
+     * the content. Lines holding an embedded '\n' (merged stack traces) and lines longer than
+     * the per-line cap are left unknown so the per-line path keeps its exact semantics.
+     */
+    fun batchMatches(lines: List<LogLine>): ByteArray? {
+        if (mode != LogSearchMode.REGEX || !hasQuery) return null
+
+        val handle = nativeHandle
+
+        if (handle == 0L) return null
+
+        val verdicts = ByteArray(lines.size) { -1 }
+
+        val tags = StringBuilder()
+        val contents = StringBuilder()
+        val mapping = IntArray(minOf(lines.size, BATCH_QUERY_LINES))
+
+        var chunkStart = 0
+
+        while (chunkStart < lines.size) {
+            val chunkEnd = minOf(chunkStart + BATCH_QUERY_LINES, lines.size)
+
+            tags.setLength(0)
+            contents.setLength(0)
+            var count = 0
+
+            for (position in chunkStart until chunkEnd) {
+                val line = lines[position]
+                val tag = line.tag
+                val content = line.content
+
+                if (tag.indexOf('\n') >= 0 || content.indexOf('\n') >= 0) continue
+
+                if (tag.length > MAX_REGEX_TEXT_CHARS || content.length > MAX_REGEX_TEXT_CHARS) continue
+
+                if (count > 0) {
+                    tags.append('\n')
+                    contents.append('\n')
+                }
+
+                tags.append(tag)
+                contents.append(content)
+                mapping[count++] = position
+            }
+
+            if (count > 0) {
+                val tagScan = LogFoxNative.scanLines(handle, tags.toString()) ?: return null
+                val contentScan = LogFoxNative.scanLines(handle, contents.toString()) ?: return null
+
+                // A budget overrun stops the native scan early, so the tail verdict would be
+                // "no match" rather than "unknown": hand the whole pass to the per-line engine
+                if (tagScan.budgetExceeded || contentScan.budgetExceeded) return null
+
+                for (index in 0 until count) verdicts[mapping[index]] = 0
+
+                for (index in tagScan.matchedLines) {
+                    if (index in 0 until count) verdicts[mapping[index]] = 1
+                }
+
+                for (index in contentScan.matchedLines) {
+                    if (index in 0 until count) verdicts[mapping[index]] = 1
+                }
+            }
+
+            chunkStart = chunkEnd
+        }
+
+        return verdicts
     }
 
     /**

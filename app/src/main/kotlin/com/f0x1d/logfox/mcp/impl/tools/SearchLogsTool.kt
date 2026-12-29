@@ -268,15 +268,23 @@ class SearchLogsTool(
             for (position in lower until upperExclusive) {
                 if ((position and CANCEL_CHECK_MASK) == 0) currentCoroutineContext().ensureActive()
 
-                visited++
-                val line = lines[position]
-
-                val matchedLine = if (candidates != null) {
+                if (candidates != null) {
                     while (candidateCursor < candidates.size && candidates[candidateCursor] < position) {
                         candidateCursor++
                     }
 
-                    if (candidateCursor < candidates.size && candidates[candidateCursor] == position) {
+                    // The native batch scan stopped at its limit: once every candidate has been
+                    // consumed no later position can match. Without this the loop kept spinning
+                    // over the rest of the window (tens of thousands of rows) whenever some
+                    // candidates were rejected by the remaining predicates.
+                    if (candidateCursor >= candidates.size) break
+                }
+
+                visited++
+                val line = lines[position]
+
+                val matchedLine = if (candidates != null) {
+                    if (candidates[candidateCursor] == position) {
                         candidateRest!!.matches(line)
                     } else {
                         false

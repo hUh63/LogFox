@@ -13,7 +13,6 @@ import com.f0x1d.logfox.mcp.impl.LOG_TEXT_FORMAT_BUDGET_BYTES
 import com.f0x1d.logfox.mcp.impl.LogQuerySpec
 import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
-import com.f0x1d.logfox.mcp.impl.longOrNull
 import com.f0x1d.logfox.mcp.impl.takeLastMatching
 import com.f0x1d.logfox.mcp.impl.takeLastMatchingBefore
 import com.f0x1d.logfox.mcp.impl.takeMatchingFrom
@@ -212,8 +211,10 @@ class ReadLogsTool(
             )
         }
         val count = (params.intOrNull("count") ?: DEFAULT_COUNT).coerceIn(1, MAX_COUNT)
-        val sinceId = params.longOrNull("since_id")
-        val beforeId = params.longOrNull("before_id")
+        // strict readers: a malformed cursor ("abc", 1.5) is a bad request, not "no filter" -
+        // silently ignoring it used to return the newest rows as if polling had resumed
+        val sinceId = params.strictLongOrNull("since_id")
+        val beforeId = params.strictLongOrNull("before_id")
 
         if (beforeId != null) {
             if (sinceId != null) {
@@ -236,7 +237,7 @@ class ReadLogsTool(
 
         // One line + context: what get_log_line used to be. Same snapshot, same formatting, so
         // keeping it here removes a tool without removing any capability.
-        val lineId = params.longOrNull("id")
+        val lineId = params.strictLongOrNull("id")
 
         if (lineId != null) {
             if (beforeId != null) {

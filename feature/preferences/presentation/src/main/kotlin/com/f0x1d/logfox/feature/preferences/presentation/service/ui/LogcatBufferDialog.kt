@@ -75,14 +75,14 @@ internal class LogcatBufferDialog(
             neutral.setOnClickListener { onOpenWirelessAdb() }
             positive.setOnClickListener { apply(positive) }
 
-            binding.dialogLogcatRefresh.setOnClickListener { startRead(reselect = false) }
+            binding.dialogLogcatRefresh.setOnClickListener { startRead() }
 
             // Any edit in the custom box clears its validation error
             binding.dialogLogcatCustomInput.setOnFocusChangeListener { _, _ ->
                 binding.dialogLogcatCustomBox.error = null
             }
 
-            startRead(reselect = true)
+            startRead()
         }
 
         created.setOnDismissListener {
@@ -118,23 +118,44 @@ internal class LogcatBufferDialog(
             ?.isChecked = true
         selectedSizeKiB = 4 * 1024
 
-        group.setOnCheckedChangeListener { _, checkedId ->
-            val checked = group.findViewById<RadioButton>(checkedId) ?: return@setOnCheckedChangeListener
-            val isCustom = checked.tag == CUSTOM_TAG
-            customSelected = isCustom
-            binding.dialogLogcatCustomBox.isVisible = isCustom
-            binding.dialogLogcatCustomBox.error = null
-            if (isCustom) {
-                binding.dialogLogcatCustomInput.requestFocus()
-            } else {
-                selectedSizeKiB = checked.tag as? Int
-            }
+        group.setOnCheckedChangeListener { _, checkedId -> onPresetChanged(checkedId) }
+    }
+
+    private fun onPresetChanged(checkedId: Int) {
+        val group = binding.dialogLogcatPresets
+        val checked = group.findViewById<RadioButton>(checkedId) ?: return
+        val isCustom = checked.tag == CUSTOM_TAG
+        customSelected = isCustom
+        binding.dialogLogcatCustomBox.isVisible = isCustom
+        binding.dialogLogcatCustomBox.error = null
+        if (isCustom) {
+            binding.dialogLogcatCustomInput.requestFocus()
+        } else {
+            selectedSizeKiB = checked.tag as? Int
         }
+    }
+
+    /**
+     * Un-checks the 4 MiB placeholder until a read has answered.
+     *
+     * Keeping it checked next to a "current size unknown" message let a user who only wanted to
+     * look at the sizes press Apply and silently resize the device's ring buffer to 4 MiB.
+     */
+    private fun clearDefaultSelection() {
+        val group = binding.dialogLogcatPresets
+
+        group.setOnCheckedChangeListener(null)
+        group.clearCheck()
+        group.setOnCheckedChangeListener { _, checkedId -> onPresetChanged(checkedId) }
+
+        selectedSizeKiB = null
+        customSelected = false
+        binding.dialogLogcatCustomBox.isVisible = false
     }
 
     private var selectedSizeKiB: Int? = null
 
-    private fun startRead(reselect: Boolean) {
+    private fun startRead() {
         readJob?.cancel()
         binding.dialogLogcatRefresh.isEnabled = false
         binding.dialogLogcatCurrent.text = context.getString(Strings.logcat_buffer_reading)
@@ -150,7 +171,10 @@ internal class LogcatBufferDialog(
                 onSuccess = { sizes ->
                     binding.dialogLogcatCurrent.text =
                         context.getString(Strings.logcat_buffer_current, formatSizes(sizes))
-                    if (reselect && !preselected) {
+                    // The first successful read selects the real size - also when it only
+                    // arrived on a manual refresh after a failed first read (that path used to
+                    // leave the placeholder selected while showing the real value)
+                    if (!preselected) {
                         preselected = true
                         preselect(sizes)
                     }
@@ -166,6 +190,8 @@ internal class LogcatBufferDialog(
                         context.getString(Strings.logcat_buffer_read_failed, throwable.readableMessage())
                     }
                     setStatus(message, error = true)
+
+                    if (!preselected) clearDefaultSelection()
                 },
             )
         }
@@ -202,7 +228,14 @@ internal class LogcatBufferDialog(
             binding.dialogLogcatCustomBox.error = null
             sizeKiB = parsed
         } else {
-            sizeKiB = selectedSizeKiB ?: return
+            val selected = selectedSizeKiB
+
+            if (selected == null) {
+                setStatus(context.getString(Strings.logcat_buffer_pick), error = true)
+                return
+            }
+
+            sizeKiB = selected
         }
 
         applyJob?.cancel()

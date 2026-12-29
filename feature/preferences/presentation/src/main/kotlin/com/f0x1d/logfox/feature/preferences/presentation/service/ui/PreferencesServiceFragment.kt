@@ -370,28 +370,47 @@ internal class PreferencesServiceFragment :
 
     // Enumerating interfaces is a binder/kernel walk (tens of milliseconds on a device with
     // many interfaces), and one screen refresh used to ask for it up to four times. A short TTL
-    // keeps the shown address correct while collapsing those calls into one.
+    // keeps the shown address correct while collapsing those calls into one - and the walk now
+    // runs on Dispatchers.IO: doing it on the main thread in onCreatePreferences dropped frames
+    // every time the screen opened. Until the probe answers the cached (or null) value is shown.
     private var lanAddressCache: String? = null
     private var lanAddressFetchedAt = 0L
+    private var lanAddressFetching = false
 
     private fun lanAddress(): String? {
         val now = System.currentTimeMillis()
 
         if (now - lanAddressFetchedAt < LAN_ADDRESS_TTL_MS) return lanAddressCache
 
-        lanAddressFetchedAt = now
-        lanAddressCache = runCatching {
-            Collections.list(NetworkInterface.getNetworkInterfaces())
-                .filter { it.isUp && !it.isLoopback && !it.isVirtual }
-                .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
-                .flatMap { Collections.list(it.inetAddresses) }
-                .filterIsInstance<Inet4Address>()
-                .firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
-                ?.hostAddress
-        }.getOrNull()
+        if (!lanAddressFetching) {
+            lanAddressFetching = true
+
+            viewLifecycleOwner.lifecycleScope.launch {
+                try {
+                    val resolved = withContext(Dispatchers.IO) { resolveLanAddress() }
+
+                    lanAddressCache = resolved
+                    lanAddressFetchedAt = System.currentTimeMillis()
+
+                    if (view?.isAdded == true) refreshMcpPreferences()
+                } finally {
+                    lanAddressFetching = false
+                }
+            }
+        }
 
         return lanAddressCache
     }
+
+    private fun resolveLanAddress(): String? = runCatching {
+        Collections.list(NetworkInterface.getNetworkInterfaces())
+            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+            .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
+            .flatMap { Collections.list(it.inetAddresses) }
+            .filterIsInstance<Inet4Address>()
+            .firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
+            ?.hostAddress
+    }.getOrNull()
 
     // ---- MCP access token -------------------------------------------------------------
     // The token must NOT live in the default preferences file: that file is included in Auto
@@ -456,13 +475,22 @@ internal class PreferencesServiceFragment :
     private fun copyMcpText(value: String) {
         val context = requireContext()
 
-        runCatching {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        // Feedback outside the runCatching: when the clipboard refused (or is unavailable) the
+        // old code swallowed the failure together with the only toast, so a tap did nothing
+        val copied = runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return@runCatching false
 
             clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(Strings.mcp_access_token), value))
+        }.getOrDefault(false)
 
-            context.toast(context.getString(Strings.preference_copied, value))
-        }
+        context.toast(
+            if (copied) {
+                context.getString(Strings.preference_copied, value)
+            } else {
+                context.getString(Strings.error, "clipboard")
+            },
+        )
     }
 
     private fun confirmRegenerateToken() = requireContext().showCallbackDialog(
@@ -479,7 +507,8 @@ internal class PreferencesServiceFragment :
                         storeMcpToken(token)
                         restartMcpServer()
                         refreshMcpPreferencesLater()
-                        context.toast(context.getString(Strings.preference_copied, token))
+                        // The toast says "copied to clipboard": actually put the new token there
+                        copyMcpText(token)
                     }
                 }
                 .setNegativeButton(Strings.no, null)

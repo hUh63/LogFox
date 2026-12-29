@@ -172,6 +172,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     @Volatile
     private var startGeneration = 0
 
+    /** Dialogs currently shown by this page, dismissed when it is destroyed. */
+    private val openDialogs = ArrayList<androidx.appcompat.app.AlertDialog>()
+
+    /** Shows [builder]'s dialog and tracks it until it is dismissed. */
+    private fun showDialog(builder: MaterialAlertDialogBuilder) {
+        val dialog = builder.show()
+
+        openDialogs.add(dialog)
+        dialog.setOnDismissListener { openDialogs.remove(dialog) }
+    }
+
     private var syncJob: Job? = null
     private var startJob: Job? = null
     private var stopJob: Job? = null
@@ -186,7 +197,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         get() = displayState == DISPLAY_RUNNING
 
     private var hasFrame = false
-    private var lastStatusSignature = ""
+    /**
+     * Status line cache keyed on primitive fields instead of a freshly built string: the frame
+     * path runs 30-60 times a second and `"$displayId|$w|$h|$fps|$rec"` allocated a short-lived
+     * string (plus the boxing of the ints) on every frame only to compare it with the previous.
+     */
+    private var statusKeyValid = false
+    private var lastStatusDisplayId = -1
+    private var lastStatusWidth = 0
+    private var lastStatusHeight = 0
+    private var lastStatusFps = 0
+    private var lastStatusRecording = false
 
     /** When the first frame of the current display session arrived (geometry grace fallback). */
     private var firstFrameAt = 0L
@@ -280,7 +301,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 logRecorder.state.collect {
                     updateMenuLabels()
-                    lastStatusSignature = ""
+                    statusKeyValid = false
                 }
             }
         }
@@ -413,6 +434,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         sessionGeneration++
+        startGeneration++
+        // A dialog is its own window: leaving one behind when the page is destroyed threw
+        // WindowLeaked (the replay picker also kept the whole recordings list reachable)
+        openDialogs.toList().forEach { dialog -> runCatching { dialog.dismiss() } }
+        openDialogs.clear()
         syncJob?.cancel()
         startJob?.cancel()
         stopJob?.cancel()
@@ -767,7 +793,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         }
                     }
 
-                    suppressNextClick = dragged || scaledDuringGesture
+                    // OR: ACTION_POINTER_DOWN may already have suppressed the click (a quick
+                    // two-finger tap that never reaches onScaleBegin leaves both flags false, and
+                    // overwriting dropped the suppression -> an accidental tap was injected)
+                    suppressNextClick = suppressNextClick || dragged || scaledDuringGesture
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
@@ -797,29 +826,18 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         if (viewWidth <= 0f || viewHeight <= 0f) return intArrayOf(-1, -1)
 
-        // Undo the pinch-zoom transform first (scale + translation around the view centre): the
-        // fitCenter mapping below works on the untransformed view rectangle
-        val zoom = zoomScale
-        val zoomedX: Float
-        val zoomedY: Float
-
-        if (zoom == MIN_ZOOM) {
-            zoomedX = viewX
-            zoomedY = viewY
-        } else {
-            val centerX = viewWidth / 2f
-            val centerY = viewHeight / 2f
-
-            zoomedX = (viewX - centerX - zoomPanX) / zoom + centerX
-            zoomedY = (viewY - centerY - zoomPanY) / zoom + centerY
-        }
-
+        // The pinch-zoom only scales and translates the view itself (scaleX/scaleY/translationX/Y
+        // in applyZoom), and ViewGroup.dispatchTransformedTouchEvent already applies the inverse
+        // of that transform to every MotionEvent before it reaches this view's onTouchListener.
+        // So event.x/event.y here are in the *untransformed* layout coordinates: undoing the zoom
+        // again (as this did) applied the inverse twice and taps/drags at zoom > 1 landed away
+        // from where the user pointed (a tap at the right edge moved ~27% of the width to the left).
         val scale = minOf(viewWidth / width, viewHeight / height)
         val offsetX = (viewWidth - width * scale) / 2f
         val offsetY = (viewHeight - height * scale) / 2f
 
-        val frameX = (zoomedX - offsetX) / scale
-        val frameY = (zoomedY - offsetY) / scale
+        val frameX = (viewX - offsetX) / scale
+        val frameY = (viewY - offsetY) / scale
 
         if (frameX < 0f || frameY < 0f || frameX > width || frameY > height) return intArrayOf(-1, -1)
 
@@ -1053,7 +1071,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         }
 
         if (!hasFrame) {
-            lastStatusSignature = ""
+            statusKeyValid = false
             binding.statusText.text = getString(Strings.virtual_display_preview_failed)
         }
 
@@ -1100,10 +1118,22 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         val shownWidth = displayWidth.takeIf { it > 0 } ?: bitmap.width
         val shownHeight = displayHeight.takeIf { it > 0 } ?: bitmap.height
         val logRecording = logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
-        val signature = "$displayId|$shownWidth|$shownHeight|$currentFps|$logRecording"
+        // displayId is null while the display is still being probed: -1 is the sentinel
+        val shownDisplayId = displayId ?: -1
 
-        if (signature != lastStatusSignature) {
-            lastStatusSignature = signature
+        if (!statusKeyValid ||
+            lastStatusDisplayId != shownDisplayId ||
+            lastStatusWidth != shownWidth ||
+            lastStatusHeight != shownHeight ||
+            lastStatusFps != currentFps ||
+            lastStatusRecording != logRecording
+        ) {
+            statusKeyValid = true
+            lastStatusDisplayId = shownDisplayId
+            lastStatusWidth = shownWidth
+            lastStatusHeight = shownHeight
+            lastStatusFps = currentFps
+            lastStatusRecording = logRecording
 
             val fpsSuffix = if (currentFps > 0) " · $currentFps fps" else ""
             val recSuffix = if (logRecording) " · ● REC" else ""
@@ -1143,7 +1173,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 displayHeight = height
             }
             updateResolutionText()
-            lastStatusSignature = ""
+            statusKeyValid = false
         }
     }
 
@@ -1327,7 +1357,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         binding.placeholderButton.isEnabled = true
         hasFrame = false
         lastGeometryRefreshAt = 0L
-        lastStatusSignature = ""
+        statusKeyValid = false
         binding.statusText.text = getString(Strings.virtual_display_preview_loading)
         showPlaceholder(
             text = getString(Strings.virtual_display_preview_placeholder),
@@ -1376,7 +1406,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         frameWidth = 0
         frameHeight = 0
         lastGeometryRefreshAt = 0L
-        lastStatusSignature = ""
+        statusKeyValid = false
         resetZoom()
 
         binding.previewImage.setImageDrawable(null)
@@ -1460,7 +1490,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     )
                 } else {
                     displayState = DISPLAY_RUNNING
-                    lastStatusSignature = ""
+                    statusKeyValid = false
                     binding.statusText.text = getString(Strings.virtual_display_stop_timed_out)
                     toast(getString(Strings.virtual_display_stop_timed_out))
                     if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startCaptureLoop()
@@ -1656,7 +1686,15 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         })
     }
 
+    /** When the app list was last loaded from the privileged terminal. */
+    private var appsLoadedAt = 0L
+
     private fun loadApps() {
+        // onStart runs on every return to the page (unlock, app switch, MCP focus change) and
+        // each run walks the package manager over a Shizuku shell and re-filters a few hundred
+        // rows. An unchanged list is not re-rendered, and a fresh one is reused for a minute.
+        if (allApps.isNotEmpty() && SystemClock.elapsedRealtime() - appsLoadedAt < APPS_TTL_MS) return
+
         lifecycleScope.launch {
             val apps = withContext(Dispatchers.IO) {
                 safely { virtualDisplayUseCase.launchableApps() }.getOrDefault(emptyList())
@@ -1664,7 +1702,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
             if (isFinishing || isDestroyed) return@launch
 
+            if (apps == allApps) return@launch
+
             allApps = apps
+            appsLoadedAt = SystemClock.elapsedRealtime()
             filterApps()
         }
     }
@@ -1859,11 +1900,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
             val labels = recordings.map { "${it.name} · ${it.actions.size}" }.toTypedArray()
 
-            MaterialAlertDialogBuilder(this@VirtualDisplayPreviewActivity)
-                .setTitle(Strings.virtual_display_record_replay)
-                .setItems(labels) { _, which -> playRecording(recordings[which]) }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
+            showDialog(
+                MaterialAlertDialogBuilder(this@VirtualDisplayPreviewActivity)
+                    .setTitle(Strings.virtual_display_record_replay)
+                    .setItems(labels) { _, which -> playRecording(recordings[which]) }
+                    .setNegativeButton(android.R.string.cancel, null),
+            )
         }
     }
 
@@ -1939,35 +1981,36 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             addView(input)
         }
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle(Strings.virtual_display_script)
-            .setView(container)
-            .setPositiveButton(Strings.virtual_display_actions_run) { _, _ ->
-                runScript(VirtualDisplayScript.parse(input.text.toString()))
-            }
-            .setNeutralButton(Strings.virtual_display_record_save) { _, _ ->
-                val steps = VirtualDisplayScript.parse(input.text.toString())
-
-                lifecycleScope.launch {
-                    val saved = if (steps.isEmpty()) {
-                        null
-                    } else {
-                        withContext(Dispatchers.IO) {
-                            runCatching { recorder.save(null, steps) }.getOrNull()
-                        }
-                    }
-
-                    toast(
-                        if (saved != null) {
-                            getString(Strings.virtual_display_record_saved, saved.actions.size)
-                        } else {
-                            getString(Strings.virtual_display_record_empty)
-                        },
-                    )
+        showDialog(
+            MaterialAlertDialogBuilder(this)
+                .setTitle(Strings.virtual_display_script)
+                .setView(container)
+                .setPositiveButton(Strings.virtual_display_actions_run) { _, _ ->
+                    runScript(VirtualDisplayScript.parse(input.text.toString()))
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+                .setNeutralButton(Strings.virtual_display_record_save) { _, _ ->
+                    val steps = VirtualDisplayScript.parse(input.text.toString())
+    
+                    lifecycleScope.launch {
+                        val saved = if (steps.isEmpty()) {
+                            null
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                runCatching { recorder.save(null, steps) }.getOrNull()
+                            }
+                        }
+    
+                        toast(
+                            if (saved != null) {
+                                getString(Strings.virtual_display_record_saved, saved.actions.size)
+                            } else {
+                                getString(Strings.virtual_display_record_empty)
+                            },
+                        )
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+        )
     }
 
     private fun showComponentDialog() {
@@ -1983,20 +2026,21 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             addView(input)
         }
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle(Strings.virtual_display_open_component)
-            .setView(container)
-            .setPositiveButton(Strings.virtual_display_launch_run) { _, _ ->
-                val component = input.text.toString().trim()
-
-                if (component.isNotEmpty()) {
-                    runScript(listOf(VirtualDisplayAction.Start(component)))
-                } else {
-                    toast(getString(Strings.virtual_display_launch_hint))
+        showDialog(
+            MaterialAlertDialogBuilder(this)
+                .setTitle(Strings.virtual_display_open_component)
+                .setView(container)
+                .setPositiveButton(Strings.virtual_display_launch_run) { _, _ ->
+                    val component = input.text.toString().trim()
+    
+                    if (component.isNotEmpty()) {
+                        runScript(listOf(VirtualDisplayAction.Start(component)))
+                    } else {
+                        toast(getString(Strings.virtual_display_launch_hint))
+                    }
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+                .setNegativeButton(android.R.string.cancel, null)
+        )
     }
 
     // ---------------------------------------------------------------------------------------
@@ -2084,30 +2128,31 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             getString(Strings.virtual_display_view_custom),
         )
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle(Strings.virtual_display_view_size)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> {
-                        applyPreviewSize(MODE_SMALL, 0)
-                        savePreviewSize(MODE_SMALL, 0)
+        showDialog(
+            MaterialAlertDialogBuilder(this)
+                .setTitle(Strings.virtual_display_view_size)
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> {
+                            applyPreviewSize(MODE_SMALL, 0)
+                            savePreviewSize(MODE_SMALL, 0)
+                        }
+    
+                        1 -> {
+                            applyPreviewSize(MODE_ADAPTIVE, 0)
+                            savePreviewSize(MODE_ADAPTIVE, 0)
+                        }
+    
+                        2 -> {
+                            applyPreviewSize(MODE_LARGE, 0)
+                            savePreviewSize(MODE_LARGE, 0)
+                        }
+    
+                        else -> promptCustomHeight()
                     }
-
-                    1 -> {
-                        applyPreviewSize(MODE_ADAPTIVE, 0)
-                        savePreviewSize(MODE_ADAPTIVE, 0)
-                    }
-
-                    2 -> {
-                        applyPreviewSize(MODE_LARGE, 0)
-                        savePreviewSize(MODE_LARGE, 0)
-                    }
-
-                    else -> promptCustomHeight()
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+                .setNegativeButton(android.R.string.cancel, null)
+        )
     }
 
     private fun promptCustomHeight() {
@@ -2122,33 +2167,37 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             addView(input)
         }
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle(Strings.virtual_display_view_size)
-            .setView(container)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val dp = input.text.toString().trim().toIntOrNull()
-
-                if (dp == null || dp <= 0) {
-                    applyPreviewSize(MODE_ADAPTIVE, 0)
-                    savePreviewSize(MODE_ADAPTIVE, 0)
-                    toast(getString(Strings.virtual_display_view_auto_message))
-                } else {
-                    val maxDp = (
-                        resources.displayMetrics.heightPixels / resources.displayMetrics.density *
-                            MAX_CUSTOM_HEIGHT_FRACTION
-                        ).toInt().coerceAtLeast(MIN_VIEW_HEIGHT_DP)
-                    val clamped = dp.coerceIn(MIN_VIEW_HEIGHT_DP, minOf(MAX_VIEW_HEIGHT_DP, maxDp))
-                    applyPreviewSize(MODE_CUSTOM, clamped)
-                    savePreviewSize(MODE_CUSTOM, clamped)
-                    toast(getString(Strings.virtual_display_view_height, clamped))
+        showDialog(
+            MaterialAlertDialogBuilder(this)
+                .setTitle(Strings.virtual_display_view_size)
+                .setView(container)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    val dp = input.text.toString().trim().toIntOrNull()
+    
+                    if (dp == null || dp <= 0) {
+                        applyPreviewSize(MODE_ADAPTIVE, 0)
+                        savePreviewSize(MODE_ADAPTIVE, 0)
+                        toast(getString(Strings.virtual_display_view_auto_message))
+                    } else {
+                        val maxDp = (
+                            resources.displayMetrics.heightPixels / resources.displayMetrics.density *
+                                MAX_CUSTOM_HEIGHT_FRACTION
+                            ).toInt().coerceAtLeast(MIN_VIEW_HEIGHT_DP)
+                        val clamped = dp.coerceIn(MIN_VIEW_HEIGHT_DP, minOf(MAX_VIEW_HEIGHT_DP, maxDp))
+                        applyPreviewSize(MODE_CUSTOM, clamped)
+                        savePreviewSize(MODE_CUSTOM, clamped)
+                        toast(getString(Strings.virtual_display_view_height, clamped))
+                    }
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+                .setNegativeButton(android.R.string.cancel, null)
+        )
     }
 
     private companion object {
         const val LIVE_INTERVAL_MS = 200L
+
+        /** How long a loaded app list is reused before the next onStart reloads it. */
+        const val APPS_TTL_MS = 60_000L
 
         /** Grace before a failed display probe is taken as "the display stopped". */
         const val DISPLAY_STOP_CONFIRM_DELAY_MS = 250L

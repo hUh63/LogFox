@@ -4,6 +4,7 @@ import android.content.Context
 import android.icu.text.SimpleDateFormat
 import android.icu.util.GregorianCalendar
 import android.icu.util.TimeZone
+import android.os.SystemClock
 import com.f0x1d.logfox.core.preferences.api.PreferenceStateFlow
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.preferences.api.data.DateTimeSettingsRepository
@@ -73,14 +74,53 @@ constructor(
             return "$datePattern|$timePattern|${environmentKey()}"
         }
 
-    private fun environmentKey(): String =
-        TimeZone.getDefault().id + "|" + Locale.getDefault().toLanguageTag()
+    private fun environmentKey(): String {
+        val environment = environment()
+
+        return environment.timeZoneId + "|" + environment.locale.toLanguageTag()
+    }
+
+    private class Environment(
+        val timeZoneId: String,
+        val locale: Locale,
+        val fetchedAt: Long,
+    )
+
+    @Volatile
+    private var cachedEnvironment: Environment? = null
+
+    /**
+     * Default zone id and locale, re-read at most once per [ENVIRONMENT_TTL_MS].
+     *
+     * `android.icu.util.TimeZone.getDefault()` returns a clone of the default zone on every call
+     * (it copies the whole transition table), and the formatter getters ran it - plus
+     * `Locale.getDefault()` - for every formatted row, twice (date and time), even when the
+     * formatter cache hit. A short TTL keeps a zone/locale switch effective within a second
+     * while the hot path allocates nothing.
+     */
+    private fun environment(): Environment {
+        val now = SystemClock.elapsedRealtime()
+        val current = cachedEnvironment
+
+        if (current != null && now - current.fetchedAt < ENVIRONMENT_TTL_MS) return current
+
+        val fresh = Environment(
+            timeZoneId = TimeZone.getDefault().id,
+            locale = Locale.getDefault(),
+            fetchedAt = now,
+        )
+
+        cachedEnvironment = fresh
+
+        return fresh
+    }
 
     private fun dateFormatterFor(pattern: String?): SimpleDateFormat {
         val normalizedPattern = pattern?.takeIf { it.isNotBlank() }
             ?: DateTimeSettingsRepository.DATE_FORMAT_DEFAULT
-        val timeZoneId = TimeZone.getDefault().id
-        val locale = Locale.getDefault()
+        val environment = environment()
+        val timeZoneId = environment.timeZoneId
+        val locale = environment.locale
 
         cachedDate?.let { cached ->
             if (cached.pattern == normalizedPattern &&
@@ -102,8 +142,9 @@ constructor(
     private fun timeFormatterFor(pattern: String?): SimpleDateFormat {
         val normalizedPattern = pattern?.takeIf { it.isNotBlank() }
             ?: DateTimeSettingsRepository.TIME_FORMAT_DEFAULT
-        val timeZoneId = TimeZone.getDefault().id
-        val locale = Locale.getDefault()
+        val environment = environment()
+        val timeZoneId = environment.timeZoneId
+        val locale = environment.locale
 
         cachedTime?.let { cached ->
             if (cached.pattern == normalizedPattern &&
@@ -148,5 +189,8 @@ constructor(
     private companion object {
         /** Compiled once: an inline `toRegex()` compiled the pattern on every export name. */
         val BAD_FILE_NAME_CHARS = Regex("[^a-zA-Z0-9\\-]")
+
+        /** Zone/locale re-check interval of [environment]; one second is invisible to a user. */
+        const val ENVIRONMENT_TTL_MS = 1_000L
     }
 }

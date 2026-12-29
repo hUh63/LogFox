@@ -3,7 +3,10 @@ package com.f0x1d.logfox.activitychain
 import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
+import androidx.core.view.updatePadding
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -55,6 +58,14 @@ class ActivityChainActivity : AppCompatActivity() {
 
         binding = ActivityActivityChainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // targetSdk 36 draws edge-to-edge: the last row and the empty-state hint of both lists
+        // would sit under the gesture bar (the sibling links/sensitive screens do the same)
+        ViewCompat.setOnApplyWindowInsetsListener(binding.activityChainContent) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.updatePadding(bottom = bars.bottom)
+            insets
+        }
 
         binding.activityChainToolbar.setNavigationOnClickListener {
             onBackPressedDispatcher.onBackPressed()

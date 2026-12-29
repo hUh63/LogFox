@@ -150,8 +150,9 @@ data class McpLogLine(
                     char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
                         char == '\b' || char == '\u000C' -> extra += 1
 
-                    // Gson is html-safe by default and escapes these five as \uXXXX (6 chars)
-                    char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' -> extra += 5
+                    // Gson keeps escaping the two JS line separators (html escaping is off, so
+                    // '<', '>', '&', '=' and '\'' are written as-is now)
+                    char.code == 0x2028 || char.code == 0x2029 -> extra += 5
 
                     char < ' ' -> extra += 5
                 }
@@ -200,9 +201,8 @@ data class McpLogLine(
             char == '"' || char == '\\' || char == '\n' || char == '\r' || char == '\t' ||
                 char == '\b' || char == '\u000C' -> 2
 
-            // Gson is html-safe by default and escapes these five as \uXXXX (6 chars)
-            char == '<' || char == '>' || char == '&' || char == '=' || char == '\'' ||
-                char.code == 0x2028 || char.code == 0x2029 -> 6
+            // Gson (html escaping disabled) only escapes the two JS line separators as \uXXXX
+            char.code == 0x2028 || char.code == 0x2029 -> 6
 
             char < ' ' -> 6
 
@@ -279,6 +279,12 @@ data class McpLogLine(
                     builder.append("\\u00")
                         .append(Character.forDigit(char.code shr 4, 16))
                         .append(Character.forDigit(char.code and 0xF, 16))
+                    copied = index + 1
+                } else if (char.code == 0x2028 || char.code == 0x2029) {
+                    if (copied < index) builder.append(value, copied, index)
+
+                    // Gson writes these two as \uXXXX escapes; keep the SSE wire format identical
+                    builder.append("\\u202").append(Character.forDigit(char.code and 0xF, 16))
                     copied = index + 1
                 }
 

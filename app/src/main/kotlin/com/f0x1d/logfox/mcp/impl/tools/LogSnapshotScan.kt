@@ -86,6 +86,7 @@ internal class LogSnapshotScan private constructor(
         val pid: String?,
         val tid: String?,
         val uid: String?,
+        val detail: ScanDetail = ScanDetail.FULL,
     ) {
         // Value comparison: an identity check on the snapshot made the key miss on every single
         // tick while the app was logging (the buffer produces a new list per update)
@@ -105,7 +106,8 @@ internal class LogSnapshotScan private constructor(
                 packageName == other.packageName &&
                 pid == other.pid &&
                 tid == other.tid &&
-                uid == other.uid
+                uid == other.uid &&
+                detail == other.detail
         }
 
         override fun hashCode(): Int {
@@ -123,6 +125,7 @@ internal class LogSnapshotScan private constructor(
             result = 31 * result + (pid?.hashCode() ?: 0)
             result = 31 * result + (tid?.hashCode() ?: 0)
             result = 31 * result + (uid?.hashCode() ?: 0)
+            result = 31 * result + detail.hashCode()
             return result
         }
     }
@@ -144,6 +147,8 @@ internal class LogSnapshotScan private constructor(
         val firstId: Long,
         /** Timestamp of the first buffered line when this prefix was created. */
         val firstTime: Long,
+        /** Aggregates to maintain while scanning (see [ScanDetail]). */
+        val detail: ScanDetail,
     ) {
         @Volatile var scanned: Int = 0
         @Volatile var matched: Int = 0
@@ -253,6 +258,7 @@ internal class LogSnapshotScan private constructor(
             spec: LogQuerySpec,
             floorTime: Long? = null,
             sampleLimit: Int = 0,
+            detail: ScanDetail = ScanDetail.FULL,
         ): LogSnapshotScan {
             val firstId = if (lines.isEmpty()) -1L else lines.first().id
             val epochSnapshot = synchronized(lock) {
@@ -286,6 +292,7 @@ internal class LogSnapshotScan private constructor(
                 pid = spec.pid,
                 tid = spec.tid,
                 uid = spec.uid,
+                detail = detail,
             )
 
             val entry = synchronized(lock) { entries.getOrPut(key) { Entry(key) } }
@@ -311,6 +318,7 @@ internal class LogSnapshotScan private constructor(
                     lastScannedTime = if (from in 1..lines.size) lines[from - 1].dateAndTime else -1L,
                     firstId = firstId,
                     firstTime = if (lines.isEmpty()) -1L else lines.first().dateAndTime,
+                    detail = detail,
                 )
 
                 val complete = extend(fresh, lines, spec, floorTime)
@@ -447,15 +455,19 @@ internal class LogSnapshotScan private constructor(
 
                 prefix.levelCounts[line.level.ordinal]++
 
-                if (line.tag.isNotEmpty()) prefix.tags.merge(line.tag, 1) { a, b -> a + b }
+                // The timeline never reads the histograms or the error sample: skip the two
+                // map merges (plus Integer boxing) per matched line it would throw away
+                if (prefix.detail == ScanDetail.FULL) {
+                    if (line.tag.isNotEmpty()) prefix.tags.merge(line.tag, 1) { a, b -> a + b }
 
-                val packageName = line.packageName
-                if (!packageName.isNullOrEmpty()) prefix.packages.merge(packageName, 1) { a, b -> a + b }
+                    val packageName = line.packageName
+                    if (!packageName.isNullOrEmpty()) prefix.packages.merge(packageName, 1) { a, b -> a + b }
 
-                if (line.level.isProblem()) {
-                    prefix.errors.addLast(line)
+                    if (line.level.isProblem()) {
+                        prefix.errors.addLast(line)
 
-                    if (prefix.errors.size > MAX_ERROR_LINES) prefix.errors.removeFirst()
+                        if (prefix.errors.size > MAX_ERROR_LINES) prefix.errors.removeFirst()
+                    }
                 }
             }
 
@@ -495,6 +507,18 @@ internal class LogSnapshotScan private constructor(
             truncated = truncated,
         )
     }
+}
+
+/**
+ * Which aggregates a scan computes.
+ *
+ * `log_timeline` only reads `times` / `levels` / `ids`; it used to pay two
+ * `ConcurrentHashMap.merge` calls plus Integer boxing per matched line (up to 131k matches)
+ * for the tag/package histograms and error sample it never looks at.
+ */
+internal enum class ScanDetail {
+    FULL,
+    TIME_ONLY,
 }
 
 /** Levels that deserve to be surfaced by default: errors and fatals. */

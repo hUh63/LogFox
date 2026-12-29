@@ -191,6 +191,24 @@ pub fn matches_units(handle: u64, units: &[u16]) -> Option<Outcome> {
     RUNNER.with(|runner| Some(runner.borrow_mut().execute(&compiled, units)))
 }
 
+/// Indices of the `\n`-separated lines of `units` that carry a credential, as judged by
+/// [`secret::contains_secret`].
+///
+/// The "only secrets" line filter used to call `nativeContainsSecret` once per buffered line:
+/// one JNI round trip plus one UTF-16 copy per row. Scanning a joined chunk here turns that
+/// into one call per chunk with the exact same per-line verdict.
+pub fn scan_secret_lines(units: &[u16]) -> Vec<u32> {
+    let mut matched = Vec::new();
+
+    for (index, line) in logline::lines_keep_trailing(units).enumerate() {
+        if secret::contains_secret(line) {
+            matched.push(index as u32);
+        }
+    }
+
+    matched
+}
+
 /// Scans every `\n`-separated line of `text`; `None` when the handle is unknown.
 ///
 /// The line split is `logline::split` (a trailing newline produces no extra line), which is what
@@ -663,6 +681,59 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeCon
     })
 }
 
+/// `LogFoxNative.nativeScanSecrets(text: String): IntArray?`
+///
+/// Indices of the lines of `text` (split like a Kotlin list joined with '\n', see
+/// [`logline::lines_keep_trailing`]) that carry a credential, packed as `[count, ...indices]`
+/// like [`nativeScanContains`]; null when the string cannot be read (the caller falls back to
+/// the per-line entry point).
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeScanSecrets<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+) -> jintArray {
+    guarded(std::ptr::null_mut(), || {
+        MATCHED.with(|matched_cell| {
+            let mut matched = matched_cell.borrow_mut();
+            matched.clear();
+            // Slot 0 is the count placeholder, filled in below: no O(n) insert(0)
+            matched.push(0);
+
+            let readable = UNITS.with(|units| {
+                let mut units = units.borrow_mut();
+
+                if !read_utf16(&mut env, &text, &mut units) {
+                    return false;
+                }
+
+                for (index, line) in logline::lines_keep_trailing(&units).enumerate() {
+                    if secret::contains_secret(line) {
+                        matched.push(index as jint);
+                    }
+                }
+
+                release_large(&mut units, PINNED_UNITS);
+
+                true
+            });
+
+            if !readable {
+                release_large(&mut matched, PINNED_RECORDS);
+                return std::ptr::null_mut();
+            }
+
+            matched[0] = (matched.len() - 1) as jint;
+
+            let array = new_int_array(&mut env, &matched);
+
+            release_large(&mut matched, PINNED_RECORDS);
+
+            array
+        })
+    })
+}
+
 /// Reads the JNI string and parses its lines into `out`; false when it cannot be read.
 fn fill_records(env: &mut JNIEnv, text: &JString, out: &mut Vec<i64>) -> bool {
     UNITS.with(|units| {
@@ -804,6 +875,78 @@ mod secret_bench_tests {
     use crate::regex::to_units;
     use crate::secret::contains_secret;
     use std::time::Instant;
+
+    #[test]
+    fn batched_secret_scan_matches_a_per_line_scan() {
+        use crate::logline::lines_keep_trailing;
+        use crate::scan_secret_lines;
+
+        let lines = [
+            "plain line without anything special at all",
+            "I have token=abcd1234efgh in this line",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij",
+            "password: hunter2hunter2",
+            "",
+            "checksum a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2",
+            "short",
+        ];
+
+        let joined = lines.join("\n");
+        let units = to_units(&joined);
+
+        let expected: Vec<u32> = lines_keep_trailing(&units)
+            .enumerate()
+            .filter(|(_, line)| contains_secret(line))
+            .map(|(index, _)| index as u32)
+            .collect();
+
+        assert_eq!(scan_secret_lines(&units), expected);
+        assert!(expected.len() >= 2);
+
+        // A trailing empty line must not shift the indices of the lines before it
+        let trailing = to_units("token=abcd1234efgh\n");
+        assert_eq!(scan_secret_lines(&trailing), vec![0]);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_scan_secrets() {
+        use crate::scan_secret_lines;
+
+        let lines: Vec<String> = (0..60_000)
+            .map(|i| {
+                format!(
+                    "12-28 07:00:{:02}.{:03}  1000  2000 {} Tag{}: payload value={} session={}",
+                    i % 60,
+                    i % 1000,
+                    i % 100,
+                    i % 50,
+                    i,
+                    if i % 97 == 0 { "token=abcd1234efgh" } else { "ok" }
+                )
+            })
+            .collect();
+        let joined = lines.join("\n");
+        let units = to_units(&joined);
+
+        let rounds: u32 = 5;
+
+        let start = Instant::now();
+        let mut matched = 0usize;
+        for _ in 0..rounds {
+            matched = scan_secret_lines(&units).len();
+        }
+        let elapsed = start.elapsed() / rounds;
+
+        println!(
+            "BENCH scan_secrets ns_per_line={:.1} lines={} matched={}",
+            elapsed.as_nanos() as f64 / lines.len() as f64,
+            lines.len(),
+            matched
+        );
+
+        assert!(matched > 0);
+    }
 
     #[test]
     #[ignore]

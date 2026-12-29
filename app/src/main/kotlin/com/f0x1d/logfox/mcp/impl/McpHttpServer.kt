@@ -2797,11 +2797,17 @@ internal class McpHttpServer(
                     // follows the spec answers a new connection with Last-Event-ID: <that id>
                     // and only gets what it has not seen yet. The id is the log line id, so it
                     // is meaningful across reconnects and needs no separate sequence counter.
-                    writer.write(EVENT_MESSAGE_ID_PREFIX_TEXT)
-                    writer.write(line.id.toString())
-                    writer.write(EVENT_DATA_PREFIX_TEXT)
+                    //
+                    // The whole frame is assembled in the reused builder and written in one call:
+                    // the previous code allocated a String for the id and made five writer calls
+                    // (each a lock + bounds check) for every log line.
+                    eventBuilder.setLength(0)
+                    eventBuilder.append(EVENT_MESSAGE_ID_PREFIX_TEXT)
+                    eventBuilder.append(line.id)
+                    eventBuilder.append(EVENT_DATA_PREFIX_TEXT)
+                    McpLogLine.appendJson(eventBuilder, line)
+                    eventBuilder.append(SSE_END_TEXT)
                     writer.append(eventBuilder)
-                    writer.write(SSE_END_TEXT)
 
                     pendingEvents++
 

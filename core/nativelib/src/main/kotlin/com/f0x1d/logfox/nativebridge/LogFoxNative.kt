@@ -122,6 +122,9 @@ object LogFoxNative {
     /** 1 = contains a secret, 0 = no, -1 = could not read the string (fall back). */
     private external fun nativeContainsSecret(text: String): Int
 
+    /** `[count, ...matchedLineIndices]` of the lines of `text` with a secret, or null. */
+    private external fun nativeScanSecrets(text: String): IntArray?
+
     // ---- high level ------------------------------------------------------------------------
 
     /** Number of `long`s one parsed line occupies in the array [nativeParseLines] returns. */
@@ -196,6 +199,30 @@ object LogFoxNative {
         } catch (error: Throwable) {
             null
         }
+    }
+
+    /**
+     * Indices of the lines of [text] that carry a credential (JWT, labelled secret, 32..128 hex
+     * digest, 40+ base64 blob), in one native call, with the same verdict as [containsSecret].
+     *
+     * The line split matches [scanLines]. Returns null when the engine is unavailable, the text
+     * is too short or the call failed: the caller keeps its per-line loop and the answer is the
+     * same.
+     */
+    fun scanSecretLines(text: String): IntArray? {
+        if (!available || text.length < 16) return null
+
+        val packed = try {
+            nativeScanSecrets(text)
+        } catch (error: Throwable) {
+            null
+        } ?: return null
+
+        if (packed.isEmpty()) return null
+
+        val count = packed[0].coerceAtLeast(0).coerceAtMost(packed.size - 1)
+
+        return if (count == 0) IntArray(0) else packed.copyOfRange(1, 1 + count)
     }
 
     /** `containsMatchIn` for one text, with the budget reported instead of waited out. */

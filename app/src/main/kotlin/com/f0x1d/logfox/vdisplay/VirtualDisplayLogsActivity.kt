@@ -101,33 +101,42 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     /** Set when lines arrived while a render was in flight, so that render must run once more. */
     private var renderDirty = false
     private var lastRenderAt = 0L
-    private var lastStatusText: String? = null
 
     /** True only after this instance reported the log window as visible to the use case. */
     private var reportedVisible = false
 
-    // Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter).
-    // @Volatile: the filtering runs on Dispatchers.Default (renderAsync) while these are written
-    // from the main thread, so the worker has to see the current filter.
-    @Volatile
-    private var levelFilter: Set<LogLevel> = emptySet()
-
-    @Volatile
-    private var query: String? = null
-
-    @Volatile
-    private var caseSensitive = true
-
     /**
-     * The user filters enabled in the app. The window used to ignore them, so lines the list
-     * hides (excluded tags/packages, include-only filters) still scrolled by on the display.
-     * Compiled once per change, not per line.
+     * One immutable snapshot of every filter input, published with a single write.
+     *
+     * These inputs used to live in five independent @Volatile fields written one after the
+     * other from the main thread: a render starting in the middle of a filter change saw the
+     * new level set with the old query - or a non-empty user filter list with the matcher not
+     * assigned yet, which blanked the window for a frame.
+     *
+     * Mirrors the main screen at the moment the display was started (see VirtualDisplayFilter).
+     * The user filters are the ones enabled in the app (the window used to ignore them), compiled
+     * once per change, not per line.
      */
-    @Volatile
-    private var enabledFilters: List<UserFilter> = emptyList()
+    private data class FilterSnapshot(
+        val levels: Set<LogLevel> = emptySet(),
+        val query: String? = null,
+        val caseSensitive: Boolean = true,
+        val userFilters: List<UserFilter> = emptyList(),
+        val matcher: LogFilterMatcher? = null,
+    ) {
+        val isEmpty: Boolean
+            get() = levels.isEmpty() && query == null && userFilters.isEmpty()
 
+    }
+
+    // @Volatile: written from the main thread, read by renders on Dispatchers.Default
     @Volatile
-    private var filterMatcher: LogFilterMatcher? = null
+    private var filter = FilterSnapshot()
+
+    /** Status line cache: rebuilt only when the count, filter or recording flag changed. */
+    private var lastStatusCount = -1
+    private var lastStatusFilter: FilterSnapshot? = null
+    private var lastStatusRecording = false
 
     /** Whether the display's own log recording is running, mirrored into the window's status line. */
     private var recordingActive = false
@@ -307,8 +316,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                         true
                     }
                     .collect { filters ->
-                        enabledFilters = filters
-                        filterMatcher = filters.compileMatcher()
+                        filter = filter.copy(userFilters = filters, matcher = filters.compileMatcher())
 
                         if (latestLines.isNotEmpty()) scheduleRender(latestLines)
                     }
@@ -350,7 +358,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
                         if (active != recordingActive) {
                             recordingActive = active
-                            statusView.text = describeFilter(linesAdapter.itemCount)
+                            lastStatusCount = linesAdapter.itemCount
+                            lastStatusFilter = filter
+                            lastStatusRecording = active
+                            statusView.text = describeFilter(linesAdapter.itemCount, filter)
                         }
                     }
             }
@@ -424,7 +435,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         // writing "0 lines" here made the window claim an empty filter for a whole throttle
         // window even though the new filter matched plenty. Forgetting the cached text makes
         // the next render set it again.
-        lastStatusText = ""
+        lastStatusCount = -1
+        lastStatusFilter = null
+        lastStatusRecording = !recordingActive
 
         // Re-render with the new filter right away instead of waiting for the next log batch
         // (with logging paused the old subset stayed on screen)
@@ -432,15 +445,19 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     private fun readFilter(intent: Intent) {
-        levelFilter = intent
+        val levels = intent
             .getStringExtra(VirtualDisplayFilter.EXTRA_LEVELS)
             ?.split(',')
             ?.mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
             ?.toSet()
             ?: emptySet()
 
-        query = intent.getStringExtra(VirtualDisplayFilter.EXTRA_QUERY)?.takeIf { it.isNotEmpty() }
-        caseSensitive = intent.getBooleanExtra(VirtualDisplayFilter.EXTRA_CASE_SENSITIVE, true)
+        // One write for all three inputs: a render can no longer see half of them
+        filter = filter.copy(
+            levels = levels,
+            query = intent.getStringExtra(VirtualDisplayFilter.EXTRA_QUERY)?.takeIf { it.isNotEmpty() },
+            caseSensitive = intent.getBooleanExtra(VirtualDisplayFilter.EXTRA_CASE_SENSITIVE, true),
+        )
     }
 
     private fun scheduleRender(lines: List<LogLine>) {
@@ -508,11 +525,18 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
             val result = linesAdapter.submit(visible)
 
-            // renderAsync() runs ~5x/s: setting the same text still triggers a measure/layout pass
-            val status = describeFilter(result.count)
-            if (status != lastStatusText) {
-                lastStatusText = status
-                statusView.text = status
+            // renderAsync() runs ~5x/s: rebuilding the status string (getString + entry filter +
+            // joinToString) and setting the same text both cost a measure/layout pass. Rebuild
+            // and set only when the count, the filter snapshot or the recording flag moved.
+            val snapshot = filter
+            if (result.count != lastStatusCount ||
+                snapshot !== lastStatusFilter ||
+                recordingActive != lastStatusRecording
+            ) {
+                lastStatusCount = result.count
+                lastStatusFilter = snapshot
+                lastStatusRecording = recordingActive
+                statusView.text = describeFilter(result.count, snapshot)
             }
 
             if (result.appended) {
@@ -534,72 +558,163 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     }
 
     /** The rows to show for [lines] under the current filter. */
-    private fun visibleLines(lines: List<LogLine>): List<LogLine> =
-        if (levelFilter.isEmpty() && query == null && enabledFilters.isEmpty()) {
-            if (lines.size > MAX_ROWS) lines.subList(lines.size - MAX_ROWS, lines.size) else lines
-        } else {
-            matchingTail(lines)
+    private fun visibleLines(lines: List<LogLine>): List<LogLine> {
+        val snapshot = filter
+
+        if (snapshot.isEmpty) {
+            resetMatchedCache()
+
+            return if (lines.size > MAX_ROWS) lines.subList(lines.size - MAX_ROWS, lines.size) else lines
         }
+
+        return matchingTail(lines, snapshot)
+    }
 
     /**
-     * The newest [MAX_ROWS] lines that pass the filter.
-     *
-     * Walked from the tail: a filter that matches a handful of lines costs a handful of
-     * predicate evaluations instead of a full pass over the buffer on every update.
+     * Matched lines of the current filter, oldest first, grown incrementally as the buffer
+     * appends. Only touched from renderAsync (one render at a time) on Dispatchers.Default.
      */
-    private fun matchingTail(lines: List<LogLine>): List<LogLine> {
-        val result = ArrayList<LogLine>(minOf(lines.size, MAX_ROWS))
+    private val matchedLines = ArrayDeque<LogLine>()
 
-        // A strict filter that matches almost nothing would otherwise walk the whole buffer
-        // (up to hundreds of thousands of lines) on the main thread on every render tick
-        val scanFloor = (lines.size - MAX_MATCH_SCAN_ROWS).coerceAtLeast(0)
+    /** Id of the newest line already merged into [matchedLines]; -1 = nothing merged yet. */
+    private var matchedUpToId = -1L
 
-        for (index in lines.lastIndex downTo scanFloor) {
-            val line = lines[index]
+    /**
+     * The very line object at [matchedUpToId]. Checked by identity on every pass: the buffer
+     * hands out immutable line instances, so a different object (or none) under that id means
+     * the buffer was cleared and restarted - a refill that quickly passes the old id would
+     * otherwise look like a continuation and the early lines would never be matched.
+     */
+    private var lastProcessedLine: LogLine? = null
 
-            if (!matches(line)) continue
+    /** The filter snapshot [matchedLines] was built for. */
+    private var matchedFilter: FilterSnapshot? = null
 
-            result.add(line)
+    private fun resetMatchedCache() {
+        matchedLines.clear()
+        matchedUpToId = -1L
+        lastProcessedLine = null
+        matchedFilter = null
+    }
 
-            if (result.size >= MAX_ROWS) break
+    /** First index whose line id is greater than [id] (ids ascend inside a buffer). */
+    private fun firstIndexAfterId(lines: List<LogLine>, id: Long): Int {
+        var low = 0
+        var high = lines.size
+
+        while (low < high) {
+            val mid = (low + high) ushr 1
+
+            if (lines[mid].id <= id) low = mid + 1 else high = mid
         }
 
-        result.reverse()
+        return low
+    }
+
+    /**
+     * The newest [MAX_ROWS] lines that pass [snapshot].
+     *
+     * The previous implementation walked the buffer from the tail on every render tick, i.e.
+     * up to [MAX_MATCH_SCAN_ROWS] predicate evaluations (each a query `contains` and possibly a
+     * user-filter match) five times a second while the display was open. New lines are now
+     * merged once as they arrive; the last line stays unconsumed because a multi-line stack
+     * trace replaces the tail line in place (same id, new content) and must be re-evaluated.
+     */
+    private fun matchingTail(lines: List<LogLine>, snapshot: FilterSnapshot): List<LogLine> {
+        val boundaryIndex = if (matchedUpToId < 0L) 0 else firstIndexAfterId(lines, matchedUpToId)
+        val boundaryValid = matchedUpToId < 0L ||
+            (boundaryIndex > 0 && lines[boundaryIndex - 1] === lastProcessedLine)
+
+        // A new filter, or a boundary line that is gone / a different instance (clear logs +
+        // restart, even a fast refill that passes the old id), starts over
+        if (matchedFilter !== snapshot || !boundaryValid) {
+            resetMatchedCache()
+            matchedFilter = snapshot
+        }
+
+        if (lines.isEmpty()) return emptyList()
+
+        // A strict filter that matches almost nothing would otherwise walk the whole buffer
+        // (up to hundreds of thousands of lines): only the newest MAX_MATCH_SCAN_ROWS count
+        val scanFloor = (lines.size - MAX_MATCH_SCAN_ROWS).coerceAtLeast(0)
+
+        var index = if (matchedUpToId < 0L) 0 else firstIndexAfterId(lines, matchedUpToId)
+
+        if (index < scanFloor) index = scanFloor
+
+        val stableEnd = lines.size - 1
+
+        while (index < stableEnd) {
+            val line = lines[index]
+
+            if (matches(line, snapshot)) {
+                matchedLines.addLast(line)
+
+                if (matchedLines.size > MAX_ROWS) matchedLines.removeFirst()
+            }
+
+            matchedUpToId = line.id
+            lastProcessedLine = line
+            index++
+        }
+
+        // Lines evicted from the head - or that fell out of the scan window - can no longer be
+        // shown. Pruning only by scanFloor left matches of head-evicted lines in the cache
+        // forever while the buffer was smaller than the window.
+        var floorId = lines.first().id
+
+        if (scanFloor > 0 && lines[scanFloor].id > floorId) floorId = lines[scanFloor].id
+
+        while (matchedLines.isNotEmpty() && matchedLines.first().id < floorId) matchedLines.removeFirst()
+
+        val tailLine = lines.last()
+        val tailMatches = matches(tailLine, snapshot)
+
+        val total = matchedLines.size + if (tailMatches) 1 else 0
+        val skip = (total - MAX_ROWS).coerceAtLeast(0)
+
+        val result = ArrayList<LogLine>(minOf(total, MAX_ROWS))
+
+        if (skip < matchedLines.size) {
+            for (position in skip until matchedLines.size) result.add(matchedLines[position])
+        }
+
+        if (tailMatches && result.size < MAX_ROWS) result.add(tailLine)
 
         return result
     }
 
-    private fun matches(line: LogLine): Boolean {
-        if (levelFilter.isNotEmpty() && line.level !in levelFilter) return false
+    private fun matches(line: LogLine, snapshot: FilterSnapshot): Boolean {
+        if (snapshot.levels.isNotEmpty() && line.level !in snapshot.levels) return false
 
-        if (enabledFilters.isNotEmpty() && filterMatcher?.matches(line) != true) return false
+        if (snapshot.userFilters.isNotEmpty() && snapshot.matcher?.matches(line) != true) return false
 
-        val query = query ?: return true
-        val ignoreCase = !caseSensitive
+        val query = snapshot.query ?: return true
+        val ignoreCase = !snapshot.caseSensitive
 
         return line.tag.contains(query, ignoreCase = ignoreCase) ||
             line.content.contains(query, ignoreCase = ignoreCase)
     }
 
-    private fun describeFilter(count: Int): String = buildString {
+    private fun describeFilter(count: Int, snapshot: FilterSnapshot): String = buildString {
         append(getString(Strings.lines_count, count))
 
-        if (levelFilter.isNotEmpty()) {
+        if (snapshot.levels.isNotEmpty()) {
             append(" · ")
             append(
                 LogLevel.entries
-                    .filter { it in levelFilter }
+                    .filter { it in snapshot.levels }
                     .joinToString(",") { it.letter },
             )
         }
 
-        query?.let { append(" · ").append('"').append(it).append('"') }
+        snapshot.query?.let { append(" · ").append('"').append(it).append('"') }
 
         // The window can hide most of the buffer (excluded tags/packages, include-only filters)
         // without saying so; a filtered view with no indication looks like "logcat stopped".
-        if (enabledFilters.isNotEmpty()) {
+        if (snapshot.userFilters.isNotEmpty()) {
             append(" · ")
-            append(getString(Strings.virtual_display_logs_filters_count, enabledFilters.size))
+            append(getString(Strings.virtual_display_logs_filters_count, snapshot.userFilters.size))
         }
 
         if (recordingActive) append(" · ● REC")

@@ -158,7 +158,7 @@ class LogTimelineTool(
     ): Timeline {
         // Shared with log_stats: the line predicate runs once, and the bucket pass below only
         // touches flat arrays instead of visiting every LogLine a second time
-        val scan = LogSnapshotScan.of(lines, start, spec, floorTime)
+        val scan = LogSnapshotScan.of(lines, start, spec, floorTime, detail = ScanDetail.TIME_ONLY)
 
         if (scan.matched == 0) return Timeline(0, 0, 0, 0, scan.scanned, emptyList())
 

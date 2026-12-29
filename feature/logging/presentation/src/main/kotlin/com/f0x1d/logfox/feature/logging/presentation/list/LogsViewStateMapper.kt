@@ -140,7 +140,17 @@ internal class LogsViewStateMapper @Inject constructor(
                 quickPackage == state.quickPackage &&
                 (levels === state.levelFilters || levels == state.levelFilters)
 
-        fun matches(logLine: LogLine): Boolean {
+        fun matches(logLine: LogLine): Boolean = matchesBatched(logLine, VERDICT_UNKNOWN, VERDICT_UNKNOWN)
+
+        /**
+         * [matches] with the batch verdicts already computed for this row: [queryVerdict] and
+         * [secretVerdict] are `1` (matched), `0` (rejected) or `-1` (unknown, evaluate here).
+         *
+         * The checks run in the same cheap-to-expensive order as before; a batched verdict
+         * replaces exactly the work it covers, so a row answered by the batch scan never enters
+         * the per-line regex path.
+         */
+        fun matchesBatched(logLine: LogLine, queryVerdict: Int, secretVerdict: Int): Boolean {
             // Cheap exact-value quick filters come first: a "only this tag / PID / package"
             // gesture rejects almost the entire buffer before any regex is touched.
             if (quickTag != null && logLine.tag != quickTag) return false
@@ -155,12 +165,31 @@ internal class LogsViewStateMapper @Inject constructor(
             // crashOnly / secretsOnly run up to four regexes; user filters and the query are last.
             if (crashOnly && !LogCrashFocus.matches(logLine)) return false
 
-            if (secretsOnly && !LogSecretFocus.matches(logLine)) return false
+            if (secretsOnly) {
+                val secretMatched = when (secretVerdict) {
+                    VERDICT_MATCHED -> true
+                    VERDICT_REJECTED -> false
+                    else -> LogSecretFocus.matches(logLine)
+                }
+
+                if (!secretMatched) return false
+            }
 
             if (!matcher.matches(logLine)) return false
 
-            return compiledQuery.matches(logLine)
+            return when (queryVerdict) {
+                VERDICT_MATCHED -> true
+                VERDICT_REJECTED -> false
+                else -> compiledQuery.matches(logLine)
+            }
         }
+
+        /** Batch verdicts of the query predicate for [lines], or null when not batched. */
+        fun batchQueryMatches(lines: List<LogLine>): ByteArray? = compiledQuery.batchMatches(lines)
+
+        /** Batch verdicts of the secrets-only predicate for [lines], or null when not batched. */
+        fun batchSecretMatches(lines: List<LogLine>): ByteArray? =
+            if (secretsOnly) LogSecretFocus.batchMatches(lines) else null
 
         /**
          * The rendered line with this visibility's query highlighted, or [displayText] itself
@@ -224,6 +253,10 @@ internal class LogsViewStateMapper @Inject constructor(
         }
 
         companion object {
+            const val VERDICT_MATCHED = 1
+            const val VERDICT_REJECTED = 0
+            const val VERDICT_UNKNOWN = -1
+
             fun create(state: LogsState) = Visibility(
                 filters = state.filters,
                 query = state.query,
@@ -428,8 +461,18 @@ internal class LogsViewStateMapper @Inject constructor(
         // right here (kept rows by applyDelta's onKept, new rows in this loop).
         val countMappedHere = sameFlags || !incremental
 
-        for (line in lines) {
-            if (!currentVisibility.matches(line)) continue
+        // Regex query and secrets-only verdicts computed per chunk in one native call each
+        // instead of one (two, for regex) JNI round trips per line; null keeps the per-line path
+        val queryBatch = currentVisibility.batchQueryMatches(lines)
+        val secretBatch = currentVisibility.batchSecretMatches(lines)
+
+        for (index in lines.indices) {
+            val line = lines[index]
+
+            val queryVerdict = queryBatch?.get(index)?.toInt() ?: Visibility.VERDICT_UNKNOWN
+            val secretVerdict = secretBatch?.get(index)?.toInt() ?: Visibility.VERDICT_UNKNOWN
+
+            if (!currentVisibility.matchesBatched(line, queryVerdict, secretVerdict)) continue
 
             val item = mapLine(line, state, currentVisibility, formatKey, cacheFloor)
 

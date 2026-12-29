@@ -575,7 +575,9 @@ class ExportLogsTool(
 
             if (builder.isNotEmpty()) {
                 val chunk = builder.toString()
-                val chunkBytes = chunk.toByteArray(Charsets.UTF_8).size + newlineBytes
+                // Counted in place instead of chunk.toByteArray(Charsets.UTF_8).size: that
+                // allocated a full byte[] per exported row only to read its length and drop it
+                val chunkBytes = utf8Length(chunk) + newlineBytes
                 estimatedBytes += chunkBytes
                 lastChunkBytes = chunkBytes.toLong()
                 writer.write(chunk)
@@ -587,6 +589,38 @@ class ExportLogsTool(
         }
 
         return WriteOutcome(written, scanned, truncated, lastId)
+    }
+
+    /**
+     * UTF-8 encoded length of [text], counted without allocating the encoded bytes.
+     *
+     * A lone surrogate is counted as 3 bytes while the encoder would write a 1-byte
+     * replacement character: over-counting keeps the file size estimate a safe upper bound.
+     */
+    private fun utf8Length(text: CharSequence): Int {
+        var bytes = 0
+        var index = 0
+        val length = text.length
+
+        while (index < length) {
+            val char = text[index]
+
+            when {
+                char.code < 0x80 -> bytes += 1
+                char.code < 0x800 -> bytes += 2
+                char.isHighSurrogate() &&
+                    index + 1 < length &&
+                    text[index + 1].isLowSurrogate() -> {
+                    bytes += 4
+                    index++
+                }
+                else -> bytes += 3
+            }
+
+            index++
+        }
+
+        return bytes
     }
 
     /** ISO-8601 with milliseconds and offset, exactly like the app's CSV/JSON export. */

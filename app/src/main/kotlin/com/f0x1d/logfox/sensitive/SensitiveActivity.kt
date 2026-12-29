@@ -62,6 +62,15 @@ class SensitiveActivity : AppCompatActivity() {
             insets
         }
 
+        // The chip group restores its own checked chip across a re-creation (rotation, night
+        // mode), but this field is a plain Activity field: without restoring it too the chip
+        // said "JWT" while the list showed everything, and tapping the already-checked All chip
+        // did nothing (the fix LinksActivity already carries)
+        val restoredGroup = savedInstanceState?.getString(KEY_GROUP)?.let { name ->
+            SensitiveGroup.entries.firstOrNull { it.name == name }
+        }
+        selectedGroup = restoredGroup
+
         binding.sensToolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
         binding.sensList.layoutManager = LinearLayoutManager(this)
@@ -81,6 +90,17 @@ class SensitiveActivity : AppCompatActivity() {
             }
 
             render()
+        }
+
+        if (restoredGroup != null) {
+            val chip = when (restoredGroup) {
+                SensitiveGroup.JWT -> binding.sensChipJwt
+                SensitiveGroup.SECRET -> binding.sensChipSecret
+                SensitiveGroup.HASH -> binding.sensChipHash
+                SensitiveGroup.ALGORITHM -> binding.sensChipAlgorithm
+            }
+
+            chip.isChecked = true
         }
 
         // No logcat of its own: this starts following the buffer the app already collects.
@@ -157,16 +177,33 @@ class SensitiveActivity : AppCompatActivity() {
     }
 
     private fun copy(text: String) {
-        val clipboard = runCatching {
-            getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        }.getOrNull()
+        // A 4 KB value is far below the binder transaction limit, but the clipboard is a system
+        // service: a refusal must not crash the screen - and must not claim "copied" either
+        // (this panel exists to get the token out of the log, a false success misleads)
+        val copied = runCatching {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return@runCatching false
 
-        if (clipboard != null) {
-            // A 4 KB value is far below the binder transaction limit, but the clipboard is a
-            // system service: a refusal must not crash the screen
-            runCatching { clipboard.setPrimaryClip(ClipData.newPlainText("LogFox", text)) }
-        }
+            clipboard.setPrimaryClip(ClipData.newPlainText("LogFox", text))
+        }.getOrDefault(false)
 
-        toast(Strings.sensitive_copied)
+        toast(
+            if (copied) {
+                getString(Strings.sensitive_copied)
+            } else {
+                getString(Strings.error, "clipboard")
+            },
+        )
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+
+        outState.putString(KEY_GROUP, selectedGroup?.name)
+    }
+
+    private companion object {
+        /** [selectedGroup] across a re-created activity (see onCreate). */
+        private const val KEY_GROUP = "logfox_sensitive_group"
     }
 }
