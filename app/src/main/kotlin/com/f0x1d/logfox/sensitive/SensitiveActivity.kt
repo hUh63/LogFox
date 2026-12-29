@@ -185,6 +185,7 @@ class SensitiveActivity : AppCompatActivity() {
                 ?: return@runCatching false
 
             clipboard.setPrimaryClip(ClipData.newPlainText("LogFox", text))
+            true
         }.getOrDefault(false)
 
         toast(

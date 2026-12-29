@@ -392,7 +392,7 @@ internal class PreferencesServiceFragment :
                     lanAddressCache = resolved
                     lanAddressFetchedAt = System.currentTimeMillis()
 
-                    if (view?.isAdded == true) refreshMcpPreferences()
+                    if (view != null) refreshMcpPreferences()
                 } finally {
                     lanAddressFetching = false
                 }
@@ -482,6 +482,7 @@ internal class PreferencesServiceFragment :
                 ?: return@runCatching false
 
             clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(Strings.mcp_access_token), value))
+            true
         }.getOrDefault(false)
 
         context.toast(
