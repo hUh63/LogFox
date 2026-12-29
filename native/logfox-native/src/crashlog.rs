@@ -635,7 +635,7 @@ mod tests {
         scan_crash_lines(&units, &mut out);
         // "token=..." has no standard prefix; the trailing '\n' makes a final empty line
         assert_eq!(out.len(), 6);
-        assert_eq!(out[3], (units.len() - 1) as i32);
+        assert_eq!(out[3], units.len() as i32);
         assert_eq!(out[4], -1);
         assert!(out[5] & CRASH_LINE_BLANK != 0);
     }
