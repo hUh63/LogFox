@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="virtual_display_record_playback_busy">正在回放：回放結束前無法錄製</string>
+    <string name="virtual_display_stop_timed_out">停止尚未完成：另一個啟動或停止仍在佔用顯示器</string>
+    <string name="virtual_display_stop_handed_off">虛擬螢幕已停止（進行中的啟動已中止）</string>
+</resources>

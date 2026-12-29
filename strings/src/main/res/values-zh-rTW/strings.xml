@@ -206,6 +206,7 @@
     <string name="refresh">重新整理</string>
     <string name="auto_refresh">自動重新整理（30 秒）</string>
     <string name="dmesg_no_matches">目前篩選條件下沒有內容</string>
+    <string name="dmesg_shell_restricted">Android 10 起 SELinux 禁止 shell（uid 2000）讀取核心日誌，而 Shizuku 與無線 ADB 也是這個 uid，所以即使已授權 Shizuku 也讀不到，需要 Root 權限。</string>
     <string name="dmesg_permission_denied">核心日誌需要 root 或 Shizuku 權限才能讀取。請在「設定 → 終端機」切換後端後重新整理。</string>
     <string name="dmesg_empty">核心日誌為空（dmesg 沒有任何輸出）</string>
     <string name="dmesg_failed">無法讀取核心日誌（dmesg：%1$s）。核心日誌通常需要 Root 或 Shizuku 權限，請在「設定 → 終端機」切換後端後重新整理。</string>
@@ -233,11 +234,11 @@
     <string name="virtual_display_stopped">虛擬螢幕已停止</string>
     <string name="virtual_display_shizuku_unavailable">虛擬螢幕需要 Shizuku 的 shell 權限。請安裝 Shizuku 並授權 LogFox 後重試。</string>
     <string name="virtual_display_failed">虛擬螢幕啟動失敗：%1$s</string>
-    <string name="virtual_display_running">虛擬螢幕 %1$d（點擊預覽）</string>
+    <string name="virtual_display_running">虛擬螢幕（點擊預覽）</string>
     <string name="virtual_display_stop">停止虛擬螢幕</string>
     <string name="virtual_display_preview_loading">正在擷取…</string>
     <string name="virtual_display_preview_live">即時預覽 %1$d x %2$d</string>
-    <string name="virtual_display_preview_live_display">即時預覽 %1$d x %2$d · 虛擬螢幕 %3$d</string>
+    <string name="virtual_display_preview_live_display">即時預覽 %1$d x %2$d · 虛擬螢幕</string>
     <string name="virtual_display_preview_failed">預覽無法使用（擷取失敗）</string>
     <string name="virtual_display_actions_hint">動作腳本：tap X Y / swipe X1 Y1 X2 Y2 / key BACK / text hello / start 套件/.Activity / wait 500</string>
     <string name="virtual_display_actions_run">執行動作</string>

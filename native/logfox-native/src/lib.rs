@@ -681,6 +681,51 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeCon
     })
 }
 
+/// `LogFoxNative.nativeScanCrashLines(text: String): IntArray?`
+///
+/// Single-pass crash dump annotation: `[lineStart, bodyStartRelative, flags]` per line (see
+/// `crashlog::scan_crash_lines`). Replaces the per-line `nativeStripPrefixBodyStart` call and
+/// the per-line regex prefix/frame attempts of `CrashLogAnalyzer`: one JNI call, one UTF-16 copy
+/// and one linear scan for the whole dump (up to 1 MB) instead of four passes of them.
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeScanCrashLines<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+) -> jintArray {
+    guarded(std::ptr::null_mut(), || {
+        MATCHED.with(|matched_cell| {
+            let mut matched = matched_cell.borrow_mut();
+            matched.clear();
+
+            let readable = UNITS.with(|units| {
+                let mut units = units.borrow_mut();
+
+                if !read_utf16(&mut env, &text, &mut units) {
+                    return false;
+                }
+
+                crashlog::scan_crash_lines(&units, &mut matched);
+
+                release_large(&mut units, PINNED_UNITS);
+
+                true
+            });
+
+            if !readable {
+                release_large(&mut matched, PINNED_RECORDS);
+                return std::ptr::null_mut();
+            }
+
+            let array = new_int_array(&mut env, &matched);
+
+            release_large(&mut matched, PINNED_RECORDS);
+
+            array
+        })
+    })
+}
+
 /// `LogFoxNative.nativeScanSecrets(text: String): IntArray?`
 ///
 /// Indices of the lines of `text` (split like a Kotlin list joined with '\n', see

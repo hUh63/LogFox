@@ -191,6 +191,21 @@ public class VdMain {
     static final Object FIFO_WRITE_LOCK = new Object();
     static volatile byte[] pendingFifoJpeg = null;
     static volatile long fifoWriteStartedAt = 0L;
+    /**
+     * Generation of the FIFO writer thread that is currently running, or -1 when none is.
+     *
+     * A writer thread can die without going through closeFifo(): an OutOfMemoryError while the
+     * grow-only frame buffer is allocated (that allocation was outside the try/catch), or any
+     * Error escaping the loop. The encoder kept publishing to pendingFifoJpeg because fifoOut
+     * was still set, and the scaler's back-pressure gate (pendingFifoJpeg != null) then stayed
+     * true forever - no frame was ever enqueued again and fifoWriteStalled() (which needs a
+     * non-zero fifoWriteStartedAt) could not see it. The stream showed exactly one frame and
+     * froze until the marker was removed (activity stopped) and the FIFO torn down.
+     *
+     * streamLoop() now also drops the FIFO when a frame is pending and the live generation has
+     * no running writer, so a dead writer can only cost one reconnect.
+     */
+    static volatile int fifoWriterRunningGen = -1;
     static final java.util.concurrent.atomic.AtomicInteger fifoWriterGen =
             new java.util.concurrent.atomic.AtomicInteger(0);
     static final long FIFO_STALL_MS = 2_000L;
@@ -840,7 +855,21 @@ public class VdMain {
     static void startFifoWriterThread(final int gen, final FdOutputStream myOut) {
         Thread w = new Thread(new Runnable() {
             public void run() {
-                fifoWriterLoop(gen, myOut);
+                fifoWriterRunningGen = gen;
+                try {
+                    fifoWriterLoop(gen, myOut);
+                } catch (Throwable t) {
+                    // An Error (OOM allocating the frame buffer, ...) must tear the FIFO down:
+                    // the reader sees EOF and reconnects, instead of a dead writer leaving
+                    // pendingFifoJpeg queued forever and the scaler permanently back-pressured
+                    System.out.println("FIFO_WRITER_FAIL " + t);
+                    try {
+                        closeFifoIfCurrent(myOut, gen);
+                    } catch (Throwable ignored) {
+                    }
+                } finally {
+                    if (fifoWriterRunningGen == gen) fifoWriterRunningGen = -1;
+                }
             }
         }, "fifowrite");
         w.setDaemon(true);
@@ -853,6 +882,7 @@ public class VdMain {
         byte[] frameBuf = null;
 
         while (gen == fifoWriterGen.get() && fifoOut == myOut && !myOut.isClosed()) {
+          try {
             byte[] jpeg;
             synchronized (FIFO_WRITE_LOCK) {
                 if (pendingFifoJpeg == null) {
@@ -898,6 +928,14 @@ public class VdMain {
                 closeFifoIfCurrent(myOut, gen);
                 return;
             }
+          } catch (Throwable t) {
+            // Allocation failure (frameBuf) or any Error escaping the per-frame write try:
+            // same teardown, so no pending frame can be left without a writer
+            System.out.println("FIFO_WRITER_FAIL " + t);
+            fifoWriteStartedAt = 0L;
+            closeFifoIfCurrent(myOut, gen);
+            return;
+          }
         }
     }
 
@@ -1077,10 +1115,14 @@ public class VdMain {
                     ensureFifoOpened();
                     Thread.sleep(50);
                     continue;
-                } else if (fifoWriteStalled(SystemClock.uptimeMillis())) {
-                    // Reader stopped draining: drop the wedged FIFO instead of letting a full
-                    // pipe freeze the frame pipeline (the next iteration re-opens it while a
-                    // preview is still attached)
+                } else if (fifoWriteStalled(SystemClock.uptimeMillis())
+                        || (pendingFifoJpeg != null
+                            && fifoWriterRunningGen != fifoWriterGen.get())) {
+                    // Reader stopped draining, or the writer thread for this generation is
+                    // gone while a frame is still queued: drop the wedged FIFO instead of
+                    // letting the back-pressure gate freeze the frame pipeline. The next
+                    // iteration re-opens it (and starts a fresh writer) while a preview is
+                    // still attached.
                     closeFifo();
                     System.out.println("STREAM_STALL drop fifo");
                 }

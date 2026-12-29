@@ -98,6 +98,9 @@ class AdbSetupActivity : AppCompatActivity() {
     @Inject
     lateinit var setSelectedTerminalTypeUseCase: SetSelectedTerminalTypeUseCase
 
+    @Inject
+    lateinit var loggingServiceDelegate: com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
+
     private lateinit var binding: ActivityAdbSetupBinding
 
     private val stepAdapter = AdbStepAdapter()
@@ -125,6 +128,9 @@ class AdbSetupActivity : AppCompatActivity() {
     /** Address found on a previous run of the flow: re-running it does not have to scan again. */
     private var discoveredHost: String = ""
     private var discoveredPort: Int = 0
+
+    /** Set by startFlow(): the next runFlow() re-checks everything instead of the fast path. */
+    private var forceFullFlow: Boolean = false
 
     private var waitingForWireless = false
     private var waitingForPairing = false
@@ -268,6 +274,15 @@ class AdbSetupActivity : AppCompatActivity() {
     private fun notificationsEnabled(): Boolean =
         androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled()
 
+    override fun onResume() {
+        super.onResume()
+
+        // Coming back from the notification or another app: the status may have changed while
+        // the screen was stopped (collector restarted by repeatOnLifecycle replays the latest
+        // value, but a flag-dependent decision made on that replay must see the current flags)
+        onAdbStatus(adbConnectionController.status.value)
+    }
+
     override fun onPause() {
         saveSession()
         super.onPause()
@@ -399,22 +414,33 @@ class AdbSetupActivity : AppCompatActivity() {
     private fun onAdbStatus(status: AdbStatus) {
         updateHero(status)
 
-        if (!waitingForPairing) return
-
         val now = SystemClock.elapsedRealtime()
+
+        // The timeline is a pure function of the connection status: whether *this* screen is
+        // currently "waiting for pairing" must not gate it. The old early return dropped every
+        // status update that arrived while the flag was false - the usual case for a pairing
+        // completed from the notification (the 2 min pairing window was already closed, or the
+        // process had been restored) - so the page kept showing "waiting for pairing" while the
+        // device was already paired/connected.
+        val pairInProgress = stepIsRunning(AdbStepId.PAIR)
+        val anyInProgress = steps.any { it.status == AdbStepStatus.RUNNING }
 
         when {
             status.connected -> {
-                waitingForPairing = false
-                pairingRequestedAt = 0L
-                stopPairingScan()
-                resumeFlow()
+                if (waitingForPairing || pairingRequestedAt != 0L || anyInProgress || !allStepsCompleted()) {
+                    waitingForPairing = false
+                    pairingRequestedAt = 0L
+                    stopPairingScan()
+                    pairTimeoutJob?.cancel()
+                    pairTimeoutJob = null
+                    resumeFlow()
+                }
             }
 
             // pairingRequestedAt == 0 means the pairing was triggered from the manual card or
-            // the intent's code (not from the notification), so there is no timestamp to bound:
-            // requiring one left the PAIR step RUNNING forever in that case
-            status.paired && (pairingRequestedAt == 0L || now - pairingRequestedAt <= PAIR_WAIT_MS) -> {
+            // the intent's code (not from the notification), so there is no timestamp to bound
+            status.paired && (pairingRequestedAt == 0L || now - pairingRequestedAt <= PAIR_WAIT_MS) &&
+                (waitingForPairing || pairInProgress) -> {
                 waitingForPairing = false
                 pairingRequestedAt = 0L
                 stopPairingScan()
@@ -428,7 +454,8 @@ class AdbSetupActivity : AppCompatActivity() {
                 resumeFlow()
             }
 
-            status.lastError != null && status.lastError != pairingFailureShown -> {
+            status.lastError != null && status.lastError != pairingFailureShown &&
+                (waitingForPairing || pairInProgress) -> {
                 pairingFailureShown = status.lastError
                 waitingForPairing = false
                 setStep(
@@ -445,6 +472,12 @@ class AdbSetupActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun stepIsRunning(id: AdbStepId): Boolean =
+        steps.firstOrNull { it.id == id }?.status == AdbStepStatus.RUNNING
+
+    private fun allStepsCompleted(): Boolean =
+        steps.isNotEmpty() && steps.all { it.status == AdbStepStatus.COMPLETED }
 
     private fun updateHero(status: AdbStatus) {
         val title = when {
@@ -465,19 +498,36 @@ class AdbSetupActivity : AppCompatActivity() {
     }
 
     private fun startFlow() {
+        // A restart is a full reset: the old flow, any pending manual action, the pairing scan
+        // and the timeout watchdog are stopped, the address found by the previous run and the
+        // flags are cleared. Leaving discoveredHost/discoveredPort behind made the next run jump
+        // straight to CONNECT with the old endpoint, and the connected fast path turned the
+        // timeline green again within the same frame - the button looked like it did nothing.
         flowJob?.cancel()
         flowJob = null
+        actionJob?.cancel()
+        actionJob = null
+        scanJob?.cancel()
+        scanJob = null
+        pairTimeoutJob?.cancel()
+        pairTimeoutJob = null
 
         waitingForWireless = false
         waitingForPairing = false
         pairingRequestedAt = 0L
         pairingFailureShown = null
+        discoveredHost = ""
+        discoveredPort = 0
+        pendingAutoPair = false
+        forceFullFlow = true
 
         steps.clear()
         steps.addAll(initialSteps())
         stepAdapter.submit(steps)
 
         binding.adbSetupStart.setText(Strings.adb_setup_restart_flow)
+        binding.adbSetupHeroSubtitle.text = getString(Strings.adb_setup_hero_subtitle_idle)
+        setStatus(getString(Strings.adb_setup_status_idle))
 
         launchFlow()
     }
@@ -505,8 +555,12 @@ class AdbSetupActivity : AppCompatActivity() {
 
     private suspend fun runFlow() {
         // ── Fast path: the saved link already answers ───────────────────────────────────────
+        // A restart (startFlow) skips it so the timeline really replays from step 1
+        val forceFull = forceFullFlow
+        forceFullFlow = false
+
         val initialStatus = adbConnectionController.status.value
-        if (initialStatus.connected) {
+        if (!forceFull && initialStatus.connected) {
             val probe = adbConnectionController.probe()
 
             if (probe.isSuccess) {
@@ -665,6 +719,10 @@ class AdbSetupActivity : AppCompatActivity() {
             },
         )
 
+        // The status may already say "paired"/"connected" (the notification completed while this
+        // step was not yet running): recompute now that the step is on screen
+        onAdbStatus(adbConnectionController.status.value)
+
         if (pendingAutoPair) {
             pendingAutoPair = false
             // The pairing code arrived with the intent (or an earlier session): pair right away
@@ -743,6 +801,9 @@ class AdbSetupActivity : AppCompatActivity() {
         // collection, dumps, virtual display and MCP use ADB right away instead of silently
         // staying on the Default (unprivileged) backend until the user finds the picker.
         runCatching { setSelectedTerminalTypeUseCase(TerminalType.Adb) }
+        // The logging service only re-resolves its backend on a restart; switching the setting
+        // alone left a running collection on the old backend
+        runCatching { loggingServiceDelegate.restartLogging() }
 
         setStep(AdbStepId.WIRELESS, AdbStepStatus.COMPLETED, getString(Strings.adb_step_wireless_on))
         setStep(

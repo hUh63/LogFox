@@ -139,6 +139,17 @@ internal class LogsFragment :
     /** Last count rendered into the "N new lines" chip (-1 = nothing rendered yet). */
     private var lastNewLogsCount: Long = -1L
 
+    /**
+     * Id of the newest *rendered* row at the moment the list last followed the tail.
+     *
+     * The unread chip counts rows the list would actually show above this id. Counting the raw
+     * buffer counter instead (every appended line, visible or not) made the chip count up while
+     * a filter hid all new lines - with "only credentials & hashes" almost every line is
+     * filtered out, so the chip said "N new lines" forever and tapping it jumped to a tail that
+     * looked exactly like before: the newest matching line never appeared to change.
+     */
+    private var followedLastVisibleId: Long = -1L
+
     /** Inputs of the last rendered level-filter summary; see processQueryAndFilters. */
     private var lastSummaryLevels: Set<LogLevel>? = null
     private var lastSummaryCount: Int = -1
@@ -318,6 +329,7 @@ internal class LogsFragment :
         lastSummaryCount = -1
         lastNewLogsCount = -1L
         followedAppendedTotal = 0L
+        followedLastVisibleId = -1L
         followedSessionGeneration = viewModel.domainState.value.sessionGeneration
         lastSubtitleQuery = null
         lastSubtitleFilters = null
@@ -887,6 +899,32 @@ internal class LogsFragment :
         val domain = viewModel.domainState.value
         followedAppendedTotal = domain.appendedTotal
         followedSessionGeneration = domain.sessionGeneration
+
+        // Anchor the unread chip on the newest row that is actually rendered right now
+        followedLastVisibleId = if (adapter.itemCount > 0) {
+            adapter.currentList[adapter.itemCount - 1].logLineId
+        } else {
+            -1L
+        }
+    }
+
+    /**
+     * How many rendered rows are newer than [anchorId]: ids ascend in list order, so this is a
+     * binary search (rows are LogLineItems sorted by logLineId).
+     */
+    private fun countNewVisibleRows(rows: List<LogLineItem>, anchorId: Long): Long {
+        if (anchorId < 0L || rows.isEmpty()) return 0L
+
+        var low = 0
+        var high = rows.size
+
+        while (low < high) {
+            val middle = (low + high) ushr 1
+
+            if (rows[middle].logLineId <= anchorId) low = middle + 1 else high = middle
+        }
+
+        return (rows.size - low).toLong()
     }
 
     /**
@@ -1796,9 +1834,12 @@ internal class LogsFragment :
                     // Followed sample: everything appended so far has been seen
                     followedAppendedTotal = appendedTotal
                     followedSessionGeneration = sessionGeneration
+                    if (lastId >= 0L) followedLastVisibleId = lastId
                     updateNewLogsChip(0L)
                 } else {
-                    updateNewLogsChip(newLinesSinceFollowed(appendedTotal, sessionGeneration))
+                    // Only rows the list would actually show count: hidden lines (filters,
+                    // secrets-only, level chips) must not light the chip up for nothing
+                    updateNewLogsChip(countNewVisibleRows(items, followedLastVisibleId))
                 }
             } catch (throwable: Throwable) {
                 Log.w(LOGS_LOG_TAG, "unread counter update failed", throwable)

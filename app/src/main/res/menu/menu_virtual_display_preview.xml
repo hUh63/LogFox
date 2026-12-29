@@ -4,7 +4,7 @@
 
     <item
         android:id="@+id/action_restart"
-        android:icon="@drawable/ic_vd_bolt"
+        android:icon="@drawable/ic_vd_restart"
         android:title="@string/virtual_display_restart"
         app:showAsAction="always" />
 

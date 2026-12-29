@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="battery_optimization">電池最佳化</string>
+    <string name="battery_optimization_summary_ignored">已忽略 — LogFox 可在背景持續擷取日誌</string>
+    <string name="battery_optimization_summary_not_ignored">未忽略 — 系統可能在背景停止日誌擷取。點擊以允許</string>
+    <string name="battery_optimization_settings_unavailable">此裝置無法使用電池最佳化設定</string>
+</resources>

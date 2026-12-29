@@ -347,9 +347,17 @@ internal class AdbConnectionManager @Inject constructor(
                         // copy so a later loss of the primary file does not need a new pairing
                         AdbCertPersistence.backup(context, keyStoreFile())
 
-                        _status.value = _status.value.copy(
+                        // Keep the connect port only when it belongs to the same host: a port
+                        // from a previous pairing (another device / another Wi-Fi) made
+                        // isSupported() dial a wrong endpoint and hid the "not configured" state
+                        val previous = _status.value
+                        val sameHost = previous.host == trimmedHost
+
+                        _status.value = previous.copy(
                             host = trimmedHost,
+                            port = if (sameHost) previous.port else 0,
                             paired = true,
+                            connected = if (sameHost) previous.connected else false,
                             lastError = null,
                         )
 

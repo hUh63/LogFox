@@ -8,6 +8,7 @@ import com.f0x1d.logfox.feature.logging.api.exception.LogcatBufferFailure
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import com.f0x1d.logfox.feature.terminals.api.domain.ResolvePrivilegedTerminalUseCase
 import com.f0x1d.logfox.feature.terminals.api.model.TerminalResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -48,6 +49,7 @@ private fun Readback.detail(): String = errors.filter { it.isNotBlank() }.distin
 internal class SetLogcatBufferSizeUseCaseImpl @Inject constructor(
     private val getSelectedTerminalUseCase: GetSelectedTerminalUseCase,
     private val getLogcatBufferSizesUseCase: GetLogcatBufferSizesUseCase,
+    private val resolvePrivilegedTerminalUseCase: ResolvePrivilegedTerminalUseCase,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : SetLogcatBufferSizeUseCase {
 
@@ -60,7 +62,7 @@ internal class SetLogcatBufferSizeUseCaseImpl @Inject constructor(
         }
 
         runCatching {
-            val terminal = getSelectedTerminalUseCase()
+            val terminal = resolvePrivilegedTerminalUseCase.resolve(getSelectedTerminalUseCase())
             val before = getLogcatBufferSizesUseCase().getOrThrow()
 
             val requested = buffers.map { it.trim().lowercase() }

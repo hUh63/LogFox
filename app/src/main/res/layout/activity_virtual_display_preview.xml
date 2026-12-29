@@ -116,6 +116,7 @@
                 android:paddingBottom="4dp">
 
                 <ImageButton
+                    android:tint="?attr/colorControlNormal"
                     android:id="@+id/button_back_key"
                     android:layout_width="48dp"
                     android:layout_height="48dp"
@@ -124,6 +125,7 @@
                     android:src="@drawable/ic_arrow_back" />
 
                 <ImageButton
+                    android:tint="?attr/colorControlNormal"
                     android:id="@+id/button_home_key"
                     android:layout_width="48dp"
                     android:layout_height="48dp"
@@ -132,6 +134,7 @@
                     android:src="@drawable/ic_vd_home" />
 
                 <ImageButton
+                    android:tint="?attr/colorControlNormal"
                     android:id="@+id/button_recents_key"
                     android:layout_width="48dp"
                     android:layout_height="48dp"
@@ -140,6 +143,7 @@
                     android:src="@drawable/ic_vd_recents" />
 
                 <ImageButton
+                    android:tint="?attr/colorControlNormal"
                     android:id="@+id/button_apps"
                     android:layout_width="48dp"
                     android:layout_height="48dp"
@@ -148,6 +152,7 @@
                     android:src="@drawable/ic_vd_apps" />
 
                 <ImageButton
+                    android:tint="?attr/colorControlNormal"
                     android:id="@+id/button_fullscreen"
                     android:layout_width="48dp"
                     android:layout_height="48dp"

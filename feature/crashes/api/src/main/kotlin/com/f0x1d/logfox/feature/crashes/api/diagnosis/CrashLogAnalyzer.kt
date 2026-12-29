@@ -138,6 +138,11 @@ object CrashLogAnalyzer {
 
         val text = focusSegment(rawLog)
         val focus = findFocusMarker(text)
+
+        // One native pass annotates every line of the dump: prefix body start plus blank /
+        // Java-frame / native-frame / exception-class flags. The four loops below consume that
+        // table instead of making one JNI call (and trying several regexes) per line each.
+        val lineScan = CrashLineScan.of(text)
         var kind = focus?.kind ?: CrashKind.UNKNOWN
         val focusLineStart = if (focus == null) 0 else text.lastIndexOf('\n', focus.index) + 1
         val focusLineEnd = if (focus == null) {
@@ -188,8 +193,8 @@ object CrashLogAnalyzer {
 
         var anrPid = 0
         var nativePid = 0
-        forEachLineInRange(text, blockStart, blockEnd) { _, line ->
-            val body = bodyOf(line).trim()
+        forEachLineInRange(text, blockStart, blockEnd) { lineStart, line ->
+            val body = bodyForLine(line, lineStart, lineScan).trim()
             if (anrPid == 0) {
                 pidRegex.find(body)?.let { anrPid = it.groupValues[1].toIntOrNull() ?: 0 }
             }
@@ -243,7 +248,7 @@ object CrashLogAnalyzer {
             val linePid = prefixPidOf(line)
             if (writerPid > 0 && linePid > 0 && linePid != writerPid) return@forEachLineInRange false
 
-            val body = bodyOf(line).trim()
+            val body = bodyForLine(line, lineStart, lineScan).trim()
             if (body.isEmpty()) return@forEachLineInRange true
 
             // Java's exception declaration comes AFTER the selected FATAL EXCEPTION marker.
@@ -267,10 +272,20 @@ object CrashLogAnalyzer {
                 if (causeText(cause).isNotEmpty()) meaningfulCause = cause
             }
 
-            if (javaFrameRegex.containsMatchIn(body) && frames.size < MAX_JAVA_FRAMES) {
+            // The single-pass flags are a superset of the two frame regexes: a clear flag
+            // proves the regex cannot match, a set flag still runs the regex, so the result is
+            // exactly the per-line path's
+            val record = lineScan?.indexOf(lineStart) ?: -1
+            val flags = if (record >= 0) lineScan!!.flags(record) else 0
+
+            if ((record < 0 || (flags and CrashLineScan.FLAG_JAVA_FRAME) != 0) &&
+                javaFrameRegex.containsMatchIn(body) && frames.size < MAX_JAVA_FRAMES
+            ) {
                 frames += body
             }
-            if (nativeFrameRegex.containsMatchIn(body) && frames.size < MAX_NATIVE_FRAMES) {
+            if ((record < 0 || (flags and CrashLineScan.FLAG_NATIVE_FRAME) != 0) &&
+                nativeFrameRegex.containsMatchIn(body) && frames.size < MAX_NATIVE_FRAMES
+            ) {
                 frames += body
             }
 
@@ -301,7 +316,7 @@ object CrashLogAnalyzer {
         if (kind == CrashKind.ANR) {
             if (message.isEmpty()) {
                 forEachLineInRange(text, blockStart, blockEnd) { lineStart, line ->
-                    val body = bodyOf(line).trim()
+                    val body = bodyForLine(line, lineStart, lineScan).trim()
                     if (body.startsWith("Reason:")) {
                         message = body.substring(7).trim()
                         false
@@ -316,8 +331,8 @@ object CrashLogAnalyzer {
         }
 
         if (kind == CrashKind.NATIVE) {
-            forEachLineInRange(text, blockStart, blockEnd) { _, line ->
-                val body = bodyOf(line)
+            forEachLineInRange(text, blockStart, blockEnd) { lineStart, line ->
+                val body = bodyForLine(line, lineStart, lineScan)
                 if (!body.contains("Fatal signal")) return@forEachLineInRange true
                 val match = signalRegex.find(body) ?: return@forEachLineInRange true
                 message = "signal " + match.groupValues[1] + " / " + match.groupValues[2]
@@ -358,6 +373,25 @@ object CrashLogAnalyzer {
      * 首字符门控保证纯堆栈行（`at ...` / `#00 pc ...`）不会构造任何正则 Matcher；
      * 切分前缀时用下标扫描代替 `split(' ').filter`，结果与逐一尝试 6 条正则完全一致。
      */
+    /**
+     * [bodyOf] using the single-pass table when it knows the line: the prefix-stripped body
+     * (exactly what the native `stripPrefixBodyStart` branch of [bodyOf] returns) without a JNI
+     * call or a regex attempt.
+     */
+    private fun bodyForLine(line: String, lineStart: Int, scan: CrashLineScan?): String {
+        if (scan != null) {
+            val record = scan.indexOf(lineStart)
+
+            if (record >= 0) {
+                val relative = scan.bodyStart(record)
+
+                if (relative in 0..line.length) return line.substring(relative)
+            }
+        }
+
+        return bodyOf(line)
+    }
+
     fun bodyOf(line: String): String {
         if (line.isEmpty()) return ""
 

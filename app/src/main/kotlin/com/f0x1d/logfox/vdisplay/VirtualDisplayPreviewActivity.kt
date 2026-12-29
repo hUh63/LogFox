@@ -149,6 +149,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
      */
     private var streamRestartDelayMs = STREAM_RESTART_DELAY_MS
 
+    /** Consecutive stream frames whose decode returned null; reset on a decoded frame. */
+    private var consecutiveDecodeFailures = 0
+
     /**
      * Whether the display is known to be running.
      *
@@ -930,17 +933,49 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             while (isActive && displayRunning) {
                 if (allowStream) {
                     var streamedFrames = 0
+                    var displayedFrames = 0
                     streamActive = false
                     streamConnecting = true
                     val streamStartedAt = SystemClock.elapsedRealtime()
+                    var lastDisplayedAt = streamStartedAt
 
                     try {
-                        // The decoder is slower than the host on a busy screen: keep only the
-                        // newest frame instead of letting a 64-frame backlog build up
-                        virtualDisplayUseCase.previewStream(STREAM_WIDTH).conflate().collect { frame ->
-                            streamedFrames++
-                            streamActive = true
-                            onStreamFrame(frame)
+                        kotlinx.coroutines.coroutineScope {
+                            // A stream that keeps delivering bytes nobody can turn into a picture
+                            // (corrupt/undecodable frames, decoder wedged) looks alive to every
+                            // byte-based check: the preview then stays on its last frame forever
+                            // and only a manual refresh or an activity restart recovered it. This
+                            // watchdog restarts the stream (and reconnects) once frames have been
+                            // arriving but none was displayed for STREAM_STALL_TIMEOUT_MS.
+                            val stallWatchdog = launch {
+                                while (isActive) {
+                                    delay(STREAM_STALL_CHECK_MS)
+
+                                    if (SystemClock.elapsedRealtime() - lastDisplayedAt > STREAM_STALL_TIMEOUT_MS) {
+                                        android.util.Log.w(
+                                            "VdPreview",
+                                            "stream stalled: $streamedFrames frame(s) received, $displayedFrames displayed",
+                                        )
+                                        throw IllegalStateException("virtual display stream stalled")
+                                    }
+                                }
+                            }
+
+                            try {
+                                // The decoder is slower than the host on a busy screen: keep only the
+                                // newest frame instead of letting a 64-frame backlog build up
+                                virtualDisplayUseCase.previewStream(STREAM_WIDTH).conflate().collect { frame ->
+                                    streamedFrames++
+                                    streamActive = true
+
+                                    if (onStreamFrame(frame)) {
+                                        displayedFrames++
+                                        lastDisplayedAt = SystemClock.elapsedRealtime()
+                                    }
+                                }
+                            } finally {
+                                stallWatchdog.cancel()
+                            }
                         }
                     } catch (cancellation: CancellationException) {
                         throw cancellation
@@ -1026,12 +1061,39 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         if (force) startCaptureLoop()
     }
 
-    private suspend fun onStreamFrame(frame: ByteArray) {
-        if (isFinishing || isDestroyed) return
+    /**
+     * Decodes and shows one streamed frame; false when the frame could not be decoded.
+     *
+     * A null decode used to `return` silently: the frame was consumed, the screen did not move,
+     * the byte-level liveness checks still saw traffic and nothing ever reconnected. After
+     * [MAX_DECODE_FAILURES] consecutive failures the stream is failed on purpose so the capture
+     * loop reconnects (a fresh host writer + fresh decoder usually recovers the picture) and the
+     * failure is logged.
+     */
+    private suspend fun onStreamFrame(frame: ByteArray): Boolean {
+        if (isFinishing || isDestroyed) return false
 
-        val bitmap = withContext(Dispatchers.Default) { decodePreview(frame) } ?: return
+        val bitmap = withContext(Dispatchers.Default) { decodePreview(frame) }
 
+        if (bitmap == null) {
+            consecutiveDecodeFailures++
+
+            android.util.Log.w(
+                "VdPreview",
+                "stream frame could not be decoded (${frame.size} B, failure $consecutiveDecodeFailures)",
+            )
+
+            if (consecutiveDecodeFailures >= MAX_DECODE_FAILURES) {
+                consecutiveDecodeFailures = 0
+                throw IllegalStateException("stream frames are not decodable")
+            }
+
+            return false
+        }
+
+        consecutiveDecodeFailures = 0
         displayFrame(bitmap)
+        return true
     }
 
     private suspend fun captureOnce(): Boolean {
@@ -2208,7 +2270,16 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         const val STREAM_HEALTHY_MS = 10_000L
 
         /** Ceiling of the restart delay after a stream keeps dying right after its first frame. */
-        const val STREAM_MAX_RESTART_DELAY_MS = 15_000L
+        const val STREAM_MAX_RESTART_DELAY_MS = 3_000L
+
+        /** How often the capture loop checks that streamed frames are still being displayed. */
+        const val STREAM_STALL_CHECK_MS = 1_000L
+
+        /** Frames arriving but none displayed for this long means the stream is wedged. */
+        const val STREAM_STALL_TIMEOUT_MS = 5_000L
+
+        /** Consecutive undecodable frames that fail the stream so the loop reconnects. */
+        const val MAX_DECODE_FAILURES = 3
 
         /** Press duration from which a stationary touch is injected as a long press. */
         const val LONG_PRESS_MS = 450L

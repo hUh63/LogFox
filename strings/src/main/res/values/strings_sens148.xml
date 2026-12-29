@@ -32,4 +32,10 @@
     <string name="sensitive_copy_value">Copy value</string>
     <string name="sensitive_copy_line">Copy line</string>
     <string name="sensitive_copied">Copied</string>
+    <string name="sensitive_limit">Limit</string>
+    <string name="sensitive_limit_title">Stored matches limit</string>
+    <string name="sensitive_limit_unlimited">Unlimited (default)</string>
+    <string name="sensitive_limit_custom">Custom…</string>
+    <string name="sensitive_limit_custom_hint">Number of matches (0 = unlimited)</string>
+    <string name="sensitive_limit_apply">Apply</string>
 </resources>

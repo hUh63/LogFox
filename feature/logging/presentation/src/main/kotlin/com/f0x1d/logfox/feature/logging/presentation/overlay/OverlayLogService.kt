@@ -146,6 +146,7 @@ class OverlayLogService : LifecycleService() {
     private var panelText: TextView? = null
     private var panelScroll: ScrollView? = null
     private var pauseButton: TextView? = null
+    private var newLogsButton: TextView? = null
 
     private var collectJob: Job? = null
     private var textSizeJob: Job? = null
@@ -183,6 +184,12 @@ class OverlayLogService : LifecycleService() {
     // emits nothing new, and the panel would stay frozen on the pre-pause frame
     @Volatile
     private var lastLines: List<LogLine>? = null
+
+    /** Last painted tail line id: the anchor of the unread counter while the user reads history. */
+    private var lastPaintedTailId: Long = -1L
+
+    /** New lines arrived since the panel stopped following; -1 = the chip is hidden. */
+    private var unreadLines: Int = -1
 
     override fun onCreate() {
         super.onCreate()
@@ -315,6 +322,7 @@ class OverlayLogService : LifecycleService() {
         panelText = view.findViewById(R.id.panelText)
         panelScroll = view.findViewById(R.id.panelScroll)
         pauseButton = view.findViewById(R.id.pauseButton)
+        newLogsButton = view.findViewById(R.id.newLogsButton)
 
         // Opacity, day/night colours and the log text size of the main list: a few property
         // writes on the view that was just inflated - nothing is re-inflated, the panel keeps
@@ -325,12 +333,28 @@ class OverlayLogService : LifecycleService() {
         appliedText = null
 
         followTail = true
+        lastPaintedTailId = -1L
+        unreadLines = -1
+        updateNewLogsButton()
+
+        newLogsButton?.setOnClickListener { jumpToTail() }
 
         panelScroll?.let { scroll ->
             val watcher = ViewTreeObserver.OnScrollChangedListener {
                 val child = scroll.getChildAt(0) ?: return@OnScrollChangedListener
 
-                followTail = child.height - scroll.height - scroll.scrollY <= dp(24)
+                val atTail = child.height - scroll.height - scroll.scrollY <= dp(24)
+
+                if (atTail && !followTail) {
+                    // Back at the newest line by hand: the unread chip has served its purpose
+                    followTail = true
+                    unreadLines = -1
+                    updateNewLogsButton()
+                    lastRenderedLines = null
+                    lastLines?.let { lines -> safelyRenderNow(lines) }
+                } else {
+                    followTail = atTail
+                }
             }
 
             scrollWatcher = watcher
@@ -395,8 +419,11 @@ class OverlayLogService : LifecycleService() {
         panelText = null
         panelScroll = null
         pauseButton = null
+        newLogsButton = null
         panelParams = null
         appliedText = null
+        unreadLines = -1
+        lastPaintedTailId = -1L
 
         runCatching { windowManager.removeView(view) }
             .onFailure { throwable -> Timber.w(throwable, "Failed to remove the floating panel") }
@@ -800,6 +827,20 @@ class OverlayLogService : LifecycleService() {
 
         if (paused) return
 
+        // The user scrolled up to read an earlier line: the panel text is left exactly where it
+        // was (rebuilding the tail window would shift the lines under the finger as the buffer
+        // evicts/appends) and only the unread counter moves; tapping the chip jumps back.
+        if (!followTail) {
+            val unread = countLinesAfter(lines, lastPaintedTailId)
+
+            if (unread != unreadLines) {
+                unreadLines = unread
+                updateNewLogsButton()
+            }
+
+            return
+        }
+
         // The buffer hands out the same immutable snapshot while nothing arrived: repainting
         // it would rebuild hundreds of rows for an identical frame
         if (lines === lastRenderedLines) return
@@ -843,10 +884,56 @@ class OverlayLogService : LifecycleService() {
         }
 
         if (followTail) {
+            lastPaintedTailId = tail.lastOrNull()?.id ?: lastPaintedTailId
+
+            if (unreadLines >= 0) {
+                unreadLines = -1
+                updateNewLogsButton()
+            }
+
             panelScroll?.post {
                 runCatching { panelScroll?.fullScroll(View.FOCUS_DOWN) }
             }
         }
+    }
+
+    /** Lines of [lines] whose id is newer than [anchorId] (ids ascend with buffer order). */
+    private fun countLinesAfter(lines: List<LogLine>, anchorId: Long): Int {
+        if (anchorId < 0L || lines.isEmpty()) return 0
+
+        var low = 0
+        var high = lines.size
+
+        while (low < high) {
+            val middle = (low + high) ushr 1
+
+            if (lines[middle].id <= anchorId) low = middle + 1 else high = middle
+        }
+
+        return lines.size - low
+    }
+
+    /** "Jump to the newest line": resumes following and repaints at the tail immediately. */
+    private fun jumpToTail() {
+        followTail = true
+        unreadLines = -1
+        lastRenderedLines = null
+        updateNewLogsButton()
+
+        lastLines?.let { lines -> safelyRenderNow(lines) }
+    }
+
+    private fun updateNewLogsButton() {
+        val button = newLogsButton ?: return
+        val count = unreadLines
+
+        if (count < 0) {
+            if (button.visibility != View.GONE) button.visibility = View.GONE
+            return
+        }
+
+        button.text = getString(Strings.new_logs_chip, count)
+        if (button.visibility != View.VISIBLE) button.visibility = View.VISIBLE
     }
 
     /** How many rows fit the current panel height, with slack for a partially visible one. */

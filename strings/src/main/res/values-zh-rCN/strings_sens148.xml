@@ -32,4 +32,10 @@
     <string name="sensitive_copy_value">复制值</string>
     <string name="sensitive_copy_line">复制原文</string>
     <string name="sensitive_copied">已复制</string>
+    <string name="sensitive_limit">上限</string>
+    <string name="sensitive_limit_title">存储命中上限</string>
+    <string name="sensitive_limit_unlimited">无上限（默认）</string>
+    <string name="sensitive_limit_custom">自定义…</string>
+    <string name="sensitive_limit_custom_hint">命中条数（0 = 无上限）</string>
+    <string name="sensitive_limit_apply">应用</string>
 </resources>

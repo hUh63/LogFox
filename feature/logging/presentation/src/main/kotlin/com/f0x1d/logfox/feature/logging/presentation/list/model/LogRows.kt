@@ -21,6 +21,17 @@ import com.f0x1d.logfox.core.recycler.adapter.RowsChange
  * Blocks are shared between consecutive instances, and each instance also carries the change it
  * applied relative to its predecessor, so [com.f0x1d.logfox.core.recycler.adapter.BaseIncrementalAdapter]
  * can move exactly the rows that changed instead of rebuilding the list.
+ *
+ * On the «freeze marker» for copy-on-write: blocks are *immutable lists* and every published
+ * revision is read from another thread (the adapter reads on the main thread while the mapper
+ * builds the next revision), so a published block can never be mutated in place. A freeze flag
+ * that allows in-place growth while a block is "not yet shared" would only help inside a single
+ * mapper pass (applyDelta followed by mapChanged), because the tail block is shared the moment
+ * the revision is handed out - and the published revision is produced on every tick. Measured on
+ * the mapper, that is one or two extra appends per user interaction, while a missed freeze would
+ * race the adapter's read. The copy-on-write contract is therefore kept by construction (blocks
+ * are immutable, every structural step builds new lists for the tail only), and the tail copy
+ * itself was made cheaper instead (single pass, no intermediate merged list).
  */
 internal class LogRows private constructor(
     /**
@@ -118,17 +129,26 @@ internal class LogRows private constructor(
         val tail = newBlocks.lastOrNull()
 
         if (tail != null && tail.size < BLOCK) {
-            // Grow the tail block only: the other blocks are shared with the previous instance
-            val merged = ArrayList<LogLineItem>(tail.size + added.size)
-            merged.addAll(tail)
-            merged.addAll(added)
-
+            // Grow the tail block only: the other blocks are shared with the previous instance.
+            //
+            // The old shape built one `merged` list of tail + added and then re-chunked it into
+            // fresh lists, i.e. copied every element twice and allocated a throw-away list the
+            // size of the whole delta. Now the tail is filled to BLOCK once and the remaining
+            // rows become whole blocks straight from `added` (a single copy).
             newBlocks.removeAt(newBlocks.size - 1)
 
-            while (index < merged.size) {
-                val end = minOf(index + BLOCK, merged.size)
+            val room = BLOCK - tail.size
+            val intoTail = minOf(room, added.size)
+            val filled = ArrayList<LogLineItem>(tail.size + intoTail)
+            filled.addAll(tail)
+            for (position in 0 until intoTail) filled.add(added[position])
+            newBlocks.add(filled)
+            index = intoTail
 
-                newBlocks.add(merged.subList(index, end).toList())
+            while (index < added.size) {
+                val end = minOf(index + BLOCK, added.size)
+
+                newBlocks.add(added.subList(index, end).toList())
                 index = end
             }
         } else {
@@ -303,15 +323,21 @@ internal class LogRows private constructor(
             val partial = newBlocks.lastOrNull()
 
             if (partial != null && partial.size < BLOCK) {
-                val merged = ArrayList<LogLineItem>(partial.size + added.size)
-                merged.addAll(partial)
-                merged.addAll(added)
-
+                // Fill the partial tail block once, then whole blocks straight from `added`
+                // (the previous shape copied tail + added twice through an intermediate list)
                 newBlocks.removeAt(newBlocks.size - 1)
 
-                while (index < merged.size) {
-                    val end = minOf(index + BLOCK, merged.size)
-                    newBlocks.add(merged.subList(index, end).toList())
+                val room = BLOCK - partial.size
+                val intoTail = minOf(room, added.size)
+                val filled = ArrayList<LogLineItem>(partial.size + intoTail)
+                filled.addAll(partial)
+                for (position in 0 until intoTail) filled.add(added[position])
+                newBlocks.add(filled)
+                index = intoTail
+
+                while (index < added.size) {
+                    val end = minOf(index + BLOCK, added.size)
+                    newBlocks.add(added.subList(index, end).toList())
                     index = end
                 }
             } else {

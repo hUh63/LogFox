@@ -17,6 +17,19 @@
         app:navigationIcon="@drawable/ic_arrow_back"
         app:title="@string/dex_browser_title" />
 
+    <!-- Own label instead of the EditText hint: the hint sat in a weighted single-line field
+         next to the Analyse button and was cut to "Package name, e.g. ..." on a phone. A
+         separate full-width TextView wraps and always shows the whole text. -->
+    <TextView
+        android:id="@+id/dex_browser_package_label"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingStart="12dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="12dp"
+        android:text="@string/dex_browser_package_hint"
+        android:textAppearance="?attr/textAppearanceBodySmall" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -31,7 +44,6 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:hint="@string/dex_browser_package_hint"
             android:imeOptions="actionGo"
             android:importantForAutofill="no"
             android:inputType="text"
@@ -65,52 +77,69 @@
             app:singleSelection="false" />
     </HorizontalScrollView>
 
-    <com.google.android.material.button.MaterialButtonToggleGroup
-        android:id="@+id/dex_browser_tabs"
+    <!-- Scrollable instead of four equal-weight buttons: each button used to get a quarter of
+         the screen minus 24dp padding on each side, so the labels were clipped ("Str...",
+         "Classes"). Wrap-content tabs inside a HorizontalScrollView always show the full text. -->
+    <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginStart="12dp"
         android:layout_marginTop="4dp"
-        android:layout_marginEnd="12dp"
-        app:selectionRequired="true"
-        app:singleSelection="true">
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:scrollbars="none">
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/dex_browser_tab_overview"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="0dp"
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/dex_browser_tabs"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/dex_browser_tab_overview"
-            tools:ignore="ButtonStyle" />
+            app:selectionRequired="true"
+            app:singleSelection="true">
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/dex_browser_tab_classes"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/dex_browser_tab_classes"
-            tools:ignore="ButtonStyle" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/dex_browser_tab_overview"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="@string/dex_browser_tab_overview"
+                tools:ignore="ButtonStyle" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/dex_browser_tab_strings"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/dex_browser_tab_strings"
-            tools:ignore="ButtonStyle" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/dex_browser_tab_classes"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="@string/dex_browser_tab_classes"
+                tools:ignore="ButtonStyle" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/dex_browser_tab_api"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/dex_browser_tab_api"
-            tools:ignore="ButtonStyle" />
-    </com.google.android.material.button.MaterialButtonToggleGroup>
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/dex_browser_tab_strings"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="@string/dex_browser_tab_strings"
+                tools:ignore="ButtonStyle" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/dex_browser_tab_api"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="@string/dex_browser_tab_api"
+                tools:ignore="ButtonStyle" />
+        </com.google.android.material.button.MaterialButtonToggleGroup>
+    </HorizontalScrollView>
 
     <ProgressBar
         android:id="@+id/dex_browser_progress"

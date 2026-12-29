@@ -312,6 +312,7 @@
     <string name="refresh">Refresh</string>
     <string name="auto_refresh">Auto refresh (30 s)</string>
     <string name="dmesg_no_matches">Nothing matches the selected levels</string>
+    <string name="dmesg_shell_restricted">Android blocks kernel-log reads for the shell uid (2000), which is also what Shizuku and wireless ADB run as. Root access is required to read dmesg on this device.</string>
     <string name="dmesg_permission_denied">Kernel logs can only be read with root or Shizuku. Switch the backend in Settings → Terminal, then refresh.</string>
     <string name="dmesg_empty">The kernel log is empty (dmesg printed nothing)</string>
     <!-- %1$s is the raw dmesg error (e.g. "klogctl: EPERM") -->
@@ -329,11 +330,11 @@
     <string name="virtual_display_stopped">Virtual display stopped</string>
     <string name="virtual_display_shizuku_unavailable">A virtual display needs Shizuku shell access. Install Shizuku, grant LogFox access, then try again.</string>
     <string name="virtual_display_failed">Virtual display failed: %1$s</string>
-    <string name="virtual_display_running">Virtual display %1$d (tap to preview)</string>
+    <string name="virtual_display_running">Virtual display (tap to preview)</string>
     <string name="virtual_display_stop">Stop virtual display</string>
     <string name="virtual_display_preview_loading">Capturing…</string>
     <string name="virtual_display_preview_live">Live preview %1$d x %2$d</string>
-    <string name="virtual_display_preview_live_display">Live preview %1$d x %2$d · display %3$d</string>
+    <string name="virtual_display_preview_live_display">Live preview %1$d x %2$d · virtual display</string>
     <string name="virtual_display_preview_failed">Preview unavailable (capture failed)</string>
     <string name="virtual_display_actions_hint">Steps to run: tap X Y / swipe X1 Y1 X2 Y2 / key BACK / text hello / start pkg/.Activity / wait 500</string>
     <string name="virtual_display_actions_run">Run steps</string>

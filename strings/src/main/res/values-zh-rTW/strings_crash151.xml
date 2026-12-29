@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="crashes_load_more">載入更多</string>
+    <string name="crashes_loading_more">載入中…</string>
+</resources>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="crashes_dropbox_auto_sync">啟動時同步系統 dropbox</string>
+    <string name="crashes_dropbox_auto_sync_summary">需要特權終端（Root / Shizuku / ADB）；於背景執行</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="crash_exit_reasons_title">系統記錄的退出原因</string>
+    <string name="logs_pid_filter_title">只收集單一 PID 的日誌</string>
+    <string name="logs_pid_filter_desc">留空 = 所有行程；輸入行程 PID 並重新啟動日誌收集以套用</string>
+</resources>

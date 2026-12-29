@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="logs_display_limit_unlimited_memory">無上限 · 記憶體不足時自動釋放最舊的日誌</string>
+</resources>

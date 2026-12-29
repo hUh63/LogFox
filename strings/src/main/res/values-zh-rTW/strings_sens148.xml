@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sensitive_title">憑證與演算法嗅探</string>
+    <string name="sensitive_stats">已捕獲 %1$d 筆命中（顯示 %2$d 筆）</string>
+    <string name="sensitive_clear">清空</string>
+    <string name="sensitive_empty">尚無命中：日誌中出現 JWT、金鑰、摘要或加密演算法名稱時會顯示於此</string>
+    <string name="sensitive_filter_all">全部</string>
+    <string name="sensitive_filter_jwt">JWT</string>
+    <string name="sensitive_filter_secret">金鑰</string>
+    <string name="sensitive_filter_hash">雜湊</string>
+    <string name="sensitive_filter_algorithm">演算法</string>
+    <string name="sensitive_kind_jwt">JWT</string>
+    <string name="sensitive_kind_labeled_secret">標記憑證</string>
+    <string name="sensitive_kind_base64">Base64 區塊</string>
+    <string name="sensitive_kind_hex_md5">MD5 摘要</string>
+    <string name="sensitive_kind_hex_sha1">SHA-1 摘要</string>
+    <string name="sensitive_kind_hex_sha224">SHA-224 摘要</string>
+    <string name="sensitive_kind_hex_sha256">SHA-256 摘要</string>
+    <string name="sensitive_kind_hex_sha384">SHA-384 摘要</string>
+    <string name="sensitive_kind_hex_sha512">SHA-512 摘要</string>
+    <string name="sensitive_kind_hex_other">十六進位字串</string>
+    <string name="sensitive_kind_uuid">UUID</string>
+    <string name="sensitive_kind_algorithm">演算法名稱</string>
+    <string name="sensitive_detail_value">值</string>
+    <string name="sensitive_detail_desc">說明</string>
+    <string name="sensitive_detail_source">來源</string>
+    <string name="sensitive_detail_line">原文</string>
+    <string name="sensitive_truncated">（已截斷，上限 4096 字元）</string>
+    <string name="sensitive_copy_value">複製值</string>
+    <string name="sensitive_copy_line">複製原文</string>
+    <string name="sensitive_copied">已複製</string>
+    <string name="sensitive_limit">上限</string>
+    <string name="sensitive_limit_title">儲存命中上限</string>
+    <string name="sensitive_limit_unlimited">無上限（預設）</string>
+    <string name="sensitive_limit_custom">自訂…</string>
+    <string name="sensitive_limit_custom_hint">命中筆數（0 = 無上限）</string>
+    <string name="sensitive_limit_apply">套用</string>
+</resources>

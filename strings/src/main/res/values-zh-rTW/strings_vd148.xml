@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="virtual_display_log_record_write_failed">日誌錄製已停止：無法寫入錄製檔案</string>
+</resources>

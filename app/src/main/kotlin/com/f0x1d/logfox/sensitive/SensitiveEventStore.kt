@@ -1,8 +1,10 @@
 package com.f0x1d.logfox.sensitive
 
+import android.content.Context
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsAppendedTotalUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,9 +28,9 @@ import javax.inject.Singleton
  * reaches the id it saw last (exactly like `ActivityChainStore`), so a tick that appended three
  * lines costs three detections - never a scan of the ten thousand lines the buffer holds.
  *
- * Where the credential values live: **only here**, in memory, capped at [MAX_EVENTS] entries and
- * at [MAX_TOTAL_CHARS] characters in total, with every value capped at
- * [SensitiveDetector.MAX_VALUE_CHARS] and every original line kept as a
+ * Where the credential values live: **only here**, in memory. The number of events is unlimited
+ * unless the user chose a cap ([maxEvents]), bounded only by a heap-share character budget, with
+ * every value capped at [SensitiveDetector.MAX_VALUE_CHARS] and every original line kept as a
  * [SENSITIVE_MAX_RAW_LINE_CHARS]-character preview. Nothing is written to a file, to the database
  * or to logcat - a JWT pasted into the panel is gone with the process.
  *
@@ -43,40 +45,67 @@ private val NO_OP_APPENDED_TOTAL = object : GetLogsAppendedTotalUseCase {
 @Singleton
 class SensitiveEventStore @Inject constructor(
     private val getLogsFlowUseCase: GetLogsFlowUseCase,
+    @ApplicationContext private val context: Context,
     private val getLogsAppendedTotalUseCase: GetLogsAppendedTotalUseCase = NO_OP_APPENDED_TOTAL,
 ) {
 
-    private companion object {
-        /**
-         * Events kept in memory.
-         *
-         * Every event carries its value (up to 4 KB) and its raw line, i.e. plain-text credentials
-         * that live for the whole session: 2000 of them were ~30 MB of secrets in a process that
-         * is otherwise sized for a log buffer. A few hundred is more than the panel ever shows at
-         * once and the char budget below is what really bounds the memory.
-         */
-        const val MAX_EVENTS = 600
+    companion object {
+        /** SharedPreferences file holding the user's cap. */
+        const val PREFS_NAME = "sensitive_store"
 
-        /**
-         * Characters kept for everything the ring buffer holds (value + raw line + description).
-         *
-         * The count is the thing that actually decides the footprint: 600 events of a 4 KB value
-         * would still be 2.4 M characters, so the oldest events are dropped once the budget is
-         * reached, whatever their number.
-         */
-        const val MAX_TOTAL_CHARS = 1_000_000
+        /** Event cap chosen by the user: 0 means unlimited (the default). */
+        const val KEY_MAX_EVENTS = "max_events"
+
+        const val MAX_EVENTS_UNLIMITED = 0
 
         /** Publishes at most four times a second, so a burst re-renders the list once. */
         const val PUBLISH_INTERVAL_MS = 250L
-
-        /** Upper bound of the lines one tick may look at (a logcat dump can append thousands). */
-        const val MAX_LINES_PER_TICK = 2048
     }
+
+    /** The user's event cap; 0 = unlimited. */
+    fun maxEvents(): Int = runCatching {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_MAX_EVENTS, MAX_EVENTS_UNLIMITED)
+    }.getOrDefault(MAX_EVENTS_UNLIMITED).coerceAtLeast(0)
+
+    /**
+     * Changes the cap. 0 removes the count limit; an existing buffer is trimmed right away so
+     * lowering the cap has a visible effect without waiting for the next capture.
+     */
+    fun setMaxEvents(value: Int) {
+        val cap = value.coerceAtLeast(0)
+
+        runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_MAX_EVENTS, cap).apply()
+        }
+
+        if (cap > 0) {
+            synchronized(lock) {
+                while (buffer.size > cap) totalChars -= dropOldest()
+            }
+        }
+
+        publish()
+    }
+
+    /**
+     * Characters the buffer may hold: a fixed share of the heap.
+     *
+     * The event count is the user's choice (unlimited by default); this budget is the memory
+     * safety valve that keeps "unlimited" from being "OOM" (the old fixed 600-event cap was what
+     * made the panel look frozen at 600 lines).
+     */
+    private fun charBudget(): Long =
+        (Runtime.getRuntime().maxMemory() / 16L).coerceIn(2_000_000L, 64_000_000L)
 
     private val lock = Any()
 
-    /** Ring buffer: the oldest event is dropped when it is full. */
-    private val buffer = ArrayDeque<SensitiveEvent>(MAX_EVENTS)
+    /**
+     * Ring buffer, oldest first. Unbounded in count by default: the only automatic bound is
+     * [charBudget] (a share of the heap) and the optional cap the user set ([maxEvents]).
+     */
+    private val buffer = ArrayDeque<SensitiveEvent>()
 
     /** Characters held by the events in [buffer]; guarded by [lock]. */
     private var totalChars = 0
@@ -162,9 +191,12 @@ class SensitiveEventStore @Inject constructor(
             lastHeadId = Long.MIN_VALUE
         }
 
-        val pending = ArrayList<LogLine>(8)
+        // The walk stops at the last line already seen and has no per-tick line cap: the old
+        // 2048-line cap recorded only the tail of a big batch and then advanced the cursor to
+        // the newest line, silently skipping every credential in the lines it did not look at
+        val pending = ArrayList<LogLine>(minOf(lines.size, 256))
         var index = lines.size - 1
-        while (index >= 0 && pending.size < MAX_LINES_PER_TICK) {
+        while (index >= 0) {
             val line = lines[index]
 
             if (line.id <= lastLineId) break
@@ -212,9 +244,14 @@ class SensitiveEventStore @Inject constructor(
             line.content
         }
 
+        val maxEvents = maxEvents()
+        val budget = charBudget()
+
         synchronized(lock) {
             for (match in matches) {
-                if (buffer.size >= MAX_EVENTS) totalChars -= dropOldest()
+                if (maxEvents > 0) {
+                    while (buffer.size >= maxEvents) totalChars -= dropOldest()
+                }
 
                 buffer.addLast(
                     SensitiveEvent(
@@ -231,9 +268,10 @@ class SensitiveEventStore @Inject constructor(
                     ).also { event -> totalChars += event.chars() },
                 )
 
-                // The budget wins over the count: a few thousand 4 KB values are the thing that
-                // would be held in memory, not the number of rows
-                while (totalChars > MAX_TOTAL_CHARS && buffer.size > 1) totalChars -= dropOldest()
+                // Memory safety valve: the character budget of the heap share. With the count
+                // unlimited (default) this is what bounds the buffer, and it only trips when a
+                // lot of multi-KB values were captured
+                while (totalChars > budget && buffer.size > 1) totalChars -= dropOldest()
             }
         }
 

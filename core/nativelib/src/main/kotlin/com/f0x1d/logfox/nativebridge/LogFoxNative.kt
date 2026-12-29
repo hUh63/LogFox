@@ -119,6 +119,8 @@ object LogFoxNative {
     /** Body start index after a standard logcat line prefix, or -1 when there is none. */
     private external fun nativeStripPrefixBodyStart(line: String): Int
 
+    private external fun nativeScanCrashLines(text: String): IntArray?
+
     /** 1 = contains a secret, 0 = no, -1 = could not read the string (fall back). */
     private external fun nativeContainsSecret(text: String): Int
 
@@ -226,6 +228,21 @@ object LogFoxNative {
     }
 
     /** `containsMatchIn` for one text, with the budget reported instead of waited out. */
+    /**
+     * Single-pass crash dump annotation: `[lineStart, bodyStartRelative, flags]` per line of
+     * [text] (see `crashlog::scan_crash_lines`). null when the library is missing or the text
+     * could not be read: the caller keeps its per-line path.
+     */
+    fun scanCrashLines(text: String): IntArray? {
+        if (!available || text.isEmpty()) return null
+
+        return try {
+            nativeScanCrashLines(text)?.takeIf { it.isNotEmpty() }
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
     fun containsMatchIn(handle: Long, text: String): MatchResult {
         if (!available || handle == 0L) return MatchResult.UNAVAILABLE
 

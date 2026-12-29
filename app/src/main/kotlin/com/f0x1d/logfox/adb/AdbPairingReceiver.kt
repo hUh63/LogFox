@@ -4,8 +4,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.RemoteInput
+import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
+import com.f0x1d.logfox.feature.preferences.api.domain.terminal.SetSelectedTerminalTypeUseCase
 import com.f0x1d.logfox.feature.strings.Strings
 import com.f0x1d.logfox.feature.terminals.api.adb.AdbConnectionController
+import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -28,11 +31,15 @@ class AdbPairingReceiver : BroadcastReceiver() {
     @InstallIn(SingletonComponent::class)
     interface AdbPairingEntryPoint {
         fun adbConnectionController(): AdbConnectionController
+        fun setSelectedTerminalTypeUseCase(): SetSelectedTerminalTypeUseCase
+        fun loggingServiceDelegate(): LoggingServiceDelegate
     }
 
     private companion object {
         const val PAIR_TIMEOUT_MS = 20_000L
         const val CONNECT_TIMEOUT_MS = 10_000L
+        const val CONNECT_ATTEMPTS = 3
+        const val CONNECT_RETRY_DELAY_MS = 600L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -105,24 +112,48 @@ class AdbPairingReceiver : BroadcastReceiver() {
                     )
 
                     else -> {
-                        val connection = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
-                            controller.connect(host = host, port = knownConnectPort)
+                        // Right after pairing the wireless-debugging connect service is often
+                        // still starting: a single attempt failed and the notification said
+                        // "paired" while nothing ever connected. Retry a few times, each time
+                        // bounded, instead of giving up on the first refusal.
+                        var connected = false
+                        var lastFailure: Throwable? = null
+
+                        for (attempt in 0 until CONNECT_ATTEMPTS) {
+                            if (attempt > 0) kotlinx.coroutines.delay(CONNECT_RETRY_DELAY_MS)
+
+                            val connection = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
+                                controller.connect(host = host, port = knownConnectPort)
+                            }
+
+                            if (connection == null) {
+                                lastFailure = IllegalStateException(appContext.getString(Strings.adb_pairing_timeout))
+                                continue
+                            }
+
+                            if (connection.isSuccess) {
+                                connected = true
+                                break
+                            }
+
+                            lastFailure = connection.exceptionOrNull()
                         }
 
-                        when {
-                            connection == null -> AdbPairingNotifier.notifyFailure(
-                                appContext,
-                                appContext.getString(Strings.adb_pairing_timeout),
-                            )
+                        if (connected) {
+                            // Make the connected ADB backend the active one right away, the same
+                            // thing the setup screen does when it reaches its last step
+                            val entry = EntryPointAccessors.fromApplication(appContext, AdbPairingEntryPoint::class.java)
+                            runCatching { entry.setSelectedTerminalTypeUseCase()(TerminalType.Adb) }
+                            runCatching { entry.loggingServiceDelegate().restartLogging() }
 
-                            connection.isSuccess -> AdbPairingNotifier.notifySuccess(
+                            AdbPairingNotifier.notifySuccess(
                                 context = appContext,
                                 host = host,
                                 port = knownConnectPort,
                                 connected = true,
                             )
-
-                            else -> AdbPairingNotifier.notifySuccess(
+                        } else {
+                            AdbPairingNotifier.notifySuccess(
                                 context = appContext,
                                 host = host,
                                 port = knownConnectPort,

@@ -59,25 +59,48 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
-        <ScrollView
-            android:id="@+id/panelScroll"
+        <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1"
-            android:paddingStart="8dp"
-            android:paddingTop="4dp"
-            android:paddingEnd="8dp"
-            android:paddingBottom="4dp"
-            android:scrollbars="vertical">
+            android:layout_weight="1">
 
-            <TextView
-                android:id="@+id/panelText"
+            <ScrollView
+                android:id="@+id/panelScroll"
                 android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:paddingStart="8dp"
+                android:paddingTop="4dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="4dp"
+                android:scrollbars="vertical">
+
+                <TextView
+                    android:id="@+id/panelText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:textColor="#FFE3E3E3"
+                    android:textSize="10sp" />
+            </ScrollView>
+
+            <!-- Shown while the user is reading history and new lines arrived: the panel text is
+                 frozen at the reading position; tapping the chip jumps to the newest line and
+                 resumes following -->
+            <TextView
+                android:id="@+id/newLogsButton"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:textColor="#FFE3E3E3"
-                android:textSize="10sp" />
-        </ScrollView>
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="6dp"
+                android:background="#FF2A3B57"
+                android:paddingStart="12dp"
+                android:paddingTop="4dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="4dp"
+                android:textColor="#FF8AB4F8"
+                android:textSize="11sp"
+                android:visibility="gone" />
+        </FrameLayout>
     </LinearLayout>
 
     <!-- Resize targets: thin strips on the edges plus larger corners. Transparent so they do not

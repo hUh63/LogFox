@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="activity_chain_hop_errors">⚠ %1$d</string>
+    <string name="activity_chain_hop_crashes">☠ %1$d</string>
+    <string name="sensitive_line_preview">（僅保留該行的前 %1$d 個字元）</string>
+</resources>

@@ -365,6 +365,146 @@ pub fn strip_prefix_body_start(units: &[u16]) -> Option<usize> {
     }
 }
 
+
+// ── Single-pass crash-line scan ──────────────────────────────────────────────
+//
+// CrashLogAnalyzer used to walk a crash dump with four separate passes and asked this crate
+// (or the Kotlin regexes) for the body start of every line of every pass: one JNI call plus one
+// UTF-16 copy per line, per pass, on a dump that can be 1 MB. `scan_crash_lines` answers all
+// per-line questions in ONE linear pass over the whole text and the Kotlin side then only does
+// the semantic work (frames, causes, headline) on the lines the flags selected.
+
+/// Body (after the standard logcat prefix, trimmed) is empty.
+pub const CRASH_LINE_BLANK: i32 = 1;
+/// Trimmed body starts with `at ` / `at\t` - a Java stack frame candidate.
+pub const CRASH_LINE_JAVA_FRAME: i32 = 2;
+/// Trimmed body starts with `#` - a native (`#00 pc ...`) stack frame candidate.
+pub const CRASH_LINE_NATIVE_FRAME: i32 = 4;
+/// Trimmed body only holds letters / digits / `_` / `$` / `.` - an exception-class candidate.
+pub const CRASH_LINE_EXCEPTION_CANDIDATE: i32 = 8;
+
+/// Number of `i32` values per line in the output of [`scan_crash_lines`].
+pub const CRASH_LINE_RECORD: usize = 3;
+
+fn is_body_space(unit: u16) -> bool {
+    matches!(unit, 0x20 | 0x09 | 0x0B | 0x0C | 0x0D)
+}
+
+fn is_exception_unit(unit: u16) -> bool {
+    if unit >= 0x80 {
+        // Superset of `\p{L}\p{N}` for non-ASCII text: never a false negative
+        return unit != 0xFEFF && unit != 0x00A0;
+    }
+
+    matches!(
+        unit,
+        0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A | 0x5F | 0x24 | 0x2E
+    )
+}
+
+/// Appends `[line_start, body_start_relative, flags]` for every line of `units`.
+///
+/// `line_start` is the absolute UTF-16 index of the first code unit of the line (0 and every
+/// index right after a `\n`); `body_start_relative` is the index *within the line* where the
+/// body begins after a standard prefix (`strip_prefix_body_start`), or -1 when the line has no
+/// standard prefix (the Kotlin fallbacks handle those). The split is the same one the Kotlin
+/// `forEachLineInRange` uses: lines never include the `\n`, a trailing `\n` yields a final empty
+/// line, and a `\r` before the `\n` stays on the line.
+pub fn scan_crash_lines(units: &[u16], out: &mut Vec<i32>) {
+    out.clear();
+
+    let length = units.len();
+
+    if length == 0 {
+        out.extend_from_slice(&[0, -1, CRASH_LINE_BLANK]);
+        return;
+    }
+
+    let mut line_start = 0usize;
+    let mut index = 0usize;
+
+    loop {
+        while index < length && units[index] != b'\n' as u16 {
+            index += 1;
+        }
+
+        let line_end = index;
+        let line = &units[line_start..line_end];
+
+        let prefix = strip_prefix_body_start(line);
+
+        let body_relative = match prefix {
+            Some(relative) => relative as i32,
+            None => -1,
+        };
+
+        let body_from = match prefix {
+            Some(relative) => relative,
+            None => 0,
+        };
+
+        let body = &line[body_from..];
+
+        let mut trim_start = 0usize;
+        let mut trim_end = body.len();
+
+        while trim_start < trim_end && is_body_space(body[trim_start]) {
+            trim_start += 1;
+        }
+
+        while trim_end > trim_start && is_body_space(body[trim_end - 1]) {
+            trim_end -= 1;
+        }
+
+        let trimmed = &body[trim_start..trim_end];
+
+        let mut flags = 0i32;
+
+        if trimmed.is_empty() {
+            flags |= CRASH_LINE_BLANK;
+        } else {
+            if trimmed.len() > 3
+                && trimmed[0] == b'a' as u16
+                && trimmed[1] == b't' as u16
+                && (trimmed[2] == b' ' as u16 || trimmed[2] == 0x09)
+            {
+                flags |= CRASH_LINE_JAVA_FRAME;
+            }
+
+            if trimmed[0] == b'#' as u16 {
+                flags |= CRASH_LINE_NATIVE_FRAME;
+            }
+
+            let mut candidate = true;
+
+            for &unit in trimmed {
+                if !is_exception_unit(unit) {
+                    candidate = false;
+                    break;
+                }
+            }
+
+            if candidate {
+                flags |= CRASH_LINE_EXCEPTION_CANDIDATE;
+            }
+        }
+
+        out.push(line_start as i32);
+        out.push(body_relative);
+        out.push(flags);
+
+        if index >= length {
+            // The text ended right after this line (no trailing newline)
+            break;
+        }
+
+        // Skip the '\n': the next line starts here. A trailing '\n' produces one final empty
+        // line, exactly like Kotlin's split of "a\n" into ["a", ""].
+        line_start = index + 1;
+        index = line_start;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::strip_prefix_body_start;
@@ -426,5 +566,77 @@ mod tests {
         assert_eq!(body(""), None);
         // Digits that are not a timestamp do not match an epoch
         assert_eq!(body("1234 only four"), None);
+    }
+
+    #[test]
+    fn scan_crash_lines_reports_prefix_body_and_flags() {
+        use super::{scan_crash_lines, CRASH_LINE_BLANK, CRASH_LINE_EXCEPTION_CANDIDATE,
+                    CRASH_LINE_JAVA_FRAME, CRASH_LINE_NATIVE_FRAME};
+
+        let text = "12-28 10:00:00.123  1234  1234 E AndroidRuntime: java.lang.IllegalStateException: boom\n    at com.foo.Bar.baz(Bar.kt:1)\n#00 pc 0000000000001234  /system/lib64/libc.so\n12-28 10:00:00.124  1234  1234 E AndroidRuntime:     \nplain continuation line";
+
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut out = Vec::new();
+        scan_crash_lines(&units, &mut out);
+
+        assert_eq!(out.len() % 3, 0);
+        assert_eq!(out.chunks(3).count(), 5);
+
+        let rows: Vec<(i32, i32, i32)> = out.chunks(3).map(|c| (c[0], c[1], c[2])).collect();
+
+        // Line 0: prefixed, body starts after "AndroidRuntime: ", exception candidate
+        assert_eq!(rows[0].0, 0);
+        assert!(rows[0].1 > 0);
+        let body_start = rows[0].1 as usize;
+        assert!(text[body_start..].starts_with("java.lang.IllegalStateException"));
+        assert_eq!(rows[0].2 & CRASH_LINE_EXCEPTION_CANDIDATE != 0, false);
+
+        // Line 1: unprefixed `    at ...` -> no standard prefix, Java frame flag
+        assert_eq!(rows[1].1, -1);
+        assert!(rows[1].2 & CRASH_LINE_JAVA_FRAME != 0);
+
+        // Line 2: native frame
+        assert_eq!(rows[2].1, -1);
+        assert!(rows[2].2 & CRASH_LINE_NATIVE_FRAME != 0);
+
+        // Line 3: prefixed but body only whitespace -> blank
+        assert!(rows[3].1 > 0);
+        assert!(rows[3].2 & CRASH_LINE_BLANK != 0);
+
+        // Line 4: plain continuation
+        assert_eq!(rows[4].1, -1);
+        assert_eq!(rows[4].2 & CRASH_LINE_JAVA_FRAME, 0);
+    }
+
+    #[test]
+    fn scan_crash_lines_matches_per_line_body_start() {
+        use super::{scan_crash_lines, strip_prefix_body_start};
+
+        let text = "1701850000.123  10123  1234  5678 E AndroidRuntime: FATAL EXCEPTION: main\nE AndroidRuntime: Process: com.foo, PID: 1234\nE/AndroidRuntime( 1234): java.lang.RuntimeException: x\nno prefix";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut out = Vec::new();
+        scan_crash_lines(&units, &mut out);
+
+        for record in out.chunks(3) {
+            let start = record[0] as usize;
+            let line_end = text[..].encode_utf16().collect::<Vec<_>>()[start..]
+                .iter().position(|&u| u == b'\n' as u16).map(|p| start + p).unwrap_or(units.len());
+            let expected = strip_prefix_body_start(&units[start..line_end]);
+            assert_eq!(record[1], expected.map(|v| v as i32).unwrap_or(-1));
+        }
+    }
+
+    #[test]
+    fn scan_crash_lines_trailing_newline_yields_empty_line() {
+        use super::{scan_crash_lines, CRASH_LINE_BLANK};
+
+        let units: Vec<u16> = "token=abcd1234efgh\n".encode_utf16().collect();
+        let mut out = Vec::new();
+        scan_crash_lines(&units, &mut out);
+        // "token=..." has no standard prefix; the trailing '\n' makes a final empty line
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[3], (units.len() - 1) as i32);
+        assert_eq!(out[4], -1);
+        assert!(out[5] & CRASH_LINE_BLANK != 0);
     }
 }

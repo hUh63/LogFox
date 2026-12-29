@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="note_save_failed">無法儲存備忘錄</string>
+    <string name="note_saved_as_new">備忘錄已不存在，文字已另存為新備忘錄</string>
+    <string name="adb_conscrypt_unsupported">此處無法執行無線 ADB：本裝置為 x86 且低於 Android 10，並未內建對應的 conscrypt 函式庫</string>
+</resources>

@@ -3,9 +3,11 @@ package com.f0x1d.logfox.feature.terminals.impl.di
 import com.f0x1d.logfox.feature.terminals.api.domain.ExitTerminalUseCase
 import com.f0x1d.logfox.feature.terminals.api.domain.GetDefaultTerminalUseCase
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import com.f0x1d.logfox.feature.terminals.api.domain.ResolvePrivilegedTerminalUseCase
 import com.f0x1d.logfox.feature.terminals.impl.domain.ExitTerminalUseCaseImpl
 import com.f0x1d.logfox.feature.terminals.impl.domain.GetDefaultTerminalUseCaseImpl
 import com.f0x1d.logfox.feature.terminals.impl.domain.GetSelectedTerminalUseCaseImpl
+import com.f0x1d.logfox.feature.terminals.impl.domain.ResolvePrivilegedTerminalUseCaseImpl
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -27,4 +29,9 @@ internal interface TerminalsUseCaseModule {
 
     @Binds
     fun bindExitTerminalUseCase(impl: ExitTerminalUseCaseImpl): ExitTerminalUseCase
+
+    @Binds
+    fun bindResolvePrivilegedTerminalUseCase(
+        impl: ResolvePrivilegedTerminalUseCaseImpl,
+    ): ResolvePrivilegedTerminalUseCase
 }

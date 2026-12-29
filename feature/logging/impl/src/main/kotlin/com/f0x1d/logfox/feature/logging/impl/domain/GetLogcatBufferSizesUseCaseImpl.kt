@@ -6,6 +6,7 @@ import com.f0x1d.logfox.feature.logging.api.exception.LogcatBufferException
 import com.f0x1d.logfox.feature.logging.api.exception.LogcatBufferFailure
 import com.f0x1d.logfox.feature.terminals.api.base.TerminalType
 import com.f0x1d.logfox.feature.terminals.api.domain.GetSelectedTerminalUseCase
+import com.f0x1d.logfox.feature.terminals.api.domain.ResolvePrivilegedTerminalUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -23,6 +24,7 @@ import javax.inject.Inject
  */
 internal class GetLogcatBufferSizesUseCaseImpl @Inject constructor(
     private val getSelectedTerminalUseCase: GetSelectedTerminalUseCase,
+    private val resolvePrivilegedTerminalUseCase: ResolvePrivilegedTerminalUseCase,
     @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : GetLogcatBufferSizesUseCase {
 
@@ -59,7 +61,10 @@ internal class GetLogcatBufferSizesUseCaseImpl @Inject constructor(
 
     override suspend fun invoke(): Result<Map<String, Int>> = withContext(ioDispatcher) {
         runCatching {
-            val terminal = getSelectedTerminalUseCase()
+            // Auto-grant ladder: Root -> Shizuku -> wireless ADB -> legacy ADB shell. The
+            // selected backend is used when it is privileged; otherwise the best available
+            // one runs the command, so a device with root/Shizuku never sees a permission hint
+            val terminal = resolvePrivilegedTerminalUseCase.resolve(getSelectedTerminalUseCase())
             val result = terminal.executeNow(COMMAND, "-g")
 
             val text = result.output + "\n" + result.errorOutput

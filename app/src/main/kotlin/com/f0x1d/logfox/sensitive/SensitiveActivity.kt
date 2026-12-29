@@ -77,6 +77,7 @@ class SensitiveActivity : AppCompatActivity() {
         binding.sensList.adapter = adapter
 
         binding.sensClear.setOnClickListener { store.clear() }
+        binding.sensLimit.setOnClickListener { showLimitDialog() }
 
         binding.sensFilterGroup.setOnCheckedStateChangeListener { _, checkedIds ->
             val checked = checkedIds.firstOrNull()
@@ -184,7 +185,20 @@ class SensitiveActivity : AppCompatActivity() {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 ?: return@runCatching false
 
-            clipboard.setPrimaryClip(ClipData.newPlainText("LogFox", text))
+            val clip = ClipData.newPlainText("LogFox", text)
+
+            // A credential copied out of the panel must not show up in the system clipboard
+            // preview toast or be synced by the clipboard service: Android 13+ lets an app mark
+            // the clip as sensitive
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                runCatching {
+                    val extras = android.os.PersistableBundle()
+                    extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    clip.description.extras = extras
+                }
+            }
+
+            clipboard.setPrimaryClip(clip)
             true
         }.getOrDefault(false)
 
@@ -195,6 +209,53 @@ class SensitiveActivity : AppCompatActivity() {
                 getString(Strings.error, "clipboard")
             },
         )
+    }
+
+    /** Cap chooser: unlimited (default) or a fixed number of events. */
+    private fun showLimitDialog() {
+        val presets = intArrayOf(0, 500, 1000, 2000, 5000, 10000)
+        val labels = Array(presets.size + 1) { index ->
+            if (index < presets.size) {
+                if (presets[index] == 0) {
+                    getString(Strings.sensitive_limit_unlimited)
+                } else {
+                    presets[index].toString()
+                }
+            } else {
+                getString(Strings.sensitive_limit_custom)
+            }
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.sensitive_limit_title)
+            .setItems(labels) { _, which ->
+                if (which < presets.size) {
+                    store.setMaxEvents(presets[which])
+                } else {
+                    showCustomLimitDialog()
+                }
+            }
+            .setNegativeButton(Strings.close, null)
+            .show()
+    }
+
+    private fun showCustomLimitDialog() {
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = getString(Strings.sensitive_limit_custom_hint)
+            setSingleLine(true)
+            store.maxEvents().takeIf { it > 0 }?.let { setText(it.toString()) }
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.sensitive_limit_custom)
+            .setView(input)
+            .setNegativeButton(Strings.close, null)
+            .setPositiveButton(Strings.sensitive_limit_apply) { _, _ ->
+                val value = input.text?.toString()?.trim()?.toIntOrNull()
+                store.setMaxEvents(value?.coerceAtLeast(0) ?: 0)
+            }
+            .show()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

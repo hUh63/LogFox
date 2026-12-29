@@ -45,6 +45,10 @@ internal class DmesgEffectHandler @Inject constructor(
      */
     private fun messageFor(throwable: Throwable): String = when {
         throwable is DmesgUnavailableException &&
+            throwable.reason == DmesgUnavailableReason.SHELL_RESTRICTED ->
+            context.getString(Strings.dmesg_shell_restricted)
+
+        throwable is DmesgUnavailableException &&
             throwable.reason == DmesgUnavailableReason.PERMISSION ->
             context.getString(Strings.dmesg_permission_denied)
 

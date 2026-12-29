@@ -61,6 +61,9 @@ object SensitiveDetector {
     private const val SHAPE_HEX_RUN = 4
     private const val SHAPE_BASE64_RUN = 8
 
+    /** Every shape bit: the pass can stop once all of them are set. */
+    private const val SHAPE_ALL = SHAPE_SEPARATOR or SHAPE_DASH or SHAPE_HEX_RUN or SHAPE_BASE64_RUN
+
     /**
      * Same pattern as the «only credentials» filter: a JWT always starts with a `{` header.
      *
@@ -275,6 +278,10 @@ object SensitiveDetector {
 
             if (hexRun == HEX_MIN_RUN) shapes = shapes or SHAPE_HEX_RUN
             if (base64Run == BASE64_MIN_RUN) shapes = shapes or SHAPE_BASE64_RUN
+
+            // Every shape the passes need is already present: the rest of the line cannot change
+            // the answer (a long base64 blob used to be walked to its last character for nothing)
+            if (shapes == SHAPE_ALL) break
         }
 
         return shapes

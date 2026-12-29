@@ -11,6 +11,13 @@ enum class DmesgUnavailableReason {
     /** The shell is not allowed to read /dev/kmsg or call klogctl (no root / Shizuku). */
     PERMISSION,
 
+    /**
+     * Only shell-based backends (plain shell, Shizuku, wireless ADB - all uid 2000) were
+     * available and SELinux/Android refused klogctl to that uid. Reading the kernel ring buffer
+     * is impossible from them on Android 10+; root is required.
+     */
+    SHELL_RESTRICTED,
+
     /** The command ran but produced nothing. */
     EMPTY,
 
