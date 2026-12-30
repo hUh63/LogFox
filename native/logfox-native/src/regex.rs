@@ -561,7 +561,10 @@ impl CompiledRegex {
                 }
 
                 if position == length {
-                    break;
+                    // Nothing left to consume. A later accepting thread in this list still
+                    // counts (the greedy branch keeps the match open until the input ends), so
+                    // skip this one instead of stopping the scan.
+                    continue;
                 }
 
                 let matcher_index = self.matcher_of[state as usize];
