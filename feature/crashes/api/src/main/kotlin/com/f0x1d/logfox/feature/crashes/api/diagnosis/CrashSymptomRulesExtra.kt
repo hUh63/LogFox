@@ -12,7 +12,7 @@ object CrashSymptomRulesExtra {
 
     private val missingResRegex = Regex("""Resource ID #0x[0-9a-fA-F]+""")
     private val componentRegex = Regex("""(?:Unable to find explicit activity class|Activity class)\s*\{?([\w.]+/[\w.$]+)""")
-    private val badTokenRegex = Regex("""android\.view\.WindowManager\$BadTokenException:\s*(.*)""")
+    private val badTokenRegex = Regex("""android\.view\.WindowManager\${'$'}BadTokenException:\s*(.*)""")
     private val castRegex = Regex("""(?:class\s+)?([\w.$]+)\s+cannot be cast to\s+(?:class\s+)?([\w.$]+)""")
     private val inflateRegex = Regex("""Binary XML file line #(\d+)""")
     private val errnoRegex = Regex("""(EACCES|ENOSPC|EROFS|EPERM)""")
@@ -159,7 +159,7 @@ object CrashSymptomRulesExtra {
         }
 
         // 26. 资源找不到
-        if (head.contains("resources$notfoundexception")) {
+        if (head.contains("resources${'$'}notfoundexception")) {
             val resource = missingResRegex.find(event.message + "\n" + event.rootCause)?.value
             return CrashSymptom(
                 title = "资源找不到（Resources\$NotFoundException）",
