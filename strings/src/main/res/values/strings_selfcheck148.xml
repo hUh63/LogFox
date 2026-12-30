@@ -22,4 +22,16 @@
     <string name="crash_selfcheck_dropbox_failed">Could not read the dropbox: %1$s</string>
     <string name="crash_selfcheck_dropbox_truncated">The output was capped at 512 KB</string>
     <string name="crash_selfcheck_dropbox_failed_tags">Some tags failed: %1$s</string>
+    <!-- Dropbox editor: create / modify / delete / restore entries (root only) -->
+    <string name="crash_selfcheck_dropbox_edit">Edit dropbox entries</string>
+    <string name="crash_selfcheck_dropbox_edit_need_root">Editing the system dropbox needs root: a shell (Shizuku / wireless ADB) cannot write to /data/system. Switch the terminal to Root and try again.</string>
+    <string name="crash_selfcheck_dropbox_edit_new">New entry</string>
+    <string name="crash_selfcheck_dropbox_edit_modify">Modify</string>
+    <string name="crash_selfcheck_dropbox_edit_delete">Delete</string>
+    <string name="crash_selfcheck_dropbox_edit_delete_confirm">Delete %1$s? A backup copy (.lfbak) is kept.</string>
+    <string name="crash_selfcheck_dropbox_edit_restore">Restore backup</string>
+    <string name="crash_selfcheck_dropbox_edit_tag_hint">Tag, for example data_app_crash</string>
+    <string name="crash_selfcheck_dropbox_edit_body_hint">Entry text</string>
+    <string name="crash_selfcheck_dropbox_edit_done">Done: %1$s</string>
+    <string name="crash_selfcheck_dropbox_edit_failed">Failed: %1$s</string>
 </resources>

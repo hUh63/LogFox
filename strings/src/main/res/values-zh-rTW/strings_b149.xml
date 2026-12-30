@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DNS 抓包：關注域名列表（管理對話方塊、增刪提示、命中通知） -->
+    <string name="dns_watch_button">關注</string>
+    <string name="dns_watch_title">關注域名</string>
+    <string name="dns_watch_add">新增</string>
+    <string name="dns_watch_add_hint">example.com、~關鍵詞 或 =主機</string>
+    <string name="dns_watch_empty">還沒有關注域名</string>
+    <string name="dns_watch_clear">全部清除</string>
+    <string name="dns_watch_limit">已達關注域名上限（%1$d）</string>
+    <string name="dns_watch_invalid">不是有效的域名</string>
+    <string name="dns_watch_added">已關注 %1$s</string>
+    <string name="dns_watch_removed">已移除 %1$s</string>
+    <string name="dns_watch_channel">關注域名</string>
+    <string name="dns_watch_notification_title">關注域名命中</string>
+    <string name="dns_watch_notification_text">查詢了 %1$s</string>
+
+    <!-- DNS 抓包：關注徽標、「僅關注」篩選與 Top 域名彙總行 -->
+    <string name="dns_capture_filter_watched">僅關注</string>
+    <string name="dns_capture_watched_badge">★</string>
+    <string name="dns_capture_empty_watched">暫無關注域名命中</string>
+    <string name="dns_capture_stats_watch">關注命中 %1$d · %2$d 個域名 · Top：%3$s</string>
+    <string name="dns_capture_top_empty">無</string>
+
+    <!-- HTTP 抓包：按分類統計（域名數 / 請求數） -->
+    <string name="http_proxy_stats_categories">廣告 %1$d 域（%2$d 次）· 追蹤 %3$d 域（%4$d 次）</string>
+
+    <!-- 連結面板：從日誌流裡提取的 URL -->
+    <string name="links_title">連結</string>
+    <string name="links_filter_all">全部</string>
+    <string name="links_filter_media">媒體</string>
+    <string name="links_clear">清空</string>
+    <string name="links_empty">日誌裡還沒有連結</string>
+    <string name="links_stats">%1$d 條連結 · 媒體 %2$d · 當前 %3$d</string>
+    <string name="links_copied">已複製連結</string>
+    <string name="links_open_failed">沒有可開啟該連結的應用</string>
+    <string name="links_kind_web">連結</string>
+    <string name="links_kind_media">媒體</string>
+    <string name="links_count">×%1$d</string>
+
+    <!-- 懸浮窗：面板讀取 "overlay_panel" 裡的 alpha（透明度）偏好 -->
+    <string name="overlay_alpha_pref_title">懸浮窗透明度</string>
+    <string name="overlay_alpha_pref_summary">0.3 至 1.0，預設 0.85</string>
+</resources>

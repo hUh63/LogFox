@@ -101,4 +101,10 @@
         android:title="@string/delete"
         app:showAsAction="ifRoom" />
 
+
+    <item
+        android:id="@+id/ai_explain_item"
+        android:title="@string/crash_ai_explain"
+        app:showAsAction="never" />
+
 </menu>

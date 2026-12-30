@@ -58,6 +58,7 @@ internal class PcapPacketParser(val linkType: Int) {
         LINK_LINUX_SLL2 -> "Linux cooked (SLL2)"
         LINK_RAW_BSD, LINK_RAW_OPENBSD, LINK_RAW -> "raw IP"
         LINK_NULL -> "BSD loopback"
+        LINK_LOOP -> "OpenBSD loopback (DLT_LOOP)"
         LINK_IPV4 -> "raw IPv4"
         LINK_IPV6 -> "raw IPv6"
         else -> "link type $linkType"
@@ -70,7 +71,7 @@ internal class PcapPacketParser(val linkType: Int) {
             LINK_ETHERNET -> ethernetOffset(packet, length)
             LINK_LINUX_SLL -> if (length < 16) -1 else 16
             LINK_LINUX_SLL2 -> if (length < 20) -1 else 20
-            LINK_NULL -> if (length < 4) -1 else 4
+            LINK_NULL, LINK_LOOP -> if (length < 4) -1 else 4
             LINK_RAW_BSD, LINK_RAW_OPENBSD, LINK_RAW, LINK_IPV4, LINK_IPV6 -> 0
             else -> -1
         }
@@ -294,6 +295,7 @@ internal class PcapPacketParser(val linkType: Int) {
 
     private companion object {
         const val LINK_NULL = 0
+        const val LINK_LOOP = 108
         const val LINK_ETHERNET = 1
         const val LINK_RAW_OPENBSD = 14
         const val LINK_RAW_BSD = 12
@@ -304,6 +306,7 @@ internal class PcapPacketParser(val linkType: Int) {
         const val LINK_LINUX_SLL2 = 276
 
         val SUPPORTED_LINK_TYPES = setOf(
+
             LINK_NULL,
             LINK_ETHERNET,
             LINK_RAW_BSD,
@@ -312,7 +315,7 @@ internal class PcapPacketParser(val linkType: Int) {
             LINK_LINUX_SLL,
             LINK_IPV4,
             LINK_IPV6,
-            LINK_LINUX_SLL2,
+            LINK_LINUX_SLL2,, LINK_LOOP,
         )
 
         const val ETHERTYPE_IPV4 = 0x0800

@@ -127,6 +127,9 @@ object LogFoxNative {
     /** `[count, ...matchedLineIndices]` of the lines of `text` with a secret, or null. */
     private external fun nativeScanSecrets(text: String): IntArray?
 
+    /** `[count, start0, end0, ...]` leftmost-first match spans of `text`, or null. */
+    private external fun nativeFindRanges(handle: Long, text: String, maxMatches: Int): IntArray?
+
     // ---- high level ------------------------------------------------------------------------
 
     /** Number of `long`s one parsed line occupies in the array [nativeParseLines] returns. */
@@ -267,6 +270,25 @@ object LogFoxNative {
      *
      * null means the handle is unknown or the engine is unavailable.
      */
+    /**
+     * Leftmost-first match spans of [text] for the compiled [handle]: UTF-16 code-unit offsets
+     * packed as `[count, start0, end0, start1, end1, ...]`, at most [maxMatches] of them.
+     *
+     * This is the span-producing sibling of [matches]: the highlight of a search no longer
+     * re-runs `Regex.findAll` per rendered line, it reads the spans straight out of the linear
+     * engine. null means the handle is unknown, the engine is unavailable or the work budget
+     * ran out - the caller keeps its Kotlin regex then, so the highlight is never wrong.
+     */
+    fun findRanges(handle: Long, text: String, maxMatches: Int): IntArray? {
+        if (!available || handle == 0L || maxMatches <= 0 || text.isEmpty()) return null
+
+        return try {
+            nativeFindRanges(handle, text, maxMatches)
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
     fun scanLines(handle: Long, text: String): ScanResult? {
         if (!available || handle == 0L) return null
 

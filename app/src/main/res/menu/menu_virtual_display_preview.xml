@@ -14,43 +14,61 @@
         android:title="@string/virtual_display_refresh"
         app:showAsAction="always" />
 
+    <!-- Overflow: the entries below stay in the resource (ids, dynamic titles) but are hidden
+         from the toolbar. They are shown by a wrapping ListPopupWindow anchored to this button
+         instead, because a standard overflow menu item is single-line and clips long
+         translations. -->
+    <item
+        android:id="@+id/action_more"
+        android:icon="@drawable/ic_vd_more"
+        android:title="@string/virtual_display_more"
+        app:showAsAction="always" />
+
     <item
         android:id="@+id/action_log_window"
+        android:visible="false"
         android:title="@string/virtual_display_hide_log_window"
         app:showAsAction="never" />
 
     <item
         android:id="@+id/action_record_steps"
+        android:visible="false"
         android:title="@string/virtual_display_record_steps"
         app:showAsAction="never" />
 
     <item
         android:id="@+id/action_replay"
+        android:visible="false"
         android:title="@string/virtual_display_record_replay"
         app:showAsAction="never" />
 
     <item
         android:id="@+id/action_record_logs"
+        android:visible="false"
         android:title="@string/virtual_display_log_record_start"
         app:showAsAction="never" />
 
     <item
         android:id="@+id/action_script"
+        android:visible="false"
         android:title="@string/virtual_display_script"
         app:showAsAction="never" />
 
     <item
         android:id="@+id/action_open_component"
+        android:visible="false"
         android:title="@string/virtual_display_open_component"
         app:showAsAction="never" />
 
     <item
         android:id="@+id/action_view_size"
+        android:visible="false"
         android:title="@string/virtual_display_view_size"
         app:showAsAction="never" />
 
     <item
         android:id="@+id/action_stop"
+        android:visible="false"
         android:title="@string/virtual_display_stop"
         app:showAsAction="never" />
 </menu>

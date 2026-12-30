@@ -157,7 +157,11 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
 
-        override fun onDisplayChanged(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            // The virtual display's size/density can change while it is running (host resize,
+            // fold/unfold): the window was measured for the old size, so re-render the list
+            if (displayId == ownDisplayId && latestLines.isNotEmpty()) scheduleRender(latestLines)
+        }
 
         override fun onDisplayRemoved(displayId: Int) {
             if (displayId == ownDisplayId) finish()

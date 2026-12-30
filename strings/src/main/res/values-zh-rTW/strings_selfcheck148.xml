@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 崩潰自檢頁面 -->
+    <string name="crash_selfcheck_title">崩潰自檢</string>
+    <string name="crash_selfcheck_intro">用來確認崩潰採集鏈路是否正常：寫入一條測試崩潰或 ANR 日誌行，看 LogFox 是否把它入庫；也可以讀取 Android 自己儲存在 dropbox 裡、LogFox 未採集期間的崩潰。</string>
+    <string name="crash_selfcheck_java">觸發一次真實 Java 崩潰</string>
+    <string name="crash_selfcheck_java_confirm_title">現在觸發崩潰？</string>
+    <string name="crash_selfcheck_java_confirm_message">LogFox 會在主執行緒丟擲未捕獲異常並退出。這是端到端驗證崩潰採集的唯一方式，產生的崩潰是真實的。</string>
+    <string name="crash_selfcheck_java_confirm_ok">觸發</string>
+    <string name="crash_selfcheck_crash_line">寫入測試崩潰日誌行</string>
+    <string name="crash_selfcheck_anr_line">寫入測試 ANR 日誌行</string>
+    <string name="crash_selfcheck_dropbox">讀取系統 dropbox 崩潰</string>
+    <string name="crash_selfcheck_idle">尚未執行</string>
+    <string name="crash_selfcheck_checking">日誌行已寫入，正在檢查是否入庫…</string>
+    <string name="crash_selfcheck_emitted">測試日誌行已寫入 logcat</string>
+    <string name="crash_selfcheck_count">資料庫中的崩潰：寫入前 %1$d 條，寫入後 %2$d 條</string>
+    <string name="crash_selfcheck_stored">已入庫：新增 %1$d 條崩潰</string>
+    <string name="crash_selfcheck_not_stored">未確認入庫：需要日誌採集處於執行狀態，LogFox 才能看到自己的程序</string>
+    <string name="crash_selfcheck_dropbox_reading">正在通過當前終端執行 dumpsys dropbox…</string>
+    <string name="crash_selfcheck_dropbox_empty">沒有讀到 dropbox 崩潰條目</string>
+    <string name="crash_selfcheck_dropbox_found">讀取到 %1$d 條 dropbox 條目</string>
+    <string name="crash_selfcheck_dropbox_failed">讀取 dropbox 失敗：%1$s</string>
+    <string name="crash_selfcheck_dropbox_truncated">輸出已按 512 KB 截斷</string>
+    <string name="crash_selfcheck_dropbox_failed_tags">部分 tag 讀取失敗：%1$s</string>
+    <!-- Dropbox 編輯：新建 / 修改 / 刪除 / 恢復備份（需要 Root） -->
+    <string name="crash_selfcheck_dropbox_edit">編輯 dropbox 條目</string>
+    <string name="crash_selfcheck_dropbox_edit_need_root">編輯系統 dropbox 需要 Root：shell（Shizuku / 無線 ADB）不能寫入 /data/system。請把終端切換為 Root 後重試。</string>
+    <string name="crash_selfcheck_dropbox_edit_new">新建條目</string>
+    <string name="crash_selfcheck_dropbox_edit_modify">修改</string>
+    <string name="crash_selfcheck_dropbox_edit_delete">刪除</string>
+    <string name="crash_selfcheck_dropbox_edit_delete_confirm">刪除 %1$s？會保留一份備份（.lfbak）。</string>
+    <string name="crash_selfcheck_dropbox_edit_restore">恢復備份</string>
+    <string name="crash_selfcheck_dropbox_edit_tag_hint">標籤，例如 data_app_crash</string>
+    <string name="crash_selfcheck_dropbox_edit_body_hint">條目正文</string>
+    <string name="crash_selfcheck_dropbox_edit_done">已完成：%1$s</string>
+    <string name="crash_selfcheck_dropbox_edit_failed">失敗：%1$s</string>
+</resources>

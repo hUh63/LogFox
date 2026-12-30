@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 匯出選項對話方塊：格式、範圍說明、裝置資訊塊（feature/logging/presentation） -->
+    <string name="export_options_title">匯出選項</string>
+    <string name="export_options_format">格式</string>
+    <string name="export_options_format_txt">TXT（純文本）</string>
+    <string name="export_options_format_csv">CSV（RFC 4180）</string>
+    <string name="export_options_format_json">JSON</string>
+    <string name="export_options_device_info">附帶裝置資訊</string>
+    <string name="export_options_device_info_summary">型號、Android 版本、ABI、記憶體與儲存，無需任何權限</string>
+    <string name="export_options_range_selected">範圍：已選中的 %1$d 行</string>
+    <string name="export_options_range_visible">範圍：當前顯示的 %1$d 行（已應用搜索與過濾）</string>
+    <string name="export_action">匯出</string>
+    <string name="export_in_progress">正在匯出…</string>
+    <string name="export_succeeded">已匯出 %1$d 行（%2$s）到 %3$s</string>
+
+    <!-- 裝置資訊頁（app/devinfo） -->
+    <string name="devinfo_title">裝置資訊</string>
+    <string name="devinfo_copy_all">複製全部</string>
+    <string name="devinfo_share">分享</string>
+    <string name="devinfo_copied">已複製裝置資訊</string>
+    <string name="devinfo_share_title">裝置資訊</string>
+    <string name="devinfo_collecting">正在採集裝置資訊…</string>
+    <string name="devinfo_root_label">Root</string>
+    <string name="devinfo_root_detected">檢測到 su（%1$s）</string>
+    <string name="devinfo_root_not_detected">未檢測到 su</string>
+    <string name="devinfo_root_note">僅檢查常見 su 路徑：不執行 shell、不申請權限，也不上傳任何內容</string>
+
+    <!-- 關於 / 開源許可頁（app/about） -->
+    <string name="about_version">版本 %1$s (%2$d)</string>
+    <string name="about_upstream_title">上游專案</string>
+    <string name="about_upstream_body">LogFox 由 F0x1d 開發（https://github.com/F0x1d/LogFox），按 GNU 通用公共許可證第 3 版（GPLv3）授權。本應用是該專案的一個分支，同樣在 GPLv3 下分發。</string>
+    <string name="about_fork_title">本構建</string>
+    <string name="about_fork_body">這是 LogFox 的修改版分支。除了上游的日誌閱讀器，還額外集成了若干除錯工具：裝置內的 MCP 伺服器、APK / DEX 瀏覽器、DNS 與 HTTP 抓包、UI 檢查、Activity 鏈追蹤、PCAP 匯入、敏感資料掃描與崩潰自檢。本分支沿用上游許可證：任何再分發本構建的人，都必須同樣以 GPLv3 提供原始碼。</string>
+    <string name="about_source_title">原始碼地址</string>
+    <string name="about_source_url">https://github.com/F0x1d/LogFox</string>
+    <string name="about_third_party_title">第三方元件</string>
+    <string name="about_third_party_body">AndroidX（AppCompat、Core、Lifecycle、Navigation、RecyclerView、Preference、Room、Fragment、Activity、ConstraintLayout、Collection、DocumentFile）、Jetpack Compose、Material Components for Android、Kotlin 與 kotlinx.coroutines、Hilt / Dagger、Gson、Coil、Timber、libsu、Shizuku API、kadb、conscrypt、flow-preferences、Insetter、ViewPump —— Apache License 2.0。\nGlide —— BSD 2-Clause License（部分為 MIT / Apache License 2.0）。\n僅測試使用：JUnit —— Eclipse Public License 1.0；Robolectric —— MIT License；Roborazzi —— Apache License 2.0。</string>
+</resources>

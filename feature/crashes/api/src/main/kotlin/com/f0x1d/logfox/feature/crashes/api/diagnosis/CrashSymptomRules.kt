@@ -549,7 +549,9 @@ object CrashSymptomRules {
             )
         }
 
-        return null
+        // 19 条核心规则都没命中：交给按需补充的规则库（OOM/Binder/资源/并发/布局等），
+        // 仍不命中时由 CrashDiagnoser 的知识库与堆栈推断兜底
+        return CrashSymptomRulesExtra.match(event)
     }
 
     /** 第一帧「应用/业务」代码：跳过 java./android./com.android./kotlin./kotlinx. 系统帧。 */

@@ -43,6 +43,27 @@ private class TruncatedCharSequence(
     override fun toString(): String = source.subSequence(0, length).toString()
 }
 
+/**
+ * True when [pattern] carries a lazy quantifier (`*?`, `+?`, `??`, `{m,n}?`).
+ *
+ * The native engine treats the marker as a no-op (its only answer used to be "does it
+ * match"), so a lazy pattern would get greedy spans there; those patterns keep the Kotlin
+ * regex for the highlight, where the span is what the user typed.
+ */
+private fun hasLazyQuantifier(pattern: String): Boolean {
+    var index = pattern.indexOf('?')
+
+    while (index > 0) {
+        val previous = pattern[index - 1]
+
+        if (previous == '*' || previous == '+' || previous == '?' || previous == '}') return true
+
+        index = pattern.indexOf('?', index + 1)
+    }
+
+    return false
+}
+
 /** [this] cut to at most [limit] characters; the text itself while it is short enough. */
 private fun CharSequence.truncatedTo(limit: Int): CharSequence =
     if (length <= limit) this else TruncatedCharSequence(this, limit)
@@ -283,10 +304,10 @@ class CompiledLogQuery private constructor(
         // Never re-span: spans handed in again would stack a second layer on the same text
         if (displayText is Spanned) return displayText
 
-        // A native-only expensive pattern has no Kotlin Regex to find highlight ranges with.
-        // Falling through to HighlightMarks would search for the regex SOURCE as a literal and
+        // Without the native engine AND without the Kotlin one nothing can find the ranges:
+        // falling through to HighlightMarks would search for the regex SOURCE as a literal and
         // paint unrelated text; no highlight is honest, a wrong highlight is not.
-        if (mode == LogSearchMode.REGEX && regex == null && !invalidRegex && !expensiveFallback) {
+        if (mode == LogSearchMode.REGEX && regex == null && nativeHandle == 0L) {
             return displayText
         }
 
@@ -297,6 +318,11 @@ class CompiledLogQuery private constructor(
             caseSensitive = caseSensitive,
             color = color,
             limit = limit,
+            nativeRanges = if (mode == LogSearchMode.REGEX) {
+                { source, max -> nativeHighlightRanges(source, max) }
+            } else {
+                null
+            },
         )
 
         if (contentStart >= 0 && content.isNotEmpty()) {
@@ -308,6 +334,34 @@ class CompiledLogQuery private constructor(
         }
 
         return marks.result()
+    }
+
+    /**
+     * Match spans of [source] from the linear engine, packed as
+     * `[count, start0, end0, ...]`, or null to keep the Kotlin regex.
+     *
+     * The native engine ignores lazy quantifiers (`*?`, `+?`, `??`, `{m,n}?`) - it only ever
+     * answered "does it match" - so a pattern that uses one keeps the Kotlin regex for the
+     * highlight, where the span means what the user typed. The text is capped at the same
+     * [MAX_REGEX_TEXT_CHARS] the hit test uses, so a mark can only appear where a match was
+     * found.
+     */
+    private fun nativeHighlightRanges(source: String, limit: Int): IntArray? {
+        val handle = nativeHandle
+
+        if (handle == 0L || limit <= 0 || source.isEmpty()) return null
+
+        val pattern = query ?: return null
+
+        if (hasLazyQuantifier(pattern)) return null
+
+        val text = if (source.length <= MAX_REGEX_TEXT_CHARS) {
+            source
+        } else {
+            source.substring(0, MAX_REGEX_TEXT_CHARS)
+        }
+
+        return LogFoxNative.findRanges(handle, text, limit)
     }
 
     companion object {
@@ -418,6 +472,8 @@ private class HighlightMarks(
     private val caseSensitive: Boolean,
     private val color: Int,
     private val limit: Int,
+    /** Spans from the native engine in REGEX mode, or null (literal mode, no native handle). */
+    private val nativeRanges: ((source: String, max: Int) -> IntArray?)? = null,
 ) {
     private var marked: SpannableString? = null
 
@@ -427,14 +483,39 @@ private class HighlightMarks(
     fun add(source: String, offset: Int) {
         if (count >= limit) return
 
+        val packed = nativeRanges?.invoke(source, limit - count)
+
+        if (packed != null) {
+            addNativeRanges(packed, offset)
+            return
+        }
+
         if (regex != null) {
             addRegexMatches(source, offset)
-        } else {
+        } else if (nativeRanges == null) {
             addLiteralMatches(source, offset)
         }
+        // A native-only pattern (no Kotlin regex) that fell back here has no ranges to paint
     }
 
     fun result(): CharSequence = marked ?: target
+
+    /** Marks packed `[count, start0, end0, ...]` spans from the native engine. */
+    private fun addNativeRanges(packed: IntArray, offset: Int) {
+        val total = packed[0].coerceIn(0, (packed.size - 1) / 2)
+        var index = 0
+
+        while (index < total && count < limit) {
+            val start = packed[1 + index * 2]
+            val end = packed[2 + index * 2]
+
+            if (end > start) {
+                mark(offset + start, offset + end)
+            }
+
+            index++
+        }
+    }
 
     private fun addRegexMatches(source: String, offset: Int) {
         val engine = regex ?: return

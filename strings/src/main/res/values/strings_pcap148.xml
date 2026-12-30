@@ -26,4 +26,9 @@
     <string name="pcap_row_dns_no_answer">no answer</string>
     <string name="pcap_row_dns_rcode">rcode %1$d</string>
     <string name="pcap_row_stream">%1$d packets · %2$s</string>
+    <string name="pcap_import_stats_format">%1$s · %2$s · %3$s-endian</string>
+    <string name="pcap_import_stats_limits">%1$d fragments · %2$d truncated</string>
+    <string name="pcap_import_stopped_early">Stopped at an import limit: the counts are partial</string>
+    <string name="pcap_import_notes_title">Notes</string>
+    <string name="pcap_import_note_item">• %1$s</string>
 </resources>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 崩潰詳情：可選的遠端大模型解釋（使用者自帶 Key，不隨包內建模型） -->
+    <string name="crash_ai_explain">AI 解釋</string>
+    <string name="crash_ai_intro">上面的本地規則已經解釋了這個崩潰。也可以讓遠端（OpenAI 相容）模型給出第二意見——應用不內建任何模型，也不要求你必須配置 Key。</string>
+    <string name="crash_ai_endpoint_hint">介面地址（OpenAI 相容的 base URL）</string>
+    <string name="crash_ai_model_hint">模型</string>
+    <string name="crash_ai_key_hint">API Key</string>
+    <string name="crash_ai_note">Key 只儲存在本應用的私有設定裡，且只在你點選「解釋」時傳送到上面的介面。</string>
+    <string name="crash_ai_generate">解釋這個崩潰</string>
+    <string name="crash_ai_copy">複製結果</string>
+    <string name="crash_ai_copied">已複製</string>
+    <string name="crash_ai_need_config">請先填寫介面地址、模型和 API Key</string>
+    <string name="crash_ai_empty_diagnosis">還沒有可解釋的診斷</string>
+    <string name="crash_ai_busy">正在請求…</string>
+    <string name="crash_ai_error">請求失敗：%1$s</string>
+</resources>

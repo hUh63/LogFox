@@ -486,6 +486,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         // A zoomed view's pan limits depend on the view size: start a rotation at 1:1
         resetZoom()
+
+        // Window insets were dispatched to the layout registered in onCreate; after a rotation
+        // (or entering/leaving split-screen) ask for them again so the bottom panel keeps its
+        // navigation bar padding
+        androidx.core.view.ViewCompat.requestApplyInsets(binding.root)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -500,6 +505,11 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         R.id.action_refresh -> {
             refreshNow(force = true)
+            true
+        }
+
+        R.id.action_more -> {
+            showMoreMenu()
             true
         }
 
@@ -544,6 +554,74 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         }
 
         else -> false
+    }
+
+    private data class MoreEntry(val id: Int, val title: String)
+
+    /**
+     * The entries of the «more» popup, with the same live titles the toolbar overflow used to
+     * show (hide/show log window, record/stop recording, record/stop log recording).
+     */
+    private fun moreEntries(): List<MoreEntry> = listOf(
+        MoreEntry(
+            R.id.action_log_window,
+            getString(
+                if (virtualDisplayUseCase.isLogWindowVisible()) {
+                    Strings.virtual_display_hide_log_window
+                } else {
+                    Strings.virtual_display_show_log_window
+                },
+            ),
+        ),
+        MoreEntry(
+            R.id.action_record_steps,
+            getString(
+                if (recorder.isRecording()) Strings.virtual_display_record_stop
+                else Strings.virtual_display_record_steps,
+            ),
+        ),
+        MoreEntry(R.id.action_replay, getString(Strings.virtual_display_record_replay)),
+        MoreEntry(
+            R.id.action_record_logs,
+            getString(
+                if (logRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING) {
+                    Strings.virtual_display_log_record_stop
+                } else {
+                    Strings.virtual_display_log_record_start
+                },
+            ),
+        ),
+        MoreEntry(R.id.action_script, getString(Strings.virtual_display_script)),
+        MoreEntry(R.id.action_open_component, getString(Strings.virtual_display_open_component)),
+        MoreEntry(R.id.action_view_size, getString(Strings.virtual_display_view_size)),
+        MoreEntry(R.id.action_stop, getString(Strings.virtual_display_stop)),
+    )
+
+    /**
+     * A wrapping popup instead of the toolbar overflow: a `ListMenuItemView` is single-line, so
+     * «Stop virtual display» / «Hide log window» were clipped on narrow screens and at larger
+     * font scales. This one gets `maxLines=3` and the full width of the anchor.
+     */
+    private fun showMoreMenu() {
+        val entries = moreEntries()
+        val titles = entries.map { it.title }
+
+        val popup = androidx.appcompat.widget.ListPopupWindow(this)
+
+        popup.setAdapter(
+            android.widget.ArrayAdapter(this, R.layout.item_vd_more_menu, R.id.vd_more_title, titles),
+        )
+        popup.anchorView = binding.toolbar
+        popup.isModal = true
+        popup.width = (resources.displayMetrics.widthPixels * 0.72f).toInt()
+        popup.setOnItemClickListener { _, _, position, _ ->
+            popup.dismiss()
+
+            val entry = entries.getOrNull(position) ?: return@setOnItemClickListener
+
+            onMenuItem(entry.id)
+        }
+        popup.show()
     }
 
     private fun updateMenuLabels() {

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 崩溃详情：可选的远端大模型解释（用户自带 Key，不随包内置模型） -->
+    <string name="crash_ai_explain">AI 解释</string>
+    <string name="crash_ai_intro">上面的本地规则已经解释了这个崩溃。也可以让远端（OpenAI 兼容）模型给出第二意见——应用不内置任何模型，也不要求你必须配置 Key。</string>
+    <string name="crash_ai_endpoint_hint">接口地址（OpenAI 兼容的 base URL）</string>
+    <string name="crash_ai_model_hint">模型</string>
+    <string name="crash_ai_key_hint">API Key</string>
+    <string name="crash_ai_note">Key 只保存在本应用的私有设置里，且只在你点击「解释」时发送到上面的接口。</string>
+    <string name="crash_ai_generate">解释这个崩溃</string>
+    <string name="crash_ai_copy">复制结果</string>
+    <string name="crash_ai_copied">已复制</string>
+    <string name="crash_ai_need_config">请先填写接口地址、模型和 API Key</string>
+    <string name="crash_ai_empty_diagnosis">还没有可解释的诊断</string>
+    <string name="crash_ai_busy">正在请求…</string>
+    <string name="crash_ai_error">请求失败：%1$s</string>
+</resources>

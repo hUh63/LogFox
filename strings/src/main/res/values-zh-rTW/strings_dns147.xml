@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dns_capture">DNS 抓包</string>
+    <string name="dns_capture_channel">DNS 抓包</string>
+    <string name="dns_capture_notification_title">正在抓包 DNS 查詢</string>
+    <string name="dns_capture_notification_text">只有 DNS 流量進入隧道</string>
+    <string name="dns_capture_start">開始</string>
+    <string name="dns_capture_stop">停止</string>
+    <string name="dns_capture_clear">清空</string>
+    <string name="dns_capture_filter_all">全部</string>
+    <string name="dns_capture_filter_ad">廣告</string>
+    <string name="dns_capture_filter_tracker">追蹤</string>
+    <string name="dns_capture_filter_video">影片</string>
+    <string name="dns_capture_empty">還沒有抓到的 DNS 查詢</string>
+    <string name="dns_capture_denied">未授予 VPN 權限</string>
+    <string name="dns_capture_start_failed">無法啟動 DNS 隧道</string>
+    <string name="dns_capture_stats">%1$d 條 · 廣告 %2$d · 追蹤 %3$d · 影片 %4$d</string>
+    <string name="dns_capture_state_running">隧道已建立</string>
+    <string name="dns_capture_state_stopped">隧道未執行</string>
+    <string name="dns_capture_category_normal">普通</string>
+    <string name="dns_capture_category_ad">廣告</string>
+    <string name="dns_capture_category_tracker">追蹤</string>
+    <string name="dns_capture_category_video">影片</string>
+    <string name="dns_capture_unknown_app">未知應用</string>
+    <string name="dns_capture_no_answer">無應答</string>
+    <string name="dns_capture_rcode">rcode %1$d</string>
+    <string name="dns_capture_uid_only">uid %1$d</string>
+    <string name="dns_capture_elapsed">%1$d ms</string>
+</resources>

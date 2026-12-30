@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 隧道正在建立：按鈕已經按"執行中"處理 -->
+    <string name="dns_capture_state_starting">隧道建立中</string>
+    <!-- 未開始抓包時的空列表：不是"什麼都沒發生"，而是沒有在監聽 -->
+    <string name="dns_capture_empty_idle">DNS 抓包未開始</string>
+    <!-- 選中分類後的空列表：抓包在跑，只是這個分類沒有記錄 -->
+    <string name="dns_capture_empty_filter">該分類下暫無查詢</string>
+</resources>

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pcap_import_title">PCAP 匯入分析</string>
+    <string name="pcap_import_choose">選擇檔案</string>
+    <string name="pcap_import_cancel">取消</string>
+    <string name="pcap_import_clear">清空</string>
+    <string name="pcap_import_hint">選擇一個 .pcap 或 .pcapng 檔案（例如 PCAPdroid 匯出的）。檔案在本機離線解析：不啟動抓包，也不上傳任何資料。</string>
+    <string name="pcap_import_empty">還沒有匯入抓包檔案</string>
+    <string name="pcap_import_filter_all">全部</string>
+    <string name="pcap_import_filter_dns">DNS</string>
+    <string name="pcap_import_filter_http">HTTP</string>
+    <string name="pcap_import_filter_tcp">TCP</string>
+    <string name="pcap_import_progress">正在讀取 %1$s · %2$d 個包…</string>
+    <string name="pcap_import_progress_unknown">正在讀取 · %1$d 個包…</string>
+    <string name="pcap_import_stats">%1$d 個包 · %2$d 個 IP · %3$d 條 DNS · %4$d 條 HTTP · %5$d 條 TCP 流</string>
+    <string name="pcap_import_stats_range">%1$s – %2$s</string>
+    <string name="pcap_import_failed">匯入失敗：%1$s</string>
+    <string name="pcap_import_no_picker">此裝置上沒有可用的檔案選擇器</string>
+    <string name="pcap_detail_title">詳情</string>
+    <string name="pcap_detail_close">關閉</string>
+    <string name="pcap_kind_dns">DNS</string>
+    <string name="pcap_kind_http">HTTP</string>
+    <string name="pcap_kind_tcp">TCP</string>
+    <string name="pcap_row_dns_query">查詢</string>
+    <string name="pcap_row_dns_answer">應答</string>
+    <string name="pcap_row_dns_no_answer">無應答</string>
+    <string name="pcap_row_dns_rcode">rcode %1$d</string>
+    <string name="pcap_row_stream">%1$d 個包 · %2$s</string>
+    <string name="pcap_import_stats_format">%1$s · %2$s · %3$s 位元組序</string>
+    <string name="pcap_import_stats_limits">%1$d 個片段 · %2$d 個被截斷</string>
+    <string name="pcap_import_stopped_early">已因匯入上限停止：以上計數只是部分結果</string>
+    <string name="pcap_import_notes_title">備註</string>
+    <string name="pcap_import_note_item">• %1$s</string>
+</resources>

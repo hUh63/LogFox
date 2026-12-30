@@ -2790,8 +2790,6 @@ internal class McpHttpServer(
                     pendingEvents = 0
                 } else {
                     val line = item as LogLine
-                    eventBuilder.setLength(0)
-                    McpLogLine.appendJson(eventBuilder, line)
 
                     // `id: <log line id>` makes a reconnect resumable: an SSE client that
                     // follows the spec answers a new connection with Last-Event-ID: <that id>

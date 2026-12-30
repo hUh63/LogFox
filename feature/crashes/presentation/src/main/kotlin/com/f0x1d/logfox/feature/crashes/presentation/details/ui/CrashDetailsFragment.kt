@@ -233,6 +233,18 @@ internal class CrashDetailsFragment :
             setClickListenerOn(R.id.copy_diagnosis_item) {
                 send(CrashDetailsCommand.CopyDiagnosis)
             }
+            setClickListenerOn(R.id.ai_explain_item) {
+                // Optional remote LLM explanation: a standalone screen that needs no crash state,
+                // only the diagnosis text the rules already produced and the top of the log
+                val state = viewModel.domainState.value
+                startActivity(
+                    com.f0x1d.logfox.feature.crashes.presentation.ai.crashAiExplainIntent(
+                        requireContext(),
+                        state.diagnosisText,
+                        state.crashLog ?: state.originalCrashLog,
+                    ),
+                )
+            }
             setClickListenerOn(R.id.export_report_md_item) {
                 pendingReportFormat = "md"
                 send(CrashDetailsCommand.ExportCrashReportClicked("md"))
@@ -321,6 +333,8 @@ internal class CrashDetailsFragment :
         binding.toolbar.menu.findItem(R.id.dump_item).isVisible = state.crash?.logDumpFile != null
         binding.toolbar.menu.findItem(R.id.clear_mapping_item).isVisible = state.mappingAvailable
         binding.toolbar.menu.findItem(R.id.copy_diagnosis_item).isVisible =
+            !state.diagnosisText.isNullOrEmpty()
+        binding.toolbar.menu.findItem(R.id.ai_explain_item).isVisible =
             !state.diagnosisText.isNullOrEmpty()
         binding.toolbar.menu.findItem(R.id.export_report_md_item).isVisible =
             !state.diagnosisText.isNullOrEmpty()

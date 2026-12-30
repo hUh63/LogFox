@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 崩潰自檢頁面：把 Android 自己儲存在 dropbox 裡的崩潰匯入崩潰列表 -->
+    <string name="crash_selfcheck_dropbox_import">從系統 dropbox 匯入崩潰</string>
+    <string name="crash_selfcheck_dropbox_importing">正在把 dropbox 崩潰匯入崩潰列表…</string>
+    <string name="crash_selfcheck_dropbox_import_summary">匯入了 %1$d 條（共 %2$d 條 dropbox 條目）：%3$d 條已存在，%4$d 條跳過，%5$d 條失敗</string>
+    <string name="crash_selfcheck_dropbox_no_permission">當前終端無法讀取 dropbox。請到 設定 → 終端 選擇 Root、Shizuku 或 ADB 後重試。</string>
+
+    <!-- 崩潰列表：把系統 dropbox 拉取到崩潰列表 -->
+    <string name="crashes_dropbox_sync">匯入 dropbox 崩潰</string>
+    <string name="crashes_dropbox_sync_running">正在讀取系統 dropbox…</string>
+    <string name="crashes_dropbox_sync_done">dropbox：發現 %1$d 條，匯入 %2$d 條，%3$d 條已存在，%4$d 條跳過，%5$d 條失敗</string>
+    <string name="crashes_dropbox_sync_failed">匯入 dropbox 失敗：%1$s</string>
+    <string name="crashes_dropbox_sync_no_permission">當前終端無法讀取 dropbox。請到 設定 → 終端 選擇 Root、Shizuku 或 ADB。</string>
+</resources>

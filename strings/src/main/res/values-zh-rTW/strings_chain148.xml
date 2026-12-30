@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="activity_chain_title">Activity 跳轉鏈</string>
+    <string name="activity_chain_search_hint">篩選包名</string>
+    <string name="activity_chain_clear_all">全部清空</string>
+    <string name="activity_chain_clear_package">清空該包</string>
+    <string name="activity_chain_stats">%1$d 個包 · %2$d 步跳轉</string>
+    <string name="activity_chain_stats_package">%1$s · %2$d 步</string>
+    <string name="activity_chain_hint">跳轉鏈來自 LogFox 已經在收集的日誌行：ActivityTaskManager 的 START / Displayed，以及部分應用列印的 kfzzs=activityName= 麵包屑。不會另外啟動 logcat。</string>
+    <string name="activity_chain_empty">還沒有識別到 Activity 啟動</string>
+    <string name="activity_chain_hops_empty">該包還沒有記錄到跳轉</string>
+    <string name="activity_chain_package_steps">%1$d 步</string>
+    <string name="activity_chain_package_last">%1$s · 最近 %2$s</string>
+    <string name="activity_chain_hop_from">來自 %1$s</string>
+    <string name="activity_chain_hop_uid">uid %1$d</string>
+    <string name="activity_chain_hop_other_package">跨包</string>
+</resources>

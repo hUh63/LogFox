@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="data_viewer">資料檢視器</string>
+    <string name="data_viewer_local_databases">本應用資料庫</string>
+    <string name="data_viewer_local_shared_preferences">本應用 SharedPreferences</string>
+    <string name="data_viewer_remote">其他應用（Root / Shizuku）</string>
+    <string name="data_viewer_database">資料庫</string>
+    <string name="data_viewer_table">資料表</string>
+    <string name="data_viewer_file">檔案</string>
+    <string name="data_viewer_package_hint">包名，例如 com.example.app</string>
+    <string name="data_viewer_load">載入</string>
+    <string name="data_viewer_previous">上一頁</string>
+    <string name="data_viewer_next">下一頁</string>
+    <string name="data_viewer_export">匯出資料庫</string>
+    <string name="data_viewer_exported">資料庫已匯出</string>
+    <string name="data_viewer_error">讀取資料失敗</string>
+    <string name="data_viewer_empty">暫無內容</string>
+    <string name="data_viewer_package_name_required">請輸入應用的包名</string>
+</resources>

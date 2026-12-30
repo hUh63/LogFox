@@ -3,6 +3,7 @@ package com.f0x1d.logfox.crashselfcheck
 import android.os.Bundle
 import android.os.Process
 import android.util.Log
+import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -75,6 +76,9 @@ class CrashSelfTestActivity : AppCompatActivity() {
     @Inject
     lateinit var dropboxCrashImporter: DropboxCrashImporter
 
+    @Inject
+    lateinit var dropboxCrashEditor: DropboxCrashEditor
+
     private lateinit var binding: ActivityCrashSelfcheckBinding
 
     private var job: Job? = null
@@ -99,6 +103,7 @@ class CrashSelfTestActivity : AppCompatActivity() {
         binding.crashSelfcheckJava.setOnClickListener { confirmRealCrash() }
 
         addDropboxImportButton()
+        addDropboxEditButton()
     }
 
     /**
@@ -350,5 +355,196 @@ class CrashSelfTestActivity : AppCompatActivity() {
      */
     private fun throwSelfTestCrash() {
         throw RuntimeException("LogFox self-test crash")
+    }
+
+    /** Button for the dropbox editor (create / modify / delete / restore), root only. */
+    private fun addDropboxEditButton() {
+        val container = binding.crashSelfcheckContent
+        val reference = binding.crashSelfcheckDropbox
+
+        val button = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle,
+        ).apply {
+            text = getString(Strings.crash_selfcheck_dropbox_edit)
+            setOnClickListener { pickDropboxFile() }
+        }
+
+        val params = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = (BUTTON_TOP_MARGIN_DP * resources.displayMetrics.density).toInt()
+        }
+
+        val index = container.indexOfChild(reference).let { if (it >= 0) it + 1 else container.childCount }
+
+        container.addView(button, index, params)
+    }
+
+    /**
+     * Listing the system dropbox and editing an entry needs root (a shell cannot write under
+     * /data/system). The check runs before anything is shown, so a non-root terminal answers
+     * with one readable message instead of a failed `sh` line.
+     */
+    private fun pickDropboxFile() {
+        if (job?.isActive == true) return
+
+        job = lifecycleScope.launch {
+            binding.crashSelfcheckStatus.setText(Strings.crash_selfcheck_dropbox_reading)
+
+            if (!dropboxCrashEditor.isRoot()) {
+                binding.crashSelfcheckStatus.setText(Strings.crash_selfcheck_dropbox_edit_need_root)
+                return@launch
+            }
+
+            val files = dropboxCrashEditor.listFiles()
+
+            if (files.isEmpty()) {
+                binding.crashSelfcheckStatus.setText(Strings.crash_selfcheck_dropbox_empty)
+                return@launch
+            }
+
+            val labels = ArrayList<String>(files.size + 1)
+
+            labels.add(getString(Strings.crash_selfcheck_dropbox_edit_new))
+
+            for (file in files) labels.add(file.name)
+
+            binding.crashSelfcheckStatus.setText(
+                getString(Strings.crash_selfcheck_dropbox_found, files.size),
+            )
+
+            MaterialAlertDialogBuilder(this@CrashSelfTestActivity)
+                .setTitle(Strings.crash_selfcheck_dropbox_edit)
+                .setItems(labels.toTypedArray()) { _, which ->
+                    if (which == 0) {
+                        promptNewDropboxEntry()
+                    } else {
+                        promptDropboxActions(files[which - 1])
+                    }
+                }
+                .setNegativeButton(Strings.close, null)
+                .show()
+        }
+    }
+
+    private fun promptDropboxActions(file: DropboxFileEntry) {
+        job = lifecycleScope.launch {
+            val actions = ArrayList<String>(3)
+
+            actions.add(getString(Strings.crash_selfcheck_dropbox_edit_modify))
+            actions.add(getString(Strings.crash_selfcheck_dropbox_edit_delete))
+
+            val backup = dropboxCrashEditor.hasBackup(file.name)
+
+            if (backup) actions.add(getString(Strings.crash_selfcheck_dropbox_edit_restore))
+
+            MaterialAlertDialogBuilder(this@CrashSelfTestActivity)
+                .setTitle(file.name)
+                .setItems(actions.toTypedArray()) { _, which ->
+                    when (which) {
+                        0 -> promptEditDropboxEntry(file)
+                        1 -> confirmDeleteDropboxEntry(file)
+                        2 -> runDropboxEdit { dropboxCrashEditor.restore(file.name) }
+                    }
+                }
+                .setNegativeButton(Strings.close, null)
+                .show()
+        }
+    }
+
+    private fun promptNewDropboxEntry() {
+        val tag = EditText(this).apply {
+            setHint(Strings.crash_selfcheck_dropbox_edit_tag_hint)
+            setSingleLine(true)
+        }
+        val body = EditText(this).apply {
+            setHint(Strings.crash_selfcheck_dropbox_edit_body_hint)
+            minLines = 6
+        }
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (16 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding / 2, padding, 0)
+            addView(tag)
+            addView(body)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.crash_selfcheck_dropbox_edit_new)
+            .setView(layout)
+            .setPositiveButton(Strings.create) { _, _ ->
+                val name = tag.text?.toString()?.trim().orEmpty()
+                val text = body.text?.toString().orEmpty()
+
+                runDropboxEdit { dropboxCrashEditor.create(name, System.currentTimeMillis(), text) }
+            }
+            .setNegativeButton(Strings.close, null)
+            .show()
+    }
+
+    private fun promptEditDropboxEntry(file: DropboxFileEntry) {
+        job = lifecycleScope.launch {
+            val current = dropboxCrashEditor.readBody(file.name)
+            val body = EditText(this@CrashSelfTestActivity).apply {
+                setHint(Strings.crash_selfcheck_dropbox_edit_body_hint)
+                minLines = 8
+                setText(current)
+            }
+
+            val layout = LinearLayout(this@CrashSelfTestActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                val padding = (16 * resources.displayMetrics.density).toInt()
+                setPadding(padding, padding / 2, padding, 0)
+                addView(body)
+            }
+
+            MaterialAlertDialogBuilder(this@CrashSelfTestActivity)
+                .setTitle(file.name)
+                .setView(layout)
+                .setPositiveButton(Strings.crash_selfcheck_dropbox_edit_modify) { _, _ ->
+                    val text = body.text?.toString().orEmpty()
+
+                    runDropboxEdit { dropboxCrashEditor.overwrite(file.name, text) }
+                }
+                .setNegativeButton(Strings.close, null)
+                .show()
+        }
+    }
+
+    private fun confirmDeleteDropboxEntry(file: DropboxFileEntry) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.crash_selfcheck_dropbox_edit_delete)
+            .setMessage(getString(Strings.crash_selfcheck_dropbox_edit_delete_confirm, file.name))
+            .setPositiveButton(Strings.delete) { _, _ ->
+                runDropboxEdit { dropboxCrashEditor.delete(file.name) }
+            }
+            .setNegativeButton(Strings.close, null)
+            .show()
+    }
+
+    private fun runDropboxEdit(action: suspend () -> DropboxEditResult) {
+        job = lifecycleScope.launch {
+            val result = try {
+                action()
+            } catch (throwable: Throwable) {
+                if (throwable is CancellationException) throw throwable
+
+                DropboxEditResult.Failure(throwable.message ?: throwable.javaClass.simpleName)
+            }
+
+            val text = when (result) {
+                is DropboxEditResult.Success ->
+                    getString(Strings.crash_selfcheck_dropbox_edit_done, result.message)
+                is DropboxEditResult.Failure ->
+                    getString(Strings.crash_selfcheck_dropbox_edit_failed, result.message)
+            }
+
+            binding.crashSelfcheckStatus.setText(text)
+            binding.crashSelfcheckOutput.text = text
+        }
     }
 }

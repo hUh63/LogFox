@@ -26,4 +26,9 @@
     <string name="pcap_row_dns_no_answer">无应答</string>
     <string name="pcap_row_dns_rcode">rcode %1$d</string>
     <string name="pcap_row_stream">%1$d 个包 · %2$s</string>
+    <string name="pcap_import_stats_format">%1$s · %2$s · %3$s 字节序</string>
+    <string name="pcap_import_stats_limits">%1$d 个分片 · %2$d 个被截断</string>
+    <string name="pcap_import_stopped_early">已因导入上限停止：以上计数只是部分结果</string>
+    <string name="pcap_import_notes_title">备注</string>
+    <string name="pcap_import_note_item">• %1$s</string>
 </resources>

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_inspect_title">介面佈局檢查器</string>
+    <string name="ui_inspect_dump">抓取當前介面</string>
+    <string name="ui_inspect_search_hint">篩選文本 / id / 類名</string>
+    <string name="ui_inspect_status_idle">點選「抓取當前介面」讀取當前控制元件樹</string>
+    <string name="ui_inspect_status_dumping">正在抓取當前介面…</string>
+    <string name="ui_inspect_status_count">%1$d 個節點，旋轉 %2$d</string>
+    <string name="ui_inspect_status_filtered">匹配 %1$d / %2$d 個節點</string>
+    <string name="ui_inspect_hint">通過所選終端（Root / Shizuku / ADB）呼叫 uiautomator 讀取介面。抓取時目標介面會短暫停頓。</string>
+    <string name="ui_inspect_error_default_terminal">當前終端為「預設」，它只是普通應用程序：請先在設定裡選擇 Root / Shizuku / ADB 終端。</string>
+    <string name="ui_inspect_error_unavailable">所選終端無法呼叫 uiautomator：請選擇 Root / Shizuku / ADB 終端，或先授予訪問權限。</string>
+    <string name="ui_inspect_error_idle">uiautomator 無法等到介面空閒：請停留在要檢查的頁面，暫停動畫或影片後重試。FLAG_SECURE 受保護頁面無法抓取。</string>
+    <string name="ui_inspect_error_no_root">uiautomator 找不到可抓取的視窗：螢幕可能已鎖定、熄滅，或應用尚未載入完成。</string>
+    <string name="ui_inspect_error_timeout">抓取超時，請重試。</string>
+    <string name="ui_inspect_error_failed">抓取失敗。</string>
+    <string name="ui_inspect_copy_xpath">複製 XPath</string>
+    <string name="ui_inspect_copy_tap">複製 tap 命令</string>
+    <string name="ui_inspect_copy_details">複製詳情</string>
+</resources>

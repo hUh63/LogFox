@@ -206,6 +206,18 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.LogFox" />
 
+        <!-- Optional remote LLM explanation of a crash diagnosis: no bundled model, the user
+             enters an OpenAI-compatible endpoint / model / key, nothing leaves the device
+             until the generate button is tapped. -->
+        <activity
+            android:name="com.f0x1d.logfox.feature.crashes.presentation.ai.CrashAiExplainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="@string/crash_ai_explain"
+            android:launchMode="singleTop"
+            android:parentActivityName=".presentation.ui.activity.MainActivity"
+            android:theme="@style/Theme.LogFox" />
+
         <!-- DEX browser: classes, strings and API references straight out of the dex files of
              an installed APK. No decompiler. -->
         <activity

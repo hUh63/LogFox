@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="http_proxy_title">HTTP 代理抓包</string>
+    <string name="http_proxy_start">開始</string>
+    <string name="http_proxy_stop">停止</string>
+    <string name="http_proxy_clear">清空</string>
+    <string name="http_proxy_empty">還沒有抓到請求</string>
+    <string name="http_proxy_hint">只有遵守系統 HTTP 代理的應用流量會被抓到。修改全域性代理需要終端（Root、Shizuku 或 ADB）。HTTPS 只會建立隧道，僅記錄主機和位元組數，不會解密內容。</string>
+    <string name="http_proxy_status_running">代理：執行中</string>
+    <string name="http_proxy_status_stopped">代理：已停止</string>
+    <string name="http_proxy_status_port">本地埠：%d</string>
+    <string name="http_proxy_status_port_none">本地埠：-</string>
+    <string name="http_proxy_status_proxy_set">系統代理：127.0.0.1:%d</string>
+    <string name="http_proxy_status_proxy_not_set">系統代理：未設定</string>
+    <string name="http_proxy_status_backup">原代理值：%s</string>
+    <string name="http_proxy_status_backup_none">原代理值：無備份</string>
+    <string name="http_proxy_notification_title">LogFox HTTP 代理</string>
+    <string name="http_proxy_notification_text">正在 127.0.0.1:%d 上抓包</string>
+    <string name="http_proxy_notification_starting">正在啟動本地代理…</string>
+    <string name="http_proxy_notification_channel">HTTP 代理抓包</string>
+    <string name="http_proxy_notification_channel_desc">本地 HTTP 代理抓包的執行狀態</string>
+    <string name="http_proxy_error_no_terminal">沒有可用的特權終端，請先在設定裡選擇 Root、Shizuku 或 ADB</string>
+    <string name="http_proxy_error_terminal">終端命令執行失敗：%s</string>
+    <string name="http_proxy_error_server">無法開啟本地代理埠：%s</string>
+    <string name="http_proxy_error_proxy">無法設定系統代理：%s</string>
+    <string name="http_proxy_details_title">請求詳情</string>
+    <string name="http_proxy_details_request_headers">請求頭</string>
+    <string name="http_proxy_details_response_headers">響應頭</string>
+    <string name="http_proxy_details_body">響應體</string>
+    <string name="http_proxy_details_body_none">響應體：未儲存（二進位制或為空）</string>
+    <string name="http_proxy_details_truncated">（已截斷）</string>
+    <string name="http_proxy_details_error">錯誤：%s</string>
+    <string name="http_proxy_details_copy">複製</string>
+    <string name="http_proxy_details_close">關閉</string>
+    <string name="http_proxy_copied">已複製到剪貼簿</string>
+    <string name="http_proxy_kind_tunnel">HTTPS 隧道（內容未解密）</string>
+    <string name="http_proxy_kind_connect_failed">CONNECT 失敗</string>
+</resources>

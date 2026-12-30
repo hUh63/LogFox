@@ -388,10 +388,17 @@ class PcapAnalyzer @Inject constructor() {
                     }
 
                     // Position matters: an interface id is an index into this list
-                    interfaces.add(InterfaceDesc(scale = scale, snaplen = snaplen, parser = parser))
+                    interfaces.add(
+                        InterfaceDesc(
+                            scale = scale,
+                            snaplen = snaplen,
+                            parser = parser,
+                            offsetMs = readInterfaceOffset(body, little),
+                        ),
+                    )
                 }
 
-                PCAPNG_ENHANCED_PACKET -> {
+                PCAPNG_ENHANCED_PACKET, PCAPNG_OBSOLETE_PACKET -> {
                     val active = collector
                         ?: throw PcapImportException(
                             "not a pcapng capture: a packet arrives before any interface is described",
@@ -403,7 +410,14 @@ class PcapAnalyzer @Inject constructor() {
                         continue
                     }
 
-                    val interfaceId = u32(body, 0, little).toInt()
+                    // The obsolete Packet Block (type 2) has the same 20 byte header as the
+                    // Enhanced one except that the interface id is 16 bits and followed by a
+                    // 16 bit drop count - the timestamp and length fields keep their offsets
+                    val interfaceId = if (blockType == PCAPNG_OBSOLETE_PACKET) {
+                        u16(body, 0, little)
+                    } else {
+                        u32(body, 0, little).toInt()
+                    }
                     val high = u32(body, 4, little)
                     val low = u32(body, 8, little)
                     val capturedLength = u32(body, 12, little).toInt()
@@ -420,7 +434,8 @@ class PcapAnalyzer @Inject constructor() {
 
                     val desc = interfaces.getOrNull(interfaceId)
                     val scale = desc?.scale ?: DEFAULT_SCALE_MS
-                    val timestampMs = (((high shl 32) or low).toDouble() * scale).toLong()
+                    val timestampMs = (((high shl 32) or low).toDouble() * scale).toLong() +
+                        (desc?.offsetMs ?: 0L)
 
                     // The interface the packet belongs to names the link type it was captured
                     // with; an id with no description of its own falls back to the first one
@@ -509,11 +524,43 @@ class PcapAnalyzer @Inject constructor() {
         return DEFAULT_SCALE_MS
     }
 
+    /**
+     * `if_tsoffset` (option 14): a signed 64-bit count of *seconds* added to the timestamps of
+     * this interface (the system clock was set after the capture started).
+     */
+    private fun readInterfaceOffset(body: ByteArray, little: Boolean): Long {
+        var offset = 8
+
+        while (offset + 4 <= body.size) {
+            val code = u16(body, offset, little)
+            val length = u16(body, offset + 2, little)
+
+            offset += 4
+
+            if (code == PCAPNG_OPTION_END) break
+            if (length <= 0 || offset + length > body.size) break
+
+            if (code == PCAPNG_OPTION_IF_TSOFFSET && length >= 8) {
+                val low = u32(body, offset, little)
+                val high = u32(body, offset + 4, little)
+                val seconds = if (little) (high shl 32) or low else (low shl 32) or high
+
+                return seconds * 1000L
+            }
+
+            offset += (length + 3) and 3.inv()
+        }
+
+        return 0L
+    }
+
     private fun toTimestampMs(seconds: Long, fraction: Long, nanosecond: Boolean): Long =
         seconds * 1000 + if (nanosecond) fraction / 1_000_000 else fraction / 1_000
 
     private data class InterfaceDesc(
         val scale: Double,
+        /** `if_tsoffset` (option 14) in milliseconds: seconds added to every timestamp. */
+        val offsetMs: Long = 0L,
         val snaplen: Int,
         val parser: PcapPacketParser,
     )
@@ -908,11 +955,13 @@ class PcapAnalyzer @Inject constructor() {
         const val PCAPNG_BYTE_ORDER_MAGIC_BIG = 0x1A2B3C4DL
 
         const val PCAPNG_INTERFACE_DESCRIPTION = 1L
+        const val PCAPNG_OBSOLETE_PACKET = 2L
         const val PCAPNG_SIMPLE_PACKET = 3L
         const val PCAPNG_ENHANCED_PACKET = 6L
 
         const val PCAPNG_OPTION_END = 0
         const val PCAPNG_OPTION_IF_TSRESOL = 9
+        const val PCAPNG_OPTION_IF_TSOFFSET = 14
 
         /** Interface id, timestamp and captured length in front of the packet of an EPB. */
         const val PCAPNG_EPB_HEADER_BYTES = 20

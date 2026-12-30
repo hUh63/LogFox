@@ -32,6 +32,9 @@ import javax.inject.Inject
  * result of it.
  */
 @AndroidEntryPoint
+/** At most this many parser notes are rendered in the summary line. */
+private const val SUMMARY_MAX_NOTES = 6
+
 class PcapImportActivity : AppCompatActivity() {
 
     private enum class Kind { ALL, DNS, HTTP, TCP }
@@ -202,18 +205,65 @@ class PcapImportActivity : AppCompatActivity() {
         val first = summary.firstTimestampMs
         val last = summary.lastTimestampMs
 
-        if (first == null || last == null) return stats
-
         return buildString {
             append(stats)
+
+            if (first != null && last != null) {
+                append('\n')
+                append(
+                    getString(
+                        Strings.pcap_import_stats_range,
+                        PcapFormat.clock(first),
+                        PcapFormat.clock(last),
+                    ),
+                )
+            }
+
+            // What the file actually is (format / link type / byte order) and how much of it
+            // was cut: a partial import must never look like a complete one
+            if (summary.format.isNotEmpty() || summary.linkTypeName.isNotEmpty()) {
+                append('\n')
+                append(
+                    getString(
+                        Strings.pcap_import_stats_format,
+                        summary.format.ifEmpty { "?" },
+                        summary.linkTypeName.ifEmpty { "link ${summary.linkType}" },
+                        summary.byteOrder.ifEmpty { "?" },
+                    ),
+                )
+            }
+
             append('\n')
             append(
                 getString(
-                    Strings.pcap_import_stats_range,
-                    PcapFormat.clock(first),
-                    PcapFormat.clock(last),
+                    Strings.pcap_import_stats_limits,
+                    summary.fragments,
+                    summary.truncatedPackets,
                 ),
             )
+
+            if (summary.stoppedEarly) {
+                append('\n')
+                append(getString(Strings.pcap_import_stopped_early))
+            }
+
+            if (summary.notes.isNotEmpty()) {
+                append('\n')
+                append(getString(Strings.pcap_import_notes_title))
+                append(':')
+
+                for (note in summary.notes.take(SUMMARY_MAX_NOTES)) {
+                    append('\n')
+                    append(getString(Strings.pcap_import_note_item, note))
+                }
+
+                val rest = summary.notes.size - SUMMARY_MAX_NOTES
+
+                if (rest > 0) {
+                    append('\n')
+                    append(getString(Strings.pcap_import_note_item, "… (+$rest)"))
+                }
+            }
         }
     }
 

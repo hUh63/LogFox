@@ -78,7 +78,13 @@ internal class PcapTcpTracker(
         //
         // A SYN-ACK is not this case: it belongs to the connection the SYN just opened, and
         // resetting on it would throw away what the SYN already set up.
-        if (syn && !synAck && (direction.initialized || stream.fin || stream.rst)) {
+        // A retransmitted SYN carries the same sequence number as the one that opened the
+        // connection: resetting there threw away everything already reassembled (a capture that
+        // lost the SYN-ACK shows the SYN twice, and the whole preview was dropped). Only a SYN
+        // with a different sequence number means a new connection on a reused four tuple.
+        val sameSequence = direction.initialized && direction.nextSeq == ((sequence + 1) and SEQUENCE_MASK)
+
+        if (syn && !synAck && !sameSequence && (direction.initialized || stream.fin || stream.rst)) {
             reset(stream)
         }
 
@@ -137,6 +143,8 @@ internal class PcapTcpTracker(
         }
 
         if (length <= 0) return
+
+        if (length == 0) return
 
         val data = payload.copyOfRange(offset, offset + length)
 

@@ -459,6 +459,264 @@ impl CompiledRegex {
     }
 }
 
+
+/// Work budget of one [`CompiledRegex::find_ranges`] search (state visits over the whole text).
+/// Above it the call answers `None` and the caller keeps its own highlight engine: a highlight
+/// is never worth a main-thread stall.
+pub const MAX_RANGE_WORK: u64 = 2_000_000;
+
+impl CompiledRegex {
+    /// Leftmost-first match spans of `text`, at most `max_matches`, as UTF-16 code-unit offsets.
+    ///
+    /// This is the span-producing sibling of [`CompiledRegex::is_match`]: a Pike VM over the
+    /// same NFA where every thread also carries the position its match started at, kept in
+    /// priority order (`out1` before `out2`, so a greedy `e*` keeps consuming before it takes
+    /// the exit). A thread that reaches the accept state records the match; threads behind it
+    /// (lower priority) are dropped, threads before it keep running, which is what turns a
+    /// greedy `a.*b` into the longer span and an alternation `foo|foobar` into `foo`.
+    ///
+    /// `None` means the work budget ran out - the caller falls back to its own engine.
+    pub fn find_ranges(&self, text: &[u16], max_matches: usize) -> Option<Vec<(u32, u32)>> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+
+        if self.matcher_of.is_empty() || max_matches == 0 {
+            return Some(out);
+        }
+
+        let mut from = 0usize;
+
+        while out.len() < max_matches && from <= text.len() {
+            match self.find_from(text, from, &mut out)? {
+                Some((start, end)) => {
+                    // An empty match would otherwise repeat at the same position forever
+                    from = if end == start { end as usize + 1 } else { end as usize };
+                }
+                None => break,
+            }
+        }
+
+        Some(out)
+    }
+
+    /// One leftmost-first match at or after `from`, appended to `out`.
+    ///
+    /// `None` = budget exceeded, `Some(None)` = no match, `Some(Some(span))` = match found.
+    fn find_from(
+        &self,
+        text: &[u16],
+        from: usize,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Option<Option<(u32, u32)>> {
+        let states = self.matcher_of.len();
+        let length = text.len();
+
+        // `^` only holds at the very beginning of the text
+        if self.anchored_start && from > 0 {
+            return Some(None);
+        }
+
+        let mut marks: Vec<u32> = vec![0u32; states];
+        let mut generation: u32 = 0;
+        let mut stack: Vec<i32> = Vec::new();
+        let mut current: Vec<(i32, u32)> = Vec::new();
+        let mut next: Vec<(i32, u32)> = Vec::new();
+        let mut work: u64 = 0;
+
+        let mut matched: Option<(u32, u32)> = None;
+        let mut position = from;
+
+        let mut current_generation = bump_generation(&mut generation, &mut marks);
+
+        add_span_thread(
+            self,
+            &mut current,
+            self.start,
+            position as u32,
+            &mut marks,
+            current_generation,
+            &mut stack,
+            &mut work,
+        );
+
+        loop {
+            let mut next_generation = 0u32;
+            let mut next_started = false;
+            let mut accepted: Option<u32> = None;
+
+            let mut index = 0usize;
+
+            while index < current.len() {
+                let (state, start) = current[index];
+
+                index += 1;
+
+                if state == ACCEPT {
+                    if end_anchor_allowed(self.anchored_end, text, position) {
+                        accepted = Some(start);
+                    }
+
+                    // Lower-priority threads can only produce a worse (later or shorter)
+                    // match: the ones already in `next` stay, the rest are dropped.
+                    break;
+                }
+
+                if position == length {
+                    break;
+                }
+
+                let matcher_index = self.matcher_of[state as usize];
+
+                if matcher_index < 0 {
+                    continue;
+                }
+
+                let code = text[position] as u32;
+
+                if !self.matchers[matcher_index as usize].matches(code, &self.ranges, self.ignore_case)
+                {
+                    continue;
+                }
+
+                let out_state = self.out1[state as usize];
+
+                if out_state == NO_STATE {
+                    continue;
+                }
+
+                if !next_started {
+                    next_generation = bump_generation(&mut generation, &mut marks);
+                    next_started = true;
+                }
+
+                add_span_thread(
+                    self,
+                    &mut next,
+                    out_state,
+                    start,
+                    &mut marks,
+                    next_generation,
+                    &mut stack,
+                    &mut work,
+                );
+            }
+
+            if let Some(start) = accepted {
+                matched = Some((start, position as u32));
+            }
+
+            if position == length || work > MAX_RANGE_WORK {
+                break;
+            }
+
+            current.clear();
+            std::mem::swap(&mut current, &mut next);
+
+            position += 1;
+
+            // Unanchored search: a match may begin here, at the lowest priority. Once a match
+            // has been found no later start can beat it (leftmost wins), so it stops.
+            if matched.is_none() && !self.anchored_start {
+                current_generation = if next_started {
+                    next_generation
+                } else {
+                    bump_generation(&mut generation, &mut marks)
+                };
+
+                add_span_thread(
+                    self,
+                    &mut current,
+                    self.start,
+                    position as u32,
+                    &mut marks,
+                    current_generation,
+                    &mut stack,
+                    &mut work,
+                );
+            }
+
+            if current.is_empty() && (matched.is_some() || self.anchored_start) {
+                break;
+            }
+        }
+
+        if work > MAX_RANGE_WORK {
+            return None;
+        }
+
+        if let Some(span) = matched {
+            out.push(span);
+        }
+
+        Some(matched)
+    }
+}
+
+fn bump_generation(generation: &mut u32, marks: &mut [u32]) -> u32 {
+    *generation = generation.wrapping_add(1);
+
+    if *generation == 0 {
+        marks.fill(0);
+        *generation = 1;
+    }
+
+    *generation
+}
+
+/// Expands `start_pc` into `list` in priority order, skipping states already marked with `gen`
+/// in this step. `out1` is expanded before `out2` (a greedy split keeps its consuming branch
+/// first), the iterative stack pushes them in reverse so the first one comes off first.
+#[allow(clippy::too_many_arguments)]
+fn add_span_thread(
+    re: &CompiledRegex,
+    list: &mut Vec<(i32, u32)>,
+    start_pc: i32,
+    start: u32,
+    marks: &mut [u32],
+    generation: u32,
+    stack: &mut Vec<i32>,
+    work: &mut u64,
+) {
+    stack.clear();
+    stack.push(start_pc);
+
+    while let Some(state) = stack.pop() {
+        *work += 1;
+
+        if state == ACCEPT {
+            list.push((ACCEPT, start));
+            continue;
+        }
+
+        if state == NO_STATE {
+            continue;
+        }
+
+        let index = state as usize;
+
+        if marks[index] == generation {
+            continue;
+        }
+
+        marks[index] = generation;
+
+        if re.matcher_of[index] >= 0 {
+            list.push((state, start));
+            continue;
+        }
+
+        let first = re.out1[index];
+        let second = re.out2[index];
+
+        if second != NO_STATE {
+            stack.push(second);
+        }
+
+        if first != NO_STATE {
+            stack.push(first);
+        }
+    }
+}
+
 /// Lines that matched, plus the first line that hit the work budget (if any).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanResult {
@@ -1976,6 +2234,71 @@ mod tests {
             let compiled = CompiledRegex::compile(pattern, true).unwrap();
 
             assert_eq!(compiled.state_count(), states, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn find_ranges_reports_greedy_spans() {
+        let units = |s: &str| to_units(s);
+
+        // plain literal, all occurrences
+        let compiled = CompiledRegex::compile("abc", false).unwrap();
+        assert_eq!(
+            compiled.find_ranges(&units("abc x abc"), 64),
+            Some(vec![(0, 3), (6, 9)])
+        );
+
+        // greedy repetition takes the longest span
+        let compiled = CompiledRegex::compile("a.*b", false).unwrap();
+        assert_eq!(compiled.find_ranges(&units("a1b2b"), 64), Some(vec![(0, 5)]));
+
+        // alternation is leftmost-first, not longest
+        let compiled = CompiledRegex::compile("foo|foobar", false).unwrap();
+        assert_eq!(compiled.find_ranges(&units("xfoobarx"), 64), Some(vec![(1, 4)]));
+
+        // lazy markers are ignored by this engine (same language, greedy spans); the caller
+        // keeps the Kotlin highlight for those patterns
+        let compiled = CompiledRegex::compile("a.*?b", false).unwrap();
+        assert_eq!(compiled.find_ranges(&units("a1b2b"), 64), Some(vec![(0, 5)]));
+
+        // ignore_case reaches the spans too
+        let compiled = CompiledRegex::compile("ab", true).unwrap();
+        assert_eq!(compiled.find_ranges(&units("xxABab"), 64), Some(vec![(2, 4), (4, 6)]));
+
+        // max_matches caps the answer
+        let compiled = CompiledRegex::compile("a", false).unwrap();
+        assert_eq!(compiled.find_ranges(&units("aaaa"), 2), Some(vec![(0, 1), (1, 2)]));
+
+        // anchored at the start: only the first position can match
+        let compiled = CompiledRegex::compile("^ab", false).unwrap();
+        assert_eq!(compiled.find_ranges(&units("ab ab"), 64), Some(vec![(0, 2)]));
+        assert_eq!(compiled.find_ranges(&units("xab"), 64), Some(vec![]));
+    }
+
+    #[test]
+    fn find_ranges_matches_the_verdicts_of_is_match() {
+        let cases = [
+            ("abc", "xxabcxx", true),
+            ("a+b", "aaab", true),
+            ("a+b", "aaa", false),
+            ("[0-9]{2,3}", "x1234", true),
+            ("^foo", "foo", true),
+            ("^foo", "xfoo", false),
+            ("foo$", "barfoo", true),
+            ("foo$", "foobar", false),
+        ];
+
+        let mut runner = Runner::new();
+
+        for (pattern, text, expected) in cases {
+            let compiled = CompiledRegex::compile(pattern, false).unwrap();
+            let units = to_units(text);
+
+            let verdict = compiled.is_match(&units, &mut runner) == Outcome::Matched;
+            let ranges = compiled.find_ranges(&units, 64).unwrap();
+
+            assert_eq!(verdict, expected, "is_match {pattern} on {text}");
+            assert_eq!(!ranges.is_empty(), expected, "find_ranges {pattern} on {text}");
         }
     }
 }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 單字母日誌級別選擇器（V/D/I/W/E/F/S）的無障礙名稱 -->
+    <string name="log_level_verbose_name">詳細級別</string>
+    <string name="log_level_debug_name">除錯級別</string>
+    <string name="log_level_info_name">資訊級別</string>
+    <string name="log_level_warning_name">警告級別</string>
+    <string name="log_level_error_name">錯誤級別</string>
+    <string name="log_level_fatal_name">致命級別</string>
+    <string name="log_level_silent_name">靜默級別</string>
+</resources>

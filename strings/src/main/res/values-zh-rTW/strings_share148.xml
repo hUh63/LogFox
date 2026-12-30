@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 溢位選單中放兩個分享入口（純文本 / cache/share 下的 .txt 檔案）的分組 -->
+    <string name="share_menu">分享</string>
+    <!-- 把所選 / 當前可見日誌按純文本分享（ACTION_SEND + EXTRA_TEXT） -->
+    <string name="share_as_text">分享為文本</string>
+    <!-- 把所選 / 當前可見日誌寫入 cache/share 下的文本檔案後分享（ACTION_SEND + EXTRA_STREAM） -->
+    <string name="share_as_file">分享為檔案</string>
+    <!-- 單行日誌長按選單中的入口 -->
+    <string name="share_this_line">分享此行</string>
+    <!-- 文本分享的 Intent.EXTRA_SUBJECT（郵件/筆記類應用顯示的標題） -->
+    <string name="share_subject">LogFox 日誌</string>
+    <!-- 沒有可分享的內容（沒有日誌行、檔案寫入失敗） -->
+    <string name="share_failed">沒有可分享的內容</string>
+    <!-- 文本分享超出上限時追加在末尾。%1$d = 被省略的行數 -->
+    <string name="share_text_truncated">…（另有 %1$d 行，分享為檔案可保留全部）</string>
+</resources>

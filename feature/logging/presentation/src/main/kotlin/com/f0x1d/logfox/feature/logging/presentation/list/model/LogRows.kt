@@ -3,42 +3,94 @@ package com.f0x1d.logfox.feature.logging.presentation.list.model
 import com.f0x1d.logfox.core.recycler.adapter.IncrementalRows
 import com.f0x1d.logfox.core.recycler.adapter.RowsChange
 
+/** Rows per block. Larger blocks copy more on shrink, smaller ones make more blocks. */
+private const val BLOCK = 256
+
+/** How many revisions of history a reader may lag behind and still get a change. */
+private const val MAX_CHAIN = 8
+
 /**
- * The rendered rows, as an immutable append/evict window.
+ * One fixed-capacity block of rows with a freeze marker.
  *
- * The old mapper built a fresh `ArrayList` of every visible row on every refresh (and the adapter
- * then copied it again into its own array). With a 10k-row buffer and a ~300 ms refresh that is
- * ~2 x 80 KB of pure reference copying per tick, on the thread that also formats dates, and it
- * grows with the buffer size.
+ * The tail block is grown **in place**: [LogRows.append] / [LogRows.applyDelta] write into
+ * `items[length]` and bump [length] instead of copying the block into a fresh list. That is
+ * safe because a revision only ever reads the slots its own `size` covers - every earlier
+ * revision that shares this block is bounded by its own row count, so a slot appended after it
+ * was published is unreachable for it, and the write happens-before the next revision is handed
+ * out (the state is published through the state flow like every other field).
  *
- * This is a chunked immutable list instead: rows are stored in fixed-size blocks, appending only
- * touches the (unfull) tail block and the block-pointer array, and evicting only moves a logical
- * head offset (whole blocks are dropped with one pointer copy). A refresh therefore copies
- * O(delta + size / [BLOCK]) instead of O(size) - for a 10k buffer that is a few hundred
- * references instead of ten thousand, and it does not grow with the number of buffered lines the
- * way a full copy does.
+ * [frozen] is the guard that keeps the in-place path from ever touching a slot a live revision
+ * still reads:
  *
- * Blocks are shared between consecutive instances, and each instance also carries the change it
- * applied relative to its predecessor, so [com.f0x1d.logfox.core.recycler.adapter.BaseIncrementalAdapter]
- * can move exactly the rows that changed instead of rebuilding the list.
+ * * a block is frozen when something other than an append could change visible slots - a tail
+ *   shrink ([LogRows.removeTail] / [LogRows.applyDelta]) or an element rewrite
+ *   ([LogRows.mapChanged]); the new revision then continues on a [copyOf] copy, which is
+ *   appendable in place again;
+ * * a block is frozen when it is full, so a later append allocates a fresh block;
+ * * a block whose [length] is ahead of the logical tail of the revision it is read through
+ *   (a descendant appended into it) is treated as shared: the next append copies it first.
  *
- * On the «freeze marker» for copy-on-write: blocks are *immutable lists* and every published
- * revision is read from another thread (the adapter reads on the main thread while the mapper
- * builds the next revision), so a published block can never be mutated in place. A freeze flag
- * that allows in-place growth while a block is "not yet shared" would only help inside a single
- * mapper pass (applyDelta followed by mapChanged), because the tail block is shared the moment
- * the revision is handed out - and the published revision is produced on every tick. Measured on
- * the mapper, that is one or two extra appends per user interaction, while a missed freeze would
- * race the adapter's read. The copy-on-write contract is therefore kept by construction (blocks
- * are immutable, every structural step builds new lists for the tail only), and the tail copy
- * itself was made cheaper instead (single pass, no intermediate merged list).
+ * [appendInPlace] checks the marker, so a mistake here fails during development instead of
+ * silently corrupting a row the adapter is reading.
+ */
+internal class RowBlock {
+    val items: Array<LogLineItem?> = arrayOfNulls(BLOCK)
+
+    /** Slots written so far; never above [BLOCK]. Only the latest revision's value is meaningful. */
+    var length: Int = 0
+
+    /** Once set, this block is never written again (see the class doc). */
+    var frozen: Boolean = false
+
+    fun appendInPlace(row: LogLineItem) {
+        check(!frozen) { "append into a frozen row block" }
+        check(length < BLOCK) { "row block is full (length=$length)" }
+
+        items[length] = row
+        length++
+    }
+
+    /** A fresh, unfrozen copy of the first [newLength] slots. */
+    fun copyOf(newLength: Int): RowBlock {
+        check(newLength in 0..length) { "copyOf($newLength) outside 0..$length" }
+
+        val copy = RowBlock()
+
+        System.arraycopy(items, 0, copy.items, 0, newLength)
+
+        copy.length = newLength
+
+        return copy
+    }
+
+    /** A fresh, unfrozen copy of every written slot. */
+    fun copy(): RowBlock = copyOf(length)
+}
+
+/**
+ * The rendered rows, as an append/evict window of fixed-size blocks with a freeze marker.
+ *
+ * The old mapper built a fresh `ArrayList` of every visible row on every refresh (and the
+ * adapter then copied it again into its own array). With a 10k-row buffer and a ~300 ms
+ * refresh that is ~2 x 80 KB of pure reference copying per tick, on the thread that also
+ * formats dates, and it grows with the buffer size.
+ *
+ * Rows live in [RowBlock]s: appending writes into the (unfrozen) tail block in place and
+ * allocates a block only every [BLOCK] rows, evicting only moves a logical head offset (whole
+ * blocks are dropped with one pointer copy). A refresh therefore does O(delta + size / [BLOCK])
+ * work and, for the common case of a few appended rows, no copy at all - see [RowBlock] for
+ * why in-place growth is safe and what the freeze marker protects.
+ *
+ * Each instance also carries the change it applied relative to its predecessor, so
+ * [com.f0x1d.logfox.core.recycler.adapter.BaseIncrementalAdapter] can move exactly the rows
+ * that changed instead of rebuilding the list.
  */
 internal class LogRows private constructor(
     /**
-     * Fixed-size row blocks. Every block but the last one holds exactly [BLOCK] rows; only the
-     * tail may be partially filled, which is what makes [get] a division instead of a scan.
+     * Row blocks. Every block but the last one holds exactly [BLOCK] rows; only the tail may be
+     * partially filled, which is what makes [get] a division instead of a scan.
      */
-    private val blocks: List<List<LogLineItem>>,
+    private val blocks: List<RowBlock>,
     /** Logical start inside the first block; whole evicted blocks are dropped, not kept. */
     private val headSkip: Int,
     override val size: Int,
@@ -55,13 +107,20 @@ internal class LogRows private constructor(
     private val chainDepth: Int,
 ) : AbstractList<LogLineItem>(), IncrementalRows<LogLineItem> {
 
+    /** Logical row count of the last block (the only partial one). */
+    private fun lastBlockLength(): Int {
+        if (blocks.isEmpty()) return 0
+
+        return headSkip + size - (blocks.size - 1) * BLOCK
+    }
+
     /**
      * The next revision. [previous] is dropped once the history reaches [MAX_CHAIN]: readers
      * that lag further behind than that already rebuild (see [changeSince]), so keeping the
      * older nodes alive only held on to rows that are no longer in any window.
      */
     private fun next(
-        blocks: List<List<LogLineItem>>,
+        blocks: List<RowBlock>,
         headSkip: Int,
         size: Int,
         change: RowsChange?,
@@ -86,7 +145,7 @@ internal class LogRows private constructor(
         val position = headSkip + index
         val blockIndex = position / BLOCK
 
-        return blocks[blockIndex][position - blockIndex * BLOCK]
+        return blocks[blockIndex].items[position - blockIndex * BLOCK]!!
     }
 
     fun firstLineId(): Long = if (size == 0) -1L else this[0].logLineId
@@ -122,42 +181,13 @@ internal class LogRows private constructor(
     fun append(added: List<LogLineItem>): LogRows {
         if (added.isEmpty()) return this
 
-        val newBlocks = ArrayList<List<LogLineItem>>(blocks.size + 1)
+        val newBlocks = ArrayList<RowBlock>(blocks.size + 1)
         newBlocks.addAll(blocks)
 
-        var index = 0
-        val tail = newBlocks.lastOrNull()
+        var index = appendIntoTail(newBlocks, added, lastBlockLength())
 
-        if (tail != null && tail.size < BLOCK) {
-            // Grow the tail block only: the other blocks are shared with the previous instance.
-            //
-            // The old shape built one `merged` list of tail + added and then re-chunked it into
-            // fresh lists, i.e. copied every element twice and allocated a throw-away list the
-            // size of the whole delta. Now the tail is filled to BLOCK once and the remaining
-            // rows become whole blocks straight from `added` (a single copy).
-            newBlocks.removeAt(newBlocks.size - 1)
-
-            val room = BLOCK - tail.size
-            val intoTail = minOf(room, added.size)
-            val filled = ArrayList<LogLineItem>(tail.size + intoTail)
-            filled.addAll(tail)
-            for (position in 0 until intoTail) filled.add(added[position])
-            newBlocks.add(filled)
-            index = intoTail
-
-            while (index < added.size) {
-                val end = minOf(index + BLOCK, added.size)
-
-                newBlocks.add(added.subList(index, end).toList())
-                index = end
-            }
-        } else {
-            while (index < added.size) {
-                val end = minOf(index + BLOCK, added.size)
-
-                newBlocks.add(added.subList(index, end).toList())
-                index = end
-            }
+        while (index < added.size) {
+            index = appendFreshBlocks(newBlocks, added, index)
         }
 
         return next(
@@ -166,6 +196,44 @@ internal class LogRows private constructor(
             size = size + added.size,
             change = RowsChange(removedHead = 0, removedTail = 0, insertedTail = added.size),
         )
+    }
+
+    /**
+     * Appends as much of [added] as fits into the tail block, in place when the block is not
+     * frozen, and returns how many rows were consumed.
+     *
+     * [logicalTail] is how many rows the tail block holds in the revision being built. A block
+     * whose [RowBlock.length] is ahead of it was grown in place by a descendant revision, and a
+     * frozen one must not be written again: both are copied first, so the new revision gets an
+     * unfrozen tail that keeps the "every block but the last is full" invariant.
+     */
+    private fun appendIntoTail(
+        blocks: MutableList<RowBlock>,
+        added: List<LogLineItem>,
+        logicalTail: Int,
+    ): Int {
+        if (blocks.isEmpty() || logicalTail >= BLOCK || logicalTail < 0) return 0
+
+        var tail = blocks[blocks.size - 1]
+
+        if (tail.length > logicalTail) {
+            tail.frozen = true
+            tail = tail.copyOf(logicalTail)
+            blocks[blocks.size - 1] = tail
+        } else if (tail.frozen) {
+            tail = tail.copyOf(logicalTail)
+            blocks[blocks.size - 1] = tail
+        }
+
+        if (tail.length != logicalTail) return 0
+
+        val intoTail = minOf(BLOCK - tail.length, added.size)
+
+        for (position in 0 until intoTail) tail.appendInPlace(added[position])
+
+        if (tail.length == BLOCK) tail.frozen = true
+
+        return intoTail
     }
 
     fun removeHead(count: Int): LogRows {
@@ -185,8 +253,8 @@ internal class LogRows private constructor(
 
         // Whole blocks before the new head are dropped by moving the start index. Every block but
         // the last one is full, so this is at most one block per BLOCK evicted rows
-        while (start < blocks.size - 1 && skip >= blocks[start].size) {
-            skip -= blocks[start].size
+        while (start < blocks.size - 1 && skip >= BLOCK) {
+            skip -= BLOCK
             start++
         }
 
@@ -218,14 +286,17 @@ internal class LogRows private constructor(
         val keepBlocks = (total + BLOCK - 1) / BLOCK
         val lastBlockSize = total - (keepBlocks - 1) * BLOCK
 
-        val newBlocks = ArrayList<List<LogLineItem>>(keepBlocks)
+        val newBlocks = ArrayList<RowBlock>(keepBlocks)
 
         for (index in 0 until keepBlocks) {
             val block = blocks[index]
 
             newBlocks.add(
-                if (index == keepBlocks - 1 && block.size != lastBlockSize) {
-                    block.subList(0, lastBlockSize).toList()
+                if (index == keepBlocks - 1 && block.length != lastBlockSize) {
+                    // The dropped rows are still visible to a live revision: freeze the shared
+                    // block and keep a shorter (appendable in place) copy
+                    block.frozen = true
+                    block.copyOf(lastBlockSize)
                 } else {
                     block
                 },
@@ -291,12 +362,12 @@ internal class LogRows private constructor(
         var skip = headSkip + head
         var start = 0
 
-        while (start < blocks.size - 1 && skip >= blocks[start].size) {
-            skip -= blocks[start].size
+        while (start < blocks.size - 1 && skip >= BLOCK) {
+            skip -= BLOCK
             start++
         }
 
-        val newBlocks = ArrayList<List<LogLineItem>>(blocks.size - start + 1)
+        val newBlocks = ArrayList<RowBlock>(blocks.size - start + 1)
 
         for (index in start until blocks.size) newBlocks.add(blocks[index])
 
@@ -311,41 +382,20 @@ internal class LogRows private constructor(
             val lastIndex = keepBlocks - 1
             val last = newBlocks[lastIndex]
 
-            if (last.size != lastBlockSize) {
-                newBlocks[lastIndex] = last.subList(0, lastBlockSize).toList()
+            if (last.length != lastBlockSize) {
+                // Rows past lastBlockSize stay visible to the previous revision: freeze the
+                // shared block, then continue on a copy whose free slots are appendable again
+                last.frozen = true
+                newBlocks[lastIndex] = last.copyOf(lastBlockSize.coerceAtMost(last.length))
             }
         }
 
-        // Tail append: grow the (possibly partial) tail block and re-chunk, or add whole new
-        // blocks (same as append).
+        // Tail append: grow the (unfrozen) tail block in place and allocate whole blocks beyond
         if (added.isNotEmpty()) {
-            var index = 0
-            val partial = newBlocks.lastOrNull()
+            var index = appendIntoTail(newBlocks, added, lastBlockSize)
 
-            if (partial != null && partial.size < BLOCK) {
-                // Fill the partial tail block once, then whole blocks straight from `added`
-                // (the previous shape copied tail + added twice through an intermediate list)
-                newBlocks.removeAt(newBlocks.size - 1)
-
-                val room = BLOCK - partial.size
-                val intoTail = minOf(room, added.size)
-                val filled = ArrayList<LogLineItem>(partial.size + intoTail)
-                filled.addAll(partial)
-                for (position in 0 until intoTail) filled.add(added[position])
-                newBlocks.add(filled)
-                index = intoTail
-
-                while (index < added.size) {
-                    val end = minOf(index + BLOCK, added.size)
-                    newBlocks.add(added.subList(index, end).toList())
-                    index = end
-                }
-            } else {
-                while (index < added.size) {
-                    val end = minOf(index + BLOCK, added.size)
-                    newBlocks.add(added.subList(index, end).toList())
-                    index = end
-                }
+            while (index < added.size) {
+                index = appendFreshBlocks(newBlocks, added, index)
             }
         }
 
@@ -372,9 +422,10 @@ internal class LogRows private constructor(
      * every reused row and fall back to a complete mapping pass - re-running the whole filter
      * chain (the user filters and the query regex) over the entire buffer for one checkbox tap.
      *
-     * Only the blocks that actually contain a changed row are copied; every other block (and
-     * therefore almost every row) is shared with this instance. [transform] returns `null` for
-     * "unchanged", which allocates nothing at all.
+     * Only the blocks that actually contain a changed row are copied (their shared originals
+     * are frozen so the in-place append path never writes into them again); every other block
+     * (and therefore almost every row) is shared with this instance. [transform] returns `null`
+     * for "unchanged", which allocates nothing at all.
      *
      * The step reports an *empty* [RowsChange] - no row moved, the window is the same - and not
      * `null`: `null` means "this revision cannot be described", which made [changeSince] answer
@@ -386,9 +437,9 @@ internal class LogRows private constructor(
     fun mapChanged(transform: (LogLineItem) -> LogLineItem?): LogRows {
         if (size == 0) return this
 
-        var newBlocks: ArrayList<List<LogLineItem>>? = null
+        var newBlocks: ArrayList<RowBlock>? = null
         var openBlockIndex = -1
-        var openBlock: ArrayList<LogLineItem>? = null
+        var openBlock: RowBlock? = null
 
         for (index in 0 until size) {
             val position = headSkip + index
@@ -405,20 +456,30 @@ internal class LogRows private constructor(
             }
 
             val offset = position - blockIndex * BLOCK
-            val updated = transform(blocks[blockIndex][offset]) ?: continue
+            val block = blocks[blockIndex]
+            val updated = transform(block.items[offset]!!) ?: continue
 
-            // First change in this block: copy the block (and the block array, once)
+            // First change in this block: copy the block (and the block array, once). The
+            // original is frozen so no later append can grow it under a live revision.
             var copy = openBlock
 
             if (copy == null) {
-                copy = ArrayList(blocks[blockIndex])
+                block.frozen = true
+
+                val logical = if (blockIndex == blocks.size - 1) {
+                    lastBlockLength()
+                } else {
+                    BLOCK
+                }
+
+                copy = block.copyOf(logical.coerceAtMost(block.length))
 
                 if (newBlocks == null) newBlocks = ArrayList(blocks)
 
                 openBlock = copy
             }
 
-            copy[offset] = updated
+            copy.items[offset] = updated
         }
 
         val lastBlock = openBlock
@@ -526,12 +587,6 @@ internal class LogRows private constructor(
     override fun hashCode(): Int = System.identityHashCode(this)
 
     companion object {
-        /** Rows per block. Larger blocks copy more on append, smaller ones make more blocks. */
-        private const val BLOCK = 256
-
-        /** How many revisions of history a reader may lag behind and still get a change. */
-        private const val MAX_CHAIN = 8
-
         private val EMPTY_CHANGE = RowsChange(0, 0, 0)
 
         fun empty(): LogRows = LogRows(emptyList(), 0, 0, 0L, null, null, 0)
@@ -539,20 +594,39 @@ internal class LogRows private constructor(
         fun of(rows: List<LogLineItem>): LogRows =
             LogRows(buildBlocks(rows), 0, rows.size, 0L, null, null, 0)
 
-        private fun buildBlocks(rows: List<LogLineItem>): List<List<LogLineItem>> {
+        private fun buildBlocks(rows: List<LogLineItem>): List<RowBlock> {
             if (rows.isEmpty()) return emptyList()
 
-            val blocks = ArrayList<List<LogLineItem>>((rows.size + BLOCK - 1) / BLOCK)
+            val blocks = ArrayList<RowBlock>((rows.size + BLOCK - 1) / BLOCK)
             var index = 0
 
             while (index < rows.size) {
+                val block = RowBlock()
                 val end = minOf(index + BLOCK, rows.size)
 
-                blocks.add(rows.subList(index, end).toList())
+                for (position in index until end) block.appendInPlace(rows[position])
+
+                blocks.add(block)
                 index = end
             }
 
             return blocks
+        }
+
+        /** Appends whole blocks straight from [added] starting at [from]; returns the next index. */
+        private fun appendFreshBlocks(
+            blocks: MutableList<RowBlock>,
+            added: List<LogLineItem>,
+            from: Int,
+        ): Int {
+            val end = minOf(from + BLOCK, added.size)
+            val block = RowBlock()
+
+            for (position in from until end) block.appendInPlace(added[position])
+
+            blocks.add(block)
+
+            return end
         }
     }
 }

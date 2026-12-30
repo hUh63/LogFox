@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="adb">ADB</string>
+    <string name="app_name">LogFox</string>
+    <string name="foxbin">foxbin</string>
+    <string name="monet">Monet</string>
+    <string name="pid">PID</string>
+    <string name="root">Root</string>
+    <string name="shizuku">Shizuku</string>
+    <string name="telegram">Telegram</string>
+    <string name="tid">TID</string>
+    <string name="uid">UID</string>
+</resources>

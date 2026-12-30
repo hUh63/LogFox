@@ -496,6 +496,58 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
     })
 }
 
+/// `LogFoxNative.nativeFindRanges(handle: Long, text: String, maxMatches: Int): IntArray?`
+///
+/// Packed layout: `[count, start0, end0, start1, end1, ...]` - the leftmost-first match spans
+/// of the highlight engine, computed in one call instead of one `Regex.findAll` per line.
+/// Returns null when the handle is unknown, the work budget ran out or the array could not be
+/// created: the Kotlin caller then keeps its own regex for the highlight.
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeFindRanges<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+    max_matches: jint,
+) -> jintArray {
+    guarded(std::ptr::null_mut(), || {
+        let compiled = match lookup(handle as u64) {
+            Some(compiled) => compiled,
+            None => return std::ptr::null_mut(),
+        };
+
+        let ranges = UNITS.with(|units_cell| {
+            let mut units = units_cell.borrow_mut();
+
+            if !read_utf16(&mut env, &text, &mut units) {
+                return None;
+            }
+
+            let ranges = compiled.find_ranges(&units, max_matches.max(1) as usize);
+
+            release_large(&mut units, PINNED_UNITS);
+
+            ranges
+        });
+
+        let ranges = match ranges {
+            Some(ranges) => ranges,
+            None => return std::ptr::null_mut(),
+        };
+
+        let mut values: Vec<jint> = Vec::with_capacity(1 + ranges.len() * 2);
+
+        values.push(ranges.len() as jint);
+
+        for (start, end) in ranges {
+            values.push(start as jint);
+            values.push(end as jint);
+        }
+
+        new_int_array(&mut env, &values)
+    })
+}
+
 fn new_int_array<'local>(env: &mut JNIEnv<'local>, values: &[jint]) -> jintArray {
     let array = match env.new_int_array(values.len() as jsize) {
         Ok(array) => array,

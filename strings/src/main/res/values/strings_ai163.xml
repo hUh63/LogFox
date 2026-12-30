@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Crash details: optional remote LLM explanation (user's own key, no bundled model) -->
+    <string name="crash_ai_explain">AI explanation</string>
+    <string name="crash_ai_intro">The on-device rules above already explain this crash. Optionally ask a remote, OpenAI-compatible model for a second opinion — nothing is bundled with the app and no key is required by the app itself.</string>
+    <string name="crash_ai_endpoint_hint">Endpoint (OpenAI-compatible base URL)</string>
+    <string name="crash_ai_model_hint">Model</string>
+    <string name="crash_ai_key_hint">API key</string>
+    <string name="crash_ai_note">The key is stored only in this app's private settings and is sent only to the endpoint above, only when you tap Explain.</string>
+    <string name="crash_ai_generate">Explain this crash</string>
+    <string name="crash_ai_copy">Copy result</string>
+    <string name="crash_ai_copied">Copied</string>
+    <string name="crash_ai_need_config">Enter the endpoint, model and API key first</string>
+    <string name="crash_ai_empty_diagnosis">There is no diagnosis to explain yet</string>
+    <string name="crash_ai_busy">Requesting…</string>
+    <string name="crash_ai_error">Request failed: %1$s</string>
+</resources>

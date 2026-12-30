@@ -22,4 +22,16 @@
     <string name="crash_selfcheck_dropbox_failed">读取 dropbox 失败：%1$s</string>
     <string name="crash_selfcheck_dropbox_truncated">输出已按 512 KB 截断</string>
     <string name="crash_selfcheck_dropbox_failed_tags">部分 tag 读取失败：%1$s</string>
+    <!-- Dropbox 编辑：新建 / 修改 / 删除 / 恢复备份（需要 Root） -->
+    <string name="crash_selfcheck_dropbox_edit">编辑 dropbox 条目</string>
+    <string name="crash_selfcheck_dropbox_edit_need_root">编辑系统 dropbox 需要 Root：shell（Shizuku / 无线 ADB）不能写入 /data/system。请把终端切换为 Root 后重试。</string>
+    <string name="crash_selfcheck_dropbox_edit_new">新建条目</string>
+    <string name="crash_selfcheck_dropbox_edit_modify">修改</string>
+    <string name="crash_selfcheck_dropbox_edit_delete">删除</string>
+    <string name="crash_selfcheck_dropbox_edit_delete_confirm">删除 %1$s？会保留一份备份（.lfbak）。</string>
+    <string name="crash_selfcheck_dropbox_edit_restore">恢复备份</string>
+    <string name="crash_selfcheck_dropbox_edit_tag_hint">标签，例如 data_app_crash</string>
+    <string name="crash_selfcheck_dropbox_edit_body_hint">条目正文</string>
+    <string name="crash_selfcheck_dropbox_edit_done">已完成：%1$s</string>
+    <string name="crash_selfcheck_dropbox_edit_failed">失败：%1$s</string>
 </resources>
