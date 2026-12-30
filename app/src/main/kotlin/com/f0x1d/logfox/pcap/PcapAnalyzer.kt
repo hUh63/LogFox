@@ -243,7 +243,7 @@ class PcapAnalyzer @Inject constructor() {
         // frames are read - 4 is Ethernet, 0 (IEEE 802.3) carries the same 14 byte header
         val datalink = u32(header, 4, little = false).toInt()
         val linkType = when (datalink) {
-            0, 4 -> PcapPacketParser.LINK_ETHERNET
+            0, 4 -> SNOOP_LINK_ETHERNET
             else -> throw PcapImportException(
                 "unsupported snoop datalink $datalink: only Ethernet is supported",
             )
@@ -1234,6 +1234,9 @@ class PcapAnalyzer @Inject constructor() {
         const val DEFAULT_SCALE_MS = 1e-3
 
         const val SNOOP_MAGIC_PREFIX = 0x736E6F6FL
+
+        /** Snoop datalink types 0 (IEEE 802.3) and 4 (Ethernet) -> libpcap DLT_EN10MB. */
+        const val SNOOP_LINK_ETHERNET = 1
 
         const val FORMAT_PCAP = "pcap"
         const val FORMAT_PCAPNG = "pcapng"
