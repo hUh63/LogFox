@@ -306,7 +306,6 @@ internal class PcapPacketParser(val linkType: Int) {
         const val LINK_LINUX_SLL2 = 276
 
         val SUPPORTED_LINK_TYPES = setOf(
-
             LINK_NULL,
             LINK_ETHERNET,
             LINK_RAW_BSD,
@@ -315,7 +314,8 @@ internal class PcapPacketParser(val linkType: Int) {
             LINK_LINUX_SLL,
             LINK_IPV4,
             LINK_IPV6,
-            LINK_LINUX_SLL2,, LINK_LOOP,
+            LINK_LINUX_SLL2,
+            LINK_LOOP,
         )
 
         const val ETHERTYPE_IPV4 = 0x0800

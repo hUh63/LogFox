@@ -31,10 +31,10 @@ import javax.inject.Inject
  * the screen must not kill a 60 MB import, and the screen only follows the progress and the
  * result of it.
  */
-@AndroidEntryPoint
 /** At most this many parser notes are rendered in the summary line. */
 private const val SUMMARY_MAX_NOTES = 6
 
+@AndroidEntryPoint
 class PcapImportActivity : AppCompatActivity() {
 
     private enum class Kind { ALL, DNS, HTTP, TCP }
