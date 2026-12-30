@@ -60,6 +60,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import javax.inject.Inject
 
@@ -1004,7 +1005,19 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             // Wait for the old loop's stream cleanup first: its finally block removes the
             // stream request file, and doing that after the new stream wrote it made the host
             // stop streaming, which permanently degraded live preview to slow per-frame polling.
-            if (previous != null) previous.join()
+            // Bounded: a cleanup stuck on a dead Shizuku/ADB binder (the process was in the
+            // background, the link went away) used to block this join forever, so coming back
+            // from Home left the preview frozen until the activity was recreated.
+            if (previous != null) {
+                val joined = withTimeoutOrNull(STREAM_CLEANUP_JOIN_TIMEOUT_MS) { previous.join() }
+
+                if (joined == null) {
+                    android.util.Log.w(
+                        "VdPreview",
+                        "Previous capture loop did not finish within $STREAM_CLEANUP_JOIN_TIMEOUT_MS ms",
+                    )
+                }
+            }
 
             var allowStream = !streamUnsupported
 
@@ -2355,6 +2368,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         /** Frames arriving but none displayed for this long means the stream is wedged. */
         const val STREAM_STALL_TIMEOUT_MS = 5_000L
+
+        /** How long a new capture loop waits for the previous one to clean up its stream. */
+        const val STREAM_CLEANUP_JOIN_TIMEOUT_MS = 3_000L
 
         /** Consecutive undecodable frames that fail the stream so the loop reconnects. */
         const val MAX_DECODE_FAILURES = 3

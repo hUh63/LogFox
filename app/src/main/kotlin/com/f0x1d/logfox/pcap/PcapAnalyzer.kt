@@ -82,8 +82,12 @@ class PcapAnalyzer @Inject constructor() {
 
             PCAPNG_SECTION_HEADER ->
                 analyzePcapNg(stream, sourceName, fileSize, limits, onProgress)
+
+            SNOOP_MAGIC_PREFIX ->
+                analyzeSnoop(stream, sourceName, fileSize, limits, onProgress)
+
             else -> throw PcapImportException(
-                "not a capture file: unknown magic 0x${value.toString(16)} (expected a pcap or a pcapng header)",
+                "not a capture file: unknown magic 0x${value.toString(16)} (expected a pcap, pcapng or snoop header)",
             )
         }
     }
@@ -124,6 +128,9 @@ class PcapAnalyzer @Inject constructor() {
         )
 
         val recordHeader = ByteArray(16)
+        // One growable read buffer for the whole file: a capture of 100k packets used to allocate
+        // a fresh array per packet, which is pure garbage for the parser (it never keeps the array)
+        var packetScratch = ByteArray(4096)
 
         while (true) {
             // Checked on every record, not only every [PROGRESS_EVERY] packets: the records that
@@ -165,15 +172,23 @@ class PcapAnalyzer @Inject constructor() {
                 break
             }
 
-            val packet = ByteArray(includedLength.toInt())
+            val packetLength = includedLength.toInt()
 
-            if (readFully(stream, packet, 0, packet.size) < packet.size) {
+            if (packetScratch.size < packetLength) {
+                packetScratch = ByteArray(maxOf(packetLength, packetScratch.size * 2))
+            }
+
+            if (readFully(stream, packetScratch, 0, packetLength) < packetLength) {
                 collector.notes.add("the file ends inside a packet")
 
                 break
             }
 
-            collector.onPacket(toTimestampMs(seconds, fraction, nanosecond), packet)
+            collector.onPacket(
+                toTimestampMs(seconds, fraction, nanosecond),
+                packetScratch,
+                length = packetLength,
+            )
 
             if (collector.packets % PROGRESS_EVERY == 0) {
                 context.ensureActive()
@@ -193,6 +208,146 @@ class PcapAnalyzer @Inject constructor() {
      * enhanced / simple packet blocks. Everything else is skipped by its length, which is what
      * makes the format forward compatible.
      */
+    /**
+     * Snoop (RFC 1761, produced by Solaris `snoop`): the 8 byte magic is the only thing shared with
+     * the other two formats - every field is big endian, timestamps have microsecond resolution and
+     * each record is padded to a 4 byte boundary (the padding is included in the record length).
+     */
+    private suspend fun analyzeSnoop(
+        stream: CountingInputStream,
+        sourceName: String?,
+        fileSize: Long?,
+        limits: PcapLimits,
+        onProgress: ((PcapProgress) -> Unit)?,
+    ): PcapResult {
+        val context = coroutineContext
+
+        val magicRest = ByteArray(4)
+        if (readFully(stream, magicRest, 0, magicRest.size) < magicRest.size ||
+            magicRest[0] != 'p'.code.toByte() ||
+            magicRest[1] != 0.toByte() ||
+            magicRest[2] != 0.toByte() ||
+            magicRest[3] != 0.toByte()
+        ) {
+            throw PcapImportException(
+                "not a capture file: unknown magic (expected a pcap, pcapng or snoop header)",
+            )
+        }
+
+        val header = ByteArray(8)
+        if (readFully(stream, header, 0, header.size) < header.size) {
+            throw PcapImportException("not a capture file: the snoop header is cut")
+        }
+
+        // version is informational (only v2 was ever produced); the datalink type decides how the
+        // frames are read - 4 is Ethernet, 0 (IEEE 802.3) carries the same 14 byte header
+        val datalink = u32(header, 4, little = false).toInt()
+        val linkType = when (datalink) {
+            0, 4 -> PcapPacketParser.LINK_ETHERNET
+            else -> throw PcapImportException(
+                "unsupported snoop datalink $datalink: only Ethernet is supported",
+            )
+        }
+        val parser = PcapPacketParser(linkType)
+
+        val collector = Collector(
+            parser = parser,
+            limits = limits,
+            format = FORMAT_SNOOP,
+            byteOrder = BYTE_ORDER_BIG,
+            nanosecond = false,
+        )
+
+        val recordHeader = ByteArray(24)
+        var packetScratch = ByteArray(4096)
+        var skipScratch = ByteArray(0)
+
+        while (true) {
+            context.ensureActive()
+
+            if (collector.packets >= limits.maxPackets) {
+                collector.notes.add("stopped after ${limits.maxPackets} packets")
+                collector.stoppedEarly = true
+
+                break
+            }
+
+            if (stream.count > limits.maxFileBytes) {
+                collector.notes.add("stopped after ${formatBytes(limits.maxFileBytes)} of input")
+                collector.stoppedEarly = true
+
+                break
+            }
+
+            val headerRead = readFully(stream, recordHeader, 0, recordHeader.size)
+
+            if (headerRead == 0) break
+
+            if (headerRead < recordHeader.size) {
+                collector.notes.add("the file ends inside a packet header")
+
+                break
+            }
+
+            val includedLength = u32(recordHeader, 4, little = false)
+            val recordLength = u32(recordHeader, 8, little = false)
+            val seconds = u32(recordHeader, 16, little = false)
+            val micros = u32(recordHeader, 20, little = false)
+
+            if (includedLength <= 0 || includedLength > MAX_RECORD_BYTES) {
+                collector.notes.add("a packet claims $includedLength bytes and ends the import")
+
+                break
+            }
+
+            val packetLength = includedLength.toInt()
+
+            if (packetScratch.size < packetLength) {
+                packetScratch = ByteArray(maxOf(packetLength, packetScratch.size * 2))
+            }
+
+            if (readFully(stream, packetScratch, 0, packetLength) < packetLength) {
+                collector.notes.add("the file ends inside a packet")
+
+                break
+            }
+
+            // Padding: inside a sane record length the rest of the record is skipped, otherwise
+            // the standard 4 byte alignment is assumed
+            val padded = (packetLength + 3) and 3.inv()
+            val declaredRemainder = if (recordLength >= recordHeader.size + packetLength &&
+                recordLength <= recordHeader.size + MAX_RECORD_BYTES + 8
+            ) {
+                (recordLength - recordHeader.size - packetLength).toInt()
+            } else {
+                padded - packetLength
+            }
+
+            if (declaredRemainder > 0) {
+                if (declaredRemainder > skipScratch.size) skipScratch = ByteArray(declaredRemainder)
+
+                if (readFully(stream, skipScratch, 0, declaredRemainder) < declaredRemainder) {
+                    collector.onPacket(toTimestampMs(seconds, micros, false), packetScratch, length = packetLength)
+                    collector.notes.add("the file ends inside a packet")
+
+                    break
+                }
+            }
+
+            collector.onPacket(toTimestampMs(seconds, micros, false), packetScratch, length = packetLength)
+
+            if (collector.packets % PROGRESS_EVERY == 0) {
+                context.ensureActive()
+
+                onProgress?.invoke(PcapProgress(stream.count, collector.packets, fileSize))
+            }
+        }
+
+        context.ensureActive()
+
+        return collector.result(sourceName, fileSize, stream.count)
+    }
+
     private suspend fun analyzePcapNg(
         stream: CountingInputStream,
         sourceName: String?,
@@ -213,6 +368,19 @@ class PcapAnalyzer @Inject constructor() {
         var sections = 0
 
         val blockHeader = ByteArray(8)
+        // Staging buffer reused by every packet block: copies the packet out of the block body
+        // without allocating a new array per packet (the body itself is replaced per block)
+        var packetScratch = ByteArray(0)
+
+        fun stagePacket(source: ByteArray, offset: Int, length: Int): ByteArray {
+            if (packetScratch.size < length) {
+                packetScratch = ByteArray(maxOf(length, packetScratch.size * 2))
+            }
+
+            System.arraycopy(source, offset, packetScratch, 0, length)
+
+            return packetScratch
+        }
 
         // Detecting the format already consumed the block type of the first section header, so
         // the first pass through the loop only has its length left to read
@@ -443,11 +611,9 @@ class PcapAnalyzer @Inject constructor() {
 
                     active.onPacket(
                         timestampMs = timestampMs,
-                        packet = body.copyOfRange(
-                            PCAPNG_EPB_HEADER_BYTES,
-                            PCAPNG_EPB_HEADER_BYTES + capturedLength,
-                        ),
+                        packet = stagePacket(body, PCAPNG_EPB_HEADER_BYTES, capturedLength),
                         parser = parser,
+                        length = capturedLength,
                     )
                 }
 
@@ -465,8 +631,9 @@ class PcapAnalyzer @Inject constructor() {
 
                     active.onPacket(
                         timestampMs = UNKNOWN_TIMESTAMP,
-                        packet = body.copyOfRange(4, 4 + capturedLength),
+                        packet = stagePacket(body, 4, capturedLength),
                         parser = desc?.parser ?: active.parser,
+                        length = capturedLength,
                     )
                 }
 
@@ -584,6 +751,10 @@ class PcapAnalyzer @Inject constructor() {
 
         private val dns = ArrayList<PcapDnsRecord>()
 
+        // DNS over TCP: a 2 byte big-endian length prefix in front of every message on a stream
+        // to or from port 53. One small reassembly buffer per (server, client) pair
+        private val tcpDns = HashMap<DnsTcpKey, DnsTcpBuffer>()
+
         private val addresses = HashSet<String>()
 
         val notes = NoteBuffer()
@@ -608,6 +779,7 @@ class PcapAnalyzer @Inject constructor() {
             timestampMs: Long,
             packet: ByteArray,
             parser: PcapPacketParser = this.parser,
+            length: Int = packet.size,
         ) {
             packets++
 
@@ -616,7 +788,7 @@ class PcapAnalyzer @Inject constructor() {
                 if (timestampMs > lastTimestampMs) lastTimestampMs = timestampMs
             }
 
-            val ip = parser.parse(packet, packet.size)
+            val ip = parser.parse(packet, length)
 
             if (ip == null) {
                 otherPackets++
@@ -714,16 +886,108 @@ class PcapAnalyzer @Inject constructor() {
 
             tcpPackets++
 
+            val source = PcapTcpEndpoint(ip.sourceAddress, header.sourcePort)
+            val destination = PcapTcpEndpoint(ip.destinationAddress, header.destinationPort)
+
             tracker.onSegment(
                 timestampMs = timestampMs,
-                source = PcapTcpEndpoint(ip.sourceAddress, header.sourcePort),
-                destination = PcapTcpEndpoint(ip.destinationAddress, header.destinationPort),
+                source = source,
+                destination = destination,
                 sequence = header.sequence,
                 flags = header.flags,
                 payload = packet,
                 payloadOffset = header.payloadOffset,
                 payloadLength = header.payloadLength,
             )
+
+            if (header.payloadLength > 0 &&
+                (PcapDns.isDnsPort(source.port) || PcapDns.isDnsPort(destination.port))
+            ) {
+                collectDnsOverTcp(
+                    timestampMs = timestampMs,
+                    source = source,
+                    destination = destination,
+                    payload = packet,
+                    offset = header.payloadOffset,
+                    length = header.payloadLength,
+                )
+            }
+        }
+
+        /** DNS over TCP: strips the 2 byte length prefix and parses every complete message. */
+        private fun collectDnsOverTcp(
+            timestampMs: Long,
+            source: PcapTcpEndpoint,
+            destination: PcapTcpEndpoint,
+            payload: ByteArray,
+            offset: Int,
+            length: Int,
+        ) {
+            val serverIsSource = PcapDns.isDnsPort(source.port)
+
+            if (serverIsSource == PcapDns.isDnsPort(destination.port)) return
+
+            val server = if (serverIsSource) source else destination
+            val client = if (serverIsSource) destination else source
+            val key = DnsTcpKey(server, client)
+
+            if (tcpDns.size >= DNS_TCP_MAX_STREAMS && !tcpDns.containsKey(key)) tcpDns.clear()
+
+            val buffer = tcpDns.getOrPut(key) { DnsTcpBuffer() }
+
+            if (length > DNS_TCP_MAX_BUFFER) {
+                // One oversized segment of a stream that is not DNS after all: drop what was
+                // buffered instead of letting the reassembly buffer grow without bound
+                buffer.size = 0
+
+                return
+            }
+
+            if (buffer.size + length > DNS_TCP_MAX_BUFFER) buffer.size = 0
+
+            if (buffer.size + length > buffer.data.size) {
+                buffer.data = buffer.data.copyOf(
+                    maxOf(buffer.size + length, buffer.data.size * 2).coerceAtMost(DNS_TCP_MAX_BUFFER),
+                )
+            }
+
+            System.arraycopy(payload, offset, buffer.data, buffer.size, length)
+            buffer.size += length
+
+            while (buffer.size >= 2) {
+                val messageLength =
+                    ((buffer.data[0].toInt() and 0xFF) shl 8) or (buffer.data[1].toInt() and 0xFF)
+
+                if (messageLength < 12 || messageLength > DNS_TCP_MAX_MESSAGE) {
+                    buffer.size = 0
+
+                    return
+                }
+
+                if (buffer.size < 2 + messageLength) return
+
+                dnsPackets++
+
+                if (dns.size < limits.maxDnsRecords) {
+                    val message = buffer.data.copyOfRange(2, 2 + messageLength)
+                    val record = PcapDns.parse(
+                        message = message,
+                        timestampMs = timestampMs,
+                        clientAddress = client.address,
+                        clientPort = client.port,
+                        serverAddress = server.address,
+                        serverPort = server.port,
+                    )
+
+                    if (record != null) dns.add(record)
+                }
+
+                val consumed = 2 + messageLength
+                val remaining = buffer.size - consumed
+
+                if (remaining > 0) System.arraycopy(buffer.data, consumed, buffer.data, 0, remaining)
+                buffer.size = remaining
+            }
         }
 
         private fun onUdp(
@@ -969,8 +1233,11 @@ class PcapAnalyzer @Inject constructor() {
         /** Microseconds: the pcapng default. */
         const val DEFAULT_SCALE_MS = 1e-3
 
+        const val SNOOP_MAGIC_PREFIX = 0x736E6F6FL
+
         const val FORMAT_PCAP = "pcap"
         const val FORMAT_PCAPNG = "pcapng"
+        const val FORMAT_SNOOP = "snoop"
 
         const val BYTE_ORDER_LITTLE = "little"
         const val BYTE_ORDER_BIG = "big"
@@ -979,5 +1246,16 @@ class PcapAnalyzer @Inject constructor() {
         const val PROTOCOL_UDP = 17
 
         const val UNKNOWN_TIMESTAMP = -1L
+
+        const val DNS_TCP_MAX_BUFFER = 64 * 1024
+        const val DNS_TCP_MAX_MESSAGE = 16 * 1024
+        const val DNS_TCP_MAX_STREAMS = 64
+
+        private data class DnsTcpKey(val server: PcapTcpEndpoint, val client: PcapTcpEndpoint)
+
+        private class DnsTcpBuffer {
+            var data = ByteArray(512)
+            var size = 0
+        }
     }
 }

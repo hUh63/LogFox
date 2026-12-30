@@ -1486,6 +1486,7 @@ public class VdMain {
             File stream = new File(STREAM_FILE);
             long lastStreamModified = -1;
             long lastStreamLength = -1;
+            try {
             while (!stop.exists()) {
                 if (stream.exists()) {
                     // Live preview attached: remember its width; the stream thread encodes.
@@ -1543,22 +1544,36 @@ public class VdMain {
                 Thread.sleep(streamingRequested ? 25 : 80);
             }
 
-            stop.delete();
-            streamingRequested = false;
-            try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+            } catch (Throwable loopError) {
+                // Any escape from the loop (an interrupted sleep, a failing request file) used
+                // to skip the whole cleanup below: the display stayed alive, vdisplay.state
+                // kept pointing at a host that was no longer serving it, and the live stream
+                // FIFO stayed open. Cleanup is in the finally block now, for every exit.
+                System.out.println("LOOP_ERROR " + loopError);
+                loopError.printStackTrace(System.out);
+            } finally {
+                stop.delete();
+                streamingRequested = false;
 
-            // The display is the producer of the ImageReader's surface: releasing it first stops
-            // the frame flow, so the reader is never closed while the display still writes into
-            // its buffer queue (which surfaces as a native "abandoned BufferQueue" failure on
-            // some devices and can take the host down after it already printed VD_STOPPED).
-            try { vd.release(); } catch (Throwable ignored) {}
-            try { reader.close(); } catch (Throwable ignored) {}
-            ht.quitSafely();
+                // Tear the live stream down before the reader goes: a writer thread blocked on
+                // the FIFO would otherwise keep the host process (and its shell) alive
+                try { closeFifo(); } catch (Throwable ignored) {}
+                try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
 
-            File st = new File(BASE + "/vdisplay.state");
-            st.delete();
-            System.out.println("VD_STOPPED");
-            System.out.flush();
+                // The display is the producer of the ImageReader's surface: releasing it first
+                // stops the frame flow, so the reader is never closed while the display still
+                // writes into its buffer queue (which surfaces as a native "abandoned
+                // BufferQueue" failure on some devices and can take the host down after it
+                // already printed VD_STOPPED).
+                try { vd.release(); } catch (Throwable ignored) {}
+                try { reader.close(); } catch (Throwable ignored) {}
+                ht.quitSafely();
+
+                File st = new File(BASE + "/vdisplay.state");
+                st.delete();
+                System.out.println("VD_STOPPED");
+                System.out.flush();
+            }
             return;
         }
 

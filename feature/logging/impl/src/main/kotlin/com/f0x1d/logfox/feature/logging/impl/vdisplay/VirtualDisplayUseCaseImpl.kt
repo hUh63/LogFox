@@ -2148,21 +2148,26 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // only for the `input` spellings, the clipboard must get the text as it is
             val escapedInput = text.replace("%", "%%").replace("'", "'\\''")
 
+            // `input text` only accepts printable ASCII. Both branches end in the same fallback
+            // ladder: try the direct `input text` first when the text is plain ASCII (one call),
+            // and fall back to the clipboard + paste key when it fails (`input` refuses some
+            // strings even when ASCII: a leading '-', a missing focus, a vendor `input` that is
+            // not the AOSP one). Non-ASCII text skips the direct call - `input text` would drop
+            // or mangle those characters - and goes clipboard first, with the ASCII-only
+            // attempt as the very last resort.
             when {
                 escaped.isEmpty() -> null
 
-                // `input text` only accepts printable ASCII
                 text.all { character -> character.code in 0x20..0x7E } ->
-                    "input -d \$D text '$escapedInput'"
+                    "input -d \$D text '$escapedInput' || " +
+                        "(cmd clipboard set-text '$escaped' >/dev/null 2>&1 || " +
+                        "cmd clipboard set-primary-clip '$escaped' >/dev/null 2>&1) && " +
+                        "input -d \$D keyevent 279"
 
-                else -> {
-                    // Non-ASCII goes through the clipboard and a paste key (the two spellings
-                    // of the shell command cover Android 12+ and vendor builds); if neither
-                    // exists the paste fails and the ASCII attempt is the last resort
+                else ->
                     "(cmd clipboard set-text '$escaped' >/dev/null 2>&1 || " +
                         "cmd clipboard set-primary-clip '$escaped' >/dev/null 2>&1) && " +
                         "input -d \$D keyevent 279 || input -d \$D text '$escapedInput'"
-                }
             }
         }
 

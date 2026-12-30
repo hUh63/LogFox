@@ -1524,7 +1524,7 @@ internal class McpHttpServer(
                             // "timed out": withTimeoutOrNull returns null for both, so every notification
                             // was answered with a -32603 Request timed out error
                             val outcome = withTimeoutOrNull(toolTimeoutMs(rpcToolName(message))) {
-                                RpcOutcome(withCancellable("sse:$sessionId", message.get("id")) { handleJsonRpc(message, "sse:$sessionId") })
+                                RpcOutcome(withCancellable("sse:$sessionId", message.get("id")) { handleJsonRpc(message, "sse:$sessionId", session) })
                             }
                             if (outcome == null) {
                                 errorResponse(message.get("id"), -32603, "Request timed out")
@@ -1719,7 +1719,11 @@ internal class McpHttpServer(
             accept.contains("*/*")
     }
 
-    private suspend fun handleJsonRpc(message: JsonObject, scope: String): JsonObject? {
+    private suspend fun handleJsonRpc(
+        message: JsonObject,
+        scope: String,
+        session: McpSession? = null,
+    ): JsonObject? {
         val method = message.stringOrNull("method")
         val id = message.get("id")
 
@@ -1770,7 +1774,7 @@ internal class McpHttpServer(
                 id,
                 toolsListJson(message.objOrNull("params")?.stringOrNull("detail")),
             )
-            METHOD_TOOLS_CALL -> handleToolsCall(id, message.objOrNull("params"))
+            METHOD_TOOLS_CALL -> handleToolsCall(id, message.objOrNull("params"), session)
             METHOD_RESOURCES_LIST -> successResponse(id, resourcesListJson())
             METHOD_RESOURCES_READ -> {
                 val params = message.objOrNull("params")
@@ -1902,7 +1906,11 @@ internal class McpHttpServer(
      * left a client unable to tell "my call was malformed" from "the tool failed": the first
      * needs a fix on its side, the second is data. The message still lists the available tools.
      */
-    private suspend fun handleToolsCall(id: JsonElement, params: JsonObject?): JsonObject {
+    private suspend fun handleToolsCall(
+        id: JsonElement,
+        params: JsonObject?,
+        session: McpSession? = null,
+    ): JsonObject {
         val name = params?.stringOrNull("name")
 
         if (name.isNullOrEmpty()) {
@@ -1919,10 +1927,60 @@ internal class McpHttpServer(
             return errorResponse(id, -32602, "Invalid params: arguments must be an object")
         }
 
-        return successResponse(id, callTool(params))
+        // Optional opt-in: `_meta.omit_text = true` drops the duplicated `content[].text` when
+        // the same rows are already in `structuredContent`. Both copies used to be sent on every
+        // read/search/stat call, doubling response bytes and the client's context; clients that
+        // only read `content[].text` keep the default (full text) unchanged.
+        val omitText = params
+            ?.get("_meta")
+            ?.takeIf { it.isJsonObject }
+            ?.asJsonObject
+            ?.get("omit_text")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }
+            ?.asBoolean == true
+
+        val response = successResponse(id, callTool(params, omitText))
+
+        // MCP progress: a client that sent `_meta.progressToken` gets a notification carrying it
+        // on the session's SSE stream before the result. A single long tool call runs to
+        // completion, so there is one notification (progress 1 of 1) - enough for clients that
+        // enable progress display / reset their timeout on it. Sessions without a queue (plain
+        // POST /mcp) have no push channel, so nothing is sent there.
+        if (session != null) {
+            val token = params
+                ?.get("_meta")
+                ?.takeIf { it.isJsonObject }
+                ?.asJsonObject
+                ?.get("progressToken")
+                ?.takeIf {
+                    it.isJsonPrimitive &&
+                        (it.asJsonPrimitive.isString || it.asJsonPrimitive.isNumber)
+                }
+
+            if (token != null) {
+                val notification = JsonObject().apply {
+                    addProperty("jsonrpc", JSONRPC_VERSION)
+                    addProperty("method", "notifications/progress")
+                    add("params", JsonObject().apply {
+                        add("progressToken", token)
+                        addProperty("progress", 1)
+                        addProperty("total", 1)
+                    })
+                }
+
+                try {
+                    enqueueSessionResponse(session, notification, "progress:${session.id}")
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    Timber.w(e, "[MCP] Failed to enqueue progress notification")
+                }
+            }
+        }
+
+        return response
     }
 
-    private suspend fun callTool(params: JsonObject?): JsonObject {
+    private suspend fun callTool(params: JsonObject?, omitText: Boolean = false): JsonObject {
         val name = params?.stringOrNull("name").orEmpty()
         val tool = tools[name]
 
@@ -1942,7 +2000,7 @@ internal class McpHttpServer(
             notesResourceCache = null
         }
 
-        return toolResultJson(result, tool.outputSchema)
+        return toolResultJson(result, tool.outputSchema, omitText)
     }
 
     private val resourcesListCache: JsonObject by lazy { buildResourcesListJson() }
@@ -2264,7 +2322,11 @@ internal class McpHttpServer(
      * protocol 2025-06-18 says a tool that declares `outputSchema` returns `structuredContent`.
      * Only when even that does not fit the answer becomes `isError`.
      */
-    private suspend fun toolResultJson(result: ToolResult, outputSchema: JsonObject? = null): JsonObject =
+    private suspend fun toolResultJson(
+        result: ToolResult,
+        outputSchema: JsonObject? = null,
+        omitText: Boolean = false,
+    ): JsonObject =
         when (result) {
             is ToolResult.Value -> {
                 // Structured-first budget reservation: fitStructured decides Full vs schema
@@ -2298,6 +2360,23 @@ internal class McpHttpServer(
                     is StructuredFit.Skeleton -> envelope.add("structuredContent", fit.value)
                     StructuredFit.Drop -> Unit
                     StructuredFit.Fail -> Unit // handled above
+                }
+
+                // Opt-in (`_meta.omit_text`): the caller asked for structured data only, and
+                // structuredContent is present, so the text copy is replaced by a one-block note
+                // instead of repeating the same rows
+                if (omitText && envelope.has("structuredContent")) {
+                    val blockCount = blocks.content.size()
+                    val note = JsonObject().apply {
+                        addProperty("type", ContentBlock.TYPE_TEXT)
+                        addProperty(
+                            "text",
+                            "$blockCount text block(s) omitted (omit_text=true); " +
+                                "the data is in structuredContent",
+                        )
+                    }
+
+                    envelope.add("content", JsonArray().apply { add(note) })
                 }
 
                 envelope

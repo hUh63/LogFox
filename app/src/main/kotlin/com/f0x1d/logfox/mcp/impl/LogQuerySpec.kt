@@ -344,18 +344,32 @@ internal const val BATCH_SCAN_MIN_LINES: Int = 32
 internal const val BATCH_SCAN_CHUNK_LINES: Int = 4096
 
 /**
- * Joins the `content` of `lines[start until endExclusive]` with '\n', or null when one of them
- * contains a '\n' itself (it could not be told apart from a separator after joining).
+ * Joins the `content` of `lines[start until endExclusive]` with '\n'.
+ *
+ * A line whose content itself contains a '\n' (a merged stack trace) cannot be told apart from
+ * a separator after joining, so it contributes an empty line instead and its relative index is
+ * flagged in [multiLine]. The batch scan no longer gives up on the whole window because of one
+ * stack trace: the flagged lines are evaluated individually by the caller while the rest of the
+ * chunk still goes through one native call.
  */
-private fun joinContents(lines: List<LogLine>, start: Int, endExclusive: Int): String? {
+private fun joinContents(
+    lines: List<LogLine>,
+    start: Int,
+    endExclusive: Int,
+    multiLine: BooleanArray,
+): String {
     val builder = StringBuilder((endExclusive - start) * 64)
 
     for (position in start until endExclusive) {
+        val relative = position - start
         val content = lines[position].content
 
-        if (content.indexOf('\n') >= 0) return null
+        if (relative > 0) builder.append('\n')
 
-        if (position > start) builder.append('\n')
+        if (content.indexOf('\n') >= 0) {
+            multiLine[relative] = true
+            continue
+        }
 
         builder.append(content)
     }
@@ -371,9 +385,10 @@ private fun joinContents(lines: List<LogLine>, start: Int, endExclusive: Int): S
  * and the remaining predicates are then applied only to the candidate lines. A filter with only
  * `contains` (no regex) takes the same path through the native substring scanner. Returns null
  * when the batch path does not apply - no regex and no `contains`, a fast JDK pattern, the
- * native library is missing, a line contains '\n', a window smaller than
- * [BATCH_SCAN_MIN_LINES], or a chunk that hits the regex work budget - and the caller keeps
- * its per-line loop, so behaviour is identical either way.
+ * native library is missing, a window smaller than [BATCH_SCAN_MIN_LINES], or a chunk that
+ * hits the regex work budget - and the caller keeps its per-line loop, so behaviour is
+ * identical either way. A line carrying an embedded '\n' no longer sends the whole window
+ * down that loop: it is evaluated individually while the rest of its chunk is still batched.
  */
 internal fun LogQuerySpec.batchMatchIndices(
     lines: List<LogLine>,
@@ -389,7 +404,9 @@ internal fun LogQuerySpec.batchMatchIndices(
     if (compiled != null) {
         if (!compiled.supportsBatchScan) return null
 
-        return batchIndices(lines, start, endExclusive, limit, withoutRegex()) { text ->
+        return batchIndices(lines, start, endExclusive, limit, withoutRegex(), { line ->
+            matches(line)
+        }) { text ->
             compiled.scanLineText(text)
         }
     }
@@ -399,7 +416,9 @@ internal fun LogQuerySpec.batchMatchIndices(
     val needle = contains
     if (needle.isNullOrEmpty() || !LogFoxNative.available) return null
 
-    return batchIndices(lines, start, endExclusive, limit, withoutContains()) { text ->
+    return batchIndices(lines, start, endExclusive, limit, withoutContains(), { line ->
+        matches(line)
+    }) { text ->
         LogFoxNative.scanContainsLines(text, needle, ignoreCase = true)
     }
 }
@@ -419,6 +438,7 @@ private inline fun batchIndices(
     endExclusive: Int,
     limit: Int,
     rest: LogQuerySpec,
+    lineFallback: (LogLine) -> Boolean,
     scan: (String) -> IntArray?,
 ): IntArray? {
     val capacity = minOf(endExclusive - start, limit)
@@ -433,7 +453,9 @@ private inline fun batchIndices(
 
     while (chunkStart < endExclusive && found < capacity) {
         val chunkEnd = minOf(chunkStart + BATCH_SCAN_CHUNK_LINES, endExclusive)
-        val text = joinContents(lines, chunkStart, chunkEnd) ?: return null
+        val chunkSize = chunkEnd - chunkStart
+        val multiLine = BooleanArray(chunkSize)
+        val text = joinContents(lines, chunkStart, chunkEnd, multiLine)
 
         val relative = try {
             scan(text)
@@ -441,18 +463,32 @@ private inline fun batchIndices(
             return null
         } ?: return null
 
-        for (offset in relative) {
-            val index = chunkStart + offset
+        // Mark which offsets the native scan matched, then walk the chunk once in order so a
+        // flagged (multi-line) line is evaluated in place instead of splitting the result into
+        // two unsorted passes
+        val matched = BooleanArray(chunkSize)
 
-            if (index < chunkStart || index >= chunkEnd) continue
+        for (offset in relative) {
+            if (offset in 0 until chunkSize) matched[offset] = true
+        }
+
+        for (offset in 0 until chunkSize) {
+            if (found >= capacity) break
+
+            val index = chunkStart + offset
+            val passes = if (multiLine[offset]) {
+                lineFallback(lines[index])
+            } else {
+                matched[offset]
+            }
+
+            if (!passes) continue
             if (!rest.matches(lines[index])) continue
 
             if (found == result.size) {
                 result = result.copyOf(minOf(capacity, result.size * 2))
             }
             result[found++] = index
-
-            if (found >= capacity) break
         }
 
         chunkStart = chunkEnd

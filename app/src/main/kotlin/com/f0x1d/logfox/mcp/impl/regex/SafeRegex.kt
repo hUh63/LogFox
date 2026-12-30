@@ -76,6 +76,26 @@ internal class SafeRegex private constructor(
         private val cache = object : LinkedHashMap<String, SafeRegex>(CACHE_SIZE, 0.75f, true) {}
         private var cacheWeight = 0
 
+        /**
+         * Bumped by [clearCache]: a per-thread cached entry from an older generation is ignored
+         * and dropped on the next lookup instead of pinning an engine that was cleared.
+         */
+        @Volatile
+        private var cacheGeneration = 0
+
+        /**
+         * One-entry per-thread cache in front of the global map.
+         *
+         * Every search tool compiles its pattern on each call and clients poll the same query in
+         * a loop: `compile` used to be `@Synchronized` on the companion, so every request (even
+         * a cache hit) queued on one monitor - concurrent searches with different patterns
+         * serialised on it. The per-thread slot answers the repeated-pattern case with no lock
+         * at all; everything else still takes the lock, as before.
+         */
+        private class LastCompile(val key: String, val generation: Int, val compiled: SafeRegex)
+
+        private val lastCompile = ThreadLocal<LastCompile?>()
+
         /** Drops every cached engine (called when the server stops). */
         @Synchronized
         fun clearCache() {
@@ -84,18 +104,33 @@ internal class SafeRegex private constructor(
             cache.values.forEach { it.linear?.releaseThreadLocals() }
             cache.clear()
             cacheWeight = 0
+            cacheGeneration++
         }
 
         /**
          * @throws IllegalArgumentException when the pattern is invalid, or when it needs a
          * construct that cannot be evaluated in bounded time.
          */
-        @Synchronized
         fun compile(pattern: String, ignoreCase: Boolean = true): SafeRegex {
             // The flags are part of the key: "x" (no ignore case) and "!x" must not collide
             // with "!"-prefixed patterns compiled with ignoreCase (which used to share a key)
             val key = (if (ignoreCase) "i\u0000" else "s\u0000") + pattern
 
+            val last = lastCompile.get()
+
+            if (last != null && last.generation == cacheGeneration && last.key == key) {
+                return last.compiled
+            }
+
+            val compiled = compileLocked(key, pattern, ignoreCase)
+
+            lastCompile.set(LastCompile(key, cacheGeneration, compiled))
+
+            return compiled
+        }
+
+        @Synchronized
+        private fun compileLocked(key: String, pattern: String, ignoreCase: Boolean): SafeRegex {
             cache[key]?.let { return it }
 
             val compiled = when (val verdict = RegexSafety.analyze(pattern)) {

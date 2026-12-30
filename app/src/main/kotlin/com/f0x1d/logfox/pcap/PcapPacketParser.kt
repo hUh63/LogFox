@@ -155,6 +155,26 @@ internal class PcapPacketParser(val linkType: Int) {
         }
     }
 
+    // A capture is dominated by a handful of hosts talking to each other: formatting the same
+    // IPv4 text on every single packet was one of the biggest allocation sources of the parse loop
+    private val ipv4TextCache = HashMap<Int, String>()
+
+    private fun ipv4Address(packet: ByteArray, offset: Int): String {
+        val key = ((packet[offset].toInt() and 0xFF) shl 24) or
+            ((packet[offset + 1].toInt() and 0xFF) shl 16) or
+            ((packet[offset + 2].toInt() and 0xFF) shl 8) or
+            (packet[offset + 3].toInt() and 0xFF)
+
+        ipv4TextCache[key]?.let { return it }
+
+        val text = PcapAddresses.ipv4(packet, offset)
+
+        if (ipv4TextCache.size >= ADDRESS_CACHE_LIMIT) ipv4TextCache.clear()
+        ipv4TextCache[key] = text
+
+        return text
+    }
+
     private fun parseIp(packet: ByteArray, offset: Int, length: Int): IpPacket? {
         if (offset >= length) return null
 
@@ -185,8 +205,8 @@ internal class PcapPacketParser(val linkType: Int) {
         return IpPacket(
             version = 4,
             protocol = protocol,
-            sourceAddress = PcapAddresses.ipv4(packet, offset + 12),
-            destinationAddress = PcapAddresses.ipv4(packet, offset + 16),
+            sourceAddress = ipv4Address(packet, offset + 12),
+            destinationAddress = ipv4Address(packet, offset + 16),
             l4Offset = offset + headerLength,
             l4Length = minOf(available, declared),
             truncated = declared > available,
@@ -328,5 +348,7 @@ internal class PcapPacketParser(val linkType: Int) {
         const val IPV6_FRAGMENT = 44
         const val IPV6_AUTHENTICATION = 51
         const val IPV6_DESTINATION_OPTIONS = 60
+
+        private const val ADDRESS_CACHE_LIMIT = 4096
     }
 }
