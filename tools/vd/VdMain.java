@@ -598,13 +598,23 @@ public class VdMain {
                 }
 
                 if (!tmp.renameTo(dst)) {
-                    // renameTo is a no-op when dst exists on some runtimes: replace explicitly
-                    dst.delete();
+                    // renameTo is a no-op when dst exists on some runtimes: move the previous
+                    // good frame aside first so it can be restored when the replacement fails.
+                    // Deleting dst up front lost the last frame whenever the second rename
+                    // failed - the app then read "no image" and eventually marked a healthy host
+                    // as dead.
+                    File backup = new File(PREVIEW_FILE + ".bak");
+                    backup.delete();
+                    boolean parked = dst.exists() && dst.renameTo(backup);
+
                     if (!tmp.renameTo(dst)) {
+                        if (parked) backup.renameTo(dst);
                         tmp.delete();
                         System.out.println("CAPTURE_FAIL write");
                         return false;
                     }
+
+                    if (parked) backup.delete();
                 }
 
                 System.out.println("CAPTURE_OK " + out.getWidth() + "x" + out.getHeight()
@@ -622,8 +632,19 @@ public class VdMain {
         try {
             File fifo = new File(FIFO_FILE);
             if (!fifo.exists()) {
-                Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", "mkfifo " + FIFO_FILE});
-                p.waitFor();
+                Process p = null;
+                try {
+                    p = Runtime.getRuntime().exec(new String[]{"sh", "-c", "mkfifo " + FIFO_FILE});
+                    p.waitFor();
+                } finally {
+                    // The three pipes of the mkfifo child leaked one fd triple per host start
+                    if (p != null) {
+                        try { p.getInputStream().close(); } catch (Throwable ignored) { }
+                        try { p.getOutputStream().close(); } catch (Throwable ignored) { }
+                        try { p.getErrorStream().close(); } catch (Throwable ignored) { }
+                        try { p.destroy(); } catch (Throwable ignored) { }
+                    }
+                }
             }
             System.out.println("FIFO_READY " + fifo.exists());
         } catch (Throwable t) {
@@ -853,6 +874,12 @@ public class VdMain {
     }
 
     static void startFifoWriterThread(final int gen, final FdOutputStream myOut) {
+        // The generation is published *before* the thread starts: the scaler treats a pending
+        // frame whose writer generation does not match as a dead writer and closes the FIFO.
+        // When this was set only from inside run(), a newly opened FIFO could already have a
+        // pending frame while fifoWriterRunningGen was still -1 (or the previous generation) -
+        // the healthy connection was torn down on every reconnect.
+        fifoWriterRunningGen = gen;
         Thread w = new Thread(new Runnable() {
             public void run() {
                 fifoWriterRunningGen = gen;

@@ -283,8 +283,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     @Volatile
     private var cachedAsset: Pair<String, Pair<ByteArray, String>>? = null
 
-    override suspend fun isSupported(): Boolean =
-        runCatching { shizukuTerminal.isSupported() }.getOrDefault(false)
+    override suspend fun isSupported(): Boolean = try {
+        shizukuTerminal.isSupported()
+    } catch (cancellation: CancellationException) {
+        // A cancelled probe must stay cancelled: swallowing it here reported "unsupported"
+        // and let the caller go on with a coroutine that was already being torn down
+        throw cancellation
+    } catch (throwable: Throwable) {
+        false
+    }
 
     override suspend fun runningDisplayId(): Int? = withContext(ioDispatcher) {
         val known = knownDisplayId
@@ -477,6 +484,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * awaits the job, so a stop still ends with the recording saved.
      */
     private fun finishLogRecordingIfActive() {
+        // Already finalizing: overwriting the job handle made [awaitRecordingFinished] join
+        // only the newest launch while an older one was still running - two concurrent stops
+        // on the same recording file
+        if (finishingRecording?.isActive == true) return
+
         finishingRecording = maintenanceScope.launch {
             runCatching { virtualDisplayLogRecorder.stop() }
                 .onFailure { Timber.w(it, "Failed to finish virtual display log recording") }
@@ -656,8 +668,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 if (!isSupported()) {
                     // Starting a display is an explicit action (menu, preview dialog, MCP):
                     // ask for the Shizuku grant interactively once instead of failing
-                    // without ever showing the permission prompt
-                    val granted = runCatching { shizukuTerminal.ensureAccess() }.getOrDefault(false)
+                    // without ever showing the permission prompt. Cancellation is rethrown:
+                    // runCatching turned a cancelled start into "Shizuku unavailable"
+                    val granted = try {
+                        shizukuTerminal.ensureAccess()
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        false
+                    }
 
                     if (!granted) return@withContext VirtualDisplayUseCase.Result.ShizukuUnavailable
                 }
@@ -1432,9 +1451,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             withContext(NonCancellable + ioDispatcher) {
                 streamMarkerMutex.withLock {
                     activeStreams.decrementAndGet()
-                    val isLatest = synchronized(streamGenerationLock) { generation == streamGeneration }
+                    val remaining = activeStreams.get()
 
-                    if (isLatest && activeStreams.get() == 0) {
+                    // Whoever brings the counter to zero removes the marker, even when it is not
+                    // the newest generation: two overlapping streams can end in either order, and
+                    // the newest one finishing first skipped the rm because the older one was
+                    // still counted - then the older one skipped it because it was not "latest",
+                    // leaving the marker on disk while nothing was streaming (the host kept
+                    // encoding into a FIFO nobody read, burning CPU until the display stopped).
+                    // The counter also covers clearStaleStreamMarker's reservation, so a marker
+                    // of a stream that is just starting up is never touched here.
+                    if (remaining == 0) {
                         runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
                     }
                 }
@@ -1628,6 +1655,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun tap(x: Int, y: Int): Boolean = withContext(ioDispatcher) {
+        // Read before the probe: a stop()+start() that happens while the id is being resolved
+        // means this tap was meant for a display that is gone - injecting it into whatever now
+        // owns that display id is exactly the "tap landed in another session" bug
+        val epoch = sessionEpoch.get()
+
         // The display id is resolved *before* the action lock: [activeDisplayId] is a privileged
         // probe (a cached fast path, but a `cat` of the state file plus a host check when stale)
         // and it used to run inside the lock every tap took, so a replay waiting for the lock
@@ -1635,6 +1667,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val displayId = activeDisplayId() ?: return@withContext false
 
         actionMutex.withLock {
+            if (sessionEpoch.get() != epoch) return@withLock false
+
             val result = executeNowCatching(
                 "sh",
                 "-c",
@@ -1655,9 +1689,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         toY: Int,
         durationMs: Int,
     ): Boolean = withContext(ioDispatcher) {
+        val epoch = sessionEpoch.get()
+
         val displayId = activeDisplayId() ?: return@withContext false
 
         actionMutex.withLock {
+            if (sessionEpoch.get() != epoch) return@withLock false
+
             val result = executeNowCatching(
                 "sh",
                 "-c",
@@ -2302,14 +2340,24 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // The display's own log recording belongs to the display session: finish and save
         // it before the session is torn down so nothing stays half-open (and a restart
         // starts a fresh session instead of appending to the old file)
-        runCatching { virtualDisplayLogRecorder.stop() }
-            .onFailure { Timber.w(it, "Failed to finish virtual display log recording on stop") }
+        try {
+            virtualDisplayLogRecorder.stop()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Failed to finish virtual display log recording on stop")
+        }
 
         // A step recording belongs to the display session too (UI stop already did this,
         // MCP stop/restart did not, so clicks of the next session were appended to a
         // recording bound to a dead display)
-        runCatching { if (virtualDisplayRecorder.isRecording()) virtualDisplayRecorder.cancel() }
-            .onFailure { Timber.w(it, "Failed to cancel virtual display step recording on stop") }
+        try {
+            if (virtualDisplayRecorder.isRecording()) virtualDisplayRecorder.cancel()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Timber.w(throwable, "Failed to cancel virtual display step recording on stop")
+        }
 
         // After a process restart the display id is only in the state file: probe it so the
         // task cleanup below still finds the display's tasks

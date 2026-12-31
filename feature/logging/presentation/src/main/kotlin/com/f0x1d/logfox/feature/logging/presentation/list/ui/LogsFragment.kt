@@ -224,6 +224,18 @@ internal class LogsFragment :
     private var lastRenderedSelectedCount: Int = -1
 
     /**
+     * Memoised quick filter label: the label is rebuilt from getString + concatenation on every
+     * render tick (hundreds per second on a busy device) although the three inputs change only
+     * when the user sets or clears a quick filter. [quickLabelReady] because the label itself can
+     * legitimately be null.
+     */
+    private var quickLabelReady = false
+    private var quickLabelTag: String? = null
+    private var quickLabelPid: Int? = null
+    private var quickLabelPackage: String? = null
+    private var quickLabelCache: String? = null
+
+    /**
      * What the export options dialog picked last.
      *
      * Lives on the fragment (not in the store): the dialog is a view concern and the choice has
@@ -357,6 +369,11 @@ internal class LogsFragment :
         lastRenderedPaused = null
         lastRenderedSelecting = null
         lastRenderedSelectedCount = -1
+        quickLabelReady = false
+        quickLabelTag = null
+        quickLabelPid = null
+        quickLabelPackage = null
+        quickLabelCache = null
         lastRenderedQuickFilters = null
         lastRenderedKeepScreenOn = null
 
@@ -1079,6 +1096,9 @@ internal class LogsFragment :
     private var statsTextView: TextView? = null
     private var statsJob: Job? = null
 
+    /** True while a statistics pass is scheduled or running; see refreshStatsDialog. */
+    private var statsScheduled = false
+
     /** Row list the statistics were last computed for; see refreshStatsDialog. */
     private var lastStatsLogs: List<LogLineItem>? = null
 
@@ -1143,16 +1163,32 @@ internal class LogsFragment :
         // statistics of a list that had not changed at all
         if (logs === lastStatsLogs) return
 
-        lastStatsLogs = logs
+        // A pass is already scheduled or running: it reads lastVisibleLogs when it actually
+        // starts, so this tick is covered without cancelling and restarting the work
+        if (statsScheduled) return
 
-        statsJob?.cancel()
+        statsScheduled = true
         statsJob = viewLifecycleOwner.lifecycleScope.launch {
-            val text = withContext(Dispatchers.Default) {
-                formatLogsStats(context, logs)
-            }
-            if (!isAdded) return@launch
-            if (statsTextView === view) {
-                view.text = text
+            try {
+                delay(STATS_REFRESH_INTERVAL_MS)
+
+                val current = lastVisibleLogs
+
+                if (current === lastStatsLogs) return@launch
+
+                lastStatsLogs = current
+
+                val text = withContext(Dispatchers.Default) {
+                    formatLogsStats(context, current)
+                }
+
+                if (!isAdded) return@launch
+
+                if (statsTextView === view) {
+                    view.text = text
+                }
+            } finally {
+                statsScheduled = false
             }
         }
     }
@@ -1335,12 +1371,26 @@ internal class LogsFragment :
             // The active "only this tag / PID / package" quick filter, as a short label: the
             // list is filtered by it, so the summary has to name it (a list that is missing
             // lines with no visible reason reads as a broken filter)
-            val quickLabel = domain.quickTag?.let { tag ->
-                getString(Strings.quick_filter_tag) + " " + tag
-            } ?: domain.quickPid?.let { pid ->
-                getString(Strings.quick_filter_pid) + " " + pid
-            } ?: domain.quickPackage?.let { packageName ->
-                getString(Strings.quick_filter_package) + " " + packageName
+            val quickLabel = if (quickLabelReady && quickLabelTag == domain.quickTag &&
+                quickLabelPid == domain.quickPid && quickLabelPackage == domain.quickPackage
+            ) {
+                quickLabelCache
+            } else {
+                val label = domain.quickTag?.let { tag ->
+                    getString(Strings.quick_filter_tag) + " " + tag
+                } ?: domain.quickPid?.let { pid ->
+                    getString(Strings.quick_filter_pid) + " " + pid
+                } ?: domain.quickPackage?.let { packageName ->
+                    getString(Strings.quick_filter_package) + " " + packageName
+                }
+
+                quickLabelTag = domain.quickTag
+                quickLabelPid = domain.quickPid
+                quickLabelPackage = domain.quickPackage
+                quickLabelCache = label
+                quickLabelReady = true
+
+                label
             }
 
             binding.processQueryAndFilters(
@@ -2144,6 +2194,17 @@ private const val SUMMARY_MIN_INTERVAL_MS = 500L
  * looks at its coroutine state.
  */
 private const val STATS_CANCELLATION_STRIDE = 4096
+
+/**
+ * Minimum spacing between two statistics passes while the dialog is open.
+ *
+ * The list instance changes on every tick, so the identity guard never held and the dialog
+ * cancelled and restarted a full O(n) histogram pass on every frame - with a 40k-row list that
+ * was a continuous background scan plus one unused result per tick. The refresh is now
+ * scheduled instead: the pass reads the rows that are current when it runs, so intermediate
+ * ticks collapse into one computation.
+ */
+private const val STATS_REFRESH_INTERVAL_MS = 500L
 
 /** De-bounce for mirroring the filter: one `am start` per settled change, not per frame. */
 private const val MIRROR_FILTER_DEBOUNCE_MS = 400L

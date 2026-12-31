@@ -211,7 +211,12 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         // Counter instead of a saved boolean: two overlapping replays (a background playback
         // plus a manual one) restored capturing when the first finished while the other was
         // still injecting steps into the step recording
-        if (captureSuppressed.incrementAndGet() == 1) capturing = false
+        // Under stateLock, together with append(): the check-then-act on the counter used to be
+        // visible to append() before `capturing` was flipped, so the first replay step could
+        // still be recorded as a user action
+        synchronized(stateLock) {
+            if (captureSuppressed.incrementAndGet() == 1) capturing = false
+        }
 
         return try {
             block()

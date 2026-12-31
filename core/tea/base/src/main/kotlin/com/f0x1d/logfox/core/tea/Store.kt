@@ -173,6 +173,10 @@ class Store<State, Command, SideEffect>(
 
         result.sideEffects.forEach(::enqueueUiEffect)
 
+        // Nothing to run: skip the UUID allocation, the lazy job and the jobs map churn.
+        // A large share of the commands (toggles, scroll/state-only reducers) emit no effect.
+        if (result.sideEffects.isEmpty()) return
+
         if (effectHandlers.isEmpty()) return
 
         val jobId = UUID.randomUUID().toString()

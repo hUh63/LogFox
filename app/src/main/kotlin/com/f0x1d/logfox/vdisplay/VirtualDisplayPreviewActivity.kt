@@ -220,6 +220,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private var frameHeight = 0
     private val decodeBuffers = arrayOfNulls<Bitmap>(2)
     private var decodeBufferIndex = 0
+
+    /**
+     * Set in [onDestroy]: a decode that was in flight on a background thread must not put a
+     * freshly decoded bitmap back into [decodeBuffers] after the activity already recycled them
+     * (the bitmap would never be recycled nor shown - one leaked multi-MB frame per late decode).
+     */
+    @Volatile
+    private var destroyed = false
     /** Replaced buffers waiting to be recycled on the main thread (see decodePreview). */
     private val staleDecodeBitmaps = ArrayList<Bitmap>()
 
@@ -337,7 +345,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         syncJob = lifecycleScope.launch {
             try {
                 var displayId = withContext(Dispatchers.IO) {
-                    runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                    safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                 }
 
                 if (!isSessionCurrent(generation)) return@launch
@@ -350,7 +358,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     if (!isSessionCurrent(generation)) return@launch
 
                     displayId = withContext(Dispatchers.IO) {
-                        runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                        safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                     }
                 }
 
@@ -369,7 +377,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         // Re-verify with runningDisplayId() right before onDisplayStarted(): a
                         // display that vanished during the probe must not resurrect the page
                         val confirmed = withContext(Dispatchers.IO) {
-                            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                            safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                         }
 
                         if (!isSessionCurrent(generation) || confirmed == null) return@launch
@@ -459,6 +467,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         starting = false
 
         binding.previewImage.setImageDrawable(null)
+
+        // Stop late decodes first; the lock below still waits for one already storing its bitmap,
+        // so everything in the buffers at this point is recycled
+        destroyed = true
 
         synchronized(decodeLock) {
             // The view no longer draws them: release the decoded frames now instead of leaving
@@ -692,7 +704,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     dragHandledByFling = true
 
                     lifecycleScope.launch {
-                        runCatching {
+                        safely {
                             virtualDisplayUseCase.swipe(from[0], from[1], to[0], to[1])
                         }.getOrDefault(false)
                     }
@@ -770,7 +782,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
             if (point[0] < 0 || point[1] < 0) return@setOnClickListener
 
             lifecycleScope.launch {
-                runCatching { virtualDisplayUseCase.tap(point[0], point[1]) }
+                safely { virtualDisplayUseCase.tap(point[0], point[1]) }
             }
         }
 
@@ -836,7 +848,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                                     .toInt()
 
                                 lifecycleScope.launch {
-                                    runCatching {
+                                    safely {
                                         virtualDisplayUseCase.swipe(
                                             from[0],
                                             from[1],
@@ -861,7 +873,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                                     .toInt()
 
                                 lifecycleScope.launch {
-                                    runCatching {
+                                    safely {
                                         virtualDisplayUseCase.swipe(
                                             point[0],
                                             point[1],
@@ -1204,14 +1216,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         // Distinguish "display is gone" from "one frame failed": a stopped display must not
         // keep the page saying "Capturing..." forever (which is exactly what the old dialog did).
         // A failed probe is not "gone" either - confirm before stopping the capture loop.
-        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val displayId = safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
         if (displayId == null) {
             delay(DISPLAY_STOP_CONFIRM_DELAY_MS)
 
             if (!displayRunning || isFinishing || isDestroyed) return false
 
-            val confirmed = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+            val confirmed = safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
             if (confirmed == null) {
                 onDisplayStopped(fromLoop = true)
@@ -1315,7 +1327,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         val generation = sessionGeneration
         geometryJob = lifecycleScope.launch {
             val snapshot = withContext(Dispatchers.IO) {
-                runCatching { virtualDisplayUseCase.state() }.getOrNull()
+                safely { virtualDisplayUseCase.state() }.getOrNull()
             }
 
             if (!isSessionCurrent(generation)) return@launch
@@ -1354,6 +1366,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     }
 
     private fun decodePreview(bytes: ByteArray): Bitmap? = synchronized(decodeLock) {
+        // An in-flight decode may finish after onDestroy: recycling plus a late store would
+        // either resurrect a buffer (leak) or write into a recycled bitmap (crash)
+        if (destroyed) return@synchronized null
+
         runCatching {
             // The three Options instances are fields reused across frames: every field the
             // decodes read is reset explicitly, so a previous frame's inBitmap/sample cannot leak
@@ -1443,7 +1459,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         // Confirm the display is still there before switching the page to RUNNING
                         // and starting a capture loop (a concurrent stop may have released it)
                         val confirmed = withContext(Dispatchers.IO) {
-                            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                            safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                         }
 
                         if (!isSessionCurrent(generation)) return@launch
@@ -1505,6 +1521,10 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         streamRestartDelayMs = STREAM_RESTART_DELAY_MS
         displayWidth = 0
         displayHeight = 0
+        // A new display session has no frame yet: a stale frame size from the previous session
+        // mapped taps/clicks against the wrong geometry until the first decode arrived
+        frameWidth = 0
+        frameHeight = 0
         firstFrameAt = 0L
         resetZoom()
         binding.placeholderButton.isEnabled = true
@@ -1618,7 +1638,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 if (!isSessionCurrent(generation)) return@launch
 
                 val stillRunning = withContext(Dispatchers.IO) {
-                    runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                    safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                 }
 
                 if (!isSessionCurrent(generation)) return@launch
@@ -1693,7 +1713,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         if (!isSessionCurrent(generation)) return@launch
                         starting = false
                         val confirmed = withContext(Dispatchers.IO) {
-                            runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+                            safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
                         }
                         if (!isSessionCurrent(generation)) return@launch
                         if (confirmed != null) onDisplayStarted(confirmed) else onDisplayStopped()

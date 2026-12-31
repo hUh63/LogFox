@@ -937,7 +937,7 @@ internal class McpHttpServer(
     private suspend fun route(request: HttpRequest, output: OutputStream, client: Socket) {
         val path = request.path
 
-        Timber.d("[MCP] ${request.method} $path")
+        Timber.d("[MCP] %s %s", request.method, path)
 
         if (request.oversized) {
             writeJson(
@@ -1352,7 +1352,7 @@ internal class McpHttpServer(
             writer.flush()
             watchdog.progress()
 
-            Timber.d("[MCP] SSE opened, sessionId=${session.id}")
+            Timber.d("[MCP] SSE opened, sessionId=%s", session.id)
 
             // A socket has a read timeout but no write timeout: a client that stops reading
             // (frozen app, paused laptop) blocks flush() forever and the stream slot is never
@@ -1454,7 +1454,7 @@ internal class McpHttpServer(
             )
             return
         }
-        Timber.d("[MCP] Processing msg for $sessionId")
+        Timber.d("[MCP] Processing msg for %s", sessionId)
 
         // Non-blocking bounded admission BEFORE 202 Accepted and BEFORE scope.launch:
         // a flood that exceeds the global (64) or per-session (16) pending queue budget gets an
@@ -1629,6 +1629,44 @@ internal class McpHttpServer(
 
         val method = message.stringOrNull("method")
         val isInitialize = method == METHOD_INITIALIZE
+
+        // 2026-07-28 (stateless): every request names the revision it speaks, in params._meta
+        // or in the Mcp-Protocol-Version header - both must agree when both are present. A
+        // revision this server cannot speak is refused before anything runs (the spec's
+        // UnsupportedProtocolVersionError) instead of silently answering in an older dialect.
+        val metaProtocol = message.objOrNull("params")?.objOrNull("_meta")
+            ?.stringOrNull(META_PROTOCOL_VERSION)
+        val headerProtocol = request.headers[McpProtocol.HEADER_PROTOCOL_VERSION]?.takeIf { it.isNotBlank() }
+        val requestedProtocol = metaProtocol ?: headerProtocol
+
+        if (metaProtocol != null && headerProtocol != null && metaProtocol != headerProtocol) {
+            writeJson(
+                output,
+                errorResponse(
+                    message.get("id"),
+                    -32602,
+                    "Protocol version mismatch: params._meta says $metaProtocol, " +
+                        "${McpProtocol.HEADER_PROTOCOL_VERSION} header says $headerProtocol",
+                ),
+                status = "400 Bad Request",
+            )
+            return
+        }
+
+        if (requestedProtocol != null && requestedProtocol !in SUPPORTED_PROTOCOL_VERSIONS) {
+            writeJson(
+                output,
+                errorResponse(
+                    message.get("id"),
+                    -32602,
+                    "Unsupported protocol version: $requestedProtocol " +
+                        "(supported: ${SUPPORTED_PROTOCOL_VERSIONS.joinToString()})",
+                ),
+                status = "400 Bad Request",
+            )
+            return
+        }
+
         val providedSession = request.headers[HEADER_SESSION_ID.lowercase(Locale.ROOT)]
 
         // A client that sends a session id we do not know must be told so, otherwise it keeps
@@ -1661,7 +1699,11 @@ internal class McpHttpServer(
 
         val response = try {
             val outcome = withTimeoutOrNull(toolTimeoutMs(rpcToolName(message))) {
-                RpcOutcome(withCancellable(sessionScope, message.get("id")) { handleJsonRpc(message, sessionScope) })
+                RpcOutcome(
+                    withCancellable(sessionScope, message.get("id")) {
+                        handleJsonRpc(message, sessionScope, clientProtocolVersion = requestedProtocol)
+                    },
+                )
             }
             if (outcome == null) {
                 errorResponse(message.get("id"), -32603, "Request timed out")
@@ -1727,11 +1769,12 @@ internal class McpHttpServer(
         message: JsonObject,
         scope: String,
         session: McpSession? = null,
+        clientProtocolVersion: String? = null,
     ): JsonObject? {
         val method = message.stringOrNull("method")
         val id = message.get("id")
 
-        Timber.d("[MCP] JSON-RPC: method=$method")
+        Timber.d("[MCP] JSON-RPC: method=%s", method)
 
         // JSON-RPC 2.0 allows a string, a number or null as id. An arbitrary JSON tree was
         // echoed back as-is, and Gson writes nested arrays recursively: one 1 MB deeply nested
@@ -1766,7 +1809,10 @@ internal class McpHttpServer(
             return null
         }
 
-        return when (method) {
+        val response = when (method) {
+            // 2026-07-28: there is no initialize handshake, so a client learns the supported
+            // revisions, capabilities and server identity with this stateless RPC
+            METHOD_SERVER_DISCOVER -> successResponse(id, serverDiscoverResult())
             METHOD_INITIALIZE -> successResponse(
                 id,
                 initializeResult(message.objOrNull("params")?.stringOrNull("protocolVersion")),
@@ -1798,6 +1844,76 @@ internal class McpHttpServer(
             METHOD_NOTIFICATIONS_INITIALIZED -> successResponse(id, JsonObject())
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
+
+        // 2026-07-28: a result carries the server identity in `_meta` - the stateless revision
+        // has no initialize response to do it. Only for that revision, so an older client gets
+        // byte-for-byte the payload it always got (and the cached tool/resource payloads are
+        // never mutated, see withServerInfoMeta).
+        return if (clientProtocolVersion == PROTOCOL_VERSION) withServerInfoMeta(response) else response
+    }
+
+    /**
+     * Copy of [response] whose `result._meta` carries `io.modelcontextprotocol/serverInfo`.
+     *
+     * The result object is copied (shallow, entries only) because tools/list and resources/list
+     * are cached JsonObject instances shared by every request.
+     */
+    private fun withServerInfoMeta(response: JsonObject): JsonObject {
+        val resultElement = response.get("result") ?: return response
+
+        if (!resultElement.isJsonObject) return response
+
+        val result = resultElement.asJsonObject
+        val meta = JsonObject()
+
+        result.objOrNull("_meta")?.entrySet()?.forEach { (key, value) -> meta.add(key, value) }
+
+        if (meta.has(META_SERVER_INFO)) return response
+
+        meta.add(META_SERVER_INFO, serverInfoJson())
+
+        val copiedResult = JsonObject()
+
+        result.entrySet().forEach { (key, value) -> if (key != "_meta") copiedResult.add(key, value) }
+
+        copiedResult.add("_meta", meta)
+
+        val copied = JsonObject()
+
+        response.entrySet().forEach { (key, value) ->
+            if (key != "result") copied.add(key, value)
+        }
+
+        copied.add("result", copiedResult)
+
+        return copied
+    }
+
+    /** `server/discover` result of the stateless 2026-07-28 revision. */
+    private fun serverDiscoverResult(): JsonObject = JsonObject().apply {
+        add("protocolVersions", JsonArray().apply { SUPPORTED_PROTOCOL_VERSIONS.forEach { add(it) } })
+        add("capabilities", capabilitiesJson())
+        add("serverInfo", serverInfoJson())
+    }
+
+    private fun serverInfoJson(): JsonObject = JsonObject().apply {
+        addProperty("name", SERVER_NAME)
+        addProperty("version", SERVER_VERSION)
+    }
+
+    private fun capabilitiesJson(): JsonObject = JsonObject().apply {
+        add("tools", JsonObject().apply { addProperty("listChanged", false) })
+
+        // Read-only views of the server state. They exist so a client can ask "what is
+        // in the buffer / which filters are enabled" without spending a tool call or
+        // putting that state into the model's context on every turn.
+        add(
+            "resources",
+            JsonObject().apply {
+                addProperty("subscribe", false)
+                addProperty("listChanged", false)
+            },
+        )
     }
 
     /** Distinguishes "finished with no response" (a notification) from "timed out". */
@@ -1873,31 +1989,9 @@ internal class McpHttpServer(
     private fun initializeResult(requestedVersion: String? = null): JsonObject = JsonObject().apply {
         addProperty("protocolVersion", negotiateProtocolVersion(requestedVersion))
 
-        add(
-            "capabilities",
-            JsonObject().apply {
-                add("tools", JsonObject().apply { addProperty("listChanged", false) })
+        add("capabilities", capabilitiesJson())
 
-                // Read-only views of the server state. They exist so a client can ask "what is
-                // in the buffer / which filters are enabled" without spending a tool call or
-                // putting that state into the model's context on every turn.
-                add(
-                    "resources",
-                    JsonObject().apply {
-                        addProperty("subscribe", false)
-                        addProperty("listChanged", false)
-                    },
-                )
-            },
-        )
-
-        add(
-            "serverInfo",
-            JsonObject().apply {
-                addProperty("name", SERVER_NAME)
-                addProperty("version", SERVER_VERSION)
-            },
-        )
+        add("serverInfo", serverInfoJson())
 
         addProperty(
             "instructions",
@@ -3260,8 +3354,14 @@ internal class McpHttpServer(
      * Answers with the client's revision when we speak it, otherwise with our newest one -
      * that is how the spec expects an unsupported/absent version to be resolved.
      */
+    /**
+     * Answer to `initialize`: the revision the client asked for when it is one we speak, else
+     * the last revision that *has* an initialize handshake (2025-06-18). Answering the
+     * stateless 2026-07-28 revision here would tell a handshake client to expect a protocol
+     * without a handshake.
+     */
     private fun negotiateProtocolVersion(requested: String?): String =
-        SUPPORTED_PROTOCOL_VERSIONS.firstOrNull { it == requested } ?: PROTOCOL_VERSION
+        SUPPORTED_PROTOCOL_VERSIONS.firstOrNull { it == requested } ?: McpProtocol.SESSION_VERSION
 
     /**
      * `tools/list` payloads by detail level. `full` is the pre-existing payload and stays the
@@ -3832,6 +3932,9 @@ internal class McpHttpServer(
         private var position = 0
         private var limit = 0
 
+        /** Reused by [readLine]: reset before every line, never shared across connections. */
+        private val lineBuffer = ByteArrayOutputStream(LINE_INITIAL_BYTES)
+
         /**
          * Bytes the socket has handed over since this connection was accepted.
          *
@@ -3876,7 +3979,11 @@ internal class McpHttpServer(
          * the kernel side.
          */
         fun readLine(deadlineAt: Long, socket: Socket?): String? {
-            var line: ByteArrayOutputStream? = null
+            // One reusable accumulator for every header line of the connection: allocating a
+            // fresh ByteArrayOutputStream (128-byte array + object) per line meant 6-10 of them
+            // per request, plus the String copy. `used` tells an empty line from no data.
+            lineBuffer.reset()
+            var used = false
             var checked = 0
             var pendingCarriageReturn = false
 
@@ -3889,9 +3996,9 @@ internal class McpHttpServer(
                     }
 
                     if (filled < 0) {
-                        val partial = line ?: return null
+                        if (!used) return null
 
-                        return if (partial.size() == 0) null else partial.toString("UTF-8")
+                        return if (lineBuffer.size() == 0) null else lineBuffer.toString("UTF-8")
                     }
                 }
 
@@ -3905,7 +4012,7 @@ internal class McpHttpServer(
                 }
 
                 if (byte == '\n'.code) {
-                    return line?.toString("UTF-8") ?: ""
+                    return if (used) lineBuffer.toString("UTF-8") else ""
                 }
 
                 // Only the CR directly before the LF belongs to CRLF. Every CR used to be
@@ -3914,11 +4021,10 @@ internal class McpHttpServer(
                 if (pendingCarriageReturn) {
                     pendingCarriageReturn = false
 
-                    val buffer = line ?: ByteArrayOutputStream(LINE_INITIAL_BYTES).also { line = it }
+                    if (lineBuffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
 
-                    if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
-
-                    buffer.write('\r'.code)
+                    lineBuffer.write('\r'.code)
+                    used = true
                 }
 
                 if (byte == '\r'.code) {
@@ -3926,11 +4032,10 @@ internal class McpHttpServer(
                     continue
                 }
 
-                val buffer = line ?: ByteArrayOutputStream(LINE_INITIAL_BYTES).also { line = it }
+                if (lineBuffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
 
-                if (buffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
-
-                buffer.write(byte)
+                lineBuffer.write(byte)
+                used = true
             }
         }
 
@@ -4112,25 +4217,25 @@ internal class McpHttpServer(
         // Compression: a log dump is ~10-20x smaller gzipped, and the client parses it anyway.
         // Only above GZIP_MIN_BYTES - below that the header+trailer cost more than the saving.
         //
-        // Decided before the conditional-request check: the two representations are different
-        // bytes, so they need different validators (see GZIP_ETAG_SUFFIX). One ETag for both let
-        // a cache answer a gzip request with the identity body it had stored.
-        val compressed = if (gzipAllowed(output) && buffer.size() >= GZIP_MIN_BYTES) {
-            gzipStream(buffer, buffer.size())
-        } else {
-            null
-        }
+        // Whether the answer *would* be gzipped is part of the validator (the two
+        // representations are different bytes, see GZIP_ETAG_SUFFIX), but the deflate itself
+        // only happens after the conditional-request check: a 304 needs the validator, not the
+        // compressed body, and compressing a 512 KB payload just to throw it away on every
+        // revalidation was pure waste.
+        val gzipEligible = gzipAllowed(output) && buffer.size() >= GZIP_MIN_BYTES
 
         // Conditional GET. The ETag is a hash of exactly these bytes: it is computed here, not
         // cached, so it can never describe an older payload. It is taken straight from the
         // buffer's own array - `toByteArray()` copied the whole 512 KB response just to hash it.
-        val etag = ifNoneMatch?.let { etagFor(buffer, compressed != null) }
+        val etag = ifNoneMatch?.let { etagFor(buffer, gzipEligible) }
 
         if (etag != null && etagMatches(ifNoneMatch.orEmpty(), etag)) {
             writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(etag, extraHeaders))
             output.flush()
             return
         }
+
+        val compressed = if (gzipEligible) gzipStream(buffer, buffer.size()) else null
 
         val headers = if (etag == null) extraHeaders else extraHeaders + ("ETag" to etag)
 
@@ -4315,9 +4420,26 @@ internal class McpHttpServer(
      * Hand-rolled because the header is a comma-separated list with parameters and the usual
      * `contains("gzip")` shortcut accepts `gzip;q=0` - a client asking *not* to be compressed.
      */
+    /** Memoised `Accept-Encoding` verdict: the header is identical on every request of a client. */
+    @Volatile
+    private var cachedGzipHeader: String? = null
+
+    @Volatile
+    private var cachedGzipVerdict: Boolean = false
+
     private fun acceptsGzip(header: String?): Boolean {
         if (header.isNullOrEmpty()) return false
 
+        if (header == cachedGzipHeader) return cachedGzipVerdict
+
+        val verdict = parseAcceptsGzip(header)
+        cachedGzipVerdict = verdict
+        cachedGzipHeader = header
+
+        return verdict
+    }
+
+    private fun parseAcceptsGzip(header: String): Boolean {
         var wildcard = false
 
         for (raw in header.split(',')) {
@@ -4885,6 +5007,13 @@ internal class McpHttpServer(
         private const val METHOD_RESOURCES_TEMPLATES_LIST = "resources/templates/list"
         private const val METHOD_NOTIFICATIONS_INITIALIZED = "notifications/initialized"
         private const val METHOD_NOTIFICATIONS_CANCELLED = "notifications/cancelled"
+
+        /** Stateless discovery RPC of the 2026-07-28 revision (no initialize, no session). */
+        private const val METHOD_SERVER_DISCOVER = McpProtocol.METHOD_SERVER_DISCOVER
+
+        /** Request `_meta` keys / result `_meta` key of the 2026-07-28 revision. */
+        private const val META_PROTOCOL_VERSION = McpProtocol.META_PROTOCOL_VERSION
+        private const val META_SERVER_INFO = McpProtocol.META_SERVER_INFO
 
         /** Tools with no side effects: clients may auto-approve them (annotations.readOnlyHint). */
         private val READ_ONLY_TOOLS = setOf(

@@ -465,7 +465,10 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         // the next render set it again.
         lastStatusCount = -1
         lastStatusFilter = null
-        lastStatusRecording = !recordingActive
+        // lastStatusRecording is deliberately left alone: it is compared with the current
+        // recording flag by the status renderer, and storing the *inverse* here made the two
+        // disagree until the recorder state changed (forgetting the count above is what forces
+        // the rebuild)
 
         // Re-render with the new filter right away instead of waiting for the next log batch
         // (with logging paused the old subset stayed on screen)
@@ -879,17 +882,20 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(holder: LineHolder, position: Int) {
-            holder.bind(lines[position], TIME_FORMAT, textSizeSp)
+            holder.bind(lines[position], textSizeSp)
         }
 
         class LineHolder(private val view: TextView) : RecyclerView.ViewHolder(view) {
 
             private val builder = SpannableStringBuilder()
 
+            /** `SimpleDateFormat` is not thread-safe: one instance per holder, not per class. */
+            private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
             /** TextView.setTextSize re-lays out even for the same value: only apply changes. */
             private var appliedTextSize = TEXT_SIZE_SP
 
-            fun bind(line: LogLine, timeFormat: SimpleDateFormat, textSizeSp: Float) {
+            fun bind(line: LogLine, textSizeSp: Float) {
                 if (appliedTextSize != textSizeSp) {
                     appliedTextSize = textSizeSp
                     view.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
@@ -927,8 +933,6 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         }
 
         private companion object {
-            val TIME_FORMAT = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-
             const val CACHED_LINES = 512
             const val TEXT_SIZE_SP = 12f
             const val PADDING_PX = 10
