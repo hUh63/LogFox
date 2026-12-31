@@ -251,7 +251,7 @@ internal class LogsFragment :
      * Most real debugging sessions start here, and picking three chips by hand (and then
      * remembering to drop them again) was the most repeated gesture in the screen.
      */
-    private val errorLevels = setOf(LogLevel.ERROR, LogLevel.FATAL, LogLevel.SILENT)
+    private val errorLevels = LogLevelPresets.ERRORS
 
     private val adapter by lazy {
         LogsAdapter(
@@ -402,23 +402,21 @@ internal class LogsFragment :
             }
         }
 
-        // Presets are plain SetLevelFilter commands: the reducer owns the new set, so the
-        // chips can never disagree with the rows that are actually shown
+        // Presets are shortcuts over the ordinary level chips. The reducer owns both the new
+        // level set and the crash-focus flag, so the preset chips can never disagree with the
+        // level chips: tapping an active preset clears the levels it stands for, tapping another
+        // one switches over instead of stacking two highlighted presets
         levelPresetAll.setOnClickListener {
-            send(LogsCommand.SetLevelFilter(emptySet()))
-            // "Show all levels" means "show me everything": leaving the crash-only chip on
-            // kept the list empty-looking with every level chip selected
-            send(LogsCommand.SetCrashOnly(false))
+            send(LogsCommand.ToggleAllLevels)
             resumeIfPaused()
         }
         levelPresetErrors.setOnClickListener {
-            send(LogsCommand.SetLevelFilter(errorLevels))
+            send(LogsCommand.ToggleErrorLevels)
             resumeIfPaused()
         }
 
-        // "Only crashes & errors" used to be an overflow menu check mark. It is an independent
-        // switch that stacks with the level chips (same state, same filtering), so it lives in
-        // the level-filter row where the rest of the level filtering is
+        // "Only crashes & errors" is the third preset of the same row: it selects the error
+        // levels and switches the crash focus on, and tapping it again clears both
         levelPresetCrashOnly.setOnClickListener {
             send(LogsCommand.ToggleCrashOnly)
             resumeIfPaused()
@@ -678,9 +676,15 @@ internal class LogsFragment :
         // stopped working after I came back" looks like.
         runCatching {
             savedInstanceState?.getStringArrayList(KEY_LEVEL_FILTERS)
-                ?.mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { levels -> send(LogsCommand.SetLevelFilter(levels.toSet())) }
+                // The saved list is the exact selection, so an empty list is restored as an
+                // empty selection (null = nothing was saved for this view)
+                ?.let { names ->
+                    val levels = names
+                        .mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
+                        .toSet()
+
+                    send(LogsCommand.SetLevelFilter(levels))
+                }
         }.onFailure { Log.w(LOGS_LOG_TAG, "restoring level filters failed", it) }
     }
 
@@ -835,9 +839,9 @@ internal class LogsFragment :
         runCatching {
             val levels = viewModel.domainState.value.levelFilters
 
-            if (levels.isNotEmpty()) {
-                outState.putStringArrayList(KEY_LEVEL_FILTERS, ArrayList(levels.map { it.name }))
-            }
+            // Saved even when empty: with an exact level set an empty selection is a real
+            // state (nothing selected) and must survive a view recreation like any other
+            outState.putStringArrayList(KEY_LEVEL_FILTERS, ArrayList(levels.map { it.name }))
         }.onFailure { Log.w(LOGS_LOG_TAG, "saving level filters failed", it) }
     }
 
@@ -1268,12 +1272,14 @@ internal class LogsFragment :
         // The toast must never depend on the widgets below succeeding
         if (levelsChanged) {
             step("toast") {
-                if (state.levelFilters.isEmpty()) {
-                    snackbar(Strings.level_filter_all)
-                } else {
-                    snackbar(
+                when {
+                    // Every level selected is the unfiltered state
+                    LogLevelPresets.isAll(levelFilters) -> snackbar(Strings.level_filter_all)
+                    // Nothing selected: a real filter state now, not "all"
+                    levelFilters.isEmpty() -> snackbar(Strings.level_filter_none)
+                    else -> snackbar(
                         Strings.level_filter_active,
-                        state.levelFilters.joinToString(" ") { it.letter },
+                        levelFilters.joinToString(" ") { it.letter },
                     )
                 }
             }
@@ -1295,7 +1301,15 @@ internal class LogsFragment :
 
             mirrorFilterToVirtualDisplay(
                 VirtualDisplayFilter(
-                    levels = levelFilters.mapTo(HashSet(levelFilters.size)) { it.name },
+                    // The display's filter treats an empty level set as "every level" (its
+                    // protocol/MCP callers rely on that). The main screen now has three states:
+                    // every level -> empty set; nothing selected -> a name no level has, so
+                    // the window shows nothing either; otherwise the exact names.
+                    levels = when {
+                        LogLevelPresets.isAll(levelFilters) -> emptySet()
+                        levelFilters.isEmpty() -> setOf(VIRTUAL_DISPLAY_NO_LEVEL)
+                        else -> levelFilters.mapTo(HashSet(levelFilters.size)) { it.name }
+                    },
                     query = state.query,
                     caseSensitive = domain.caseSensitive,
                 ),
@@ -1363,31 +1377,40 @@ internal class LogsFragment :
             }
         }
         step("level_presets") {
+            // Read from the store (not the mapped state, which lags): the three preset chips
+            // and the ordinary level chips must be rendered from the same level set, because
+            // a preset is a shortcut over those chips and nothing else. They are mutually
+            // exclusive by construction: "all" = every level and no crash focus, "errors+" =
+            // exactly E/F/S with no crash focus, "only crashes" = exactly E/F/S *with* crash
+            // focus. At most one of them is checked at any moment.
+            val levels = domain.levelFilters
+            val crashOnly = domain.crashOnly
+
             // render() is not a FragmentLogsBinding extension (only onViewCreated is), so the
             // chip views have to be reached through binding here
-            val allChecked = state.levelFilters.isEmpty()
+            val allChecked = !crashOnly && LogLevelPresets.isAll(levels)
 
             if (binding.levelPresetAll.isChecked != allChecked) {
                 binding.levelPresetAll.isChecked = allChecked
             }
 
-            val errorsChecked = state.levelFilters == errorLevels
+            val errorsChecked = !crashOnly && LogLevelPresets.isErrors(levels)
 
             if (binding.levelPresetErrors.isChecked != errorsChecked) {
                 binding.levelPresetErrors.isChecked = errorsChecked
             }
 
-            // Read from the store: the mapped state lags behind and the chip must never disagree
-            // with the filter the rows were actually built with
-            val crashOnlyChecked = domain.crashOnly
+            val crashOnlyChecked = crashOnly && LogLevelPresets.isErrors(levels)
 
             if (binding.levelPresetCrashOnly.isChecked != crashOnlyChecked) {
                 binding.levelPresetCrashOnly.isChecked = crashOnlyChecked
             }
         }
         step("level_buttons") {
+            val levels = domain.levelFilters
+
             levelButtons().forEach { (button, level) ->
-                val checked = level in state.levelFilters
+                val checked = level in levels
 
                 if (button.isChecked != checked) button.isChecked = checked
             }
@@ -1554,7 +1577,9 @@ internal class LogsFragment :
 
         // Read from the cache so the per-tick path does not re-format the string just to
         // test whether a level summary is active
-        val hasLevelSummary = lastSummaryLevels?.isNotEmpty() == true
+        // A level filter is active for every selection except "every level selected"
+        val summaryLevels = lastSummaryLevels
+        val hasLevelSummary = summaryLevels != null && !LogLevelPresets.isAll(summaryLevels)
         val hasSubtitle = query != null || filters.isNotEmpty() || quickLabel != null
 
         // Every input of the subtitle is compared: the mode and the quick filter are part of
@@ -1625,10 +1650,13 @@ internal class LogsFragment :
         lastSummaryCount = visibleCount
         lastSummaryUpdateAt = now
 
-        val levelSummary = if (levels.isEmpty()) {
-            null
-        } else {
-            getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
+        val levelSummary = when {
+            // Every level selected is the unfiltered state: no summary line
+            LogLevelPresets.isAll(levels) -> null
+            // Nothing selected is a real filter state ("showing levels: none · 0")
+            levels.isEmpty() -> getString(Strings.level_filter_none) +
+                " · " + formatCount(visibleCount)
+            else -> getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
                 " · " + formatCount(visibleCount)
         }
 
@@ -2082,6 +2110,12 @@ private const val LOGS_LOG_TAG = "LogFoxLogs"
 
 /** Level chips survive a fragment/view recreation (see onSaveInstanceState). */
 private const val KEY_LEVEL_FILTERS = "logfox_level_filters"
+
+/**
+ * Level name no [LogLevel] has: mirrors "nothing selected" to the virtual display, whose filter
+ * uses an empty level set for "every level".
+ */
+private const val VIRTUAL_DISPLAY_NO_LEVEL = ""
 private const val KEY_FOLLOW_TAIL = "logfox_follow_tail"
 private const val KEY_FOLLOWED_APPENDED_TOTAL = "logfox_followed_appended_total"
 private const val KEY_FOLLOWED_SESSION_GENERATION = "logfox_followed_session_generation"

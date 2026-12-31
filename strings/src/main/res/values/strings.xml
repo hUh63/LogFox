@@ -17,6 +17,7 @@
     <string name="regex_content">Match content as regular expression</string>
     <string name="level_filter">Levels</string>
     <string name="level_filter_all">Showing all levels</string>
+    <string name="level_filter_none">No levels selected</string>
     <string name="level_filter_active">Showing levels: %1$s</string>
     <string name="replace">Replace</string>
     <string name="replace_find">Text to replace</string>

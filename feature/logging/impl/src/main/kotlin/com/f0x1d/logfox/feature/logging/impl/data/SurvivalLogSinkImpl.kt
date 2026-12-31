@@ -57,8 +57,12 @@ internal class SurvivalLogSinkImpl @Inject constructor(
         // the same one avoids probing again (and keeps a root-hosted sink readable)
         activeHost?.let { return it }
 
+        // Only a backend that is usable without asking: this runs in front of the live log
+        // collection, and a `su` prompt probe (up to 5 s on a device where root is not granted)
+        // or a Shizuku user-service bind here showed up as "waiting for logs" on every start.
+        // A false answer only skips this optional recovery for the current start.
         try {
-            if (shizukuTerminal.isSupported()) return shizukuTerminal
+            if (shizukuTerminal.isAvailableWithoutAsking()) return shizukuTerminal
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
@@ -66,7 +70,7 @@ internal class SurvivalLogSinkImpl @Inject constructor(
         }
 
         try {
-            if (rootTerminal.isSupported()) return rootTerminal
+            if (rootTerminal.isAvailableWithoutAsking()) return rootTerminal
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {

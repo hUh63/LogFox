@@ -361,6 +361,7 @@
     <string name="default_port">預設: %s</string>
     <string name="edit">編輯</string>
     <string name="level_filter_all">顯示全部級別</string>
+    <string name="level_filter_none">未選擇任何級別</string>
     <string name="mcp_server_port_desc">預設: 8765</string>
     <string name="copied">已複製</string>
     <string name="mapping_too_many_methods">對映檔案的方法數超過 %1$d</string>

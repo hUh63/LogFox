@@ -42,9 +42,10 @@ internal class LogsViewModel @Inject constructor(
         // Restored, not reset: the chips used to live only in this view model, so re-creating
         // the screen (switching the backend does) silently showed every level again. Unknown
         // names are dropped, so a level removed in a future build cannot break the screen.
-        levelFilters = getLogsLevelFiltersUseCase()
-            .mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }
-            .toSet(),
+        // The stored value is the exact set of selected levels: an empty set is a deliberate
+        // "no level" selection, while a set whose names are all unknown falls back to every
+        // level instead of hiding the whole list.
+        levelFilters = restoreLevelFilters(getLogsLevelFiltersUseCase()),
         caseSensitive = getCaseSensitiveUseCase(),
         filters = emptyList(),
         showLogValues = getShowLogValuesUseCase(),
@@ -66,4 +67,15 @@ internal class LogsViewModel @Inject constructor(
     // Thousands of rows are re-filtered and re-formatted on every tick; keep doing that in the
     // background and the app burns CPU (and battery) for a screen nobody is looking at.
     viewStateSharingStarted = SharingStarted.WhileSubscribed(5_000),
-)
+) {
+
+    private fun restoreLevelFilters(names: Set<String>): Set<LogLevel> {
+        if (names.isEmpty()) return emptySet()
+
+        val levels = names.mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }.toSet()
+
+        // Every stored name is unknown (the preference was written by a build with different
+        // level names): show everything instead of hiding the whole list
+        return levels.ifEmpty { LogLevel.entries.toSet() }
+    }
+}

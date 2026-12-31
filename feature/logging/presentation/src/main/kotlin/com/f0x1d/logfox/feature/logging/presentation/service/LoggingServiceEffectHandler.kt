@@ -215,25 +215,30 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
                     // History from logcat's dedicated `crash` ring: a crash that happened while
                     // nothing was collecting (LogFox killed, service stopped, logging off) is
-                    // still there. Read before the live collector starts, so the crash list is
-                    // complete by the time the user looks at it. Nothing here is critical: a
-                    // failing command, an unsupported terminal or an empty buffer must never
-                    // delay logging, so every failure is only logged
-                    val crashBufferLines = runCatching {
-                        crashBufferDump.lines(effect.terminal).toList()
-                    }.onFailure {
-                        if (it is CancellationException) throw it
+                    // still there. This used to run *before* the live collector started, so the
+                    // dump (spawn + read + its silent-window wait + backfill) sat in front of
+                    // the first live line - the "waiting for logs" screen after a launch or a
+                    // return from the background. It only feeds the crash list and never touches
+                    // the log buffer, so it runs concurrently with the live collection now.
+                    // Nothing here is critical: a failing command, an unsupported terminal or an
+                    // empty buffer must never delay logging, so every failure is only logged
+                    launch {
+                        val crashBufferLines = runCatching {
+                            crashBufferDump.lines(effect.terminal).toList()
+                        }.onFailure {
+                            if (it is CancellationException) throw it
 
-                        Timber.w(it, "Reading the logcat crash buffer failed")
-                    }.getOrNull()
+                            Timber.w(it, "Reading the logcat crash buffer failed")
+                        }.getOrNull()
 
-                    if (crashBufferLines != null && crashBufferLines.isNotEmpty()) {
-                        runCatching { backfillCrashesUseCase(crashBufferLines) }
-                            .onFailure {
-                                if (it is CancellationException) throw it
+                        if (crashBufferLines != null && crashBufferLines.isNotEmpty()) {
+                            runCatching { backfillCrashesUseCase(crashBufferLines) }
+                                .onFailure {
+                                    if (it is CancellationException) throw it
 
-                                Timber.w(it, "Backfilling crashes from the logcat crash buffer failed")
-                            }
+                                    Timber.w(it, "Backfilling crashes from the logcat crash buffer failed")
+                                }
+                        }
                     }
 
                     try {
@@ -538,20 +543,10 @@ internal class LoggingServiceEffectHandler @Inject constructor(
 
         logUpdatesJob = effectScope.launch {
             while (true) {
-                // Reading the interval used to sit outside any protection: one bad
-                // preference value killed the only loop that ever pushes logs to the
-                // UI, so the list froze until the app was restarted
-                val interval = try {
-                    getLogsUpdateIntervalUseCase().coerceAtLeast(MIN_UPDATE_INTERVAL_MS)
-                } catch (cancellationException: CancellationException) {
-                    throw cancellationException
-                } catch (throwable: Throwable) {
-                    Timber.w(throwable, "Failed to read logs update interval")
-                    MIN_UPDATE_INTERVAL_MS
-                }
-
-                delay(interval)
-
+                // Publish first, then sleep: the previous loop slept a full interval before its
+                // first snapshot, so the very first lines after a start / resume (and the first
+                // tick after "clear logs") waited up to the whole update interval before they
+                // could appear. An idle tick is a single identity check in the coordinator.
                 step("snapshot") {
                     // Never log here: this loop runs every ~300 ms and logcat has no
                     // pid exclusion, so a line written here is collected right back,
@@ -582,6 +577,20 @@ internal class LoggingServiceEffectHandler @Inject constructor(
                         }
                     }
                 }
+
+                // Reading the interval used to sit outside any protection: one bad
+                // preference value killed the only loop that ever pushes logs to the
+                // UI, so the list froze until the app was restarted
+                val interval = try {
+                    getLogsUpdateIntervalUseCase().coerceAtLeast(MIN_UPDATE_INTERVAL_MS)
+                } catch (cancellationException: CancellationException) {
+                    throw cancellationException
+                } catch (throwable: Throwable) {
+                    Timber.w(throwable, "Failed to read logs update interval")
+                    MIN_UPDATE_INTERVAL_MS
+                }
+
+                delay(interval)
             }
         }
     }

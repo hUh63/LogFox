@@ -160,7 +160,8 @@ internal class LogsViewStateMapper @Inject constructor(
             if (quickPackage != null && logLine.packageName != quickPackage) return false
 
             // Level membership is a cheap set lookup, so it precedes the regex predicates too.
-            if (levels.isNotEmpty() && logLine.level !in levels) return false
+            // The level set is exact (empty = nothing selected, not "everything")
+            if (logLine.level !in levels) return false
 
             // crashOnly / secretsOnly run up to four regexes; user filters and the query are last.
             if (crashOnly && !LogCrashFocus.matches(logLine)) return false

@@ -28,15 +28,52 @@ internal class RootTerminal @Inject constructor(
      * explanation. The non-blocking check answers the common cases immediately; the blocking
      * one only runs behind a deadline.
      */
-    override suspend fun isSupported(): Boolean = withContext(ioDispatcher) {
+    override suspend fun isSupported(): Boolean = withContext(ioDispatcher) { probeGranted() }
+
+    /**
+     * Only an already-granted root counts here: the blocking `su` probe belongs to [isSupported],
+     * and the optional survival-sink probe must never sit in front of the live log collection.
+     */
+    override suspend fun isAvailableWithoutAsking(): Boolean =
+        runCatching { Shell.isAppGrantedRoot() == true }.getOrDefault(false)
+
+    /**
+     * When the last probe ended without root (elapsedRealtime, 0 = never failed).
+     *
+     * On a device that has a root manager but has not granted LogFox, `Shell.isAppGrantedRoot()`
+     * is unknown and the only way to learn the answer is to open `su`, which blocks until it is
+     * answered or the probe deadline passes. The logging service probes this before every
+     * logcat start; without a cache every launch and every restart of the collection sat in
+     * that probe for the full timeout before the first line could arrive (the "waiting for
+     * logs" screen on start-up / return from background). A negative result is remembered for
+     * [UNAVAILABLE_CACHE_MS]; [ensureAccess] and a positive answer clear it immediately, so
+     * granting root in the app is never delayed by the cache.
+     */
+    @Volatile
+    private var unavailableSince = 0L
+
+    private fun probeGranted(): Boolean {
         // The call itself throws before the shell singleton exists on some libsu paths
         when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
-            true -> true
-            false -> false
-            null -> runWithDeadline(probeGate, probeThread, ROOT_PROBE_TIMEOUT_MS, false) {
-                runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+            true -> {
+                unavailableSince = 0L
+                return true
             }
+            false -> return false
+            null -> Unit
         }
+
+        val now = android.os.SystemClock.elapsedRealtime()
+        val failedAt = unavailableSince
+        if (failedAt != 0L && now - failedAt < UNAVAILABLE_CACHE_MS) return false
+
+        val granted = runWithDeadline(probeGate, probeThread, ROOT_PROBE_TIMEOUT_MS, false) {
+            runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+        }
+
+        unavailableSince = if (granted) 0L else android.os.SystemClock.elapsedRealtime()
+
+        return granted
     }
 
     /**
@@ -49,6 +86,10 @@ internal class RootTerminal @Inject constructor(
      * asking, and every later attempt did the same.
      */
     override suspend fun ensureAccess(): Boolean = withContext(ioDispatcher) {
+        // An explicit request always probes for real: the negative cache only shortens the
+        // background start-up probe
+        unavailableSince = 0L
+
         when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
             true -> return@withContext true
             else -> Unit
@@ -57,6 +98,8 @@ internal class RootTerminal @Inject constructor(
         val granted = runWithDeadline(probeGate, probeThread, ROOT_ACCESS_TIMEOUT_MS, false) {
             runCatching { Shell.getShell().isRoot }.getOrDefault(false)
         }
+
+        if (!granted) unavailableSince = android.os.SystemClock.elapsedRealtime()
 
         granted
     }
@@ -134,13 +177,7 @@ internal class RootTerminal @Inject constructor(
         // Shell.cmd().exec() opens a su prompt through getShell() with no timeout: a plain
         // command path (dmesg, the survival sink) must never park an IO thread on an unanswered
         // dialog. Only an already-granted shell may run; asking is ensureAccess()'s job.
-        val granted = when (runCatching { Shell.isAppGrantedRoot() }.getOrNull()) {
-            true -> true
-            false -> false
-            null -> runWithDeadline(probeGate, probeThread, ROOT_PROBE_TIMEOUT_MS, false) {
-                runCatching { Shell.getShell().isRoot }.getOrDefault(false)
-            }
-        }
+        val granted = probeGranted()
 
         if (!granted) {
             return@withContext TerminalResult(
@@ -254,6 +291,14 @@ private fun String.shellQuote(): String =
 
 /** Bounded wait for the root dialog: a probe must never outlive the start-up path. */
 private const val ROOT_PROBE_TIMEOUT_MS = 5_000L
+
+/**
+ * How long a negative (not granted / unanswered) probe is trusted before probing again.
+ *
+ * The logging start-up probes the root backend several times per session; re-opening `su`
+ * every time cost up to [ROOT_PROBE_TIMEOUT_MS] before logcat could even start.
+ */
+private const val UNAVAILABLE_CACHE_MS = 30_000L
 
 /** The interactive root prompt waits for the user to answer, so it gets a longer budget. */
 private const val ROOT_ACCESS_TIMEOUT_MS = 25_000L

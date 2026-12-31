@@ -16,6 +16,7 @@
     <string name="regex_content">内容按正则匹配</string>
     <string name="level_filter">级别</string>
     <string name="level_filter_all">显示全部级别</string>
+    <string name="level_filter_none">未选择任何级别</string>
     <string name="level_filter_active">仅显示级别：%1$s</string>
     <string name="replace">替换</string>
     <string name="replace_find">要替换的文本</string>

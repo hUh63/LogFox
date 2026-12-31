@@ -169,6 +169,13 @@ internal class ShizukuTerminal @Inject constructor(
         return runCatching { ensureUserServiceBound() }.getOrDefault(false)
     }
 
+    /**
+     * Permission check only (a fast binder call): the survival-sink probe uses this so that
+     * binding the user service - which can take a moment on a cold start - never delays the
+     * live log collection. The user service is still bound on demand by [executeNow].
+     */
+    override suspend fun isAvailableWithoutAsking(): Boolean = hasPermissionSilently()
+
     override suspend fun ensureAccess(): Boolean {
         val hasPermission = runCatching { ensurePermission(interactive = true) }.getOrDefault(false)
 

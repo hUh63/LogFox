@@ -496,9 +496,14 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         }
 
         is LogsCommand.SetLevelFilter -> {
+            val levels = command.levels
+
             state.copy(
-                levelFilters = command.levels,
-            ).withSideEffects(LogsSideEffect.PersistLevelFilters(command.levels))
+                levelFilters = levels,
+                // Crash focus only makes sense on top of the error levels: a different level
+                // set means the preset chip it belongs to is no longer active
+                crashOnly = state.crashOnly && LogLevelPresets.isErrors(levels),
+            ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
         is LogsCommand.ToggleLevelFilter -> {
@@ -510,18 +515,77 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             state.copy(
                 levelFilters = levels,
+                crashOnly = state.crashOnly && LogLevelPresets.isErrors(levels),
+            ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
+        }
+
+        is LogsCommand.ToggleAllLevels -> {
+            // A preset chip is a shortcut over the ordinary level chips: tapping an active
+            // "all levels" clears the selection instead of being a dead button
+            val levels = if (!state.crashOnly && LogLevelPresets.isAll(state.levelFilters)) {
+                emptySet()
+            } else {
+                LogLevelPresets.ALL
+            }
+
+            state.copy(
+                levelFilters = levels,
+                crashOnly = false,
+            ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
+        }
+
+        is LogsCommand.ToggleErrorLevels -> {
+            val active = !state.crashOnly && LogLevelPresets.isErrors(state.levelFilters)
+            val levels = if (active) {
+                // Cancel the levels the preset stands for; anything else the user had picked
+                // stays selected
+                state.levelFilters - LogLevelPresets.ERRORS
+            } else {
+                LogLevelPresets.ERRORS
+            }
+
+            state.copy(
+                levelFilters = levels,
+                crashOnly = false,
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
         is LogsCommand.ToggleCrashOnly -> {
-            state.copy(crashOnly = !state.crashOnly).noSideEffects()
+            if (state.crashOnly) {
+                // Tapping the active preset cancels it: the focus goes off and the error levels
+                // it had selected are cleared again
+                val levels = state.levelFilters - LogLevelPresets.ERRORS
+
+                state.copy(
+                    levelFilters = levels,
+                    crashOnly = false,
+                ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
+            } else {
+                // Selecting the preset selects the ordinary level chips it stands for, so the
+                // chip row always agrees with what is actually shown
+                val levels = LogLevelPresets.ERRORS
+
+                state.copy(
+                    levelFilters = levels,
+                    crashOnly = true,
+                ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
+            }
         }
 
         is LogsCommand.SetCrashOnly -> {
-            if (state.crashOnly == command.enabled) {
-                state.noSideEffects()
+            if (command.enabled) {
+                if (state.crashOnly && LogLevelPresets.isErrors(state.levelFilters)) {
+                    state.noSideEffects()
+                } else {
+                    state.copy(
+                        levelFilters = LogLevelPresets.ERRORS,
+                        crashOnly = true,
+                    ).withSideEffects(LogsSideEffect.PersistLevelFilters(LogLevelPresets.ERRORS))
+                }
+            } else if (state.crashOnly) {
+                state.copy(crashOnly = false).noSideEffects()
             } else {
-                state.copy(crashOnly = command.enabled).noSideEffects()
+                state.noSideEffects()
             }
         }
 
@@ -726,7 +790,9 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             (quickTagFilter == null || line.tag == quickTagFilter) &&
                 (quickPidText == null || line.pid == quickPidText) &&
                 (quickPackageFilter == null || line.packageName == quickPackageFilter) &&
-                (levels.isEmpty() || line.level in levels) &&
+                // The level set is exact: an empty set means no level is selected (and no
+                // line passes) - "every level" is the explicit all-levels set
+                line.level in levels &&
                 (!crashOnlyFilter || LogCrashFocus.matches(line)) &&
                 (!secretsOnlyFilter || LogSecretFocus.matches(line)) &&
                 matcher.matches(line) &&

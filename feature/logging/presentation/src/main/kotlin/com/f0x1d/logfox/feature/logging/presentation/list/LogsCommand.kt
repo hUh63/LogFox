@@ -108,13 +108,32 @@ internal sealed interface LogsCommand {
      */
     data class ToggleLevelFilter(val level: LogLevel) : LogsCommand
 
+    /**
+     * The "all levels" preset chip.
+     *
+     * Selects every level, or - when it is already the active state - clears the selection
+     * entirely, exactly like tapping a chip that is already checked does. The reducer owns the
+     * decision, so the chip can never disagree with the level chips below it.
+     */
+    data object ToggleAllLevels : LogsCommand
+
+    /**
+     * The "errors and above" preset chip: selects [LogLevelPresets.ERRORS] (without the crash
+     * focus), or clears those levels when it is already the active state.
+     */
+    data object ToggleErrorLevels : LogsCommand
+
+    /**
+     * The "only crashes & errors" preset chip: selects the error levels *and* turns the crash
+     * focus on, or turns it off and clears those levels when it is already the active state.
+     */
     data object ToggleCrashOnly : LogsCommand
 
     /**
      * Sets "only crashes & errors" explicitly instead of toggling it.
      *
-     * The chip in the level-filter row is the switch for it now, and "show all levels" has to be
-     * able to clear it without reading (and racing with) the current state.
+     * Enabling also selects the error levels it stands for; disabling only clears the crash
+     * focus and leaves the level chips alone.
      */
     data class SetCrashOnly(val enabled: Boolean) : LogsCommand
 
