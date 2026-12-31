@@ -1899,7 +1899,15 @@ internal class McpHttpServer(
             },
         )
 
-        addProperty("instructions", "Use read_logs to read Android logcat logs, get_stored_logs for stored crash/recording logs.")
+        addProperty(
+            "instructions",
+            "Tools are merged by domain with an `action` argument. Use logs(action=read|search|clear) " +
+                "for live logcat, log_stats(action=summary|timeline|search) for statistics, " +
+                "export_logs(action=export|stored) for exports and stored crash/recording logs, " +
+                "crashes for crash records and diagnosis, apk/dex for APK analysis, " +
+                "network for DNS/HTTP captures, server(action=info|diagnostics) for server state, " +
+                "notes, query, pcap, process_info, activity_chain, ui_dump and virtual_display.",
+        )
     }
 
     /**
