@@ -21,6 +21,27 @@ class AdbStepAdapter : RecyclerView.Adapter<AdbStepAdapter.StepViewHolder>() {
     fun submit(newSteps: List<AdbSetupStep>) {
         if (sameContent(newSteps)) return
 
+        // Same rows, exactly one of them changed: rebind that row only. notifyDataSetChanged
+        // detached and re-created every row (inside a ScrollView this also re-measures the whole
+        // card), which was visible as a flicker every time a step updated while the flow ran.
+        if (newSteps.size == steps.size && newSteps.indices.all { newSteps[it].id == steps[it].id }) {
+            var changedIndex = -1
+            var changes = 0
+
+            for (index in newSteps.indices) {
+                if (!sameStep(steps[index], newSteps[index])) {
+                    changedIndex = index
+                    changes++
+                }
+            }
+
+            if (changes == 1) {
+                steps[changedIndex] = newSteps[changedIndex]
+                notifyItemChanged(changedIndex)
+                return
+            }
+        }
+
         steps.clear()
         steps.addAll(newSteps)
         notifyDataSetChanged()
@@ -31,20 +52,17 @@ class AdbStepAdapter : RecyclerView.Adapter<AdbStepAdapter.StepViewHolder>() {
         if (newSteps.size != steps.size) return false
 
         for (index in newSteps.indices) {
-            val old = steps[index]
-            val new = newSteps[index]
-
-            if (old.id != new.id || old.status != new.status || old.title != new.title ||
-                old.description != new.description || old.iconRes != new.iconRes ||
-                old.primaryAction?.label != new.primaryAction?.label ||
-                old.secondaryAction?.label != new.secondaryAction?.label
-            ) {
-                return false
-            }
+            if (!sameStep(steps[index], newSteps[index])) return false
         }
 
         return true
     }
+
+    private fun sameStep(old: AdbSetupStep, new: AdbSetupStep): Boolean =
+        old.id == new.id && old.status == new.status && old.title == new.title &&
+            old.description == new.description && old.iconRes == new.iconRes &&
+            old.primaryAction?.label == new.primaryAction?.label &&
+            old.secondaryAction?.label == new.secondaryAction?.label
 
     override fun getItemCount(): Int = steps.size
 

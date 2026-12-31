@@ -7,6 +7,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.MotionEvent
 import android.widget.EditText
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -87,6 +88,9 @@ class AdbSetupActivity : AppCompatActivity() {
         /** Persisted form + flow so leaving the screen and coming back keeps the session. */
         const val SESSION_PREFS = "adb_setup_session"
         const val SESSION_KEY = "session"
+
+        /** Automatic scrolling stays quiet for this long after the user touched the screen. */
+        const val USER_SCROLL_GRACE_MS = 1_200L
     }
 
     @Inject
@@ -112,6 +116,24 @@ class AdbSetupActivity : AppCompatActivity() {
 
     /** The guided flow (timeline) job. */
     private var flowJob: Job? = null
+
+    /**
+     * Status *events* already consumed. `AdbStatus.paired`/`connected` are sticky state, so
+     * watching them restarted the flow for ever (1.164: the screen looped CONNECT → PAIR →
+     * CONNECT, scrolling the page back to the timeline on every lap). Each counter change is
+     * handled exactly once.
+     */
+    private var handledPairCount: Long = 0L
+    private var handledConnectCount: Long = 0L
+
+    /** Last time the user touched the screen: automatic scrolling backs off while they scroll. */
+    private var lastUserTouchAt: Long = 0L
+
+    /** The y of the last automatic scroll target, so a repeated setStep does not re-scroll. */
+    private var lastScrollTargetY: Int = -1
+
+    /** The pending scroll runnable, removed when a newer setStep supersedes it. */
+    private var pendingScrollRunnable: Runnable? = null
 
     /** Shows the «no pairing code arrived» warning when the user never types the code. */
     private var pairTimeoutJob: Job? = null
@@ -184,6 +206,7 @@ class AdbSetupActivity : AppCompatActivity() {
         binding.adbSetupSteps.layoutManager = LinearLayoutManager(this)
         binding.adbSetupSteps.adapter = stepAdapter
         binding.adbSetupSteps.isNestedScrollingEnabled = false
+        binding.adbSetupSteps.itemAnimator = null
         binding.adbSetupSteps.addItemDecoration(AdbTimelineDecoration(this))
 
         binding.adbSetupStart.setOnClickListener { startFlow() }
@@ -374,27 +397,68 @@ class AdbSetupActivity : AppCompatActivity() {
         val index = steps.indexOfFirst { it.id == id }
         if (index < 0) return
 
-        steps[index] = steps[index].copy(
+        val previous = steps[index]
+        steps[index] = previous.copy(
             status = status,
             description = description,
             primaryAction = primary,
             secondaryAction = secondary,
         )
         stepAdapter.submit(steps)
-        scrollToStep(index)
+
+        // Only pull the view to the step the user has to look at (running, waiting for an
+        // action or failed). Marking a run of finished steps (completeAllSteps) used to scroll
+        // seven times in a row and yanked the page away from wherever the user was.
+        // The lambdas in AdbStepAction are compared by reference, so the check uses the labels.
+        val visiblyChanged = previous.status != status || previous.description != description ||
+            previous.primaryAction?.label != primary?.label ||
+            previous.secondaryAction?.label != secondary?.label
+
+        if (visiblyChanged && status != AdbStepStatus.COMPLETED && status != AdbStepStatus.PENDING) {
+            scrollToStep(index)
+        }
+
         saveSession()
     }
 
-    /** Keeps the current stage visible: the timeline scrolls to the step that just changed. */
+    /**
+     * Keeps the current stage visible, without ever fighting the user: nothing is scrolled while
+     * the user is touching the screen, a repeated target is ignored, and a superseded request
+     * is dropped before the new one is posted (this was the «scroll jumps back» of 1.164).
+     */
     private fun scrollToStep(index: Int) {
-        binding.adbSetupSteps.post {
+        pendingScrollRunnable?.let { binding.adbSetupSteps.removeCallbacks(it) }
+
+        val runnable = Runnable {
+            pendingScrollRunnable = null
+
+            if (SystemClock.elapsedRealtime() - lastUserTouchAt < USER_SCROLL_GRACE_MS) return@Runnable
+
             val child = binding.adbSetupSteps.findViewHolderForAdapterPosition(index)?.itemView
                 ?: binding.adbSetupSteps.getChildAt(index)
-                ?: return@post
+                ?: return@Runnable
             val y = binding.adbSetupStepsCard.top + binding.adbSetupSteps.top + child.top
             val margin = (12 * resources.displayMetrics.density).toInt()
-            binding.adbSetupScroll.smoothScrollTo(0, (y - margin).coerceAtLeast(0))
+            val target = (y - margin).coerceAtLeast(0)
+            if (target == lastScrollTargetY && binding.adbSetupScroll.scrollY == target) return@Runnable
+
+            lastScrollTargetY = target
+            binding.adbSetupScroll.smoothScrollTo(0, target)
         }
+
+        pendingScrollRunnable = runnable
+        binding.adbSetupSteps.post(runnable)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_SCROLL ->
+                lastUserTouchAt = SystemClock.elapsedRealtime()
+
+            else -> Unit
+        }
+
+        return super.dispatchTouchEvent(ev)
     }
 
     private fun setManualExpanded(expanded: Boolean) {
@@ -426,21 +490,33 @@ class AdbSetupActivity : AppCompatActivity() {
         val anyInProgress = steps.any { it.status == AdbStepStatus.RUNNING }
 
         when {
-            status.connected -> {
+            // React to a *new* connection only: `connected` is sticky state, so gating on it
+            // restarted the flow on every status emission. With a stale connect port the flow
+            // then looped CONNECT → PAIR → CONNECT for ever: the page scrolled itself back to
+            // the timeline on every lap and the user could not scroll it (1.164 report).
+            status.connected && status.connectCount != handledConnectCount -> {
+                handledConnectCount = status.connectCount
+                handledPairCount = maxOf(handledPairCount, status.pairCount)
+
                 if (waitingForPairing || pairingRequestedAt != 0L || anyInProgress || !allStepsCompleted()) {
                     waitingForPairing = false
                     pairingRequestedAt = 0L
                     stopPairingScan()
                     pairTimeoutJob?.cancel()
                     pairTimeoutJob = null
-                    resumeFlow()
+                    resumeFlowIfIdle()
                 }
             }
 
-            // pairingRequestedAt == 0 means the pairing was triggered from the manual card or
-            // the intent's code (not from the notification), so there is no timestamp to bound
-            status.paired && (pairingRequestedAt == 0L || now - pairingRequestedAt <= PAIR_WAIT_MS) &&
+            // Same for pairing: `paired` stays true while the saved address is authorised (it
+            // even survives a restart), so only a bumped pairCount means "pairing just happened"
+            // (notification receiver, manual card, auto-pair). pairingRequestedAt == 0 means the
+            // pairing was triggered from the manual card or the intent's code (not from the
+            // notification), so there is no timestamp to bound
+            status.paired && status.pairCount != handledPairCount &&
+                (pairingRequestedAt == 0L || now - pairingRequestedAt <= PAIR_WAIT_MS) &&
                 (waitingForPairing || pairInProgress) -> {
+                handledPairCount = status.pairCount
                 waitingForPairing = false
                 pairingRequestedAt = 0L
                 stopPairingScan()
@@ -451,7 +527,12 @@ class AdbSetupActivity : AppCompatActivity() {
                     AdbStepStatus.COMPLETED,
                     getString(Strings.adb_step_pair_done, discoveredHost, discoveredPort),
                 )
-                resumeFlow()
+                // A pairing restarts adbd, which picks a new connect port: drop the cached
+                // endpoint so DETECT_PORT resolves what the phone advertises now instead of
+                // dialing the pre-pairing port (that connect always failed)
+                discoveredHost = ""
+                discoveredPort = 0
+                resumeFlowIfIdle()
             }
 
             status.lastError != null && status.lastError != pairingFailureShown &&
@@ -471,6 +552,17 @@ class AdbSetupActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    /**
+     * Restarts the flow unless one is already running: a running flow continues on its own, and
+     * cancelling it from a status collector turned a normal connect-success status into a second
+     * concurrent flow (and a loop when the connect kept failing).
+     */
+    private fun resumeFlowIfIdle() {
+        if (flowJob?.isActive == true) return
+
+        resumeFlow()
     }
 
     private fun stepIsRunning(id: AdbStepId): Boolean =
@@ -664,7 +756,46 @@ class AdbSetupActivity : AppCompatActivity() {
             getString(Strings.adb_step_connect_running, host, port),
         )
 
-        val connection = adbConnectionController.connect(host, port)
+        var connection = adbConnectionController.connect(host, port)
+
+        // The connect port changes every time «Wireless debugging» is toggled and again after a
+        // pairing (adbd restarts): the saved/discovered port goes stale, the connect fails, and
+        // the flow used to park on PAIR for ever although the phone advertises a new port. Ask
+        // mDNS once for what the phone advertises now and retry once with that port.
+        if (connection.isFailure) {
+            val fresh = try {
+                adbStartupCheck.discoverDevices()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                emptyList()
+            }
+
+            val ownAddress = localWifiAddress()
+            val rediscovered = fresh.firstOrNull { it.host == host && it.port != port }
+                ?: fresh.firstOrNull { ownAddress != null && it.host == ownAddress && it.port != port }
+                ?: fresh.firstOrNull { it.port != port }
+
+            if (rediscovered != null) {
+                host = rediscovered.host
+                port = rediscovered.port
+                discoveredHost = host
+                discoveredPort = port
+                binding.adbSetupHost.setText(host)
+                binding.adbSetupConnectPort.setText(port.toString())
+                setStep(
+                    AdbStepId.DETECT_PORT,
+                    AdbStepStatus.COMPLETED,
+                    getString(Strings.adb_step_detect_found, port, host),
+                )
+                setStep(
+                    AdbStepId.CONNECT,
+                    AdbStepStatus.RUNNING,
+                    getString(Strings.adb_step_connect_running, host, port),
+                )
+                connection = adbConnectionController.connect(host, port)
+            }
+        }
 
         if (connection.isSuccess) {
             setStep(

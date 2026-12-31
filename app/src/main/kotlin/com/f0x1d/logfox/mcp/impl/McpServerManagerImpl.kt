@@ -30,10 +30,17 @@ import com.f0x1d.logfox.dex.DexApkIndex
 import com.f0x1d.logfox.pcap.PcapStore
 import com.f0x1d.logfox.mcp.impl.regex.SafeRegex
 import com.f0x1d.logfox.mcp.impl.tools.ActivityChainTool
+import com.f0x1d.logfox.mcp.impl.tools.ApkGroupTool
 import com.f0x1d.logfox.mcp.impl.tools.ApkReviewTool
 import com.f0x1d.logfox.mcp.impl.tools.ApkScanTool
 import com.f0x1d.logfox.mcp.impl.tools.ClearLogsTool
 import com.f0x1d.logfox.mcp.impl.tools.DexApiTool
+import com.f0x1d.logfox.mcp.impl.tools.DexGroupTool
+import com.f0x1d.logfox.mcp.impl.tools.ExportGroupTool
+import com.f0x1d.logfox.mcp.impl.tools.LogStatsGroupTool
+import com.f0x1d.logfox.mcp.impl.tools.LogsGroupTool
+import com.f0x1d.logfox.mcp.impl.tools.NetworkGroupTool
+import com.f0x1d.logfox.mcp.impl.tools.ServerGroupTool
 import com.f0x1d.logfox.mcp.impl.tools.DexClassesTool
 import com.f0x1d.logfox.mcp.impl.tools.DexStringsTool
 import com.f0x1d.logfox.mcp.impl.tools.DnsStatsTool
@@ -372,31 +379,54 @@ class McpServerManagerImpl @Inject constructor(
 
         val result = LinkedHashMap<String, McpTool>()
 
+        // Merged tools (1.165): one exposed name per domain, an `action` selects the operation
+        // and forwards to the single-purpose implementation below (26 tools used to be listed).
+        val readLogsTool = ReadLogsTool(
+            getLogsSnapshotUseCase = getLogsSnapshotUseCase,
+            getLogsFlowUseCase = getLogsFlowUseCase,
+        )
+        val searchLogsTool = SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase)
+        val clearLogsTool = ClearLogsTool(clearLogsUseCase = clearLogsUseCase)
+        val logStatsTool = LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase)
+        val logTimelineTool = LogTimelineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase)
+        val searchAndStatsTool = SearchAndStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase)
+        val exportLogsTool = ExportLogsTool(context = context, getLogsSnapshotUseCase = getLogsSnapshotUseCase)
+        val storedLogsTool = StoredLogsTool(context = context)
+        val serverInfoTool = ServerInfoTool(
+            context = context,
+            getBufferedLogsCountUseCase = getBufferedLogsCountUseCase,
+            getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase,
+        )
+        val serverDiagnosticsTool = ServerDiagnosticsTool()
+        val dnsEventsTool = DnsEventsTool(eventStore = dnsEventStore)
+        val dnsStatsTool = DnsStatsTool(eventStore = dnsEventStore)
+        val httpTransactionsTool = HttpTransactionsTool(store = httpTransactionStore)
+        val apkScanTool = ApkScanTool(context = context)
+        val apkReviewTool = ApkReviewTool(context = context, analyzer = apkAnalyzer)
+        val dexClassesTool = DexClassesTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer)
+        val dexStringsTool = DexStringsTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer)
+        val dexApiTool = DexApiTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer)
+
         listOf(
-            ReadLogsTool(
-                getLogsSnapshotUseCase = getLogsSnapshotUseCase,
-                getLogsFlowUseCase = getLogsFlowUseCase,
-            ),
+            LogsGroupTool(read = readLogsTool, search = searchLogsTool, clear = clearLogsTool),
+            LogStatsGroupTool(summary = logStatsTool, timeline = logTimelineTool, search = searchAndStatsTool),
+            ExportGroupTool(export = exportLogsTool, stored = storedLogsTool),
+            ServerGroupTool(info = serverInfoTool, diagnostics = serverDiagnosticsTool),
+            NetworkGroupTool(dns = dnsEventsTool, dnsStats = dnsStatsTool, http = httpTransactionsTool),
+            ApkGroupTool(scan = apkScanTool, review = apkReviewTool),
+            DexGroupTool(classes = dexClassesTool, strings = dexStringsTool, api = dexApiTool),
             QueryTool(
                 getQueryFlowUseCase = getQueryFlowUseCase,
                 updateQueryUseCase = updateQueryUseCase,
                 getLogcatBufferSizesUseCase = getLogcatBufferSizesUseCase,
                 setLogcatBufferSizeUseCase = setLogcatBufferSizeUseCase,
             ),
-            ClearLogsTool(clearLogsUseCase = clearLogsUseCase),
             CrashesTool(
                 getAllCrashesFlowUseCase = getAllCrashesFlowUseCase,
                 getCrashAndLogByIdFlowUseCase = getCrashAndLogByIdFlowUseCase,
                 getLogsSnapshotUseCase = getLogsSnapshotUseCase,
                 syncDropboxCrashesUseCase = syncDropboxCrashesUseCase,
             ),
-            ApkScanTool(context = context),
-            StoredLogsTool(context = context),
-            SearchLogsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
-            LogStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
-            LogTimelineTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
-            ExportLogsTool(context = context, getLogsSnapshotUseCase = getLogsSnapshotUseCase),
-            SearchAndStatsTool(getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             ProcessInfoTool(context = context, getLogsSnapshotUseCase = getLogsSnapshotUseCase),
             NotesTool(
                 getNoteSummariesUseCase = getNoteSummariesUseCase,
@@ -414,25 +444,12 @@ class McpServerManagerImpl @Inject constructor(
                 playRecordingUseCase = playVirtualDisplayRecordingUseCase,
                 logRecorder = virtualDisplayLogRecorder,
             ),
-            ServerInfoTool(
-                context = context,
-                getBufferedLogsCountUseCase = getBufferedLogsCountUseCase,
-                getAllEnabledFiltersFlowUseCase = getAllEnabledFiltersFlowUseCase,
-            ),
-            DnsEventsTool(eventStore = dnsEventStore),
-            HttpTransactionsTool(store = httpTransactionStore),
             UiDumpTool(
                 context = context,
                 getSelectedTerminalUseCase = getSelectedTerminalUseCase,
             ),
             ActivityChainTool(store = activityChainStore),
             PcapTool(store = pcapStore),
-            ServerDiagnosticsTool(),
-            DnsStatsTool(eventStore = dnsEventStore),
-            ApkReviewTool(context = context, analyzer = apkAnalyzer),
-            DexClassesTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer),
-            DexStringsTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer),
-            DexApiTool(context = context, index = dexApkIndex, analyzer = apkAnalyzer),
         ).forEach { tool ->
             result[tool.name] = tool
 

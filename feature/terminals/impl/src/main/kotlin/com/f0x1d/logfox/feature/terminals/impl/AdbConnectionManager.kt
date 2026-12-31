@@ -15,6 +15,7 @@ import com.flyfishxu.kadb.Kadb
 import com.flyfishxu.kadb.cert.KadbCert
 import com.flyfishxu.kadb.cert.OkioFilePrivateKeyStore
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -214,14 +215,21 @@ internal class AdbConnectionManager @Inject constructor(
 
                 if (result.isSuccess) {
                     persist(trimmedHost, port)
-                    _status.value = AdbStatus(
+                    val previous = _status.value
+                    _status.value = previous.copy(
                         host = trimmedHost,
                         port = port,
                         paired = true,
                         connected = true,
+                        lastError = null,
+                        connectCount = previous.connectCount + 1,
                     )
                     return@withLock Result.success(Unit)
                 }
+
+                // A cancelled flow must not run the second (up to 8 s) attempt and must not
+                // overwrite the status of whatever replaced it
+                result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
 
                 lastFailure = result.exceptionOrNull()
                 Timber.w(lastFailure, "ADB connect attempt %d failed", attempt + 1)
@@ -292,7 +300,15 @@ internal class AdbConnectionManager @Inject constructor(
         return runCatching {
             connectLocked(host, port)
             persist(host, port)
-            _status.value = AdbStatus(host = host, port = port, paired = true, connected = true)
+            val previous = _status.value
+            _status.value = previous.copy(
+                host = host,
+                port = port,
+                paired = true,
+                connected = true,
+                lastError = null,
+                connectCount = previous.connectCount + 1,
+            )
 
             kadb
         }.getOrElse { throwable ->
@@ -359,6 +375,7 @@ internal class AdbConnectionManager @Inject constructor(
                             paired = true,
                             connected = if (sameHost) previous.connected else false,
                             lastError = null,
+                            pairCount = previous.pairCount + 1,
                         )
 
                         Result.success(Unit)

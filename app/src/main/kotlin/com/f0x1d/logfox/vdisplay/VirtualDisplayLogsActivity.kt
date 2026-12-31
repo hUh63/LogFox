@@ -138,6 +138,14 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
     private var lastStatusFilter: FilterSnapshot? = null
     private var lastStatusRecording = false
 
+    /**
+     * Whether new lines should scroll the list to the tail. The render loop appends ~5x/s; a
+     * user who scrolled up to read older lines was dragged back to the bottom on every append
+     * (same class of bug as the wireless ADB page auto-scroll of 1.164). Touching the list
+     * pauses following until the user returns to the bottom.
+     */
+    private var followTail = true
+
     /** Whether the display's own log recording is running, mirrored into the window's status line. */
     private var recordingActive = false
 
@@ -248,6 +256,22 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
             itemAnimator = null
             setHasFixedSize(true)
             setBackgroundColor(BACKGROUND)
+
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                        followTail = !recyclerView.canScrollVertically(1)
+                    }
+                }
+
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    // Only a user-driven scroll (drag or fling) changes the follow state: a
+                    // programmatic scrollToPosition leaves the state IDLE
+                    if (recyclerView.scrollState != RecyclerView.SCROLL_STATE_IDLE) {
+                        followTail = !recyclerView.canScrollVertically(1)
+                    }
+                }
+            })
         }
 
         root.addView(
@@ -543,8 +567,8 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
                 statusView.text = describeFilter(result.count, snapshot)
             }
 
-            if (result.appended) {
-                // Following the tail is the only useful behaviour on a display nobody can scroll
+            if (result.appended && followTail) {
+                // Follow the tail unless the user scrolled up to read something older
                 listView.scrollToPosition(linesAdapter.itemCount - 1)
             }
 

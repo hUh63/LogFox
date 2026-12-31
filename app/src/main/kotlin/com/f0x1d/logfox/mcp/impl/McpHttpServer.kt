@@ -723,6 +723,10 @@ internal class McpHttpServer(
         // A tool that does not declare itself long-polling keeps its plain request budget
         if (tools[toolName]?.isLongPolling != true) return false
 
+        // `logs` is a merged tool: only its read action (the default) can block for a wait
+        val action = arguments.stringOrNull("action")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (action.isNotEmpty() && action != ACTION_LOGS_READ) return false
+
         if (arguments.stringOrNull("mode")?.trim()?.lowercase(Locale.ROOT) == READ_LOGS_MODE_LIVE) return true
 
         // wait_ms alone is a plain read: only since_id + wait_ms blocks waiting for new lines
@@ -1145,7 +1149,7 @@ internal class McpHttpServer(
             // These are thin aliases over the tools: one implementation, one response shape
             // ({ok, content, data}).
             path == "/logs/clear" && request.method == "POST" ->
-                handleToolByName("clear_logs", request.body, output, parsed = request.parsedJson.value)
+                handleToolByName("logs", CLEAR_LOGS_BODY, output)
 
             path == "/query" -> handleToolByName("query", QUERY_GET_BODY, output)
 
@@ -1154,7 +1158,7 @@ internal class McpHttpServer(
 
             // get_filters was folded into server_info (the environment report); the alias keeps
             // the endpoint (its `data.filters` field is the old response)
-            path == "/filters" -> handleToolByName("server_info", "", output)
+            path == "/filters" -> handleToolByName(TOOL_SERVER_INFO, "", output)
 
             // `?detail=names|brief|full` (default full, the historical payload): a client that
             // only wants the tool names should not have to parse 20 JSON schemas per poll
@@ -4805,7 +4809,7 @@ internal class McpHttpServer(
         const val SERVER_NAME = "LogFox"
         const val SERVER_VERSION = "2.0"
 
-        private const val TOOL_SERVER_INFO = "server_info"
+        private const val TOOL_SERVER_INFO = "server"
         private const val TOOL_NOTES = "notes"
         private const val TOOL_VIRTUAL_DISPLAY = "virtual_display"
 
@@ -4849,6 +4853,12 @@ internal class McpHttpServer(
         /** Body of the `/query` REST alias: the tool reads unless it is told to set. */
         private const val QUERY_GET_BODY = "{\"action\":\"get\"}"
 
+        /** Body of the `/logs/clear` REST alias: `clear_logs` is the `clear` action of `logs`. */
+        private const val CLEAR_LOGS_BODY = "{\"action\":\"clear\"}"
+
+        /** The read action of the merged `logs` tool: the only one that can long-poll. */
+        private const val ACTION_LOGS_READ = "read"
+
         private const val BEARER_PREFIX = "Bearer "
 
         private const val METHOD_OPTIONS = "OPTIONS"
@@ -4870,35 +4880,24 @@ internal class McpHttpServer(
 
         /** Tools with no side effects: clients may auto-approve them (annotations.readOnlyHint). */
         private val READ_ONLY_TOOLS = setOf(
-            "read_logs",
-            "search_logs",
             "log_stats",
-            "log_timeline",
-            "search_and_stats",
             "process_info",
-            "server_info",
-            "get_stored_logs",
-            "dns_events",
-            "http_transactions",
+            "server",
+            "network",
             "ui_dump",
             "activity_chain",
             "pcap",
-            "server_diagnostics",
-            "dns_stats",
-            "apk_review",
-            "apk_scan",
-            "dex_classes",
-            "dex_strings",
-            "dex_api",
+            "apk",
+            "dex",
             "crashes",
         )
 
         /**
          * Tools that can drop or change user data: clients should ask the user first
-         * (destructiveHint). Only clear_logs used to be flagged, so a client could auto-approve
-         * "notes" deletions, filter overwrites and taps injected into the device.
+         * (destructiveHint). `logs` carries the old `clear_logs` action, so it can no longer be
+         * advertised as read-only and stays flagged here.
          */
-        private val DESTRUCTIVE_TOOLS = setOf("clear_logs", "notes", "query", "virtual_display")
+        private val DESTRUCTIVE_TOOLS = setOf("logs", "notes", "query", "virtual_display")
 
         private const val EVENT_ENDPOINT = "endpoint"
         private const val EVENT_MESSAGE = "message"
@@ -5198,7 +5197,8 @@ internal class McpHttpServer(
 
         /** Markers of a read_logs call that blocks waiting for output. */
 
-        private const val TOOL_READ_LOGS = "read_logs"
+        /** The merged logs tool (its `read` action is the old `read_logs`). */
+        private const val TOOL_READ_LOGS = "logs"
 
         /** `read_logs(mode="live")` streams instead of returning a window. */
         private const val READ_LOGS_MODE_LIVE = "live"

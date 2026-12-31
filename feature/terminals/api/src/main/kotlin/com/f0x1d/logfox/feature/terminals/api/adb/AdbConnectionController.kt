@@ -10,6 +10,16 @@ data class AdbStatus(
     val paired: Boolean = false,
     val connected: Boolean = false,
     val lastError: String? = null,
+    /**
+     * Monotonic counters raised by the *events* (a successful pair / a successful connect).
+     *
+     * `paired` and `connected` are state: `paired` stays true for the whole time the saved
+     * address is authorised, so a screen that reacts to "paired" by restarting its flow
+     * restarts it forever (1.164 wireless ADB scroll/connect loop). A screen must react to a
+     * counter change exactly once per event instead of watching the boolean state.
+     */
+    val pairCount: Long = 0L,
+    val connectCount: Long = 0L,
 )
 
 /**
