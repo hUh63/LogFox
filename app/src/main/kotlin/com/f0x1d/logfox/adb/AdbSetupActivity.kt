@@ -809,6 +809,30 @@ class AdbSetupActivity : AppCompatActivity() {
             return
         }
 
+        if (connection.isFailure) {
+            // The phone is already paired with this address, yet the connect failed (stale
+            // port that mDNS did not answer for, adbd not authorised): a pairing step would
+            // spin for ever waiting for a code the user cannot produce. Report the failure on
+            // the connect step instead, with a retry that re-runs the discovery.
+            val status = adbConnectionController.status.value
+
+            if (status.paired && status.host == host) {
+                val message = connection.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }.orEmpty()
+
+                setStep(
+                    AdbStepId.CONNECT,
+                    AdbStepStatus.ERROR,
+                    getString(Strings.adb_step_connect_failed, message),
+                    primary = AdbStepAction(getString(Strings.adb_step_retry)) { resumeFlow() },
+                    secondary = AdbStepAction(getString(Strings.adb_step_open_dev_options)) {
+                        openDeveloperOptions()
+                    },
+                )
+                setStatus(getString(Strings.adb_setup_status_failed, message))
+                return
+            }
+        }
+
         setStep(AdbStepId.CONNECT, AdbStepStatus.PENDING, getString(Strings.adb_step_pending))
 
         // ── 4. Notification permission: the pairing code is typed in the notification ───────
