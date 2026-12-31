@@ -69,13 +69,20 @@ internal class LogsViewModel @Inject constructor(
     viewStateSharingStarted = SharingStarted.WhileSubscribed(5_000),
 ) {
 
-    private fun restoreLevelFilters(names: Set<String>): Set<LogLevel> {
-        if (names.isEmpty()) return emptySet()
+}
 
-        val levels = names.mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }.toSet()
+/**
+ * Restores the persisted level names into the exact level set.
+ *
+ * A top-level function and not a member: the initial state is built in the super constructor
+ * call, where no member of the instance may be touched yet.
+ */
+private fun restoreLevelFilters(names: Set<String>): Set<LogLevel> {
+    if (names.isEmpty()) return emptySet()
 
-        // Every stored name is unknown (the preference was written by a build with different
-        // level names): show everything instead of hiding the whole list
-        return levels.ifEmpty { LogLevel.entries.toSet() }
-    }
+    val levels = names.mapNotNull { name -> LogLevel.entries.firstOrNull { it.name == name } }.toSet()
+
+    // Every stored name is unknown (the preference was written by a build with different
+    // level names): show everything instead of hiding the whole list
+    return levels.ifEmpty { LogLevel.entries.toSet() }
 }

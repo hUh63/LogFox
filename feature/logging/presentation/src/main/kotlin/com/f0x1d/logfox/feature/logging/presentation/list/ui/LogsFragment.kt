@@ -45,6 +45,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.logging.presentation.R
 import com.f0x1d.logfox.feature.logging.presentation.databinding.FragmentLogsBinding
 import com.f0x1d.logfox.feature.logging.presentation.databinding.DialogExportOptionsBinding
+import com.f0x1d.logfox.feature.logging.presentation.list.LogLevelPresets
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsCommand
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsSideEffect
 import com.f0x1d.logfox.feature.logging.presentation.list.LogsState
