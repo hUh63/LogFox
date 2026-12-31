@@ -3,6 +3,7 @@ package com.f0x1d.logfox.mcp.impl.tools
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.mcp.impl.objOrNull
+import com.f0x1d.logfox.mcp.impl.strictStringOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -82,7 +83,10 @@ abstract class CompositeMcpTool : McpTool {
     }
 
     override suspend fun call(params: JsonObject): ToolResult {
-        val action = params.stringOrNull("action")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        // strictStringOrNull: a present but non-string action (object/array) is a bad request,
+        // not "no action" - falling back to the default action silently answered a completely
+        // different request than the one the client sent (search became read, etc.)
+        val action = params.strictStringOrNull("action")?.trim()?.lowercase(Locale.ROOT).orEmpty()
             .ifEmpty { defaultAction }
 
         val delegate = delegates[action] ?: return ToolResult.Error(

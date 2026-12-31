@@ -177,11 +177,26 @@ internal class ShizukuTerminal @Inject constructor(
     override suspend fun isAvailableWithoutAsking(): Boolean = hasPermissionSilently()
 
     override suspend fun ensureAccess(): Boolean {
-        val hasPermission = runCatching { ensurePermission(interactive = true) }.getOrDefault(false)
+        // try/catch and not runCatching: the permission dialog suspends for up to 30s, and a
+        // scope cancelled meanwhile (view destroyed, screen rotated) used to be reported as
+        // "false", so the caller showed "backend unavailable" for a screen that was already gone
+        val hasPermission = try {
+            ensurePermission(interactive = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            false
+        }
 
         if (hasPermission.not()) return false
 
-        return runCatching { ensureUserServiceBound() }.getOrDefault(false)
+        return try {
+            ensureUserServiceBound()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     private fun hasPermissionSilently(): Boolean = runCatching {

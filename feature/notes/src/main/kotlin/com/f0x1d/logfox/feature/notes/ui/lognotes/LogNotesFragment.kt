@@ -10,6 +10,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.core.copy.copyText
 import com.f0x1d.logfox.core.recycler.setupForWholeListUpdates
 import com.f0x1d.logfox.core.ui.dialog.currentFragment
@@ -148,7 +149,19 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
         context.showEditTextDialog(
             title = context.getString(Strings.note_edit),
             initialText = note.note,
-            onSave = { _, text -> viewModel.updateNote(note, text.orEmpty()) },
+            draftId = "log_note_${note.id}",
+            onSave = { dialogContext, text ->
+                val trimmed = text.orEmpty().trim()
+
+                // Clearing the text used to do nothing at all: the dialog closed, the old text
+                // stayed and the edit was silently lost. It now removes the note and says so.
+                if (trimmed.isEmpty()) {
+                    viewModel.delete(note)
+                    dialogContext.toast(Strings.log_note_empty_deleted)
+                } else {
+                    viewModel.updateNote(note, trimmed)
+                }
+            },
         )
     }
 

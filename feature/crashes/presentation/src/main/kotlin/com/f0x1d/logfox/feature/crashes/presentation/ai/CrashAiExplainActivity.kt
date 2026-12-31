@@ -222,5 +222,14 @@ class CrashAiExplainActivity : AppCompatActivity() {
 /** Builds the intent for the screen; the diagnosis and the log head are capped there. */
 internal fun crashAiExplainIntent(context: Context, diagnosis: String?, logHead: String?): Intent =
     Intent(context, CrashAiExplainActivity::class.java)
-        .putExtra(CrashAiExplainActivity.EXTRA_DIAGNOSIS, diagnosis.orEmpty())
-        .putExtra(CrashAiExplainActivity.EXTRA_LOG_HEAD, logHead.orEmpty())
+        // Capped before the extras cross the Binder transaction (~1 MB limit): the activity
+        // caps them again when it builds the prompt, but by then the extras were already sent,
+        // so a large ANR / dropbox log threw TransactionTooLargeException in startActivity.
+        .putExtra(
+            CrashAiExplainActivity.EXTRA_DIAGNOSIS,
+            diagnosis.orEmpty().take(CrashAiExplainActivity.MAX_DIAGNOSIS_CHARS),
+        )
+        .putExtra(
+            CrashAiExplainActivity.EXTRA_LOG_HEAD,
+            logHead.orEmpty().take(CrashAiExplainActivity.MAX_LOG_CHARS),
+        )

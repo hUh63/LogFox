@@ -26,13 +26,17 @@ private const val IME_SHOW_DELAY_MS = 100L
 fun Context.showEditTextDialog(
     title: CharSequence?,
     initialText: String?,
+    // Identifies the edited item for the draft. A dialog that edits one of many rows (a log
+    // note) has a constant title, so the title alone made the draft of item A reappear as the
+    // pre-filled text of item B after the process was killed with the dialog open.
+    draftId: String? = null,
     setupViews: (DialogTextBinding) -> Unit = {},
     setupDialog: MaterialAlertDialogBuilder.() -> Unit = {},
     onSave: (Context, String?) -> Unit,
 ) {
     val tag = "edit_text_$title"
     val drafts = getSharedPreferences(DRAFTS_FILE_NAME, Context.MODE_PRIVATE)
-    val draftKey = DRAFT_KEY_PREFIX + tag
+    val draftKey = DRAFT_KEY_PREFIX + (draftId ?: tag)
 
     // Read only here. Deleting the draft must wait for configure(), because showCallbackDialog
     // can early-return (no FragmentActivity, a dialog with this tag is already showing) and

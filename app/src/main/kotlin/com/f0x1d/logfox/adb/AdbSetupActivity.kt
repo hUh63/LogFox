@@ -1143,7 +1143,10 @@ class AdbSetupActivity : AppCompatActivity() {
      * project cannot compile against).
      */
     private fun scan() {
-        if (scanJob?.isActive == true) return
+        // A scan that is still running is stopped instead of silently ignoring the tap: its
+        // delayed end cancelled *every* discovery listener and popped the result dialog while
+        // the user had already moved on to the pairing notification flow
+        stopPairingScan()
 
         val manager = runCatching { getSystemService(NsdManager::class.java) }.getOrNull()
 
@@ -1173,7 +1176,9 @@ class AdbSetupActivity : AppCompatActivity() {
      * 6-digit code through RemoteInput. Reuses the same NsdManager discovery helper as [scan].
      */
     private fun scanForPairingNotification() {
-        if (scanJob?.isActive == true) return
+        // Same as scan(): the previous scan's delayed stopScan()/dialog must not fire after
+        // this one registered its own listener
+        stopPairingScan()
 
         val manager = runCatching { getSystemService(NsdManager::class.java) }.getOrNull()
 

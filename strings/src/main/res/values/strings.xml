@@ -281,6 +281,7 @@
     <string name="dmesg">Kernel logs</string>
     <string name="log_notes">Log notes</string>
     <string name="log_notes_empty">No log notes yet.\n\nLong-press any log line and choose \"Add note\" to keep it here.</string>
+    <string name="log_note_empty_deleted">No note text given: the note was removed</string>
     <string name="notes">Notes</string>
     <string name="notes_empty">No notes yet. Tap + to write one.</string>
     <string name="note_new">New note</string>

@@ -183,6 +183,7 @@
     <string name="dmesg">核心日誌</string>
     <string name="log_notes">日誌備註</string>
     <string name="log_notes_empty">尚無日誌備註。\n\n長按任一列日誌並選擇「新增備註」即可保存在此。</string>
+    <string name="log_note_empty_deleted">未填寫筆記內容：該筆記已刪除</string>
     <string name="notes">筆記</string>
     <string name="notes_empty">尚無筆記。點 + 開始撰寫。</string>
     <string name="note_new">新增筆記</string>

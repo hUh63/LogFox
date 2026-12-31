@@ -258,6 +258,7 @@
     <string name="dmesg">内核日志</string>
     <string name="log_notes">日志备注</string>
     <string name="log_notes_empty">还没有日志备注。\n\n长按任意一条日志，选择「添加备注」即可收藏到这里。</string>
+    <string name="log_note_empty_deleted">未填写笔记内容：该笔记已删除</string>
     <string name="notes">笔记</string>
     <string name="notes_empty">还没有笔记。点右下角 + 新建一条。</string>
     <string name="note_new">新建笔记</string>

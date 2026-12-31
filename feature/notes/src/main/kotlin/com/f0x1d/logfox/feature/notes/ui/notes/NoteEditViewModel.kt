@@ -62,12 +62,33 @@ internal class NoteEditViewModel @Inject constructor(
     private val events = Channel<NoteEditEvent>(Channel.BUFFERED)
     val noteEvents: Flow<NoteEditEvent> = events.receiveAsFlow()
 
-    fun save(title: String, body: String) = viewModelScope.launch {
+    /**
+     * A save is already running: a second tap on "Save" used to start a second insert (two
+     * identical notes for a new note) and to send a second `Saved` event, whose second
+     * popBackStack() closed the list screen as well.
+     */
+    private var saving = false
+
+    fun save(title: String, body: String) {
+        if (saving) return
+
+        saving = true
+
+        viewModelScope.launch {
+            try {
+                saveInternal(title, body)
+            } finally {
+                saving = false
+            }
+        }
+    }
+
+    private suspend fun saveInternal(title: String, body: String) {
         // Never create completely empty notes: they only clutter the list and there is no
         // way to tell them apart afterwards
         if (title.isBlank() && body.isBlank()) {
             events.send(NoteEditEvent.Saved)
-            return@launch
+            return
         }
 
         val requestedId = noteId.takeIf { it > 0L }
