@@ -448,7 +448,10 @@ internal class LogSnapshotScan private constructor(
                         chunkRest = spec.withoutBatched()
                         chunkCursor = 0
                     } else {
-                        chunkEnd = upperExclusive
+                        // Only this chunk falls back to the per-line path: disabling batching
+                        // for the rest of the scan made one embedded-newline stacktrace or one
+                        // oversized chunk turn the whole window into per-line JNI calls
+                        chunkEnd = end
                         chunkCandidates = null
                         chunkRest = null
                     }

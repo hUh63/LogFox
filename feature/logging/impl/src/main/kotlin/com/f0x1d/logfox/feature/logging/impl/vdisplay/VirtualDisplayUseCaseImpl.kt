@@ -433,10 +433,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         if (tornDown) {
             try {
-                runCatching { stopHost() }
+                runCatchingCancellable { stopHost() }
                 // stopHost() already removes the state file in its normal path; do it
                 // explicitly as well so a stale state file never survives a confirmed Gone
-                runCatching {
+                runCatchingCancellable {
                     shizukuTerminal.executeNow("sh", "-c", "rm -f $STATE_PATH")
                 }
             } finally {
@@ -866,8 +866,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // A stop() arrived while this start was holding the lifecycle lock (it could not
                 // wait for it): hand the lock over with everything this start created already
                 // released, instead of leaving a display running that nobody asked for
-                clearStopRequest()
-                withContext(ioDispatcher) { stopLocked() }
+                // NonCancellable, exactly like stop(): a cancellation here aborted the
+                // teardown inside stopLocked() (its first suspension point) and left the host
+                // and its display running while the caller had been told it stopped
+                withContext(NonCancellable + ioDispatcher) {
+                    clearStopRequest()
+                    stopLocked()
+                }
 
                 if (result is VirtualDisplayUseCase.Result.Ready) {
                     VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
@@ -897,8 +902,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     /** NonCancellable teardown of a host whose [start] was cancelled. Caller holds lifecycleMutex. */
     private suspend fun cleanupCancelledStart() {
-        runCatching { stopHost() }
-        runCatching { clearStaleStreamMarker() }
+        runCatchingCancellable { stopHost() }
+        runCatchingCancellable { clearStaleStreamMarker() }
 
         knownDisplayId = null
         knownDisplayIdVerifiedAt = 0L
@@ -2462,7 +2467,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // After a process restart the display id is only in the state file: probe it so the
         // task cleanup below still finds the display's tasks
         val stoppedDisplayId = knownDisplayId
-            ?: runCatching { (probeState() as? StateProbe.Running)?.displayId }.getOrNull()
+            ?: runCatchingCancellable { (probeState() as? StateProbe.Running)?.displayId }.getOrNull()
 
         knownDisplayId = null
         knownDisplayIdVerifiedAt = 0L
@@ -2493,7 +2498,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         // Apps left open on the display would be reparented onto the phone's screen when
         // the display is released: finish them first so nothing jumps in front of the user
-        stoppedDisplayId?.let { displayId -> runCatching { finishTasksOnDisplay(displayId) } }
+        stoppedDisplayId?.let { displayId ->
+            runCatchingCancellable { finishTasksOnDisplay(displayId) }
+        }
 
         // Close the log window BEFORE the display goes away. When the display is removed
         // first, the system reparents its task onto the main display and the log page
@@ -2507,7 +2514,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // Stopping must work even when Shizuku went away: touching the stop file is the
         // only way to release a display whose host is still alive, and the state file has
         // to be cleared either way so the next start does not adopt a ghost display.
-        runCatching { stopHost() }
+        runCatchingCancellable { stopHost() }
 
         lastEmptyStateAt = SystemClock.elapsedRealtime()
     }
@@ -2524,7 +2531,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         // Compare content, not only size: a rebuild that happens to keep the same byte count
         // (a comment tweak in VdMain) used to leave the old jar deployed on the device
-        var remoteHash = runCatching {
+        var remoteHash = runCatchingCancellable {
             shizukuTerminal.executeNow("sh", "-c", "sha256sum $jarPath 2>/dev/null")
                 .output
                 .trim()
@@ -2542,7 +2549,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             }.getOrNull().orEmpty()
 
             if (localMd5.isNotEmpty()) {
-                remoteHash = runCatching {
+                remoteHash = runCatchingCancellable {
                     shizukuTerminal.executeNow("sh", "-c", "md5sum $jarPath 2>/dev/null")
                         .output
                         .trim()
@@ -2570,7 +2577,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             throw cancellation
         } catch (throwable: Throwable) {
             Timber.w(throwable, "Deploying $asset failed")
-            runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $tmpPath") }
+            runCatchingCancellable { shizukuTerminal.executeNow("sh", "-c", "rm -f $tmpPath") }
 
             return throwable.localizedMessage ?: "Could not write the virtual display host"
         }
@@ -2578,7 +2585,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return if (result.output.trim().toIntOrNull() == bytes.size) {
             null
         } else {
-            runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $tmpPath") }
+            runCatchingCancellable { shizukuTerminal.executeNow("sh", "-c", "rm -f $tmpPath") }
 
             "Could not write $jarPath (${result.errorOutput.take(200)})"
         }
@@ -2874,7 +2881,10 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     "esac; } >/dev/null 2>&1 && " +
                     "[ \$i -lt $STOP_WAIT_CHECKS ]; do sleep 0.1; i=\$((i+1)); done; " +
                     "case \"\$pid\" in ''|*[!0-9]*) ;; *) kill -9 \"\$pid\" 2>/dev/null;; esac; " +
-                    "pkill -f 'vd[.]VdMai[n] --serve' 2>/dev/null; " +
+                    // pkill only when no pid was recorded: an unconditional pkill killed a
+                    // host that belonged to someone else (manual app_process run, another
+                    // install) on every stop of this process
+                    "case \"\$pid\" in ''|*[!0-9]*) pkill -f 'vd[.]VdMai[n] --serve' 2>/dev/null;; esac; " +
                     "rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH $STREAM_PATH; " +
                     "echo STOPPED",
             )
@@ -2917,7 +2927,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
-    override suspend fun hostLogTail(): String? = runCatching {
+    override suspend fun hostLogTail(): String? = runCatchingCancellable {
         shizukuTerminal.executeNow("sh", "-c", "tail -n 5 $LOG_PATH 2>/dev/null")
             .output
             .trim()
@@ -3429,6 +3439,14 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
  * window is not on the display" - and the caller then stored a filter for a window that was
  * there, or told the user the window was hidden.
  */
+private suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> = try {
+    Result.success(block())
+} catch (cancellation: CancellationException) {
+    throw cancellation
+} catch (throwable: Throwable) {
+    Result.failure(throwable)
+}
+
 private enum class LogWindowProbe {
     /** The log window activity is in the section of the display. */
     VISIBLE,

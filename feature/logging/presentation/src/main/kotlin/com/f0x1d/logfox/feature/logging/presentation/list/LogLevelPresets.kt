@@ -10,15 +10,16 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLevel
  * empty on purpose), while "every level selected" is the ordinary, unfiltered state.
  *
  * The two level preset chips ("all levels", "errors and above") are shortcuts over this set,
- * never an independent state of their own:
+ * never an independent state of their own, and this chip row is the only place the level filter
+ * is shown or changed:
  *
  *  - "all levels" is checked exactly when every level is selected,
- *  - "errors and above" is checked when the set is exactly [ERRORS] (E/F/S).
+ *  - "errors and above" is checked exactly when the selection is [ERRORS] (E/F/S).
  *
- * They are disjoint by construction and are the only level presets. "Only crashes & errors"
- * is a separate content-focus switch in the overflow menu: it does NOT select E/F/S and is
- * never shown as a level preset, so it stacks with any level set and keeps INFO/WARN crash
- * context lines visible when those levels are enabled.
+ * There used to be a third preset chip ("only crashes & errors") and later an overflow-menu
+ * checkbox for the same wording: both overlapped the "errors and above" chip (they selected the
+ * very same E/F/S levels) and one of them could be checked while the chips showed something
+ * else. They are gone - one concept, one control, one source of truth.
  */
 internal object LogLevelPresets {
 

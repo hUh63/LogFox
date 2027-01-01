@@ -124,20 +124,6 @@ internal sealed interface LogsCommand {
     data object ToggleErrorLevels : LogsCommand
 
     /**
-     * The "only crashes & errors" preset chip: selects the error levels *and* turns the crash
-     * focus on, or turns it off and clears those levels when it is already the active state.
-     */
-    data object ToggleCrashOnly : LogsCommand
-
-    /**
-     * Sets "only crashes & errors" explicitly instead of toggling it.
-     *
-     * Enabling also selects the error levels it stands for; disabling only clears the crash
-     * focus and leaves the level chips alone.
-     */
-    data class SetCrashOnly(val enabled: Boolean) : LogsCommand
-
-    /**
      * "Only this tag / PID / package": the three quick filters are mutually exclusive, the
      * reducer keeps only the one that was passed.
      */

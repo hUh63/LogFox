@@ -217,8 +217,11 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
             // identity compares; anything else still scans the middle.
             if (refs[refs.size - 1] === block) return true
             if (refs[0] === block) return true
+            // The block that becomes the new head after one eviction is the second most common
+            // question while the buffer is full
+            if (refs.size > 1 && refs[1] === block) return true
 
-            for (index in 1 until refs.size - 1) {
+            for (index in 2 until refs.size - 1) {
                 if (refs[index] === block) return true
             }
 

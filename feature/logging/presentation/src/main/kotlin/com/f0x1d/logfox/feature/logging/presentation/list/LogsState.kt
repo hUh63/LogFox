@@ -29,8 +29,6 @@ internal data class LogsState(
     val quickPid: Int? = null,
     val quickPackage: String? = null,
     val levelFilters: Set<LogLevel>,
-    /** "Only crashes / errors" noise filter (kept in memory only, like the pause state). */
-    val crashOnly: Boolean = false,
     /** "Only credentials / secrets" filter (JWT / hash / labelled secret values). */
     val secretsOnly: Boolean = false,
     /** Keep the screen on while reading logs (Logcat Reader Pro behaviour). */
@@ -113,7 +111,6 @@ internal data class LogsState(
             quickPid == other.quickPid &&
             quickPackage == other.quickPackage &&
             levelFilters == other.levelFilters &&
-            crashOnly == other.crashOnly &&
             secretsOnly == other.secretsOnly &&
             keepScreenOn == other.keepScreenOn &&
             caseSensitive == other.caseSensitive &&
@@ -143,7 +140,6 @@ internal data class LogsState(
         result = 31 * result + (quickPid?.hashCode() ?: 0)
         result = 31 * result + (quickPackage?.hashCode() ?: 0)
         result = 31 * result + levelFilters.hashCode()
-        result = 31 * result + crashOnly.hashCode()
         result = 31 * result + secretsOnly.hashCode()
         result = 31 * result + keepScreenOn.hashCode()
         result = 31 * result + caseSensitive.hashCode()

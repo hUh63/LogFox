@@ -356,6 +356,34 @@ internal const val BATCH_SCAN_MIN_LINES: Int = 32
 internal const val BATCH_SCAN_CHUNK_LINES: Int = 4096
 
 /**
+ * Upper bound on the UTF-16 units of one joined chunk.
+ *
+ * The native engine refuses inputs above its own 4M-unit limit and the whole batch path then
+ * falls back to one JNI call per line - silently, because the refusal looks like "batching not
+ * applicable". A chunk of 4096 lines of long JSON/base64 lines crosses that limit, so the chunk
+ * is cut by length as well.
+ */
+internal const val BATCH_SCAN_CHUNK_UNITS: Int = 2_000_000
+
+/** End of the next chunk from [start]: bounded by line count and by joined text length. */
+private fun batchChunkEnd(lines: List<LogLine>, start: Int, endExclusive: Int): Int {
+    val lineCap = minOf(start + BATCH_SCAN_CHUNK_LINES, endExclusive)
+    var units = 0
+    var end = start
+
+    while (end < lineCap) {
+        val length = lines[end].content.length + 1
+
+        if (end > start && units + length > BATCH_SCAN_CHUNK_UNITS) break
+
+        units += length
+        end++
+    }
+
+    return if (end == start) minOf(start + 1, endExclusive) else end
+}
+
+/**
  * Joins the `content` of `lines[start until endExclusive]` with '\n'.
  *
  * A line whose content itself contains a '\n' (a merged stack trace) cannot be told apart from
@@ -464,7 +492,7 @@ private inline fun batchIndices(
     var chunkStart = start
 
     while (chunkStart < endExclusive && found < capacity) {
-        val chunkEnd = minOf(chunkStart + BATCH_SCAN_CHUNK_LINES, endExclusive)
+        val chunkEnd = batchChunkEnd(lines, chunkStart, endExclusive)
         val chunkSize = chunkEnd - chunkStart
         val multiLine = BooleanArray(chunkSize)
         val text = joinContents(lines, chunkStart, chunkEnd, multiLine)

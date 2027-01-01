@@ -101,7 +101,6 @@ internal class LogsViewStateMapper @Inject constructor(
         val caseSensitive: Boolean,
         val searchMode: LogSearchMode,
         val levels: Set<LogLevel>,
-        val crashOnly: Boolean,
         val secretsOnly: Boolean,
         val quickTag: String?,
         val quickPid: Int?,
@@ -139,14 +138,14 @@ internal class LogsViewStateMapper @Inject constructor(
                 query == state.query &&
                 caseSensitive == state.caseSensitive &&
                 searchMode == state.searchMode &&
-                crashOnly == state.crashOnly &&
                 secretsOnly == state.secretsOnly &&
                 quickTag == state.quickTag &&
                 quickPid == state.quickPid &&
                 quickPackage == state.quickPackage &&
                 (levels === state.levelFilters || levels == state.levelFilters)
 
-        fun matches(logLine: LogLine): Boolean = matchesBatched(logLine, VERDICT_UNKNOWN, VERDICT_UNKNOWN)
+        fun matches(logLine: LogLine): Boolean =
+            matchesBatched(logLine, VERDICT_UNKNOWN, VERDICT_UNKNOWN, VERDICT_UNKNOWN)
 
         /**
          * [matches] with the batch verdicts already computed for this row: [queryVerdict] and
@@ -156,7 +155,12 @@ internal class LogsViewStateMapper @Inject constructor(
          * replaces exactly the work it covers, so a row answered by the batch scan never enters
          * the per-line regex path.
          */
-        fun matchesBatched(logLine: LogLine, queryVerdict: Int, secretVerdict: Int): Boolean {
+        fun matchesBatched(
+            logLine: LogLine,
+            filterVerdict: Int,
+            queryVerdict: Int,
+            secretVerdict: Int,
+        ): Boolean {
             // Cheap exact-value quick filters come first: a "only this tag / PID / package"
             // gesture rejects almost the entire buffer before any regex is touched.
             if (quickTag != null && logLine.tag != quickTag) return false
@@ -169,8 +173,7 @@ internal class LogsViewStateMapper @Inject constructor(
             // The level set is exact (empty = nothing selected, not "everything")
             if (logLine.level !in levels) return false
 
-            // crashOnly / secretsOnly run up to four regexes; user filters and the query are last.
-            if (crashOnly && !LogCrashFocus.matches(logLine)) return false
+            // secretsOnly runs up to four regexes; user filters and the query are last.
 
             if (secretsOnly) {
                 val secretMatched = when (secretVerdict) {
@@ -182,7 +185,13 @@ internal class LogsViewStateMapper @Inject constructor(
                 if (!secretMatched) return false
             }
 
-            if (!matcher.matches(logLine)) return false
+            val filterMatched = when (filterVerdict) {
+                VERDICT_MATCHED -> true
+                VERDICT_REJECTED -> false
+                else -> matcher.matches(logLine)
+            }
+
+            if (!filterMatched) return false
 
             return when (queryVerdict) {
                 VERDICT_MATCHED -> true
@@ -190,6 +199,15 @@ internal class LogsViewStateMapper @Inject constructor(
                 else -> compiledQuery.matches(logLine)
             }
         }
+
+        /**
+         * Batch verdicts of the user filter chain for [lines], or null when not batched.
+         *
+         * The same batch engine the reducer already uses: a regex user filter used to cost two
+         * JNI round trips per line per field on every full pass (per keystroke, per filter
+         * change), while one joined native scan per 4096-line chunk answers the whole chunk.
+         */
+        fun batchFilterMatches(lines: List<LogLine>): ByteArray? = matcher.batchMatches(lines)
 
         /** Batch verdicts of the query predicate for [lines], or null when not batched. */
         fun batchQueryMatches(lines: List<LogLine>): ByteArray? = compiledQuery.batchMatches(lines)
@@ -270,7 +288,6 @@ internal class LogsViewStateMapper @Inject constructor(
                 caseSensitive = state.caseSensitive,
                 searchMode = state.searchMode,
                 levels = state.levelFilters,
-                crashOnly = state.crashOnly,
                 secretsOnly = state.secretsOnly,
                 quickTag = state.quickTag,
                 quickPid = state.quickPid,
@@ -476,16 +493,20 @@ internal class LogsViewStateMapper @Inject constructor(
 
         // Regex query and secrets-only verdicts computed per chunk in one native call each
         // instead of one (two, for regex) JNI round trips per line; null keeps the per-line path
+        val filterBatch = currentVisibility.batchFilterMatches(lines)
         val queryBatch = currentVisibility.batchQueryMatches(lines)
         val secretBatch = currentVisibility.batchSecretMatches(lines)
 
         for (index in lines.indices) {
             val line = lines[index]
 
+            val filterVerdict = filterBatch?.get(index)?.toInt() ?: Visibility.VERDICT_UNKNOWN
             val queryVerdict = queryBatch?.get(index)?.toInt() ?: Visibility.VERDICT_UNKNOWN
             val secretVerdict = secretBatch?.get(index)?.toInt() ?: Visibility.VERDICT_UNKNOWN
 
-            if (!currentVisibility.matchesBatched(line, queryVerdict, secretVerdict)) continue
+            if (!currentVisibility.matchesBatched(line, filterVerdict, queryVerdict, secretVerdict)) {
+                continue
+            }
 
             val item = mapLine(line, state, currentVisibility, formatKey, cacheFloor)
 
@@ -503,17 +524,28 @@ internal class LogsViewStateMapper @Inject constructor(
             // When the flags also changed, kept rows need a content rebind; that step is emitted
             // as a second revision so applyDelta's structural change stays minimal and the
             // adapter's rebindChangedRows picks up the rewritten item instances.
-            val onKept: ((LogLineItem) -> Unit)? = if (sameFlags) {
-                { if (it.selected) selectedCount++ }
-            } else {
-                null
+            // Selection carried over from the previous frame is derived from the previous
+            // count: only the evicted head rows and a replaced tail row leave the window, so
+            // walking every kept row on every tick (tens of thousands of block lookups at 3 Hz)
+            // just to recount what was already known is pure waste.
+            if (sameFlags) {
+                var carried = base?.selectedCount ?: 0
+
+                val evicted = minOf(evictedRows, rows.size)
+                for (index in 0 until evicted) {
+                    if (rows[index].selected) carried--
+                }
+
+                if (replacedTailRow && rows.size > 0 && rows[rows.size - 1].selected) carried--
+
+                selectedCount += carried
             }
 
             val delta = rows.applyDelta(
                 removedHead = evictedRows,
                 removedTail = if (replacedTailRow) 1 else 0,
                 added = mapped,
-                onKept = onKept,
+                onKept = null,
             )
 
             if (sameFlags) {
@@ -696,7 +728,14 @@ internal class LogsViewStateMapper @Inject constructor(
             ) {
                 item
             } else {
-                item.copy(selected = selected, expanded = expanded, textSize = textSize)
+                // Write the re-flagged copy back: without it every subsequent hit on the same
+                // row rebuilt another copy (a select-all + search pass allocated one item per
+                // row again)
+                val updated = item.copy(selected = selected, expanded = expanded, textSize = textSize)
+
+                if (line.id >= cacheFloor) itemCache.put(line.id, CacheEntry(line, formatKey, updated))
+
+                updated
             }
         }
 
@@ -739,7 +778,6 @@ internal class LogsViewStateMapper @Inject constructor(
         query = state.query,
         searchMode = state.searchMode,
         levelFilters = state.levelFilters,
-        crashOnly = state.crashOnly,
         secretsOnly = state.secretsOnly,
         keepScreenOn = state.keepScreenOn,
         filters = state.filters,

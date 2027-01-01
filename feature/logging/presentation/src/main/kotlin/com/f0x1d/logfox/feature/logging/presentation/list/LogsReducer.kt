@@ -545,21 +545,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
-        is LogsCommand.ToggleCrashOnly -> {
-            // Independent content focus: it never changes the level chips. Selecting E/F/S
-            // through another button must not silently turn crash focus on, and crash focus
-            // must not silently select E/F/S (which hid INFO/WARN crash-context lines).
-            state.copy(crashOnly = !state.crashOnly).noSideEffects()
-        }
-
-        is LogsCommand.SetCrashOnly -> {
-            if (state.crashOnly == command.enabled) {
-                state.noSideEffects()
-            } else {
-                state.copy(crashOnly = command.enabled).noSideEffects()
-            }
-        }
-
         is LogsCommand.ApplyQuickFilter -> {
             // Mutually exclusive by construction: the command sets exactly the field the user
             // picked and resets the other two, so the three filters can never stack up into a
@@ -766,7 +751,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
             caseSensitive = caseSensitive,
         ),
         levels = levelFilters,
-        crashOnlyFilter = crashOnly,
         secretsOnlyFilter = secretsOnly,
         quickTagFilter = quickTag,
         quickPidText = quickPid?.toString(),
@@ -804,7 +788,6 @@ private class VisibleMatcher(
     val matcher: LogFilterMatcher,
     private val compiledQuery: CompiledLogQuery,
     private val levels: Set<LogLevel>,
-    private val crashOnlyFilter: Boolean,
     private val secretsOnlyFilter: Boolean,
     private val quickTagFilter: String?,
     private val quickPidText: String?,
@@ -826,7 +809,6 @@ private class VisibleMatcher(
         (quickPackageFilter == null || line.packageName == quickPackageFilter) || return false
         // The level set is exact: an empty set means no level is selected.
         line.level in levels || return false
-        if (crashOnlyFilter && !LogCrashFocus.matches(line)) return false
 
         if (secretsOnlyFilter) {
             val secretMatched = when (secretVerdict) {

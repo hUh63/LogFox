@@ -29,15 +29,6 @@
         android:title="@string/filters"
         app:showAsAction="ifRoom" />
 
-    <!-- "Only crashes & errors" is an independent content focus (not a level preset): it
-         stacks with any level selection and never forces E/F/S, so INFO/WARN crash context
-         lines are kept. -->
-    <item
-        android:id="@+id/crash_only_item"
-        android:title="@string/logs_crash_only"
-        android:checkable="true"
-        app:showAsAction="never" />
-
     <!-- Only shown while a "only this tag / PID / package" quick filter is active -->
     <item
         android:id="@+id/clear_quick_filters_item"

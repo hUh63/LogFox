@@ -18,7 +18,9 @@ pub mod logline;
 pub mod regex;
 pub mod secret;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use regex::{CompiledRegex, Outcome, Runner};
@@ -88,12 +90,23 @@ pub fn compile_units_handle(pattern: &[u16], ignore_case: bool) -> u64 {
     handle
 }
 
+/// Bumped whenever a handle is released, so the per-thread lookup cache below drops the
+/// entries it kept for released patterns instead of pinning them for the thread's lifetime.
+static LOOKUP_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Last handle looked up on this thread: a per-line scan looks its handle up on every
+    /// call, which was a read lock + hash lookup + two `Arc` refcounts each time.
+    static LAST_LOOKUP: RefCell<Option<(u64, u64, Arc<CompiledRegex>)>> = const { RefCell::new(None) };
+}
+
 /// Drops a compiled pattern. Safe to call twice and with an unknown handle.
 pub fn release_handle(handle: u64) {
     if handle == 0 {
         return;
     }
 
+    LOOKUP_GENERATION.fetch_add(1, Ordering::Relaxed);
     write_registry().entries.remove(&handle);
 }
 
@@ -102,7 +115,29 @@ fn lookup(handle: u64) -> Option<Arc<CompiledRegex>> {
         return None;
     }
 
-    read_registry().entries.get(&handle).cloned()
+    let generation = LOOKUP_GENERATION.load(Ordering::Relaxed);
+    let cached = LAST_LOOKUP.with(|slot| match &*slot.borrow() {
+        Some((last_handle, last_generation, compiled))
+            if *last_handle == handle && *last_generation == generation =>
+        {
+            Some(compiled.clone())
+        }
+        _ => None,
+    });
+
+    if cached.is_some() {
+        return cached;
+    }
+
+    let found = read_registry().entries.get(&handle).cloned();
+
+    if let Some(compiled) = &found {
+        LAST_LOOKUP.with(|slot| {
+            *slot.borrow_mut() = Some((handle, generation, compiled.clone()));
+        });
+    }
+
+    found
 }
 
 /// Number of NFA states of a handle (0 when the handle is unknown).

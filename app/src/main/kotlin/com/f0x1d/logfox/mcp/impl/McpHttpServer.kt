@@ -539,7 +539,9 @@ internal class McpHttpServer(
                     if (semaphore == null) {
                         if (!withContext(ioDispatcher) { routeGuarded(client, request, routeOutput) }) break
                     } else {
-                        val queueStart = SystemClock.elapsedRealtime()
+                        // nanoTime, like responseNanos: elapsedRealtime is milliseconds and
+                        // dividing it by 1_000_000 made avg_queue_ms always read 0
+                        val queueStart = System.nanoTime()
                         val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) {
                             semaphore.acquire()
                         } != null
@@ -557,7 +559,7 @@ internal class McpHttpServer(
                             break
                         }
 
-                        queueNanos.addAndGet(SystemClock.elapsedRealtime() - queueStart)
+                        queueNanos.addAndGet(System.nanoTime() - queueStart)
                         queueWaits.incrementAndGet()
                         activeRequests.incrementAndGet()
 
@@ -1561,7 +1563,20 @@ internal class McpHttpServer(
                     // here must take a permit of its own: otherwise a single SSE connection could run
                     // unlimited concurrent tool calls outside the request budget.
                     // A long poll takes the long-poll budget instead, exactly like the /mcp path.
-                    val admission = admissionSemaphore(request) ?: requestSemaphore
+                    // Decided from the parsed message: the path-based admission classifies every
+                    // /messages post as plain metadata, so long polls on the legacy SSE transport
+                    // used to hold request permits for their whole 20 s wait.
+                    val rpcToolName = if (message.stringOrNull("method") == "tools/call") {
+                        message.objOrNull("params")?.stringOrNull("name")
+                    } else {
+                        null
+                    }
+                    val rpcArgs = message.objOrNull("params")?.objOrNull("arguments") ?: JsonObject()
+                    val admission = if (rpcToolName != null && isLongPollCall(rpcToolName, rpcArgs)) {
+                        longPollSemaphore
+                    } else {
+                        requestSemaphore
+                    }
                     val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) { admission.acquire() } != null
 
                     if (!admitted) {
@@ -2406,8 +2421,8 @@ internal class McpHttpServer(
         )
         addProperty("threads", Thread.activeCount())
 
-        addProperty("sessions", sessions.size)
         addProperty("sse_sessions", sessions.size)
+        addProperty("http_sessions", synchronized(httpSessionLock) { httpSessionIds.size })
 
         // Failures, so "is the server healthy" is answerable without reading logcat
         addProperty("errors", errorResponses.get())
@@ -4748,7 +4763,12 @@ internal class McpHttpServer(
             append("\r\n")
         }
 
-        output.write(header.toByteArray())
+        when (output) {
+            is ConnectionOutput -> output.responseStarted = true
+            is HeadOnlyOutputStream -> output.responseStarted = true
+            else -> Unit
+        }
+        output.write(header.toByteArray(Charsets.UTF_8))
         output.flush()
     }
 
@@ -4900,7 +4920,10 @@ internal class McpHttpServer(
         }
 
         fun release(bytes: Int) {
-            queuedBytes.addAndGet(-bytes)
+            // Never below zero: a cancelled send can deliver the element anyway and then run
+            // the rejection path as well, releasing the same budget twice and disabling the
+            // 2 MB queue cap for the rest of the session
+            queuedBytes.updateAndGet { (it - bytes).coerceAtLeast(0) }
         }
 
         /** Non-blocking in-flight /messages count for this session (bounded by MAX_PENDING_PER_SESSION). */
@@ -5561,7 +5584,6 @@ internal class McpHttpServer(
                 "Not supported: answers 405 (server -> client streams are GET /sse and GET /logs)",
             ),
             Triple("/mcp", "DELETE", "End the Streamable HTTP session"),
-            Triple("/health", "GET", "Health check"),
             Triple("/", "GET", "Same help document as /help"),
             Triple("/health", "GET", "Health check (counters, queue limits, dropped lines)"),
             Triple("/help", "GET", "This help"),

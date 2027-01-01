@@ -94,6 +94,14 @@ constructor(
     private var cachedEnvironment: Environment? = null
 
     /**
+     * Amortises the clock read behind [environment]: the TTL check used to call
+     * `SystemClock.elapsedRealtime()` (one JNI round trip) for both the date and the time of
+     * every formatted row - 2N calls on a full pass. Re-checking every 32nd format keeps the
+     * TTL accurate to a few milliseconds of work while removing ~97% of those calls.
+     */
+    private val environmentChecks = java.util.concurrent.atomic.AtomicInteger()
+
+    /**
      * Default zone id and locale, re-read at most once per [ENVIRONMENT_TTL_MS].
      *
      * `android.icu.util.TimeZone.getDefault()` returns a clone of the default zone on every call
@@ -103,8 +111,11 @@ constructor(
      * while the hot path allocates nothing.
      */
     private fun environment(): Environment {
-        val now = SystemClock.elapsedRealtime()
         val current = cachedEnvironment
+
+        if (current != null && (environmentChecks.incrementAndGet() and 31) != 0) return current
+
+        val now = SystemClock.elapsedRealtime()
 
         if (current != null && now - current.fetchedAt < ENVIRONMENT_TTL_MS) return current
 
