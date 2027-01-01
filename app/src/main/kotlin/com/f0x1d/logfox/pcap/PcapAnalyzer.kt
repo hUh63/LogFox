@@ -1114,9 +1114,6 @@ class PcapAnalyzer @Inject constructor() {
         private companion object {
             /** Distinct notes one summary keeps; the rest is counted in one trailing note. */
             const val MAX_NOTES = 8
-
-        /** Upper bound of distinct IP addresses the summary counts (see Collector.addresses). */
-        const val MAX_ADDRESSES = 4_096
         }
     }
 
@@ -1227,6 +1224,9 @@ class PcapAnalyzer @Inject constructor() {
 
         /** Upper bound of pcapng interface descriptions kept per section. */
         const val MAX_INTERFACES_PER_SECTION = 256
+
+        /** Upper bound of distinct IP addresses the summary counts (see Collector.addresses). */
+        const val MAX_ADDRESSES = 4_096
 
         const val PCAPNG_MIN_BLOCK = 12L
 

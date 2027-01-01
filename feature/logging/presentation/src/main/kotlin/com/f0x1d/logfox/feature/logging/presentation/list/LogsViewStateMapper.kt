@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.feature.logging.presentation.list
 
 import android.content.Context
+import android.util.LongSparseArray
 import com.f0x1d.logfox.core.tea.ViewStateMapper
 import com.f0x1d.logfox.feature.datetime.api.DateTimeFormatter
 import com.f0x1d.logfox.feature.filters.api.model.CompiledLogQuery
@@ -15,7 +16,6 @@ import com.f0x1d.logfox.feature.logging.presentation.list.model.LogLineItem
 import com.f0x1d.logfox.feature.logging.presentation.list.model.LogRows
 import com.f0x1d.logfox.feature.logging.presentation.list.model.toPresentationModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 /**
@@ -314,7 +314,13 @@ internal class LogsViewStateMapper @Inject constructor(
         fun sameFormat(formatKey: FormatKey): Boolean = this.formatKey == formatKey
     }
 
-    private val itemCache = ConcurrentHashMap<Long, CacheEntry>(512)
+    /**
+     * Formatted rows by log line id. A primitive-keyed array map: every lookup of the old
+     * `ConcurrentHashMap<Long, CacheEntry>` boxed the id (ten thousand boxes per full pass, the
+     * exact cost the pass was optimised to avoid elsewhere), and the map is only ever touched
+     * inside `@Synchronized map`, so the concurrent variant was not needed either.
+     */
+    private val itemCache = LongSparseArray<CacheEntry>(512)
 
     private var visibility: Visibility? = null
 
@@ -537,7 +543,7 @@ internal class LogsViewStateMapper @Inject constructor(
         // also what the incremental pass touches.
         val cacheLimit = minOf(input.size + CACHE_SLACK, CACHE_MAX_ENTRIES)
 
-        if (itemCache.size > cacheLimit) {
+        if (itemCache.size() > cacheLimit) {
             val oldestVisible = rows.firstLineId()
 
             if (oldestVisible < 0) {
@@ -545,19 +551,21 @@ internal class LogsViewStateMapper @Inject constructor(
                 // restart from 0 after a clear, and the cache key includes the timestamp
                 itemCache.clear()
             } else {
-                itemCache.keys.removeAll { it < oldestVisible }
+                // Keys are stored in ascending order, so the prefix below the cutoff is dropped
+                // with removeAt(0) instead of building a key set and a predicate per entry
+                dropBelow(oldestVisible)
 
-                if (itemCache.size > cacheLimit) {
+                if (itemCache.size() > cacheLimit) {
                     // Ids strictly increase inside a buffer, so the newest `cacheLimit` rows are
                     // exactly the ones whose ids are at least the id at that position
                     if (rows.size > cacheLimit) {
                         val cutoff = rows[rows.size - cacheLimit].logLineId
 
-                        itemCache.keys.removeAll { it < cutoff }
+                        dropBelow(cutoff)
                     }
 
                     // Ids restart from 0 after a clear, leaving entries above the new head behind
-                    if (itemCache.size > cacheLimit) itemCache.clear()
+                    if (itemCache.size() > cacheLimit) itemCache.clear()
                 }
             }
         }
@@ -646,6 +654,13 @@ internal class LogsViewStateMapper @Inject constructor(
         dateTimeFormat = dateTimeFormatter.formatKey,
     )
 
+    /** Drops every cached entry whose id is below [cutoff] (keys are kept in ascending order). */
+    private fun dropBelow(cutoff: Long) {
+        while (itemCache.size() > 0 && itemCache.keyAt(0) < cutoff) {
+            itemCache.removeAt(0)
+        }
+    }
+
     /** Formats one line, reusing the cached item when nothing it depends on changed. */
     private fun mapLine(
         line: LogLine,
@@ -670,7 +685,7 @@ internal class LogsViewStateMapper @Inject constructor(
         // Identity + FormatKey instead of allocating a CacheKey and doing a deep data-class
         // comparison before every lookup. A cached entry for a different LogLine instance (e.g.
         // after a tail replacement) is simply re-formatted.
-        val cached = itemCache[line.id]
+        val cached = itemCache.get(line.id)
 
         if (cached != null && cached.line === line && cached.format == formatKey) {
             val item = cached.item
@@ -701,7 +716,7 @@ internal class LogsViewStateMapper @Inject constructor(
             selected = selected,
             textSize = textSize,
         ).also { item ->
-            if (line.id >= cacheFloor) itemCache[line.id] = CacheEntry(line, formatKey, item)
+            if (line.id >= cacheFloor) itemCache.put(line.id, CacheEntry(line, formatKey, item))
         }
     }
 
