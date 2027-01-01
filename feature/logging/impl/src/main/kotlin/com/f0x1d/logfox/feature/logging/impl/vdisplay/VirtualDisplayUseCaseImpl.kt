@@ -14,6 +14,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayUseCase
 import com.f0x1d.logfox.feature.terminals.api.base.Terminal
 import com.f0x1d.logfox.feature.terminals.api.di.ShizukuTerminal
+import com.f0x1d.logfox.feature.terminals.api.model.TerminalProcess
 import com.f0x1d.logfox.feature.terminals.api.model.TerminalResult
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -111,21 +112,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private val actionMutex = Mutex()
 
     /**
-     * Generation of the current [previewStream].
-     *
-     * A cancelled flow may only delete the stream marker when no newer flow has re-created it:
-     * during a configuration change the old Activity's finally block (NonCancellable, up to 5 s)
-     * ran *after* the new instance had echoed its width into the marker, so the host saw the
-     * preview disappear and fell back to 250 ms polling until its retry window.
-     */
-    private val streamGenerationLock = Any()
-    private var streamGeneration = 0
-
-    /**
      * Serialises every mutation of the host's stream request file (`vdisplay.stream`):
-     * previewStream's synchronous marker write, its cleanup `rm`, and clearStaleStreamMarker.
-     * Without a common lock the old stream's generation check and its `rm` were a TOCTOU
-     * window: a new stream could write its marker after the check and before the `rm` ran.
+     * previewStream's marker write and its cleanup `rm`, and clearStaleStreamMarker. Without a
+     * common lock the old stream's marker check and its `rm` were a TOCTOU window: a new stream
+     * could write its marker after the check and before the `rm` ran. Which stream removes the
+     * marker is decided by [activeStreams] (whoever brings it to zero), not by a generation
+     * number - two overlapping streams can end in either order.
      */
     private val streamMarkerMutex = Mutex()
 
@@ -211,6 +203,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     /** The last [finishLogRecordingIfActive] job, awaited by [stopLocked]. */
     @Volatile
     private var finishingRecording: Job? = null
+
+    /** Guards the check-and-launch of [finishingRecording] (plain lock: the callers are not suspend). */
+    private val recordingFinishLock = Any()
 
     /**
      * Number of [previewStream] flows of this process currently holding the host's stream request.
@@ -460,6 +455,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             sizeProbedFor = null
             hostSuspectDead = false
             lastEmptyStateAt = now
+            // The host (and with it every window on its display) is gone: the activity's
+            // last-reported visibility and the cached probe described a display that no
+            // longer exists - a stale `true` made MCP status report the log window as shown
+            logWindowVisible = false
+            lastLogWindowProbe = null
             sessionEpoch.incrementAndGet()
             finishLogRecordingIfActive()
         } else {
@@ -484,26 +484,29 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * awaits the job, so a stop still ends with the recording saved.
      */
     private fun finishLogRecordingIfActive() {
-        // Already finalizing: overwriting the job handle made [awaitRecordingFinished] join
-        // only the newest launch while an older one was still running - two concurrent stops
-        // on the same recording file
-        if (finishingRecording?.isActive == true) return
+        // Check-and-launch in one synchronized block: the volatile flag alone left a window in
+        // which two callers (a status probe on a vanished host and stopLocked awaiting the job)
+        // both saw no active job and started two concurrent stops of the same recording - and
+        // overwriting the handle made [awaitRecordingFinished] join only the newest launch
+        synchronized(recordingFinishLock) {
+            if (finishingRecording?.isActive == true) return
 
-        finishingRecording = maintenanceScope.launch {
-            runCatching { virtualDisplayLogRecorder.stop() }
-                .onFailure { Timber.w(it, "Failed to finish virtual display log recording") }
+            finishingRecording = maintenanceScope.launch {
+                runCatching { virtualDisplayLogRecorder.stop() }
+                    .onFailure { Timber.w(it, "Failed to finish virtual display log recording") }
+            }
         }
     }
 
     /** Waits (bounded) for an asynchronous [finishLogRecordingIfActive] to finish. */
     private suspend fun awaitRecordingFinished() {
-        val job = finishingRecording ?: return
+        val job = synchronized(recordingFinishLock) { finishingRecording } ?: return
 
         if (withTimeoutOrNull(RECORDING_FINALIZE_WAIT_MS) { job.join() } == null) {
             Timber.w("Timed out waiting for the virtual display log recording to finish")
         }
 
-        if (finishingRecording === job) finishingRecording = null
+        synchronized(recordingFinishLock) { if (finishingRecording === job) finishingRecording = null }
     }
 
     override suspend fun runningDisplaySize(): String? = withContext(ioDispatcher) {
@@ -589,14 +592,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             HostProbe.Unknown -> Unit
         }
 
-        val window = if (logWindowVisible) LogWindowProbe.VISIBLE else detectLogWindow(displayId)
+        // Always the (short-TTL cached) probe: the `if (logWindowVisible)` shortcut skipped it
+        // entirely, so a flag left true by a window that never stayed on the display (or by a
+        // host that died afterwards) reported the window as shown forever. The flag is only the
+        // fallback when the probe cannot tell.
+        val window = detectLogWindow(displayId)
 
         VirtualDisplayUseCase.State(
             displayId = displayId,
             // A running host with no `size=` line is the bundled legacy host (fixed 720x1280):
             // reporting null left the preview without geometry, so every tap was dropped
             geometry = probe.size ?: knownSize ?: LEGACY_GEOMETRY,
-            logWindowVisible = window == LogWindowProbe.VISIBLE,
+            logWindowVisible = window == LogWindowProbe.VISIBLE ||
+                (window == LogWindowProbe.UNKNOWN && logWindowVisible),
             logWindowKnown = window != LogWindowProbe.UNKNOWN,
         )
     }
@@ -1046,10 +1054,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     override suspend fun logWindowOnDisplay(): Boolean = withContext(ioDispatcher) {
         val displayId = activeDisplayId() ?: return@withContext false
 
-        // The window activity reports its own visibility directly: prefer that fresh
-        // information over a cached probe result (which may still be a stale ABSENT).
-        if (logWindowVisible) return@withContext true
-
+        // Probe first (short TTL cache): the flag is what the window activity last reported to
+        // THIS process, which stayed true after a window that never stayed on the display and
+        // after the host died - the shortcut that trusted it answered "shown" forever
         when (detectLogWindow(displayId)) {
             LogWindowProbe.VISIBLE -> true
             LogWindowProbe.ABSENT -> false
@@ -1160,9 +1167,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             // A bare display has no window to update: re-launching the activity here would make
             // the hidden window pop back up just because the main list's filter changed. After an
             // app process restart the in-memory flag is false even though the window is still on
-            // the display (the activity that sets it never ran in this process), so probe once
-            // before giving up - otherwise every filter change after a restart was ignored.
-            val probe = if (logWindowVisible) LogWindowProbe.VISIBLE else detectLogWindow(displayId)
+            // the display (the activity that sets it never ran in this process), so the task
+            // list is probed (short TTL cache); the flag is only the fallback for a failed probe
+            val probe = when (val detected = detectLogWindow(displayId)) {
+                LogWindowProbe.UNKNOWN -> if (logWindowVisible) LogWindowProbe.VISIBLE else LogWindowProbe.UNKNOWN
+                else -> detected
+            }
 
             when (probe) {
                 // The probe failed (or its output could not be read). This used to be taken for
@@ -1292,12 +1302,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     override suspend fun capturePreview(): ByteArray? = withContext(ioDispatcher) {
+        // The session the capture started in: a stop()+start() between resolving the display id
+        // and the actual `screencap -d <id>` could otherwise capture whatever display reuses
+        // that id now and hand the frame to this (old) session's preview / MCP caller
+        val epoch = sessionEpoch.get()
+
         // Resolved before the capture lock is taken: detecting that a host vanished finishes the
         // display's log recording, which inserts a database row - that had no business holding
         // the lock every other capture waits on
         val displayId = runningDisplayId() ?: return@withContext null
 
         captureMutex.withLock {
+        if (sessionEpoch.get() != epoch) return@withLock null
+
         val now = SystemClock.elapsedRealtime()
 
         val hostAttempted = now >= hostCaptureBlockedUntil
@@ -1336,6 +1353,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             hostSuspectDead = false
         }
 
+        // The frame belongs to a session that no longer exists: do not hand it out
+        if (sessionEpoch.get() != epoch) return@withLock null
+
         frame
         }
     }
@@ -1347,42 +1367,71 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // minimum and every default call got a blurry stream
         val streamWidth = if (width <= 0) CAPTURE_WIDTH else width.coerceIn(120, MAX_PREVIEW_STREAM_WIDTH)
 
-        // Generation + active counter + marker write and the cleanup rm all happen under
-        // streamMarkerMutex, so an old stream can never delete a newer stream's marker.
-        // Everything after the increment lives inside one try/finally so cancellation between
-        // the increment and the script launch cannot leak the counter.
-        val generation = streamMarkerMutex.withLock {
-            val next = synchronized(streamGenerationLock) { ++streamGeneration }
+        // The active-stream counter, the marker write and the cleanup rm all happen under
+        // streamMarkerMutex, and whoever brings the counter to zero removes the marker (two
+        // overlapping streams can end in either order). Everything after the increment lives
+        // inside one try/finally so cancellation between the increment and the script launch
+        // cannot leak the counter.
+        streamMarkerMutex.withLock {
             activeStreams.incrementAndGet()
-            next
         }
+        // `cat` process once it is running: destroyed in the finally even when a cancellation
+        // discarded the local handle (see the NonCancellable acquisition below)
+        var startedProcess: TerminalProcess? = null
         try {
             // Two short privileged calls instead of one background script: the marker write is
             // synchronous (executeNow) so it has completed before this lock is released, then
             // the long-lived `cat` reader is started. `exec cat` replaces the shell so
             // destroying the process closes the only reader.
-            val process = withContext(ioDispatcher) {
+            // NonCancellable: `execute` is a blocking call, so a cancellation arriving while it
+            // runs is only delivered when withContext returns - and would discard the process
+            // handle that the caller's finally has to destroy. The handle is remembered in
+            // startedProcess and destroyed in the outer finally; the cancellation itself is
+            // re-checked right after the assignment.
+            val process = withContext(NonCancellable + ioDispatcher) {
                 streamMarkerMutex.withLock {
-                    val marked = runCatching {
+                    val marked = try {
                         shizukuTerminal.executeNow(
                             "sh",
                             "-c",
                             "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
                                 "echo $streamWidth > $STREAM_PATH",
                         )
-                    }.isSuccess
+                        true
+                    } catch (cancellation: CancellationException) {
+                        // runCatching turned a cancelled flow into "not marked" and returned
+                        // normally instead of propagating the cancellation
+                        throw cancellation
+                    } catch (throwable: Throwable) {
+                        Timber.w(throwable, "Marking the virtual display stream failed")
+                        false
+                    }
 
                     if (!marked) {
                         null
                     } else {
-                        runCatching {
+                        try {
                             shizukuTerminal.execute("sh", "-c", "exec cat $FIFO_PATH")
-                        }.getOrNull()
+                        } catch (cancellation: CancellationException) {
+                            // the process may already have been started by the canned call: the
+                            // caller's finally destroys it, so the CancellationException has to
+                            // travel instead of becoming null (which leaked a cat holding the
+                            // FIFO read end)
+                            throw cancellation
+                        } catch (throwable: Throwable) {
+                            Timber.w(throwable, "Opening the virtual display FIFO failed")
+                            null
+                        }
                     }
                 }
             }
 
             if (process == null) return@channelFlow
+
+            startedProcess = process
+            // Cancellation that arrived while the blocking call ran was deferred by the
+            // NonCancellable block above; act on it now (the outer finally destroys the process)
+            currentCoroutineContext().ensureActive()
 
             val input = process.output
             val frames = Channel<ByteArray>(Channel.CONFLATED)
@@ -1465,6 +1514,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                         runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
                     }
                 }
+
+                // A process whose handle never reached the inner finally (cancelled between the
+                // blocking start and the assignment - the local handle is dropped on the way
+                // out) still has to be destroyed: otherwise its `cat` keeps the FIFO read end
+                startedProcess?.let { p -> runCatching { p.destroy() } }
             }
         }
     }

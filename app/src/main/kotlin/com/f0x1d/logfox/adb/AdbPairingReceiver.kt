@@ -17,13 +17,25 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Handles the code the user typed into the wireless ADB pairing notification through
- * [RemoteInput]. Never blocks the main thread: [goAsync] keeps the broadcast alive while a
- * single IO coroutine performs the TLS pairing and, if a connect port is known, the connect.
+ * [RemoteInput].
+ *
+ * All it does itself is extract and validate the extras and hand them to [AdbPairingService],
+ * which runs the TLS pairing (and the connect, when the connect port is known) in a foreground
+ * service. The pairing used to run right here behind `goAsync()`, where the broadcast's async
+ * window (~10 s) is shorter than a refused pairing attempt - kadb blocks in the socket and the
+ * coroutine timeout cannot interrupt it - so the system killed the process mid-pairing and the
+ * progress notification stayed forever.
+ *
+ * When the system refuses to start the foreground service (the app is in the background
+ * without the notification-interaction allowlist), the pairing still runs in a local scope as
+ * a fallback, with `goAsync()` only around that fallback.
  */
 class AdbPairingReceiver : BroadcastReceiver() {
 
@@ -45,13 +57,9 @@ class AdbPairingReceiver : BroadcastReceiver() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onReceive(context: Context?, intent: Intent?) {
-        val pendingResult = goAsync()
         val appContext = context?.applicationContext
 
-        if (appContext == null || intent == null) {
-            pendingResult.finish()
-            return
-        }
+        if (appContext == null || intent == null) return
 
         val host = intent.getStringExtra(AdbPairingNotifier.EXTRA_HOST)?.trim().orEmpty()
         val pairingPort = intent.getIntExtra(AdbPairingNotifier.EXTRA_PAIR_PORT, -1)
@@ -67,7 +75,6 @@ class AdbPairingReceiver : BroadcastReceiver() {
                 appContext,
                 appContext.getString(Strings.adb_setup_invalid_port),
             )
-            pendingResult.finish()
             return
         }
 
@@ -76,12 +83,18 @@ class AdbPairingReceiver : BroadcastReceiver() {
                 appContext,
                 appContext.getString(Strings.adb_pairing_invalid_code),
             )
-            pendingResult.finish()
             return
         }
 
         val knownConnectPort = connectPort.takeIf { it in 1..65535 }
+
         AdbPairingNotifier.notifyPairing(appContext, host, pairingPort, knownConnectPort)
+
+        if (AdbPairingService.start(appContext, host, pairingPort, knownConnectPort, code)) return
+
+        // Fallback: the system refused the foreground service, so the broadcast itself has to
+        // stay alive until the pairing finished
+        val pendingResult = goAsync()
 
         scope.launch {
             try {
@@ -112,31 +125,19 @@ class AdbPairingReceiver : BroadcastReceiver() {
                     )
 
                     else -> {
-                        // Right after pairing the wireless-debugging connect service is often
-                        // still starting: a single attempt failed and the notification said
-                        // "paired" while nothing ever connected. Retry a few times, each time
-                        // bounded, instead of giving up on the first refusal.
                         var connected = false
-                        var lastFailure: Throwable? = null
 
                         for (attempt in 0 until CONNECT_ATTEMPTS) {
-                            if (attempt > 0) kotlinx.coroutines.delay(CONNECT_RETRY_DELAY_MS)
+                            if (attempt > 0) delay(CONNECT_RETRY_DELAY_MS)
 
                             val connection = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
                                 controller.connect(host = host, port = knownConnectPort)
                             }
 
-                            if (connection == null) {
-                                lastFailure = IllegalStateException(appContext.getString(Strings.adb_pairing_timeout))
-                                continue
-                            }
-
-                            if (connection.isSuccess) {
+                            if (connection != null && connection.isSuccess) {
                                 connected = true
                                 break
                             }
-
-                            lastFailure = connection.exceptionOrNull()
                         }
 
                         if (connected) {
@@ -145,21 +146,14 @@ class AdbPairingReceiver : BroadcastReceiver() {
                             val entry = EntryPointAccessors.fromApplication(appContext, AdbPairingEntryPoint::class.java)
                             runCatching { entry.setSelectedTerminalTypeUseCase()(TerminalType.Adb) }
                             runCatching { entry.loggingServiceDelegate().restartLogging() }
-
-                            AdbPairingNotifier.notifySuccess(
-                                context = appContext,
-                                host = host,
-                                port = knownConnectPort,
-                                connected = true,
-                            )
-                        } else {
-                            AdbPairingNotifier.notifySuccess(
-                                context = appContext,
-                                host = host,
-                                port = knownConnectPort,
-                                connected = false,
-                            )
                         }
+
+                        AdbPairingNotifier.notifySuccess(
+                            context = appContext,
+                            host = host,
+                            port = knownConnectPort,
+                            connected = connected,
+                        )
                     }
                 }
             } catch (throwable: CancellationException) {
@@ -171,6 +165,7 @@ class AdbPairingReceiver : BroadcastReceiver() {
                 )
             } finally {
                 pendingResult.finish()
+                scope.cancel()
             }
         }
     }

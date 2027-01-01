@@ -271,11 +271,6 @@ object CrashKnowledgeBase {
             "缺少 FOREGROUND_SERVICE 权限、未声明 foregroundServiceType、通知渠道缺失",
             "补齐权限与类型声明，创建通知渠道后再 startForeground",
         ),
-        "SecurityException\$Permission" to exc(
-            "权限被拒绝",
-            "运行时权限未授予",
-            "申请权限并处理拒绝分支",
-        ),
         "TimeoutException" to exc(
             "等待超时",
             "同步等待超过预期时间",
@@ -334,11 +329,6 @@ object CrashKnowledgeBase {
             "内存/链路层问题",
             "结合具体错误类型与堆栈分析",
         ),
-        "InflateException\$Binary" to exc(
-            "二进制布局加载失败",
-            "预编译布局或资源表损坏",
-            "清理构建缓存重新打包",
-        ),
         "ActivityNotFoundException" to exc(
             "未找到可处理的应用",
             "Intent 没有匹配的目标组件",
@@ -387,13 +377,7 @@ object CrashKnowledgeBase {
             "密钥无效、算法不支持、Provider 缺失",
             "核对算法与密钥，捕获后降级处理",
         ),
-        "SecurityException\$Denied" to exc(
-            "被系统拒绝",
-            "系统拒绝该调用",
-            "后台限制、权限缺失、SELinux 拦截",
-            "按官方限制调整调用时机",
-        ),
-        "NullPointerException\$Kotlin" to exc(
+        "KotlinNullPointerException" to exc(
             "Kotlin 空指针",
             "访问了 !! 强制非空的 null 值",
             "!! 断言失败、平台类型未判空",
@@ -495,12 +479,6 @@ object CrashKnowledgeBase {
             "在不存在或已释放的 Display 上创建窗口",
             "虚拟屏已释放、display id 被复用、创建顺序错误",
             "创建窗口前确认 Display 存在并在释放时按序移除窗口",
-        ),
-        "Toast\$BadTokenException" to exc(
-            "Toast 令牌失效",
-            "Toast 使用了已销毁的窗口令牌",
-            "后台/应用退出后仍尝试弹 Toast（Android 11+ 限制）",
-            "后台环境不要直接弹 Toast，改用通知或前台服务",
         ),
     )
 
@@ -640,8 +618,13 @@ object CrashKnowledgeBase {
     fun moduleFor(frame: String?): String? {
         if (frame.isNullOrEmpty()) return null
 
-        for ((prefix, label) in modulePrefixes) {
-            if (frame.startsWith(prefix)) return label
+        for ((rawPrefix, label) in modulePrefixes) {
+            // Segment boundary, not a bare startsWith: "com.tencent.mm" matched Tencent's
+            // com.tencent.mmkv.MMKV as WeChat, "org.json" matched org.jsonl helpers, and so on
+            val prefix = rawPrefix.trimEnd('.')
+
+            if (frame == prefix) return label
+            if (frame.length > prefix.length && frame.startsWith(prefix) && frame[prefix.length] == '.') return label
         }
 
         return null

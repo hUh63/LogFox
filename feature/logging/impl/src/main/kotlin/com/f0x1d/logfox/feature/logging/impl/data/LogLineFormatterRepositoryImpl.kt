@@ -73,6 +73,7 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
             values = getShowLogValues(),
             formatDate = formatDate,
             formatTime = formatTime,
+            includeLevel = true,
         )
 
     override fun formatOriginalSequence(lines: Sequence<LogLine>): Sequence<String> =
@@ -86,7 +87,12 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
         val values = getShowLogValues()
 
         return lines.map { line ->
-            line.formatOriginal(values = values, formatDate = formatDate, formatTime = formatTime)
+            line.formatOriginal(
+                values = values,
+                formatDate = formatDate,
+                formatTime = formatTime,
+                includeLevel = true,
+            )
         }
     }
 
@@ -94,7 +100,12 @@ internal class LogLineFormatterRepositoryImpl @Inject constructor(
         val values = getShowLogValues()
 
         return lines.map { line ->
-            line.formatOriginal(values = values, formatDate = formatDate, formatTime = formatTime)
+            line.formatOriginal(
+                values = values,
+                formatDate = formatDate,
+                formatTime = formatTime,
+                includeLevel = true,
+            )
         }
     }
 

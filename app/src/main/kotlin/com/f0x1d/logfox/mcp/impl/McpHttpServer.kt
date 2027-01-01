@@ -1247,6 +1247,38 @@ internal class McpHttpServer(
     }
 
     /**
+     * UTF-8 length of [text] - what the socket actually writes - instead of `length * 2`.
+     *
+     * One CJK character is 1 UTF-16 unit but 3 UTF-8 bytes, so the old estimate let a session
+     * queue up to ~1.5x its byte budget when the responses carried Chinese text (log lines,
+     * diagnosis reports). Four-byte characters (surrogate pairs) count as 4.
+     */
+    private fun utf8Length(text: String): Int {
+        var bytes = 0
+        var index = 0
+        val length = text.length
+
+        while (index < length) {
+            val unit = text[index]
+
+            when {
+                unit.code < 0x80 -> bytes += 1
+                unit.code < 0x800 -> bytes += 2
+                Character.isHighSurrogate(unit) && index + 1 < length &&
+                    Character.isLowSurrogate(text[index + 1]) -> {
+                    bytes += 4
+                    index++
+                }
+                else -> bytes += 3
+            }
+
+            index++
+        }
+
+        return bytes
+    }
+
+    /**
      * Queues one JSON-RPC response for the session's SSE writer.
      *
      * The payload is serialised here (once) so its size is known: the session queue is bounded
@@ -1261,7 +1293,7 @@ internal class McpHttpServer(
         if (session.channel.isClosedForSend) return
 
         val payload = gson.toJson(response)
-        val cost = payload.length * 2
+        val cost = utf8Length(payload)
 
         if (!session.reserve(cost)) {
             sessionQueueRejects.incrementAndGet()
@@ -1278,7 +1310,7 @@ internal class McpHttpServer(
                     "Session queue over budget: a response of $cost bytes was refused",
                 ),
             )
-            val refusalCost = refusal.length * 2
+            val refusalCost = utf8Length(refusal)
 
             if (session.reserve(refusalCost)) {
                 var queued = false
@@ -1374,7 +1406,7 @@ internal class McpHttpServer(
                     watchdog.progress()
                 } else {
                     // The queue's byte budget is released as soon as the response left it
-                    session.release(response.length * 2)
+                    session.release(utf8Length(response))
 
                     writeEventText(writer, EVENT_MESSAGE, response)
                     writer.flush()
@@ -1384,7 +1416,7 @@ internal class McpHttpServer(
         } catch (throwable: Throwable) {
             if (throwable is CancellationException) throw throwable
 
-            Timber.d("[MCP] SSE closed for ${session.id}: ${throwable.message}")
+            Timber.d("[MCP] SSE closed for %s: %s", session.id, throwable.message)
         } finally {
             watchdog.stop()
 
@@ -1395,7 +1427,7 @@ internal class McpHttpServer(
             sessionTokens.remove(session.messageToken)
             session.channel.close()
 
-            Timber.d("[MCP] SSE closed for ${session.id}")
+            Timber.d("[MCP] SSE closed for %s", session.id)
         }
     }
 
@@ -3015,7 +3047,7 @@ internal class McpHttpServer(
         } catch (throwable: Throwable) {
             if (throwable is CancellationException) throw throwable
 
-            Timber.d("[MCP] /logs stream closed: ${throwable.message}")
+            Timber.d("[MCP] /logs stream closed: %s", throwable.message)
         } finally {
             // Keep the watchdog alive during the final flush: stopping it first let a client
             // that stopped reading block flush() forever while still occupying a stream slot.

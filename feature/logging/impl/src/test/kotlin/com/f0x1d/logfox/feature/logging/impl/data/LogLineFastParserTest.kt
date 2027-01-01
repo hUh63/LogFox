@@ -62,6 +62,25 @@ class LogLineFastParserTest {
     }
 
     @Test
+    fun `blank tag is a record with an empty tag`() {
+        val parsed = LogLineFastParser.parse("1701850000.1 1 1 1 I : handleDns: command = *filter")
+
+        requireNotNull(parsed)
+
+        assertEquals("", parsed.tag)
+        assertEquals("handleDns: command = *filter", parsed.content)
+
+        val padded = LogLineFastParser.parse("1701850000.1 1 1 1 I        : message")
+
+        requireNotNull(padded)
+
+        assertEquals("", padded.tag)
+        assertEquals("message", padded.content)
+
+        assertNull(LogLineFastParser.parse("1701850000.1 1 1 1 I no colon here"))
+    }
+
+    @Test
     fun `named uid is parsed`() {
         val parsed = LogLineFastParser.parse("1701850000.1 u0_a123 1000 1000 D ActivityManager: x")
 

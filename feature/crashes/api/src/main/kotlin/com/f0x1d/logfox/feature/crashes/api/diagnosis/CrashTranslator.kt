@@ -42,9 +42,16 @@ object CrashTranslator {
         return simple.length in 1..3 && simple.all { it.isLowerCase() || it.isDigit() }
     }
 
+    /** 平台/官方库帧：这些帧的行号说明不了应用自己的代码位置。 */
+    private val systemFrameRegex = Regex(
+        """^at\s+(?:java\.|android\.|androidx\.|com\.android\.|com\.google\.|kotlin\.|kotlinx\.|dalvik\.)""",
+    )
+
     /** 该帧是否带真实源码行号（排除混淆帧与无行号的系统帧）。 */
     fun hasSourceLine(frame: String): Boolean =
-        !isObfuscatedFrame(frame) && sourceLineRegex.containsMatchIn(frame)
+        !isObfuscatedFrame(frame) &&
+            !systemFrameRegex.containsMatchIn(frame.trim()) &&
+            sourceLineRegex.containsMatchIn(frame)
 
     private const val MAX_MESSAGE_CHARS = 300
     private const val MAX_CAUSE_CHARS = 220
@@ -175,7 +182,9 @@ object CrashTranslator {
 
                 val system = className.startsWith("java.") ||
                     className.startsWith("android.") ||
+                    className.startsWith("androidx.") ||
                     className.startsWith("com.android.") ||
+                    className.startsWith("com.google.") ||
                     className.startsWith("kotlin.") ||
                     className.startsWith("kotlinx.") ||
                     className.startsWith("dalvik.")

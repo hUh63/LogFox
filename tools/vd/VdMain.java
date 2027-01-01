@@ -1253,7 +1253,17 @@ public class VdMain {
                                 lastStreamPushAt = now;
                             }
                         }
-                        Thread.sleep(5);
+                        // Sleep until the next heartbeat is due instead of a fixed 5 ms: on a
+                        // static screen this loop used to spin ~200 times per second (each round
+                        // taking FIFO_LOCK and checking the stalled flags) just to wait for the
+                        // 700 ms heartbeat. With no reader attached keep the short interval so
+                        // a just-opened FIFO is noticed quickly.
+                        if (fifoOut == null) {
+                            Thread.sleep(15);
+                        } else {
+                            long untilHeartbeat = STREAM_HEARTBEAT_MS - (now - lastStreamPushAt);
+                            Thread.sleep(Math.max(15L, Math.min(untilHeartbeat, STREAM_HEARTBEAT_MS)));
+                        }
                     }
                 } finally {
                     if (img != null) img.close();

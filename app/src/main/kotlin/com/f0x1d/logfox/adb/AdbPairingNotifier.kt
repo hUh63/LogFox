@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.adb
 
+import android.app.Notification
 import android.content.Context
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
@@ -125,12 +126,29 @@ object AdbPairingNotifier {
         pairingPort: Int,
         connectPort: Int? = null,
     ) {
+        context.doIfNotificationsAllowed {
+            notify(NOTIFICATION_ID, pairingNotification(context, host, pairingPort, connectPort))
+        }
+    }
+
+    /**
+     * The in-progress notification itself: also the foreground-service notification of
+     * [AdbPairingService], which must hand it to `startForeground` directly (the
+     * `doIfNotificationsAllowed` wrapper would skip the call when the user denied the
+     * notification permission, and a foreground service without a notification is killed).
+     */
+    fun pairingNotification(
+        context: Context,
+        host: String,
+        pairingPort: Int,
+        connectPort: Int? = null,
+    ): Notification {
         val address = "$host:$pairingPort"
         val title = context.getString(Strings.adb_pairing_pairing_title)
         val text = context.getString(Strings.adb_pairing_pairing_text, address)
         val openSetup = openSetupPendingIntent(context, host, pairingPort, connectPort)
 
-        val notification = NotificationCompat.Builder(context, ADB_PAIRING_CHANNEL_ID)
+        return NotificationCompat.Builder(context, ADB_PAIRING_CHANNEL_ID)
             .setSmallIcon(Icons.ic_logfox)
             .setContentTitle(title)
             .setContentText(text)
@@ -143,8 +161,6 @@ object AdbPairingNotifier {
             .setProgress(0, 0, true)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .build()
-
-        context.doIfNotificationsAllowed { notify(NOTIFICATION_ID, notification) }
     }
 
     /** Replaces the pairing notification with an auto-cancelling result notification. */

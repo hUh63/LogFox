@@ -17,6 +17,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.GetQueryFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetSearchModeFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.GetShowLogValuesFlowUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.UpdateSelectedLogLinesUseCase
+import com.f0x1d.logfox.feature.logging.api.export.ExportLogsMeta
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
 import com.f0x1d.logfox.feature.logging.api.model.LogsSnapshot
@@ -355,14 +356,33 @@ internal class LogsEffectHandler @Inject constructor(
         val file = File(directory, "$SHARE_FILE_PREFIX-$timestamp.txt")
 
         file.bufferedWriter().use { writer ->
+            // Same archival layout as "Export logs" (TXT): a `#`-prefixed meta block plus the
+            // original logcat lines. The shared file used to be the on-screen display text
+            // (tag: message only - every ShowLogValues default is off - and the level was not
+            // part of that format at all), so a log handed to someone else carried neither
+            // timestamps nor severity. The raw line keeps epoch-ms, uid, pid, tid, level, tag
+            // and the message, whatever the display settings say.
+            val header = ExportLogsMeta.lines(
+                generated = ExportLogsMeta.formatGenerated(System.currentTimeMillis()),
+                lineCount = lines.size,
+                includeDeviceInfo = false,
+                deviceInfo = emptyList(),
+            )
+
+            header.forEach { row ->
+                writer.write(row)
+                writer.write("\n")
+            }
+
+            writer.write(ExportLogsMeta.BLOCK_END)
+            writer.write("\n")
+
             var first = true
 
-            // One formatted line at a time: the list variant kept every string of the whole
-            // selection alive while the file was being written
-            formatLogLineUseCase.formatSequence(lines.asSequence()).forEach { line ->
+            for (line in lines) {
                 if (!first) writer.write("\n")
 
-                writer.write(line)
+                writer.write(line.originalContent)
                 first = false
             }
         }

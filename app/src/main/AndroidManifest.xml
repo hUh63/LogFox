@@ -261,6 +261,19 @@
             android:name=".adb.AdbPairingReceiver"
             android:exported="false" />
 
+        <!-- Runs the pairing/connect typed into that notification: a broadcast receiver's async
+             window (~10 s) is shorter than a blocking kadb pairing attempt and the system killed
+             the process mid-pairing. -->
+        <service
+            android:name=".adb.AdbPairingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="finishes a wireless ADB pairing started from the notification" />
+        </service>
+
         <receiver android:name=".receiver.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>

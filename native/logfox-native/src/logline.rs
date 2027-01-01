@@ -278,10 +278,11 @@ pub fn parse_line(original: &[u16]) -> Option<ParsedLine> {
 
     let colon = line[index..].iter().position(|unit| *unit == b':' as u16)? + index;
 
-    // `(.+?)` needs at least one character before the colon
-    if colon <= index {
-        return None;
-    }
+    // A blank tag (`I : message`) is a real record: logcat prints it for a raw
+    // `__android_log_write` without a tag (an iptables dump, for example). The Kotlin fallback
+    // already accepted it through the padding space and trimmed the tag to ""; rejecting it
+    // here made those lines land in the continuation text of the previous record instead.
+    // Anything without a colon at all was already rejected by the `?` above.
 
     // logcat pads the tag to 8 characters ("Tag     : ..."), and the regex path trims it
     let mut tag_len = colon - index;
@@ -585,6 +586,27 @@ mod tests {
 
         assert_eq!(slice(padded, parse(padded).unwrap().tag), "Tag");
         assert_eq!(slice(padded, parse(padded).unwrap().content), "message");
+    }
+
+    #[test]
+    fn blank_tag_is_a_record_with_an_empty_tag() {
+        // logcat prints `I : message` for a raw __android_log_write with an empty tag (the
+        // iptables dump in a real device log, for instance): it is a record, not continuation
+        let line = "1701850000.1 1 1 1 I : handleDnsAndIcmpPrioByMark: command = *filter";
+        let parsed = parse(line).expect("parses");
+
+        assert_eq!(slice(line, parsed.tag), "");
+        assert_eq!(slice(line, parsed.content), "handleDnsAndIcmpPrioByMark: command = *filter");
+
+        // padded empty tag ("I        : message"): the padding is trimmed away as well
+        let padded = "1701850000.1 1 1 1 I        : message";
+        let parsed = parse(padded).expect("parses");
+
+        assert_eq!(slice(padded, parsed.tag), "");
+        assert_eq!(slice(padded, parsed.content), "message");
+
+        // without a colon there is no tag/content split at all
+        assert!(parse("1701850000.1 1 1 1 I no colon here").is_none());
     }
 
     #[test]

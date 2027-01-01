@@ -30,16 +30,32 @@ object CrashSymptomRules {
     private val missingTableRegex = Regex("""no such (?:table|column):?\s*([^\s,;)]+)""", RegexOption.IGNORE_CASE)
     private val constraintRegex = Regex("""constraint failed:\s*([^\s,;)]+(?:\.[^\s,;)]+)?)""", RegexOption.IGNORE_CASE)
     private val serviceNameRegex = Regex("""Unable to bind to service\s+([^\s@{]+)""")
-    private val rpcCodeRegex = Regex("""\[(\d{1,6})]\s*:?\s*(.*)""")
+    // `[\s\S]*` (not `.*`) so a multi-line message keeps everything after the code; anchored
+    // on the first `[` so an unrelated `[2]` earlier in the message cannot be taken for the
+    // code, and up to 12 digits because real business codes are not limited to six
+    private val rpcCodeRegex = Regex("""^\s*\[(\d{1,12})]\s*:?\s*([\s\S]*)""")
     private val parcelSizeRegex = Regex("""data parcel size\s+(\d+)\s+bytes""", RegexOption.IGNORE_CASE)
     private val permissionRegex = Regex("""(?:requires|does not have|needs)\s+(android\.permission\.[A-Z0-9_]+)""")
     private val missingClassRegex = Regex("""Didn't find class\s+\"?([^\s\"]+)\"?(\s+on path:.*)?""")
     private val missingSoRegex = Regex("""(?:No implementation found for|dlopen failed:)\s*(?:library\s+\"?([^\s\"]+)\"?|(.+))""")
+    // ART words the NPE for a method call as "Attempt to invoke ... method '...'", but for a
+    // field it says "Attempt to read from field '...'" / "Attempt to write to field '...'" -
+    // the old pattern only knew the method wording and the second group never matched anything
     private val npeTargetRegex = Regex(
-        """Attempt to invoke (?:virtual |interface |static )?(?:method|field)\s+(?:'([^']+)'|([\w$<>]+)\s+)""",
+        """Attempt to (?:invoke [a-z ]*?method|read from field|write to field)\s+'([^']+)'""",
     )
-    private val indexRegex = Regex("""(?:index[ =]+(-?\d+).*?(?:length|size)[ =]+(\d+))|(?:length[ =]+(\d+);\s*index[ =]+(-?\d+))""")
-    private val badWindowRegex = Regex("""Unable to add window[^.]*\.?([^']*)(?:'([^']+)')?""")
+
+    // Kotlin's own non-null check (1.4+ throws java.lang.NullPointerException with this text):
+    // names the method and the parameter instead of a field
+    private val kotlinNpeRegex = Regex(
+        """Parameter specified as non-null is null: method ([\w.$]+), parameter (\w+)""",
+    )
+
+    // Java's three wordings: "Index: 5, Size: 3", "Invalid index 3, size is 3", "length=5; index=-1"
+    private val indexRegex = Regex(
+        """(?:index[ :=]+(-?\d+).*?(?:length|size)(?:\s+is)?[ =:]+(\d+))|(?:length[ =]+(\d+);\s*index[ =]+(-?\d+))""",
+        RegexOption.IGNORE_CASE,
+    )
     private val activityComponentRegex = Regex("""Unable to (?:start|create|bind to) (?:activity|service|receiver)?\s*\{?[^}]*?([\w.]+/[\w.$]+)""")
     private val frameClassRegex = Regex("""^at\s+([\p{L}\p{N}_$.]+)""")
 
@@ -66,7 +82,7 @@ object CrashSymptomRules {
         // leaks. The message itself says what is full ("<1% of heap free", "until OOM") and the
         // stack says where the last allocation happened: a view inflater for a list row means a
         // collection/cache grew without a bound, not an oversized image.
-        if (lowerHeadline.endsWith("outofmemoryerror") || lowerHeadline.contains("outofmemoryerror") ||
+        if (lowerHeadline.contains("outofmemoryerror") ||
             (lowerAll.contains("failed to allocate") && lowerAll.contains("until oom"))
         ) {
             val allocationFailure = lowerMessage.contains("failed to allocate") ||
@@ -77,6 +93,19 @@ object CrashSymptomRules {
             val collectionPath = lowerAll.contains("arraylist") || lowerAll.contains("linkedhashmap") ||
                 lowerAll.contains("hashmap") || lowerAll.contains("copyof") ||
                 lowerAll.contains("arraydeque")
+            // OutOfMemoryError is not only the Java heap: a thread slot, a file descriptor, a
+            // CursorWindow or a large native allocation can be the resource that ran out, and
+            // the message says which one (this used to live in a second, unreachable OOM rule)
+            val nativeResource = when {
+                lowerMessage.contains("unable to create new native thread") ||
+                    lowerMessage.contains("pthread_create") ->
+                    "线程创建失败（每个线程约 1MB 栈 + 内核资源）"
+                lowerMessage.contains("cursorwindow") -> "CursorWindow 分配失败（一次读出过大的结果集）"
+                lowerMessage.contains("file descriptor") || lowerMessage.contains("too many open files") ->
+                    "文件描述符耗尽（句柄未关闭）"
+                lowerMessage.contains("bitmap") -> "Bitmap / 图形缓冲的大块分配失败"
+                else -> null
+            }
             val oomTitle = if (allocationFailure) "内存耗尽（堆已满，分配失败）" else "内存溢出（OutOfMemoryError）"
             val oomRoot = buildString {
                 append("进程申请内存时堆已占满")
@@ -85,6 +114,8 @@ object CrashSymptomRules {
                 }
                 append("。")
                 when {
+                    nativeResource != null -> append("本次具体是「").append(nativeResource)
+                        .append("」：Java 堆未耗尽时也可能因为线程数、文件描述符或 native 分配上限而抛 OOM。")
                     inflatePath -> append("堆栈落在视图构建/列表布局阶段（LayoutInflater / RecyclerView / TextView），通常是某个列表、缓冲或缓存没有上限地累积，" +
                         "给新行 inflate 时连几百字节都申请不到，而不是单张大图。")
                     collectionPath -> append("堆栈里有集合扩容（Arrays.copyOf / ArrayList / HashMap 等），多为某个集合或缓存只增不减。")
@@ -227,9 +258,10 @@ object CrashSymptomRules {
         }
 
         // ── 6. RPC 业务异常（如 RpcException） ─────────────────────────────────
-        if (headline.endsWith("RpcException") || headline.endsWith("RPCException") ||
-            headline.contains("RpcException")
-        ) {
+        // The class name has to END with RpcException: `contains` also matched a class such as
+        // `NotRpcExceptionImpl`, and the two endsWith branches it used to be OR-ed with were
+        // always implied by the contains
+        if (headline.endsWith("RpcException") || headline.endsWith("RPCException")) {
             val rpc = rpcCodeRegex.find(message)
             val code = rpc?.groupValues?.get(1)
             val detail = rpc?.groupValues?.get(2)?.trim().orEmpty().ifEmpty { message }
@@ -250,7 +282,10 @@ object CrashSymptomRules {
         }
 
         // ── 7. Activity / Service / Receiver / Application 启动失败 ────────────
-        if (lowerMessage.contains("unable to start activity") || lowerMessage.contains("unable to create activity")) {
+        if (lowerMessage.contains("unable to start activity") ||
+            lowerMessage.contains("unable to create activity") ||
+            lowerMessage.contains("unable to instantiate activity")
+        ) {
             val component = activityComponentRegex.find(message)?.groupValues?.get(1)
             return CrashSymptom(
                 title = "Activity 启动失败（启动阶段抛出异常）",
@@ -266,7 +301,10 @@ object CrashSymptomRules {
                 ),
             )
         }
-        if (lowerMessage.contains("unable to create service") || lowerMessage.contains("unable to start service")) {
+        if (lowerMessage.contains("unable to create service") ||
+            lowerMessage.contains("unable to start service") ||
+            lowerMessage.contains("unable to instantiate service")
+        ) {
             val component = activityComponentRegex.find(message)?.groupValues?.get(1)
             return CrashSymptom(
                 title = "Service 创建/启动失败",
@@ -282,7 +320,9 @@ object CrashSymptomRules {
                 ),
             )
         }
-        if (lowerMessage.contains("unable to start receiver")) {
+        if (lowerMessage.contains("unable to start receiver") ||
+            lowerMessage.contains("unable to instantiate receiver")
+        ) {
             val component = activityComponentRegex.find(message)?.groupValues?.get(1)
             return CrashSymptom(
                 title = "广播接收器处理失败（onReceive 抛出异常）",
@@ -352,11 +392,18 @@ object CrashSymptomRules {
         }
 
         // ── 10. 窗口令牌 / 弹窗失败 ─────────────────────────────────────────────
-        if (lowerAll.contains("unable to add window") || lowerAll.contains("badtoken") ||
-            lowerAll.contains("is your activity running") || lowerAll.contains("token null is not valid") ||
-            lowerAll.contains("windowmanager")
+        // The condition used to end with a bare `lowerAll.contains("windowmanager")`, and
+        // `lowerAll` includes every stack frame: `android.view.WindowManagerGlobal` /
+        // `WindowManagerImpl` are in the stack of almost every dialog, toast or popup crash, so
+        // any unrelated NPE/IndexOutOfBounds with such a frame - and every WindowLeaked - was
+        // diagnosed as "invalid window token" and masked rules 16/17/18 and all of Extra.
+        // WindowLeaked itself is handled by the dedicated rule in CrashSymptomRulesExtra.
+        if (lowerHeadline.contains("badtoken") ||
+            lowerMessage.contains("unable to add window") ||
+            lowerMessage.contains("is not valid; is your activity running") ||
+            lowerMessage.contains("token null is not valid")
         ) {
-            val detail = badWindowRegex.find(message)?.value ?: message
+            val detail = message.take(200)
             return CrashSymptom(
                 title = "窗口令牌失效（弹窗/悬浮窗无法显示）",
                 confidenceBoost = 36,
@@ -366,9 +413,9 @@ object CrashSymptomRules {
                 module = moduleOfFrame(topFrame) ?: "UI / 弹窗代码",
                 evidence = buildEvidence("系统消息", detail.take(180), topFrame),
                 steps = listOf(
-                    "弹窗前检查 Activity 的 isFinishing / isDestroyed / isDestroyed，并使用 Activity Context",
+                    "弹窗前检查 Activity 的 isFinishing / isDestroyed / isChangingConfigurations，并使用 Activity Context",
                     "避免在后台或页面销毁后的回调里展示 Dialog/Toast",
-                    "悬浮窗使用 TYPE_APPLICATION_OVERLAY（Android 8+）并在 else 分支动态检查权限",
+                    "悬浮窗使用 TYPE_APPLICATION_OVERLAY（Android 8+），并在 show 之前用 Settings.canDrawOverlays(context) 动态检查权限",
                 ),
             )
         }
@@ -396,7 +443,12 @@ object CrashSymptomRules {
         }
 
         // ── 12. 权限拒绝 ────────────────────────────────────────────────────────
+        // Android 14's foreground-service message ("Starting FGS with type ... requires
+        // permissions: ...") also says "requires permission": without the exclusion this
+        // generic rule swallowed it before the dedicated rule in CrashSymptomRulesExtra could
+        // explain the FGS type/permission requirement
         if (lowerHeadline.contains("securityexception") &&
+            !lowerAll.contains("starting fgs") &&
             (lowerAll.contains("permission denial") || lowerAll.contains("does not have") ||
                 lowerAll.contains("requires android.permission") || lowerAll.contains("requires permission"))
         ) {
@@ -483,12 +535,17 @@ object CrashSymptomRules {
         }
 
         // ── 16. 空指针：提取出具体的调用点 ──────────────────────────────────────
-        if (headline.endsWith("NullPointerException") || headline.endsWith("NullPointerException\$Kotlin")) {
+        // `NullPointerException$Kotlin` is not a class that exists in ART: Kotlin <= 1.3 threw
+        // kotlin.KotlinNullPointerException and 1.4+ throws java.lang.NullPointerException with
+        // the "Parameter specified as non-null" message
+        if (headline.endsWith("NullPointerException") || headline.endsWith("KotlinNullPointerException")) {
             val target = npeTargetRegex.find(message)?.let {
-                it.groupValues[1].ifEmpty { it.groupValues[2] }
+                it.groupValues[1]
+            } ?: kotlinNpeRegex.find(message)?.let {
+                it.groupValues[1] + "#" + it.groupValues[2]
             }
             if (target != null) {
-                val kt = headline.contains("Kotlin")
+                val kt = headline.contains("Kotlin") || message.contains("Parameter specified as non-null")
                 return CrashSymptom(
                     title = if (kt) "空指针异常（Kotlin 非空断言失败）" else "空指针异常（访问了 null 对象）",
                     confidenceBoost = 34,
@@ -554,15 +611,16 @@ object CrashSymptomRules {
         return CrashSymptomRulesExtra.match(event)
     }
 
-    /** 第一帧「应用/业务」代码：跳过 java./android./com.android./kotlin./kotlinx. 系统帧。 */
+    /** 第一帧「应用/业务」代码：跳过 java./android./androidx./com.android./com.google./kotlin. 等系统与库帧。 */
     private fun relevantFrame(event: ParsedCrashEvent): String? {
         for (frame in event.frames) {
             val trimmed = frame.trim()
             if (!trimmed.startsWith("at ")) continue
             val body = trimmed.removePrefix("at ").trimStart()
-            if (body.startsWith("java.") || body.startsWith("android.") ||
-                body.startsWith("com.android.") || body.startsWith("kotlin.") ||
-                body.startsWith("kotlinx.") || body.startsWith("dalvik.")
+            if (body.startsWith("java.") || body.startsWith("android.") || body.startsWith("androidx.") ||
+                body.startsWith("com.android.") || body.startsWith("com.google.") ||
+                body.startsWith("kotlin.") || body.startsWith("kotlinx.") ||
+                body.startsWith("dalvik.")
             ) {
                 continue
             }

@@ -13,6 +13,7 @@ object CrashSymptomRulesExtra {
     private val missingResRegex = Regex("""Resource ID #0x[0-9a-fA-F]+""")
     private val componentRegex = Regex("""(?:Unable to find explicit activity class|Activity class)\s*\{?([\w.]+/[\w.$]+)""")
     private val badTokenRegex = Regex("""android\.view\.WindowManager\${'$'}BadTokenException:\s*(.*)""")
+    private val windowLeakRegex = Regex("""has leaked window\s+(\S+)""")
     private val castRegex = Regex("""(?:class\s+)?([\w.$]+)\s+cannot be cast to\s+(?:class\s+)?([\w.$]+)""")
     private val inflateRegex = Regex("""Binary XML file line #(\d+)""")
     private val errnoRegex = Regex("""(EACCES|ENOSPC|EROFS|EPERM)""")
@@ -29,10 +30,13 @@ object CrashSymptomRulesExtra {
         val frameEvidence = if (top.isEmpty()) "" else "关键帧：${top.take(160)}"
 
         // 19. SELinux 策略拒绝
-        if (all.contains("avc: denied") || all.contains("avc:  denied") || event.contextLog.contains("avc: denied")) {
+        // Only the crash's own text: `contextLog` is the whole pasted log (up to 128k), so an
+        // `avc: denied` line printed by any other process in the attached logcat made this
+        // first Extra rule swallow every crash and answer "SELinux" for a Fragment transaction.
+        if (all.contains("avc: denied") || all.contains("avc:  denied")) {
             return CrashSymptom(
                 title = "SELinux 策略拒绝（avc denied）",
-                severity = 4,
+                severity = 3,
                 confidenceBoost = 30,
                 rootCause = "内核 SELinux 拒绝了该次访问（avc: denied { … } for … scontext=u:r:<域>），" +
                     "常见于厂商 ROM 收紧策略、三方 so 落在错误的域，或 root 工具改了文件标签。",
@@ -63,7 +67,12 @@ object CrashSymptomRulesExtra {
         }
 
         // 21. 明文 HTTP 被拦
-        if (msg.contains("cleartext http traffic") || causes.contains("cleartext http traffic")) {
+        // OkHttp words it as `CLEARTEXT communication to host not permitted by network security
+        // policy`, which does not contain "cleartext http traffic"
+        if (msg.contains("cleartext http traffic") || causes.contains("cleartext http traffic") ||
+            msg.contains("cleartext communication") || msg.contains("not permitted by network security policy") ||
+            causes.contains("cleartext communication")
+        ) {
             return CrashSymptom(
                 title = "明文 HTTP 被系统拦截（Cleartext not permitted）",
                 severity = 3,
@@ -102,7 +111,7 @@ object CrashSymptomRulesExtra {
         if (head.contains("stackoverflowerror")) {
             return CrashSymptom(
                 title = "栈溢出（StackOverflowError）",
-                severity = 4,
+                severity = 3,
                 confidenceBoost = 40,
                 rootCause = "调用链无限递归或过深（常见：布局嵌套/自定义 View 的 onMeasure 互相调用、equals/hashCode 循环、" +
                     "JSON 序列化循环引用），单线程栈耗尽。",
@@ -116,47 +125,8 @@ object CrashSymptomRulesExtra {
             )
         }
 
-        // 24. OOM（非堆耗尽类：Bitmap / 线程 / 文件描述符）
-        if (head.contains("outofmemoryerror")) {
-            val specific = when {
-                msg.contains("unable to create new native thread") -> "线程创建失败（每个线程占 1MB 栈 + 内核资源）"
-                msg.contains("failed to allocate") || msg.contains("bitmap") -> "大块 native 分配失败（Bitmap / 图形缓冲）"
-                msg.contains("cursorwindow") -> "CursorWindow 分配失败（一次读出过大的结果集）"
-                msg.contains("pthread_create") || msg.contains("fd") || msg.contains("file descriptor") -> "文件描述符/线程句柄耗尽"
-                else -> "内存分配失败"
-            }
-            return CrashSymptom(
-                title = "内存不足（OutOfMemoryError - $specific）",
-                severity = 5,
-                confidenceBoost = 38,
-                rootCause = "本次 OOM 是「$specific」：Java 堆未耗尽时也可能因为 native 分配、线程数或 fd 上限而抛 OOM。",
-                module = "内存 / 资源上限",
-                evidence = frameEvidence,
-                steps = listOf(
-                    "按信息里的具体资源方向排查：Bitmap 采样解码、线程池上限、Cursor 分页、fd 是否泄漏",
-                    "用 Android Studio Profiler 看 Java heap 与 native heap 谁在涨",
-                    "大对象流式处理（缓冲区复用、分块读），避免一次性分配",
-                ),
-            )
-        }
-
-        // 25. Binder 事务过大
-        if (head.contains("transactiontoolarge") || all.contains("transactiontoo large")) {
-            return CrashSymptom(
-                title = "Binder 事务过大（TransactionTooLargeException）",
-                severity = 3,
-                confidenceBoost = 40,
-                rootCause = "一次 Binder 调用传输的数据超过 1MB 左右的上限：典型是把大 Bitmap/长字符串/大 Bundle 塞进 Intent、" +
-                    "SavedState 或系统服务调用。",
-                module = "Binder / Intent 参数",
-                evidence = frameEvidence,
-                steps = listOf(
-                    "把大对象改为存文件/数据库后传 URI 或 id",
-                    "onSaveInstanceState 只保存轻量 id，不保存大段文本",
-                    "跨进程调用分批传或改走 ContentProvider/文件描述符",
-                ),
-            )
-        }
+        // 24/25. OOM 与 Binder 事务过大已由核心规则 0 与 8 处理：这里的版本永远排不到
+        // （核心规则的 headline 条件先命中），保留只会误导后续维护
 
         // 26. 资源找不到
         if (head.contains("resources${'$'}notfoundexception")) {
@@ -219,11 +189,12 @@ object CrashSymptomRulesExtra {
             )
         }
 
-        // 29. 窗口泄漏 / 无效令牌
-        if (head.contains("windowleaked") || head.contains("badtoken") ||
-            msg.contains("window leak") || msg.contains("has leaked window")
-        ) {
-            val tokenDetail = badTokenRegex.find(event.raw)?.groupValues?.getOrNull(1)?.take(120)
+        // 29. 窗口泄漏（BadToken 已由核心规则 10 处理）
+        if (head.contains("windowleaked") || msg.contains("window leak") || msg.contains("has leaked window")) {
+            // message + root cause, not the whole raw text: the regex used to run over up to 128k
+            val leakText = event.message + "\n" + event.rootCause
+            val tokenDetail = windowLeakRegex.find(leakText)?.groupValues?.getOrNull(1)?.take(120)
+                ?: badTokenRegex.find(leakText)?.groupValues?.getOrNull(1)?.take(120)
             return CrashSymptom(
                 title = "窗口泄漏 / 无效窗口令牌（WindowLeaked / BadToken）",
                 severity = 3,
@@ -241,8 +212,12 @@ object CrashSymptomRulesExtra {
         }
 
         // 30. Parcelable/序列化反序列化失败
+        // A ClassNotFoundException headline never reaches this rule (core rule 15 answers it
+        // first); the real crash is a RuntimeException whose message wraps
+        // `BadParcelableException: ClassNotFoundException when unmarshalling: ...`
         if (head.contains("badparcelableexception") || head.contains("parcelableexception") ||
-            (head.contains("classnotfoundexception") && all.contains("parcel"))
+            all.contains("badparcelableexception") ||
+            all.contains("classnotfoundexception when unmarshalling")
         ) {
             return CrashSymptom(
                 title = "Parcelable / Bundle 反序列化失败（BadParcelableException）",
@@ -359,7 +334,10 @@ object CrashSymptomRulesExtra {
         }
 
         // 36. 数字格式/JSON 解析
+        // Gson's bad payload is a JsonSyntaxException (or MalformedJsonException /
+        // JsonParseException): none of them contains the substring "jsonexception"
         if (head.contains("numberformatexception") || head.contains("jsonexception") ||
+            head.contains("jsonsyntaxexception") || head.contains("jsonparseexception") ||
             head.contains("malformedjson")
         ) {
             return CrashSymptom(
@@ -379,7 +357,8 @@ object CrashSymptomRulesExtra {
 
         // 37. 布局膨胀失败
         if (head.contains("inflateexception")) {
-            val line = inflateRegex.find(event.raw)?.groupValues?.getOrNull(1)
+            // message + root cause, not the whole raw text (up to 128k)
+            val line = inflateRegex.find(event.message + "\n" + event.rootCause)?.groupValues?.getOrNull(1)
             return CrashSymptom(
                 title = "布局膨胀失败（InflateException）",
                 severity = 3,
@@ -396,29 +375,11 @@ object CrashSymptomRulesExtra {
             )
         }
 
-        // 38. 页面已保存状态后的 Fragment 事务
-        if (all.contains("can not perform this action after onsaveinstancestate") ||
-            all.contains("fragment not attached") || all.contains("not attached to an activity")
-        ) {
-            return CrashSymptom(
-                title = "Fragment 事务发生在状态保存之后",
-                severity = 3,
-                confidenceBoost = 38,
-                rootCause = "commit() 在 onSaveInstanceState 之后执行（异步回调/广播/定时器在页面不可见时触发），" +
-                    "或使用了已 detach 的 Fragment 的 Activity 上下文。",
-                module = "Fragment 生命周期",
-                evidence = frameEvidence,
-                steps = listOf(
-                    "改用 commitNow/commitAllowingStateLoss 仅在确认可丢的状态下使用",
-                    "回调里判断 isAdded / viewLifecycleOwner 是否活跃",
-                    "后台事件用 StateFlow/队列，待 RESUMED 时再执行 UI 事务",
-                ),
-            )
-        }
+        // 38.（已删除）页面状态保存后的 Fragment 事务：核心规则 11 的条件已逐字覆盖这里的
+        // 三条判断，这一条永远轮不到命中
 
         // 39. 严格模式 / 无操作异常兜底
-        if (head.contains("timeoutexception") || head.contains("interruptedioexception") ||
-            head.contains("sockettimeoutexception")
+        if (head.contains("timeoutexception") || head.contains("interruptedioexception")
         ) {
             return CrashSymptom(
                 title = "网络/等待超时（TimeoutException）",

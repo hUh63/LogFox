@@ -221,8 +221,12 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         return try {
             block()
         } finally {
-            if (captureSuppressed.decrementAndGet() == 0) {
-                synchronized(stateLock) {
+            // Decrement and restore in ONE lock block: the check `decrementAndGet() == 0` used
+            // to happen outside the lock, so a replay starting right after it could already
+            // have incremented the counter (capturing = false) when this block restored
+            // capturing = true - and its injected steps were recorded as user actions
+            synchronized(stateLock) {
+                if (captureSuppressed.decrementAndGet() == 0) {
                     capturing = true
                     // The time spent replaying is not a pause the user made: without this reset
                     // the first step after a replay stored a bogus 30 s Wait, because append()

@@ -162,6 +162,9 @@ internal class LogSnapshotScan private constructor(
         @Volatile var times = LongArray(INITIAL_CAPACITY)
         @Volatile var levels = ByteArray(INITIAL_CAPACITY)
         @Volatile var ids = LongArray(INITIAL_CAPACITY)
+
+        /** Last frozen copies of the aggregates (see [Frozen]); only touched under the mutex. */
+        var frozen: Frozen? = null
     }
 
     private class Entry(val key: Key) {
@@ -169,6 +172,29 @@ internal class LogSnapshotScan private constructor(
         val mutex = Mutex()
 
         var prefix: Prefix? = null
+    }
+
+    /**
+     * Copies of a prefix's aggregates for one (scanned, matched, truncated) state.
+     *
+     * The copies used to be rebuilt on every call - a HashMap of every distinct tag and package
+     * of a 60k line window, plus the error list - even when the scan had not changed since the
+     * previous call (log_stats then log_timeline then log_stats again on an idle buffer).
+     */
+    private class Frozen(
+        val scanned: Int,
+        val matched: Int,
+        val truncated: Boolean,
+        val levelCounts: IntArray,
+        val tags: Map<String, Int>,
+        val packages: Map<String, Int>,
+        val errorLines: List<LogLine>,
+        val times: LongArray,
+        val levels: ByteArray,
+        val ids: LongArray,
+    ) {
+        fun matches(prefix: Prefix): Boolean =
+            scanned == prefix.scanned && matched == prefix.matched && truncated == prefix.truncated
     }
 
     companion object {
@@ -188,10 +214,13 @@ internal class LogSnapshotScan private constructor(
         const val MAX_SCAN_LINES = 100_000
 
         /**
-         * Lines per native batch regex scan in `extend`: bounded so the deadline and
-         * cancellation checks every [SCAN_CHECK_MASK] lines still bound the work.
+         * Lines per native batch regex scan in `extend`.
+         *
+         * Matches the check interval: a single JNI call never processes more lines than the
+         * budget between two deadline/cancellation checks, so one huge batch cannot delay a
+         * cancelled call by more than [SCAN_CHECK_MASK] lines.
          */
-        private const val BATCH_SCAN_CHUNK_LINES = 4096
+        private const val BATCH_SCAN_CHUNK_LINES = 2048
 
         /** Hard cap on the flat arrays (time/level/id): 131 072 rows, ~1.2 MB of longs. */
         private const val MAX_MATCHED_ARRAY = 131_072
@@ -378,11 +407,15 @@ internal class LogSnapshotScan private constructor(
             var chunkCandidates: IntArray? = null
             var chunkRest: LogQuerySpec? = null
             var chunkCursor = 0
+            var visited = 0
 
             while (position < upperExclusive) {
-                // Cancellation and deadline, checked every 2048 lines: this loop runs a user
-                // regex per line and used to ignore a cancelled call to the very end
-                if ((position and SCAN_CHECK_MASK) == 0) {
+                // Cancellation and deadline, counted in lines THIS scan visited: the old check
+                // keyed on the absolute buffer index (`(position and 2047) == 0`), so a scan
+                // resumed from a non-aligned prefix - or one shorter than the gap to the next
+                // multiple - processed its whole range (including a full native batch) without
+                // a single check.
+                if ((visited and SCAN_CHECK_MASK) == 0) {
                     currentCoroutineContext().ensureActive()
 
                     if (System.nanoTime() - startedAtNs > MAX_SCAN_NANOS || prefix.scanned >= MAX_SCAN_LINES) {
@@ -391,6 +424,8 @@ internal class LogSnapshotScan private constructor(
                         return false
                     }
                 }
+
+                visited++
 
                 if ((spec.regex != null || spec.contains != null) && position >= chunkEnd) {
                     val end = minOf(upperExclusive, position + BATCH_SCAN_CHUNK_LINES)
@@ -482,30 +517,46 @@ internal class LogSnapshotScan private constructor(
             prefix.ids = prefix.ids.copyOf(size)
         }
 
-        private fun Prefix.snapshot(buffered: Int, start: Int, sampleLimit: Int): LogSnapshotScan = LogSnapshotScan(
-            buffered = buffered,
-            start = start,
-            scanned = scanned,
-            matched = matched,
-            newestId = if (matched == 0) null else ids[matched - 1],
-            oldestId = if (matched == 0) null else ids[0],
-            // Copied: the 7 histogram counters are cheap, and a concurrent extension of the same
-            // prefix must not change the numbers of a result that was already handed out
-            levelCounts = levelCounts.copyOf(),
-            // Frozen like levelCounts: the prefix keeps being extended (this prefix is shared
-            // between calls) while the caller builds its response, so a live ConcurrentHashMap
-            // let top_tags count lines the frozen `total` never saw.
-            tags = HashMap(tags),
-            packages = HashMap(packages),
-            errorLines = errors.toList(),
-            times = times,
-            levels = levels,
-            ids = ids,
-            // The sample is a prefix of `ids`: the caller reads ids[0 until min(sampleLimit,
-            // matched)] instead of a second array being allocated and filled per call
-            sampleLimit = sampleLimit.coerceAtLeast(0),
-            truncated = truncated,
-        )
+        private fun Prefix.snapshot(buffered: Int, start: Int, sampleLimit: Int): LogSnapshotScan {
+            // Copied once per (scanned, matched, truncated) state: the prefix keeps being
+            // extended (it is shared between calls) while the caller builds its response, so a
+            // live histogram let top_tags count lines the frozen `total` never saw - but
+            // rebuilding the copies on every call copied a map of tens of thousands of tags for
+            // an answer that had not changed. Reused while the prefix is unchanged; never
+            // mutated by the callers (all of them only read).
+            val frozen = frozen?.takeIf { it.matches(this) } ?: Frozen(
+                scanned = scanned,
+                matched = matched,
+                truncated = truncated,
+                levelCounts = levelCounts.copyOf(),
+                tags = HashMap(tags),
+                packages = HashMap(packages),
+                errorLines = errors.toList(),
+                times = times,
+                levels = levels,
+                ids = ids,
+            ).also { this.frozen = it }
+
+            return LogSnapshotScan(
+                buffered = buffered,
+                start = start,
+                scanned = frozen.scanned,
+                matched = frozen.matched,
+                newestId = if (frozen.matched == 0) null else frozen.ids[frozen.matched - 1],
+                oldestId = if (frozen.matched == 0) null else frozen.ids[0],
+                levelCounts = frozen.levelCounts,
+                tags = frozen.tags,
+                packages = frozen.packages,
+                errorLines = frozen.errorLines,
+                times = frozen.times,
+                levels = frozen.levels,
+                ids = frozen.ids,
+                // The sample is a prefix of `ids`: the caller reads ids[0 until min(sampleLimit,
+                // matched)] instead of a second array being allocated and filled per call
+                sampleLimit = sampleLimit.coerceAtLeast(0),
+                truncated = frozen.truncated,
+            )
+        }
     }
 }
 

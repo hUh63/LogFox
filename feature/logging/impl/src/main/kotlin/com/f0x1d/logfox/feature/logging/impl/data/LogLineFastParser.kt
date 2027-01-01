@@ -130,8 +130,12 @@ internal object LogLineFastParser {
 
         val colon = line.indexOf(':', index)
 
-        // `(.+?)` needs at least one character before the colon
-        if (colon <= index) return null
+        // A blank tag is a real record: logcat prints `I : message` when the tag is empty
+        // (a raw `__android_log_write` from a shell tool, e.g. an iptables dump). The regex
+        // fallback already accepted it through the padding space (and trimmed the tag to ""),
+        // only this fast path rejected it - so those lines were treated as continuation text
+        // of the previous record. A line with no colon at all is still not a record.
+        if (colon < 0) return null
 
         // logcat pads the tag to 8 characters ("Tag     : ..."), and the regex path trims it;
         // without trimEnd the padding ended up in the model, the formatted line, exports and

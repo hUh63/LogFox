@@ -25,10 +25,20 @@ data class LogLine(
             content == other.content &&
             originalContent == other.originalContent
 
+    /**
+     * @param includeLevel adds the severity letter in logcat's brief style (`E/Tag: message`).
+     *
+     * The on-screen list renders the level as its own badge, so the list text itself must not
+     * repeat it; every text leaving the app (copy, share, export in display format, the crash
+     * log context) does want it - without it a shared file (and even the clipboard) carried no
+     * severity information at all. An empty tag (logcat prints one for a blank-tag
+     * `__android_log_write`, e.g. an iptables dump) becomes `E: message` instead of a bare `: `.
+     */
     fun formatOriginal(
         values: ShowLogValues,
         formatDate: (Long) -> String = { Date(it).toLocaleString() },
         formatTime: (Long) -> String = { Date(it).toLocaleString() },
+        includeLevel: Boolean = false,
     ): String = values.run {
         buildString {
             // Every part is appended as its own piece: `append(value + " ")` built a temporary
@@ -43,8 +53,29 @@ data class LogLine(
 
                 if (linePackageName != null) append(linePackageName).append(' ')
             }
+            // Level before the tag column, so the tag/content offsets computed from the end of
+            // the text (LogsViewStateMapper.highlight) do not depend on it
+            val levelLetter = if (includeLevel) this@LogLine.level.letter else ""
             if (tag) {
-                append(this@LogLine.tag)
+                val lineTag = this@LogLine.tag
+
+                if (includeLevel) {
+                    append(levelLetter)
+
+                    if (lineTag.isNotEmpty()) {
+                        append('/').append(lineTag)
+                        if (content) append(": ")
+                    } else if (content) {
+                        // An empty tag becomes "E: message", not "E/: message"
+                        append(": ")
+                    }
+                } else {
+                    append(lineTag)
+                    if (content) append(": ")
+                }
+            } else if (includeLevel) {
+                append(levelLetter)
+
                 if (content) append(": ")
             }
             if (content) append(this@LogLine.content)
