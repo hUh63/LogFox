@@ -77,7 +77,7 @@ class McpWireTest {
     @Test
     fun `relative span_ms quantises the lower bound for a stable scan cache key`() {
         val params = JsonObject().apply { addProperty("span_ms", 60_000) }
-        val bucket = 60_000L / 32
+        val bucket = (60_000L / 32).coerceIn(1L, 1_000L)
 
         val first = params.parseTimeRange().first
         val second = params.parseTimeRange().first
