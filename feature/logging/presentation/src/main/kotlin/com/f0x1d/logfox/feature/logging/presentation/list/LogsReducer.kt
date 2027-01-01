@@ -747,7 +747,7 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         val result = ArrayList<LogLine>()
 
         for (index in candidates.indices) {
-            if (verdicts[index] == 1) result.add(candidates[index])
+            if (verdicts[index] == 1.toByte()) result.add(candidates[index])
         }
 
         return result
@@ -896,9 +896,9 @@ private class VisibleMatcher(
         val verdicts = ByteArray(lines.size) { -1 }
 
         for (index in lines.indices) {
-            val q = queryVerdicts?.get(index) ?: -1
-            val s = secretVerdicts?.get(index) ?: -1
-            val f = filterVerdicts?.get(index) ?: -1
+            val q = queryVerdicts?.get(index)?.toInt() ?: -1
+            val s = secretVerdicts?.get(index)?.toInt() ?: -1
+            val f = filterVerdicts?.get(index)?.toInt() ?: -1
 
             if (q != -1 && s != -1 && f != -1) {
                 verdicts[index] = if (matches(lines[index], q, s, f)) 1 else 0

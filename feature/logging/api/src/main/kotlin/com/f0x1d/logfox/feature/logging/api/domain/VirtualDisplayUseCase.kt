@@ -190,11 +190,20 @@ interface VirtualDisplayUseCase {
      */
     suspend fun launchLogWindow(filter: VirtualDisplayFilter = VirtualDisplayFilter.NONE): Boolean = false
 
+    /** Same as [launchLogWindow], plus the id of the display actually acted on (one probe). */
+    suspend fun launchLogWindowOnDisplay(
+        filter: VirtualDisplayFilter = VirtualDisplayFilter.NONE,
+    ): Int? = if (launchLogWindow(filter)) runningDisplayId() else null
+
     /**
      * Finishes the log window on the running display while keeping the display itself alive.
      * Returns false when nothing is running.
      */
     suspend fun closeLogWindow(): Boolean = false
+
+    /** Same as [closeLogWindow], plus the id of the display actually acted on (one probe). */
+    suspend fun closeLogWindowOnDisplay(): Int? =
+        if (closeLogWindow()) runningDisplayId() else null
 
     /** Reported by the log window itself when it appears / goes away. */
     fun setLogWindowVisible(visible: Boolean) {}

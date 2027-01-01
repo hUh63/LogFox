@@ -27,6 +27,9 @@ internal class DatabaseDataSourceImpl @Inject constructor(
 
         const val MAX_CELL_CHARS = 200
 
+        /** Keep a few copies so switching between two databases does not recopy either one. */
+        const val MAX_CACHED_COPIES = 3
+
         /** Rows one page may ask for. A page is rendered into a list, so the limit is bounded. */
         const val MAX_PAGE_ROWS = 200
 
@@ -69,7 +72,7 @@ internal class DatabaseDataSourceImpl @Inject constructor(
     private val noReaders = lock.newCondition()
 
     @Volatile
-    private var cachedCopy: CachedCopy? = null
+    private var cachedCopies = LinkedHashMap<String, CachedCopy>(MAX_CACHED_COPIES, 0.75f, true)
 
     override fun localDatabases(): List<DatabaseFile> = context.databaseList()
         .filterNot { name -> COMPANION_SUFFIXES.any { suffix -> name.endsWith(suffix) } }
@@ -213,7 +216,7 @@ internal class DatabaseDataSourceImpl @Inject constructor(
         // one waited, and the source may have changed again in the meantime
         while (true) {
             val signature = signatureOf(databasePath)
-            val current = cachedCopy
+            val current = cachedCopies[databasePath]
 
             if (current != null && current.signature == signature && current.file.exists()) return current
 
@@ -229,9 +232,22 @@ internal class DatabaseDataSourceImpl @Inject constructor(
             // The handle of the old copy must be closed before its files are replaced: it would
             // otherwise keep reading the deleted inode (stale rows) instead of the new copy
             current?.close()
-            cachedCopy = null
+            cachedCopies.remove(databasePath)
 
-            return CachedCopy(signature, copyLocked(databasePath)).also { cachedCopy = it }
+            // Bound the number of retained copies; never evict a copy that still has a reader.
+            val idleVictim = cachedCopies.entries.firstOrNull { it.value.users == 0 }?.key
+
+            if (idleVictim != null && cachedCopies.size >= MAX_CACHED_COPIES) {
+                val victim = cachedCopies.remove(idleVictim)
+                victim?.close()
+                runCatching {
+                    File(File(context.cacheDir, COPY_DIRECTORY), directoryName(idleVictim)).deleteRecursively()
+                }
+                val dirName = directoryName(idleVictim)
+                tableSchemas.keys.removeAll { it.contains("/$dirName/") }
+            }
+
+            return CachedCopy(signature, copyLocked(databasePath)).also { cachedCopies[databasePath] = it }
         }
     }
 

@@ -565,9 +565,6 @@ class VirtualDisplayTool(
     }
 
     private suspend fun logWindow(params: JsonObject): ToolResult {
-        val displayId = runCatchingCancellable { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-            ?: return ToolResult.Error("the virtual display is not running")
-
         val show = params.get("show")
             ?.takeIf { !it.isJsonNull }
             ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
@@ -584,39 +581,42 @@ class VirtualDisplayTool(
                 query = params.stringOrNull("query")?.takeIf { it.isNotBlank() },
                 caseSensitive = caseSensitiveParam(params),
             )
-            val ok = runCatchingCancellable { virtualDisplayUseCase.launchLogWindow(filter) }
-                .getOrDefault(false)
+            // One privileged probe inside the use case returns the display actually acted on;
+            // previously MCP probed runningDisplayId() and the use case probed it again, with a
+            // TOCTOU window between the two.
+            val actedDisplayId = runCatchingCancellable { virtualDisplayUseCase.launchLogWindowOnDisplay(filter) }
+                .getOrNull()
 
-            return if (ok) {
+            return if (actedDisplayId != null) {
                 ToolResult.text(
-                    "log window shown on display $displayId",
+                    "log window shown on display $actedDisplayId",
                     JsonObject().apply {
                         addProperty("action", "log_window")
                         addProperty("ok", true)
-                        addProperty("display_id", displayId)
+                        addProperty("display_id", actedDisplayId)
                         addProperty("log_window", true)
                     },
                 )
             } else {
-                ToolResult.Error("could not start the log window on display $displayId")
+                ToolResult.Error("could not start the log window on the virtual display")
             }
         }
 
-        val ok = runCatchingCancellable { virtualDisplayUseCase.closeLogWindow() }
-            .getOrDefault(false)
+        val actedDisplayId = runCatchingCancellable { virtualDisplayUseCase.closeLogWindowOnDisplay() }
+            .getOrNull()
 
-        return if (ok) {
+        return if (actedDisplayId != null) {
             ToolResult.text(
-                "log window hidden (display $displayId keeps running)",
+                "log window hidden (display $actedDisplayId keeps running)",
                 JsonObject().apply {
                     addProperty("action", "log_window")
                     addProperty("ok", true)
-                    addProperty("display_id", displayId)
+                    addProperty("display_id", actedDisplayId)
                     addProperty("log_window", false)
                 },
             )
         } else {
-            ToolResult.Error("could not hide the log window on display $displayId")
+            ToolResult.Error("could not hide the log window on the virtual display")
         }
     }
 

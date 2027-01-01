@@ -996,30 +996,40 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         lastEmptyStateAt = 0L
     }
 
-    override suspend fun launchLogWindow(filter: VirtualDisplayFilter): Boolean = withContext(ioDispatcher) {
+    override suspend fun launchLogWindowOnDisplay(filter: VirtualDisplayFilter): Int? =
+        withContext(ioDispatcher) {
+            lifecycleMutex.withLock {
+                val displayId = activeDisplayId() ?: return@withContext null
+
+                // No explicit filter: bring the window back the way the display was started,
+                // instead of dropping the mirrored levels/query
+                val effective = if (filter == VirtualDisplayFilter.NONE) lastFilter else filter
+
+                // Only remember what actually reached the display: a failed launch used to be
+                // stored as "the filter of this display", so every later restart/launchLogWindow
+                // with an empty filter replayed a filter that was never applied
+                val applied = showOnDisplay(displayId, effective)
+
+                if (applied) lastFilter = effective
+
+                if (applied) displayId else null
+            }
+        }
+
+    override suspend fun launchLogWindow(filter: VirtualDisplayFilter): Boolean =
+        launchLogWindowOnDisplay(filter) != null
+
+    override suspend fun closeLogWindowOnDisplay(): Int? = withContext(ioDispatcher) {
+        // Without the lifecycle lock a close racing with stop() could leave the flag set on a
+        // display that no longer exists
         lifecycleMutex.withLock {
-            val displayId = activeDisplayId() ?: return@withContext false
+            val displayId = activeDisplayId() ?: return@withContext null
 
-            // No explicit filter: bring the window back the way the display was started,
-            // instead of dropping the mirrored levels/query
-            val effective = if (filter == VirtualDisplayFilter.NONE) lastFilter else filter
-
-            // Only remember what actually reached the display: a failed launch used to be
-            // stored as "the filter of this display", so every later restart/launchLogWindow
-            // with an empty filter replayed a filter that was never applied
-            val applied = showOnDisplay(displayId, effective)
-
-            if (applied) lastFilter = effective
-
-            applied
+            if (closeLogWindowLocked()) displayId else null
         }
     }
 
-    override suspend fun closeLogWindow(): Boolean = withContext(ioDispatcher) {
-        // Without the lifecycle lock a close racing with stop() could leave the flag set on a
-        // display that no longer exists
-        lifecycleMutex.withLock { closeLogWindowLocked() }
-    }
+    override suspend fun closeLogWindow(): Boolean = closeLogWindowOnDisplay() != null
 
     /**
      * Body of [closeLogWindow] for callers that already hold [lifecycleMutex].
