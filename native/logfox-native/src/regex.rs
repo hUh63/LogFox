@@ -465,6 +465,50 @@ impl CompiledRegex {
 /// is never worth a main-thread stall.
 pub const MAX_RANGE_WORK: u64 = 2_000_000;
 
+/// Reusable buffers of the span VM ([`CompiledRegex::find_ranges`]).
+///
+/// One per thread instead of one per match: `marks` is a zero-filled `Vec<u32>` with one slot
+/// per NFA state (up to 40 KB for a 10 000-state pattern) and the three thread lists were
+/// allocated fresh on every match of every highlighted line.
+struct SpanScratch {
+    marks: Vec<u32>,
+    generation: u32,
+    stack: Vec<i32>,
+    current: Vec<(i32, u32)>,
+    next: Vec<(i32, u32)>,
+}
+
+impl SpanScratch {
+    fn new() -> Self {
+        SpanScratch {
+            marks: Vec::new(),
+            generation: 0,
+            stack: Vec::new(),
+            current: Vec::new(),
+            next: Vec::new(),
+        }
+    }
+
+    /// Makes room for `states` matchers and empties the thread lists.
+    ///
+    /// Growing keeps the old marks: every one of them carries a generation older than the next
+    /// one [`bump_generation`] hands out, so they read as "not visited".
+    fn prepare(&mut self, states: usize) {
+        if self.marks.len() < states {
+            self.marks.resize(states, 0);
+        }
+
+        self.stack.clear();
+        self.current.clear();
+        self.next.clear();
+    }
+}
+
+thread_local! {
+    static SPAN_SCRATCH: std::cell::RefCell<SpanScratch> =
+        std::cell::RefCell::new(SpanScratch::new());
+}
+
 impl CompiledRegex {
     /// Leftmost-first match spans of `text`, at most `max_matches`, as UTF-16 code-unit offsets.
     ///
@@ -483,19 +527,34 @@ impl CompiledRegex {
             return Some(out);
         }
 
-        let mut from = 0usize;
+        let states = self.matcher_of.len();
 
-        while out.len() < max_matches && from <= text.len() {
-            match self.find_from(text, from, &mut out)? {
-                Some((start, end)) => {
-                    // An empty match would otherwise repeat at the same position forever
-                    from = if end == start { end as usize + 1 } else { end as usize };
+        SPAN_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let scratch: &mut SpanScratch = &mut guard;
+
+            scratch.prepare(states);
+
+            let mut from = 0usize;
+
+            // One budget for the whole call: it used to restart at every match, so a line
+            // with ten highlights could do ten times MAX_RANGE_WORK of work - exactly the
+            // main-thread stall the budget exists to prevent.
+            let mut work: u64 = 0;
+
+            while out.len() < max_matches && from <= text.len() {
+                match self.find_from(text, from, scratch, &mut work, &mut out) {
+                    Some(Some((start, end))) => {
+                        // An empty match would otherwise repeat at the same position forever
+                        from = if end == start { end as usize + 1 } else { end as usize };
+                    }
+                    Some(None) => break,
+                    None => return None,
                 }
-                None => break,
             }
-        }
 
-        Some(out)
+            Some(out)
+        })
     }
 
     /// One leftmost-first match at or after `from`, appended to `out`.
@@ -505,9 +564,10 @@ impl CompiledRegex {
         &self,
         text: &[u16],
         from: usize,
+        scratch: &mut SpanScratch,
+        budget: &mut u64,
         out: &mut Vec<(u32, u32)>,
     ) -> Option<Option<(u32, u32)>> {
-        let states = self.matcher_of.len();
         let length = text.len();
 
         // `^` only holds at the very beginning of the text
@@ -515,26 +575,33 @@ impl CompiledRegex {
             return Some(None);
         }
 
-        let mut marks: Vec<u32> = vec![0u32; states];
-        let mut generation: u32 = 0;
-        let mut stack: Vec<i32> = Vec::new();
-        let mut current: Vec<(i32, u32)> = Vec::new();
-        let mut next: Vec<(i32, u32)> = Vec::new();
-        let mut work: u64 = 0;
+        // Reused buffers: `marks` is kept across matches and calls (the generation check makes
+        // stale entries invisible), the vectors are cleared but keep their capacity.
+        let marks: &mut Vec<u32> = &mut scratch.marks;
+        let generation: &mut u32 = &mut scratch.generation;
+        let stack: &mut Vec<i32> = &mut scratch.stack;
+        let current: &mut Vec<(i32, u32)> = &mut scratch.current;
+        let next: &mut Vec<(i32, u32)> = &mut scratch.next;
+
+        stack.clear();
+        current.clear();
+        next.clear();
+
+        let mut work: u64 = *budget;
 
         let mut matched: Option<(u32, u32)> = None;
         let mut position = from;
 
-        let mut current_generation = bump_generation(&mut generation, &mut marks);
+        let mut current_generation = bump_generation(generation, marks);
 
         add_span_thread(
             self,
-            &mut current,
+            current,
             self.start,
             position as u32,
-            &mut marks,
+            marks,
             current_generation,
-            &mut stack,
+            stack,
             &mut work,
         );
 
@@ -587,18 +654,18 @@ impl CompiledRegex {
                 }
 
                 if !next_started {
-                    next_generation = bump_generation(&mut generation, &mut marks);
+                    next_generation = bump_generation(generation, marks);
                     next_started = true;
                 }
 
                 add_span_thread(
                     self,
-                    &mut next,
+                    next,
                     out_state,
                     start,
-                    &mut marks,
+                    marks,
                     next_generation,
-                    &mut stack,
+                    stack,
                     &mut work,
                 );
             }
@@ -612,7 +679,7 @@ impl CompiledRegex {
             }
 
             current.clear();
-            std::mem::swap(&mut current, &mut next);
+            std::mem::swap(current, next);
 
             position += 1;
 
@@ -622,17 +689,17 @@ impl CompiledRegex {
                 current_generation = if next_started {
                     next_generation
                 } else {
-                    bump_generation(&mut generation, &mut marks)
+                    bump_generation(generation, marks)
                 };
 
                 add_span_thread(
                     self,
-                    &mut current,
+                    current,
                     self.start,
                     position as u32,
-                    &mut marks,
+                    marks,
                     current_generation,
-                    &mut stack,
+                    stack,
                     &mut work,
                 );
             }
@@ -641,6 +708,8 @@ impl CompiledRegex {
                 break;
             }
         }
+
+        *budget = work;
 
         if work > MAX_RANGE_WORK {
             return None;

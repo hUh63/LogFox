@@ -139,6 +139,13 @@ fn contains_labeled_secret(units: &[u16]) -> bool {
     let mut index = 0;
 
     while index < length {
+        // Every label starts with p, s, t or a: one branch per position instead of trying all
+        // twelve labels (12 x lower-cased first-char compares) at every single character.
+        if !matches!(ascii_lower(units[index]), 0x70 | 0x73 | 0x74 | 0x61) {
+            index += 1;
+            continue;
+        }
+
         for label in LABELS.iter() {
             if !starts_with_label(units, index, label) {
                 continue;

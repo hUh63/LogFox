@@ -86,7 +86,6 @@ internal class LogSnapshotScan private constructor(
         val pid: String?,
         val tid: String?,
         val uid: String?,
-        val detail: ScanDetail = ScanDetail.FULL,
     ) {
         // Value comparison: an identity check on the snapshot made the key miss on every single
         // tick while the app was logging (the buffer produces a new list per update)
@@ -106,8 +105,7 @@ internal class LogSnapshotScan private constructor(
                 packageName == other.packageName &&
                 pid == other.pid &&
                 tid == other.tid &&
-                uid == other.uid &&
-                detail == other.detail
+                uid == other.uid
         }
 
         override fun hashCode(): Int {
@@ -125,7 +123,6 @@ internal class LogSnapshotScan private constructor(
             result = 31 * result + (pid?.hashCode() ?: 0)
             result = 31 * result + (tid?.hashCode() ?: 0)
             result = 31 * result + (uid?.hashCode() ?: 0)
-            result = 31 * result + detail.hashCode()
             return result
         }
     }
@@ -299,10 +296,15 @@ internal class LogSnapshotScan private constructor(
                 epoch
             }
 
+            // `floorTime` is the spec's own from_time when the caller passes it (log_timeline
+            // does): keeping both made the cache key differ from log_stats' key for the same
+            // window, and binary-searched the same bound twice
+            val floor = floorTime?.takeIf { it != spec.fromTime }
+
             // `dateAndTime` is ordered in the buffer, so a time filter is a lower bound: binary
             // search it instead of rejecting older lines one by one
             var from = start.coerceIn(0, lines.size)
-            floorTime?.let { from = maxOf(from, lines.firstIndexAtOrAfter(it)) }
+            floor?.let { from = maxOf(from, lines.firstIndexAtOrAfter(it)) }
             spec.fromTime?.let { from = maxOf(from, lines.firstIndexAtOrAfter(it)) }
 
             // Only plain fields in the key: holding LogQuerySpec pinned its SafeRegex/NFA
@@ -314,14 +316,13 @@ internal class LogSnapshotScan private constructor(
                 tag = spec.tag,
                 contains = spec.contains,
                 regexSource = spec.regex?.source,
-                floorTime = floorTime,
+                floorTime = floor,
                 fromTime = spec.fromTime,
                 toTime = spec.toTime,
                 packageName = spec.packageName,
                 pid = spec.pid,
                 tid = spec.tid,
                 uid = spec.uid,
-                detail = detail,
             )
 
             val entry = synchronized(lock) { entries.getOrPut(key) { Entry(key) } }
@@ -329,8 +330,15 @@ internal class LogSnapshotScan private constructor(
             return entry.mutex.withLock {
                 val cached = entry.prefix
 
-                if (cached != null && canExtend(cached, lines)) {
-                    if (extend(cached, lines, spec, floorTime)) {
+                // `detail` is a property of the prefix, not part of the key: a FULL prefix
+                // answers a TIME_ONLY request too (it has the same times, plus histograms that
+                // are simply unused). Only a TIME_ONLY prefix cannot answer a FULL request -
+                // that is the one case that has to start over.
+                if (cached != null &&
+                    (cached.detail == detail || cached.detail == ScanDetail.FULL) &&
+                    canExtend(cached, lines)
+                ) {
+                    if (extend(cached, lines, spec, floor)) {
                         return@withLock cached.snapshot(lines.size, from, sampleLimit)
                     }
 
@@ -350,7 +358,7 @@ internal class LogSnapshotScan private constructor(
                     detail = detail,
                 )
 
-                val complete = extend(fresh, lines, spec, floorTime)
+                val complete = extend(fresh, lines, spec, floor)
 
                 entry.prefix = if (complete) fresh else null
 

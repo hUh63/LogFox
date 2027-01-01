@@ -144,6 +144,8 @@ thread_local! {
     static MATCHED: std::cell::RefCell<Vec<jint>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Matching line indices of the regex batch scan, written straight into the JVM array.
     static MATCHED_UNITS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Packed `int[]` scratch of the findRanges entry point, reused across calls.
+    static RANGE_VALUES: std::cell::RefCell<Vec<jint>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Simulation scratch buffers, one per calling thread.
     static RUNNER: std::cell::RefCell<Runner> = std::cell::RefCell::new(Runner::new());
     /// Flat parse records, reused across calls.
@@ -535,16 +537,28 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeFin
             None => return std::ptr::null_mut(),
         };
 
-        let mut values: Vec<jint> = Vec::with_capacity(1 + ranges.len() * 2);
+        // Packed in a thread-local scratch vector instead of a fresh Vec<jint> per call, the
+        // same way the contains scan packs its matches (see MATCHED).
+        let count = ranges.len();
 
-        values.push(ranges.len() as jint);
+        RANGE_VALUES.with(|cell| {
+            let mut values = cell.borrow_mut();
 
-        for (start, end) in ranges {
-            values.push(start as jint);
-            values.push(end as jint);
-        }
+            values.clear();
+            values.reserve(1 + count * 2);
+            values.push(count as jint);
 
-        new_int_array(&mut env, &values)
+            for (start, end) in ranges.iter() {
+                values.push(*start as jint);
+                values.push(*end as jint);
+            }
+
+            let array = new_int_array(&mut env, &values);
+
+            release_large(&mut values, PINNED_UNITS);
+
+            array
+        })
     })
 }
 

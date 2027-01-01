@@ -71,24 +71,41 @@ fn ascii_lower(unit: u16) -> u16 {
 /// ASCII-only haystack + ASCII-only needle: plain lower-cased comparison, no Unicode table.
 /// Returns `None` when the haystack has any non-ASCII unit (then the exact folding path runs,
 /// because e.g. U+212A KELVIN SIGN folds to `k` in Java's `regionMatches`).
+///
+/// The "is it all ASCII" test is done while matching instead of in a separate pass over the
+/// whole line first: that pass walked every haystack unit twice (once to prove it is ASCII,
+/// once to search it) and threw the work away for every line that was not - the common case
+/// for log lines with non-ASCII text.
+///
+/// A match found before a later non-ASCII unit is still reported as a match: an ASCII
+/// lower-case comparison only succeeds on ASCII units, and the exact folding path would have
+/// accepted the same span.
 fn contains_ascii(haystack: &[u16], needle: &[u16]) -> Option<bool> {
-    if !haystack.iter().all(|unit| *unit < 0x80) {
-        return None;
-    }
-
     let length = needle.len();
     let first = ascii_lower(needle[0]);
     let last_start = haystack.len() - length;
 
     for start in 0..=last_start {
-        if ascii_lower(haystack[start]) != first {
+        let unit = haystack[start];
+
+        if unit >= 0x80 {
+            return None;
+        }
+
+        if ascii_lower(unit) != first {
             continue;
         }
 
         let mut matched = true;
 
         for offset in 1..length {
-            if ascii_lower(haystack[start + offset]) != ascii_lower(needle[offset]) {
+            let hay_unit = haystack[start + offset];
+
+            if hay_unit >= 0x80 {
+                return None;
+            }
+
+            if ascii_lower(hay_unit) != ascii_lower(needle[offset]) {
                 matched = false;
                 break;
             }
@@ -96,6 +113,14 @@ fn contains_ascii(haystack: &[u16], needle: &[u16]) -> Option<bool> {
 
         if matched {
             return Some(true);
+        }
+    }
+
+    // The positions after the last possible start were never a candidate start; they still
+    // count for the "all ASCII" answer the caller relies on.
+    for unit in haystack.iter().skip(last_start + 1) {
+        if *unit >= 0x80 {
+            return None;
         }
     }
 

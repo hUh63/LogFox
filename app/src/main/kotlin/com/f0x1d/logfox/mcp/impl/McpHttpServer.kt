@@ -1318,7 +1318,7 @@ internal class McpHttpServer(
                 try {
                     if (!session.channel.isClosedForSend) {
                         queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
-                            session.channel.send(refusal)
+                            session.channel.send(QueuedResponse(refusal, refusalCost))
                         } != null
                     }
                 } catch (closed: ClosedSendChannelException) {
@@ -1338,7 +1338,9 @@ internal class McpHttpServer(
 
         try {
             if (!session.channel.isClosedForSend) {
-                queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) { session.channel.send(payload) } != null
+                queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
+                    session.channel.send(QueuedResponse(payload, cost))
+                } != null
             }
         } catch (closed: ClosedSendChannelException) {
             // Same TOCTOU as the refusal path: treat a closed stream as "nothing was queued"
@@ -1395,7 +1397,7 @@ internal class McpHttpServer(
                 // select: withTimeoutOrNull { channel.receive() } can drop an element that was
                 // resumed in the same instant the timeout cancelled the coroutine - that lost a
                 // JSON-RPC response the client was waiting for
-                val response = select<String?> {
+                val response = select<QueuedResponse?> {
                     session.channel.onReceive { it }
                     onTimeout(SSE_KEEPALIVE_MS) { null }
                 }
@@ -1405,10 +1407,11 @@ internal class McpHttpServer(
                     writer.flush()
                     watchdog.progress()
                 } else {
-                    // The queue's byte budget is released as soon as the response left it
-                    session.release(utf8Length(response))
+                    // The queue's byte budget is released as soon as the response left it -
+                    // with the cost measured at enqueue time instead of measuring the string again
+                    session.release(response.cost)
 
-                    writeEventText(writer, EVENT_MESSAGE, response)
+                    writeEventText(writer, EVENT_MESSAGE, response.payload)
                     writer.flush()
                     watchdog.progress()
                 }
@@ -2489,9 +2492,21 @@ internal class McpHttpServer(
                     StructuredFit.Fail -> 0
                 }
                 val textBudget = (MAX_CONTENT_BYTES - STRUCTURED_ENVELOPE_OVERHEAD_BYTES - fitBytes).coerceAtLeast(0)
-                val blocks = blocksJson(result.content, textBudget)
 
-                val envelope = JsonObject().apply { add("content", blocks.content) }
+                // Opt-in (`_meta.omit_text`): the caller asked for structured data only, and
+                // structuredContent is present, so the text copy is replaced by a one-block note
+                // instead of repeating the same rows. Decided BEFORE the blocks are built: they
+                // used to be measured (a full escape walk over up to 512 KB of text) and then
+                // thrown away by the note.
+                val structuredPresent = fit is StructuredFit.Full || fit is StructuredFit.Skeleton
+                val omitting = omitText && structuredPresent
+                val blocks = if (omitting) null else blocksJson(result.content, textBudget)
+
+                val envelope = JsonObject()
+
+                if (blocks != null) {
+                    envelope.add("content", blocks.content)
+                }
 
                 when (fit) {
                     is StructuredFit.Full -> envelope.add("structuredContent", fit.value)
@@ -2500,11 +2515,8 @@ internal class McpHttpServer(
                     StructuredFit.Fail -> Unit // handled above
                 }
 
-                // Opt-in (`_meta.omit_text`): the caller asked for structured data only, and
-                // structuredContent is present, so the text copy is replaced by a one-block note
-                // instead of repeating the same rows
-                if (omitText && envelope.has("structuredContent")) {
-                    val blockCount = blocks.content.size()
+                if (omitting) {
+                    val blockCount = result.content.size
                     val note = JsonObject().apply {
                         addProperty("type", ContentBlock.TYPE_TEXT)
                         addProperty(
@@ -2770,10 +2782,11 @@ internal class McpHttpServer(
             val comma = if (array.size() > 0) 1 else 0
             val textBudget = remaining - comma - TEXT_BLOCK_WRAPPER_BYTES
 
-            // Cheap pre-check on the escaped text before building the block's JsonObject
-            if (textBudget >= 0 && McpLogLine.jsonEscapedUtf8Length(text) <= textBudget &&
-                addBlock(textBlockJson(text), remaining)
-            ) {
+            // The block is measured exactly once, inside addBlock: it walks the text through
+            // Gson's escaper into the counting writer and stops as soon as the budget is over.
+            // A separate "cheap" pre-check (jsonEscapedUtf8Length on the same text, same cost
+            // function) used to scan every accepted block a second time before this.
+            if (textBudget >= 0 && addBlock(textBlockJson(text), remaining)) {
                 continue
             }
 
@@ -3932,14 +3945,23 @@ internal class McpHttpServer(
         }
 
         // Throws BodyTimeoutException (408) or IncompleteBodyException (400): both are caught by
-        // readRequest, which turns them into the matching answer
+        // readRequest, which turns them into the matching answer.
+        //
+        // `parsedJson` must be built here, from the body that was actually read. It is a
+        // constructor parameter whose default `lazy { parseJsonBody(body) }` closes over the
+        // `body` value of the instance being built - `unread` was constructed with `body = ""`,
+        // so `copy(body = ...)` kept that same lazy and every POST answered "Invalid JSON" /
+        // "Parse error" without ever looking at its body.
+        val body = input.readBody(
+            contentLength,
+            SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS,
+            socket,
+        )
+
         return RequestReadResult.Ok(
             checked.copy(
-                body = input.readBody(
-                    contentLength,
-                    SystemClock.elapsedRealtime() + BODY_PHASE_TIMEOUT_MS,
-                    socket,
-                ),
+                body = body,
+                parsedJson = lazy { parseJsonBody(body) },
             ),
         )
     }
@@ -4689,6 +4711,12 @@ internal class McpHttpServer(
 
     // endregion
 
+    /**
+     * One serialised JSON-RPC response waiting for the session's SSE writer, with the UTF-8
+     * size that was already measured when it was queued (released on dequeue).
+     */
+    private class QueuedResponse(val payload: String, val cost: Int)
+
     private class McpSession(
         val id: String,
         /** One-time token for this session's `/messages?sessionId=..&token=..` URL. */
@@ -4703,7 +4731,10 @@ internal class McpHttpServer(
         // can be enforced and the writer does not have to serialise the payload again.
         // 16 messages is only an upper bound - 16 x 512 KB x 8 streams was still ~64 MB per
         // session set, which is why [SESSION_QUEUE_MAX_BYTES] caps the real memory use.
-        val channel = Channel<String>(capacity = SESSION_QUEUE_MAX_MESSAGES)
+        //
+        // The entry carries the UTF-8 cost that was measured when it was queued, so releasing
+        // the budget does not walk the (up to 512 KB) string a second time.
+        val channel = Channel<QueuedResponse>(capacity = SESSION_QUEUE_MAX_MESSAGES)
 
         /**
          * Detached message-processing coroutines spawned for this session. They outlive the
@@ -4884,6 +4915,11 @@ internal class McpHttpServer(
          * The body parsed once per request: admission, routing and the tool handlers share it
          * instead of each running the nesting scan and Gson parse again. Copies of the request
          * (authorization, keep-alive tweaks) carry the same lazy, so they share the result too.
+         *
+         * The default is only for instances built *with* their body. `readRequestInner` creates
+         * the head-only request with an empty body and fills it in later with `copy`, which does
+         * NOT re-evaluate a default argument - it passes this same lazy on. That is exactly the
+         * case where the caller has to hand in a fresh `lazy { parseJsonBody(body) }`.
          */
         val parsedJson: Lazy<JsonBody> = lazy { parseJsonBody(body) },
     )
