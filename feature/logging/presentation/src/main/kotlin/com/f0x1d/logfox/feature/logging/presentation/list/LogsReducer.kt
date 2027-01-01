@@ -6,7 +6,8 @@ import com.f0x1d.logfox.core.tea.noSideEffects
 import com.f0x1d.logfox.core.tea.withSideEffects
 import com.f0x1d.logfox.feature.filters.api.model.CompiledLogQuery
 import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
-import com.f0x1d.logfox.feature.filters.api.model.filterAndSearch
+import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
+import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import javax.inject.Inject
 
@@ -679,16 +680,19 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
         if (start >= end) return emptyList()
 
-        val visible = visibleLineMatcher()
-        val result = ArrayList<LogLine>(end - start)
+        val visible = visibleMatcher()
+
+        // Batch the candidate slice before testing: one native scan per regex field per chunk
+        // replaces up to two JNI calls per filter (plus query / secrets) per line.
+        val candidates = ArrayList<LogLine>(end - start)
 
         for (index in start until end) {
             val line = logs[index]
 
-            if (line.id in range && visible(line)) result.add(line)
+            if (line.id in range) candidates.add(line)
         }
 
-        return result
+        return filterWithMatcher(candidates, visible)
     }
 
     /** First index whose line id is >= [id] (ids ascend with buffer order). */
@@ -730,16 +734,27 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
      * the exact complement of what the screen showed, and in regex mode it did a literal
      * contains() - so "save current logs" wrote a different file than the list on screen.
      */
-    private fun LogsState.visibleLogs(): List<LogLine> {
-        val visible = visibleLineMatcher()
-        return logs.filter(visible)
+    private fun LogsState.visibleLogs(): List<LogLine> =
+        filterWithMatcher(logs, visibleMatcher())
+
+    private fun filterWithMatcher(
+        candidates: List<LogLine>,
+        visible: VisibleMatcher,
+    ): List<LogLine> {
+        val verdicts = visible.batchVerdicts(candidates)
+            ?: return candidates.filter { visible.matches(it) }
+
+        val result = ArrayList<LogLine>()
+
+        for (index in candidates.indices) {
+            if (verdicts[index] == 1) result.add(candidates[index])
+        }
+
+        return result
     }
 
     private fun LogsState.logsByIds(ids: Set<Long>): List<LogLine> {
         if (ids.isEmpty()) return emptyList()
-
-        val visible = visibleLineMatcher()
-        val result = ArrayList<LogLine>(ids.size)
 
         // Ids increase strictly with buffer order, so each lookup is a binary search and only
         // the requested lines are tested against the filter chain. Materialising the whole
@@ -752,17 +767,15 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         val sortedIds = ids.toLongArray()
         sortedIds.sort()
 
+        val candidates = ArrayList<LogLine>(sortedIds.size)
+
         for (id in sortedIds) {
             val index = logs.indexOfId(id)
 
-            if (index < 0) continue
-
-            val line = logs[index]
-
-            if (visible(line)) result.add(line)
+            if (index >= 0) candidates.add(logs[index])
         }
 
-        return result
+        return filterWithMatcher(candidates, visibleMatcher())
     }
 
     /**
@@ -775,36 +788,20 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
      * main thread here, and copy/export ("save current logs", "copy selected") could see a
      * different set of lines than the screen.
      */
-    private fun LogsState.visibleLineMatcher(): (LogLine) -> Boolean {
-        val matcher = filters.compileMatcher()
-        val compiledQuery = CompiledLogQuery.of(
+    private fun LogsState.visibleMatcher(): VisibleMatcher = VisibleMatcher(
+        matcher = filters.compileMatcher(),
+        compiledQuery = CompiledLogQuery.of(
             mode = searchMode,
             query = query,
             caseSensitive = caseSensitive,
-        )
-        val levels = levelFilters
-        val crashOnlyFilter = crashOnly
-        val secretsOnlyFilter = secretsOnly
-        val quickTagFilter = quickTag
-        val quickPidFilter = quickPid
-        val quickPackageFilter = quickPackage
-        // Computed once per matcher instead of allocating a String for every buffered line.
-        val quickPidText = quickPidFilter?.toString()
-
-        return { line ->
-            // Cheap exact-value quick filters first, then the level set, then the regex chains.
-            (quickTagFilter == null || line.tag == quickTagFilter) &&
-                (quickPidText == null || line.pid == quickPidText) &&
-                (quickPackageFilter == null || line.packageName == quickPackageFilter) &&
-                // The level set is exact: an empty set means no level is selected (and no
-                // line passes) - "every level" is the explicit all-levels set
-                line.level in levels &&
-                (!crashOnlyFilter || LogCrashFocus.matches(line)) &&
-                (!secretsOnlyFilter || LogSecretFocus.matches(line)) &&
-                matcher.matches(line) &&
-                compiledQuery.matches(line)
-        }
-    }
+        ),
+        levels = levelFilters,
+        crashOnlyFilter = crashOnly,
+        secretsOnlyFilter = secretsOnly,
+        quickTagFilter = quickTag,
+        quickPidText = quickPid?.toString(),
+        quickPackageFilter = quickPackage,
+    )
 
     /** Binary search by id: ids are strictly increasing inside a buffer snapshot. */
     private fun List<LogLine>.indexOfId(id: Long): Int {
@@ -822,4 +819,92 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
     private fun Set<Long>.toggle(id: Long): Set<Long> =
         if (id in this) this - id else this + id
+}
+
+/**
+ * The visibility predicate [LogsViewStateMapper] applies, shared by copy/export/select/share.
+ *
+ * Batch verdicts come from the same native line scanners the mapper uses: one scan per regex
+ * field per 4096-line chunk for the user filters, the search query and the secrets focus,
+ * instead of up to five JNI round trips per line. Any row left unknown (`-1`, embedded '\n',
+ * oversized line, budget overrun or no native engine) goes through [matches] with exact
+ * per-line semantics, so batching can never change which lines are copied or exported.
+ */
+private class VisibleMatcher(
+    val matcher: LogFilterMatcher,
+    private val compiledQuery: CompiledLogQuery,
+    private val levels: Set<LogLevel>,
+    private val crashOnlyFilter: Boolean,
+    private val secretsOnlyFilter: Boolean,
+    private val quickTagFilter: String?,
+    private val quickPidText: String?,
+    private val quickPackageFilter: String?,
+) {
+    private companion object {
+        const val VERDICT_MATCHED = 1
+        const val VERDICT_REJECTED = 0
+    }
+
+    fun matches(
+        line: LogLine,
+        queryVerdict: Int = -1,
+        secretVerdict: Int = -1,
+        filterVerdict: Int = -1,
+    ): Boolean {
+        (quickTagFilter == null || line.tag == quickTagFilter) || return false
+        (quickPidText == null || line.pid == quickPidText) || return false
+        (quickPackageFilter == null || line.packageName == quickPackageFilter) || return false
+        // The level set is exact: an empty set means no level is selected.
+        line.level in levels || return false
+        if (crashOnlyFilter && !LogCrashFocus.matches(line)) return false
+
+        if (secretsOnlyFilter) {
+            val secretMatched = when (secretVerdict) {
+                VERDICT_MATCHED -> true
+                VERDICT_REJECTED -> false
+                else -> LogSecretFocus.matches(line)
+            }
+
+            if (!secretMatched) return false
+        }
+
+        val filterMatched = when (filterVerdict) {
+            VERDICT_MATCHED -> true
+            VERDICT_REJECTED -> false
+            else -> matcher.matches(line)
+        }
+
+        if (!filterMatched) return false
+
+        return when (queryVerdict) {
+            VERDICT_MATCHED -> true
+            VERDICT_REJECTED -> false
+            else -> compiledQuery.matches(line)
+        }
+    }
+
+    /** Returns 1/0 verdicts for every row answered by the batch engines, -1 otherwise. */
+    fun batchVerdicts(lines: List<LogLine>): ByteArray? {
+        if (lines.isEmpty()) return null
+
+        val queryVerdicts = compiledQuery.batchMatches(lines)
+        val secretVerdicts = if (secretsOnlyFilter) LogSecretFocus.batchMatches(lines) else null
+        val filterVerdicts = matcher.batchMatches(lines)
+
+        if (queryVerdicts == null && secretVerdicts == null && filterVerdicts == null) return null
+
+        val verdicts = ByteArray(lines.size) { -1 }
+
+        for (index in lines.indices) {
+            val q = queryVerdicts?.get(index) ?: -1
+            val s = secretVerdicts?.get(index) ?: -1
+            val f = filterVerdicts?.get(index) ?: -1
+
+            if (q != -1 && s != -1 && f != -1) {
+                verdicts[index] = if (matches(lines[index], q, s, f)) 1 else 0
+            }
+        }
+
+        return verdicts
+    }
 }

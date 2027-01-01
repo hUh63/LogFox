@@ -43,6 +43,9 @@ import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
+
+private typealias HttpRequest = McpRequest
+private typealias JsonBody = McpJsonBody
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -1253,30 +1256,7 @@ internal class McpHttpServer(
      * queue up to ~1.5x its byte budget when the responses carried Chinese text (log lines,
      * diagnosis reports). Four-byte characters (surrogate pairs) count as 4.
      */
-    private fun utf8Length(text: String): Int {
-        var bytes = 0
-        var index = 0
-        val length = text.length
-
-        while (index < length) {
-            val unit = text[index]
-
-            when {
-                unit.code < 0x80 -> bytes += 1
-                unit.code < 0x800 -> bytes += 2
-                Character.isHighSurrogate(unit) && index + 1 < length &&
-                    Character.isLowSurrogate(text[index + 1]) -> {
-                    bytes += 4
-                    index++
-                }
-                else -> bytes += 3
-            }
-
-            index++
-        }
-
-        return bytes
-    }
+    private fun utf8Length(text: String): Int = mcpUtf8Length(text)
 
     /**
      * Queues one JSON-RPC response for the session's SSE writer.
@@ -1913,13 +1893,16 @@ internal class McpHttpServer(
 
         copiedResult.add("_meta", meta)
 
-        val copied = JsonObject()
-
-        response.entrySet().forEach { (key, value) ->
-            if (key != "result") copied.add(key, value)
+        val copied = MeasuredJsonObject().apply {
+            response.entrySet().forEach { (key, value) ->
+                if (key != "result") add(key, value)
+            }
+            add("result", copiedResult)
+            (response as? MeasuredJsonObject)?.let {
+                contentBytes = it.contentBytes
+                dataBytes = it.dataBytes
+            }
         }
-
-        copied.add("result", copiedResult)
 
         return copied
     }
@@ -2502,10 +2485,12 @@ internal class McpHttpServer(
                 val omitting = omitText && structuredPresent
                 val blocks = if (omitting) null else blocksJson(result.content, textBudget)
 
-                val envelope = JsonObject()
+                val envelope = MeasuredJsonObject()
+                envelope.dataBytes = fitBytes
 
                 if (blocks != null) {
                     envelope.add("content", blocks.content)
+                    envelope.contentBytes = blocks.usedBytes
                 }
 
                 when (fit) {
@@ -2527,6 +2512,7 @@ internal class McpHttpServer(
                     }
 
                     envelope.add("content", JsonArray().apply { add(note) })
+                    envelope.contentBytes = structuredBytes(note)
                 }
 
                 envelope
@@ -3294,8 +3280,9 @@ internal class McpHttpServer(
         // Exact size of the payload that has already been measured: handed to writeJson so the
         // response buffer is allocated at the right size instead of doubling ~10 times
         var payloadHint = 0
+        var contentHint = 0
 
-        val json = JsonObject().apply {
+        val json = MeasuredJsonObject().apply {
             when (result) {
                 is ToolResult.Value -> {
                     // Same structured-first reservation as toolResultJson: reserve exact
@@ -3309,6 +3296,7 @@ internal class McpHttpServer(
                     }
                     val textBudget = (MAX_CONTENT_BYTES - STRUCTURED_ENVELOPE_OVERHEAD_BYTES - fitBytes).coerceAtLeast(0)
                     val blocks = blocksJson(result.content, textBudget)
+                    contentHint = blocks.usedBytes
 
                     addProperty("ok", true)
                     add("content", blocks.content)
@@ -3333,16 +3321,20 @@ internal class McpHttpServer(
                 is ToolResult.Error -> {
                     addProperty("ok", false)
                     addProperty("error", result.message)
-                    add("content", blocksJson(listOf(ContentBlock.text(result.message))).content)
+                    val blocks = blocksJson(listOf(ContentBlock.text(result.message)))
+                    contentHint = blocks.usedBytes
+                    add("content", blocks.content)
                 }
             }
         }
+
+        json.contentBytes = contentHint
+        json.dataBytes = payloadHint
 
         writeJson(
             output,
             json,
             status = restStatus(result),
-            payloadHint = payloadHint,
         )
     }
 
@@ -3959,10 +3951,7 @@ internal class McpHttpServer(
         )
 
         return RequestReadResult.Ok(
-            checked.copy(
-                body = body,
-                parsedJson = lazy { parseJsonBody(body) },
-            ),
+            checked.withBody(body, MAX_JSON_DEPTH),
         )
     }
 
@@ -4253,7 +4242,6 @@ internal class McpHttpServer(
         status: String = "200 OK",
         extraHeaders: Map<String, String> = emptyMap(),
         ifNoneMatch: String? = null,
-        payloadHint: Int = 0,
     ) {
         // gson.toJson(value) builds the whole response as a String and .toByteArray() then
         // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
@@ -4264,7 +4252,7 @@ internal class McpHttpServer(
         // itself on every step; the size hint below avoids that. [payloadHint] is the exact
         // size of a part of the answer that was already measured elsewhere (the structured
         // payload): it replaces that part's estimate instead of being added to it.
-        val buffer = ResponseBuffer(estimateJsonBytes(value, payloadHint))
+        val buffer = ResponseBuffer(estimateJsonBytes(value))
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
@@ -4312,8 +4300,12 @@ internal class McpHttpServer(
      * serialisation this is meant to save. [payloadHint] is an already-measured exact size for
      * the structured/data part and replaces its tree estimate instead of being added to it.
      */
-    private fun estimateJsonBytes(value: JsonElement, payloadHint: Int = 0): Int {
+    private fun estimateJsonBytes(value: JsonElement): Int {
         var estimate = 512
+
+        val hints = value as? MeasuredJsonObject
+        val contentHint = hints?.contentBytes ?: 0
+        val payloadHint = hints?.dataBytes ?: 0
 
         // The envelope lives at the top level on the REST surface ({ok, content, data}) and one
         // level down in JSON-RPC ({jsonrpc, id, result: {content, structuredContent}}). Only
@@ -4326,30 +4318,41 @@ internal class McpHttpServer(
             if (result != null && result.isJsonObject) result.asJsonObject else root
         } ?: return estimate
 
-        estimate += payloadBytesOf(envelope, payloadHint)
+        estimate += payloadBytesOf(envelope, payloadHint, contentHint)
 
         return estimate.coerceIn(512, MAX_JSON_PREALLOC_BYTES)
     }
 
     /** Sum of the `content[].text` (and `structuredContent`/`data`) sizes of one response envelope. */
-    private fun payloadBytesOf(envelope: JsonObject, measuredPayloadBytes: Int = 0): Int {
+    private fun payloadBytesOf(
+        envelope: JsonObject,
+        measuredPayloadBytes: Int = 0,
+        measuredContentBytes: Int = 0,
+    ): Int {
         var estimate = 0
 
-        val content = envelope.get("content")
+        // blocksJson already walked every content[].text through Gson's escaper to enforce the
+        // response budget. Reuse that exact byte count instead of re-measuring the whole text
+        // payload here (a second 512 KB escape walk per response).
+        if (measuredContentBytes > 0) {
+            estimate += measuredContentBytes
+        } else {
+            val content = envelope.get("content")
 
-        if (content != null && content.isJsonArray) {
-            for (element in content.asJsonArray) {
-                if (element !is JsonObject) continue
+            if (content != null && content.isJsonArray) {
+                for (element in content.asJsonArray) {
+                    if (element !is JsonObject) continue
 
-                val text = element.get("text") ?: continue
+                    val text = element.get("text") ?: continue
 
-                if (!text.isJsonPrimitive) continue
+                    if (!text.isJsonPrimitive) continue
 
-                // Escaped UTF-8 bytes, not UTF-16 chars: a CJK log line is 3 bytes per char
-                // (6 when escaped) and the old `length + length / 2` under-estimated it by half,
-                // making the buffer double its way up with full-array copies. The same cost
-                // function the log formatter budgets with already existed.
-                estimate += McpLogLine.jsonEscapedUtf8Length(text.asString)
+                    // Escaped UTF-8 bytes, not UTF-16 chars: a CJK log line is 3 bytes per char
+                    // (6 when escaped) and the old `length + length / 2` under-estimated it by half,
+                    // making the buffer double its way up with full-array copies. The same cost
+                    // function the log formatter budgets with already existed.
+                    estimate += McpLogLine.jsonEscapedUtf8Length(text.asString)
+                }
             }
         }
 
@@ -4691,10 +4694,31 @@ internal class McpHttpServer(
 
     private fun parseJson(body: String): JsonObject? = parseJsonBody(body).value
 
-    private fun successResponse(id: JsonElement?, result: JsonElement): JsonObject = JsonObject().apply {
-        addProperty("jsonrpc", "2.0")
-        add("id", id ?: com.google.gson.JsonNull.INSTANCE)
-        add("result", result)
+    private fun successResponse(id: JsonElement?, result: JsonElement): JsonObject {
+        val response = JsonObject().apply {
+            addProperty("jsonrpc", "2.0")
+            add("id", id ?: com.google.gson.JsonNull.INSTANCE)
+            add("result", result)
+        }
+
+        // Carry already-measured byte sizes from toolResultJson all the way to writeJson so the
+        // response buffer can be pre-sized without re-walking content[].text a second time.
+        val measured = result as? MeasuredJsonObject ?: return response
+
+        return MeasuredJsonObject(response).apply {
+            contentBytes = measured.contentBytes
+            dataBytes = measured.dataBytes
+        }
+    }
+
+    /** A JsonObject that carries exact byte sizes measured while it was built. */
+    private class MeasuredJsonObject(source: JsonObject? = null) : JsonObject() {
+        var contentBytes: Int = 0
+        var dataBytes: Int = 0
+
+        init {
+            source?.entrySet()?.forEach { (key, value) -> add(key, value) }
+        }
     }
 
     private fun errorResponse(id: JsonElement?, code: Int, message: String): JsonObject = JsonObject().apply {
@@ -4894,36 +4918,6 @@ internal class McpHttpServer(
         override fun close() = delegate.close()
     }
 
-    private data class HttpRequest(
-        val method: String,
-        val path: String,
-        val query: Map<String, String>,
-        val body: String,
-        val oversized: Boolean = false,
-        val headers: Map<String, String> = emptyMap(),
-        /** Whether another request may follow this one on the same socket. */
-        val keepAlive: Boolean = true,
-        /** Per-socket id, used to scope anonymous MCP requests away from each other. */
-        val connectionId: String = "",
-        /** Peer address of the socket, used as the anonymous MCP scope so a cancel on a new socket matches. */
-        val peerHost: String = "",
-        /** Verdict of the token check, decided while the request was read. */
-        val authorized: Boolean = true,
-        /** Verdict of the Origin/Host check, decided while the request was read. */
-        val originAllowed: Boolean = true,
-        /**
-         * The body parsed once per request: admission, routing and the tool handlers share it
-         * instead of each running the nesting scan and Gson parse again. Copies of the request
-         * (authorization, keep-alive tweaks) carry the same lazy, so they share the result too.
-         *
-         * The default is only for instances built *with* their body. `readRequestInner` creates
-         * the head-only request with an empty body and fills it in later with `copy`, which does
-         * NOT re-evaluate a default argument - it passes this same lazy on. That is exactly the
-         * case where the caller has to hand in a fresh `lazy { parseJsonBody(body) }`.
-         */
-        val parsedJson: Lazy<JsonBody> = lazy { parseJsonBody(body) },
-    )
-
     private data class McpResource(
         val uri: String,
         val name: String,
@@ -4941,17 +4935,8 @@ internal class McpHttpServer(
      * every caller ran the guard itself and then called [parseJson], which ran the very same
      * character scan a second time on a body of up to [MAX_BODY_BYTES].
      */
-    private class JsonBody(val value: JsonObject?, val tooDeep: Boolean)
-
-    private fun parseJsonBody(body: String): JsonBody {
-        if (jsonNestingTooDeep(body)) return JsonBody(null, true)
-
-        val value = runCatching {
-            JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
-        }.getOrNull()
-
-        return JsonBody(value, false)
-    }
+    private fun parseJsonBody(body: String): JsonBody =
+        parseMcpJsonBody(body, MAX_JSON_DEPTH)
 
     /**
      * Linear scan for JSON nested deeper than [MAX_JSON_DEPTH].
@@ -4961,34 +4946,8 @@ internal class McpHttpServer(
      * `catch (Exception)` in this file and used to kill the whole app process. Text inside a
      * string is skipped - a `{` in a log message is not nesting.
      */
-    private fun jsonNestingTooDeep(raw: String): Boolean {
-        var depth = 0
-        var inString = false
-        var escaped = false
-
-        for (char in raw) {
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    char == '\\' -> escaped = true
-                    char == '"' -> inString = false
-                }
-
-                continue
-            }
-
-            when (char) {
-                '"' -> inString = true
-
-                '{', '[' -> if (++depth > MAX_JSON_DEPTH) return true
-
-                '}', ']' -> if (depth > 0) depth--
-            }
-        }
-
-        return false
-    }
-
+    private fun jsonNestingTooDeep(raw: String): Boolean =
+        mcpJsonNestingTooDeep(raw, MAX_JSON_DEPTH)
 
         // Private ranges only: matches() is a full match, no anchors needed
         private val LAN_HOST = Regex(

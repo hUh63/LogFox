@@ -6,6 +6,7 @@ import android.text.style.BackgroundColorSpan
 import com.f0x1d.logfox.feature.logging.api.model.LogLine
 import com.f0x1d.logfox.feature.logging.api.model.LogSearchMode
 import com.f0x1d.logfox.nativebridge.LogFoxNative
+import java.util.concurrent.atomic.AtomicLong
 
 /** Text above this length is only matched on its prefix by user regexes. */
 private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
@@ -589,6 +590,16 @@ private class HighlightMarks(
  */
 interface LogFilterMatcher {
     fun matches(logLine: LogLine): Boolean
+
+    /**
+     * Batch verdicts of the whole filter chain for [lines]: `1` passed, `0` rejected, `-1`
+     * unknown (caller must fall back to [matches] for that row). null when no native regex
+     * filter is present or the batch scan cannot run, i.e. there is no JNI work to save.
+     *
+     * One joined `'\n'`-separated scan per native regex field per 4096-line chunk replaces up
+     * to two `nativeMatches` calls per filter per line.
+     */
+    fun batchMatches(lines: List<LogLine>): ByteArray? = null
 }
 
 private class LogFilterMatcherImpl(
@@ -600,6 +611,93 @@ private class LogFilterMatcherImpl(
 
         return includingFilters.isEmpty() || includingFilters.any { it.lineSuits(logLine) }
     }
+
+    override fun batchMatches(lines: List<LogLine>): ByteArray? {
+        if (lines.isEmpty()) return null
+
+        // Assign one batch slot to every distinct native regex field. Shared FieldMatcher
+        // instances (the same pattern on tag and content) reuse their slot.
+        val fields = ArrayList<FieldMatcher>()
+
+        for (filter in includingFilters + excludingFilters) {
+            for (field in listOf(filter.tagMatcher, filter.contentMatcher)) {
+                if (field.nativeHandle != 0L && field.batchIndex < 0) {
+                    field.batchIndex = fields.size
+                    fields.add(field)
+                }
+            }
+        }
+
+        if (fields.isEmpty()) return null
+
+        val fieldCount = fields.size
+        val verdicts = ByteArray(lines.size) { -1 }
+        val builders = Array(fieldCount) { StringBuilder() }
+        val mapping = IntArray(minOf(lines.size, BATCH_QUERY_LINES))
+        val fieldVerdicts = IntArray(minOf(lines.size, BATCH_QUERY_LINES) * fieldCount)
+
+        var chunkStart = 0
+
+        while (chunkStart < lines.size) {
+            val chunkEnd = minOf(chunkStart + BATCH_QUERY_LINES, lines.size)
+            var count = 0
+
+            for (position in chunkStart until chunkEnd) {
+                val line = lines[position]
+                val tag = line.tag
+                val content = line.content
+
+                if (tag.indexOf('\n') >= 0 || content.indexOf('\n') >= 0) continue
+                if (tag.length > MAX_REGEX_TEXT_CHARS || content.length > MAX_REGEX_TEXT_CHARS) continue
+
+                if (count > 0) {
+                    for (builder in builders) builder.append('\n')
+                }
+
+                for (field in fields) {
+                    builderFor(builders, field).append(if (field.isTag) tag else content)
+                }
+
+                mapping[count++] = position
+            }
+
+            if (count > 0) {
+                // All eligible rows start with "unknown" for every field; a budget overrun
+                // must abort the whole batch rather than treat the tail as "no match".
+                java.util.Arrays.fill(fieldVerdicts, 0, count * fieldCount, 0)
+
+                for (field in fields) {
+                    val index = field.batchIndex
+                    val scan = LogFoxNative.scanLines(field.nativeHandle, builders[index].toString())
+                        ?: return null
+
+                    if (scan.budgetExceeded) return null
+
+                    for (matched in scan.matchedLines) {
+                        if (matched in 0 until count) fieldVerdicts[matched * fieldCount + index] = 1
+                    }
+                }
+
+                for (row in 0 until count) {
+                    val line = lines[mapping[row]]
+                    val offset = row * fieldCount
+
+                    val excluded = excludingFilters.any { it.lineSuits(line, fieldVerdicts, offset) }
+                    val included = includingFilters.isEmpty() ||
+                        includingFilters.any { it.lineSuits(line, fieldVerdicts, offset) }
+
+                    verdicts[mapping[row]] = if (!excluded && included) 1 else 0
+                }
+            }
+
+            chunkStart = chunkEnd
+        }
+
+        return verdicts
+    }
+
+    private fun builderFor(builders: Array<StringBuilder>, field: FieldMatcher): StringBuilder =
+        builders[field.batchIndex]
 }
 
 /** Compiles [this] once - reuse the result for every line instead of calling [suits]. */
@@ -662,25 +760,116 @@ private fun List<LogLine>.filterByExtendedFilters(filters: List<UserFilter>): Li
     }
 }
 
+/**
+ * One tag/content field matcher of a [UserFilter]. Carries its native handle (when the field
+ * is a regex) so a whole filter chain can be evaluated with one native scan per field per
+ * chunk instead of two JNI calls per filter per line.
+ *
+ * [handleRef] is an [AtomicLong] so that an expensive pattern whose handle was evicted from the
+ * bounded cache can recover once and reuse the fresh handle on every later line instead of
+ * re-entering [filterNativeHandle] on each line.
+ */
+private class FieldMatcher(
+    val isTag: Boolean,
+    pattern: String?,
+    regex: Boolean,
+    handle: Long,
+    fallback: Regex?,
+    expensive: Boolean,
+) {
+    private val handleRef = AtomicLong(handle)
+    private val literal: String? = if (regex || pattern == null) null else pattern
+    private val expensiveLiteral: String? = if (regex && expensive && handle == 0L) pattern else null
+    private val regexFallback: Regex? = if (regex && handle != 0L) fallback else
+        if (regex && !expensive && handle == 0L) cachedRegex(pattern ?: "") else null
+
+    /** An invalid regex with no native engine makes the whole filter unusable. */
+    val unusable: Boolean = regex && handle == 0L && !expensive && regexFallback == null
+
+    /** Slot in the current batch pass, or -1 when this field has no native handle. */
+    var batchIndex: Int = -1
+
+    val nativeHandle: Long get() = handleRef.get()
+
+    fun matches(other: String, verdict: Int = -1): Boolean {
+        when (verdict) {
+            1 -> return true
+            0 -> return false
+        }
+
+        literal?.let { return other.contains(it) }
+        expensiveLiteral?.let { return other.contains(it) }
+
+        val handle = handleRef.get()
+
+        if (handle != 0L) {
+            when (LogFoxNative.containsMatchIn(handle, other)) {
+                LogFoxNative.MatchResult.MATCHED -> return true
+                LogFoxNative.MatchResult.NO_MATCH -> return false
+                LogFoxNative.MatchResult.BUDGET_EXCEEDED ->
+                    return regexFallback?.containsMatchIn(other) ?: other.contains(pattern ?: "")
+                LogFoxNative.MatchResult.UNAVAILABLE -> {
+                    if (regexFallback != null) return regexFallback.containsMatchIn(other)
+
+                    // The only way here for an expensive pattern is that its handle was
+                    // evicted from the bounded cache (or the native registry released it).
+                    // Recompile once through the same cache and update the captured handle
+                    // so the remaining lines of this pass do not repeat the lookup + failed JNI.
+                    val fresh = if (LogFoxNative.available) filterNativeHandle(pattern ?: "") else 0L
+
+                    if (fresh == 0L || fresh == handle) return other.contains(pattern ?: "")
+
+                    handleRef.compareAndSet(handle, fresh)
+
+                    return when (LogFoxNative.containsMatchIn(fresh, other)) {
+                        LogFoxNative.MatchResult.MATCHED -> true
+                        LogFoxNative.MatchResult.NO_MATCH -> false
+                        LogFoxNative.MatchResult.BUDGET_EXCEEDED,
+                        LogFoxNative.MatchResult.UNAVAILABLE,
+                        -> other.contains(pattern ?: "")
+                    }
+                }
+            }
+        }
+
+        return regexFallback?.containsMatchIn(other) ?: other.contains(pattern ?: "")
+    }
+}
+
 private class CompiledFilter(
     val filter: UserFilter,
-    private val tagMatcher: (String) -> Boolean,
-    private val contentMatcher: (String) -> Boolean,
+    val tagMatcher: FieldMatcher,
+    val contentMatcher: FieldMatcher,
 ) {
-    fun lineSuits(logLine: LogLine) = with(filter) {
+    fun lineSuits(
+        logLine: LogLine,
+        verdicts: IntArray? = null,
+        offset: Int = 0,
+    ) = with(filter) {
         (allowedLevels.isEmpty() || allowedLevels.contains(logLine.level)) &&
             uid.equalsOrTrueIfNull(logLine.uid) &&
             pid.equalsOrTrueIfNull(logLine.pid) &&
             tid.equalsOrTrueIfNull(logLine.tid) &&
             packageName.equalsOrTrueIfNull(logLine.packageName ?: "") &&
-            tagMatcher(logLine.tag) &&
-            contentMatcher(logLine.content)
+            tagMatcher.matches(
+                logLine.tag,
+                verdictAt(verdicts, offset, tagMatcher.batchIndex),
+            ) &&
+            contentMatcher.matches(
+                logLine.content,
+                verdictAt(verdicts, offset, contentMatcher.batchIndex),
+            )
     }
+
+    private fun verdictAt(verdicts: IntArray?, offset: Int, index: Int): Int =
+        if (verdicts != null && index >= 0) verdicts[offset + index] else -1
 }
 
 private fun UserFilter.compile(): CompiledFilter? {
-    val tagMatcher = compileMatcher(tag, tagRegex) ?: return null
-    val contentMatcher = compileMatcher(content, contentRegex) ?: return null
+    val tagMatcher = compileMatcher(tag, tagRegex, isTag = true)
+    val contentMatcher = compileMatcher(content, contentRegex, isTag = false)
+
+    if (tagMatcher.unusable || contentMatcher.unusable) return null
 
     return CompiledFilter(
         filter = this,
@@ -698,10 +887,17 @@ private fun String?.equalsOrTrueIfNull(other: String) = if (this == null) true e
  * it as "matches nothing" emptied the whole list for an including filter with no hint at all,
  * and the edit screen now flags the broken expression anyway.
  */
-private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boolean)? {
-    if (pattern == null) return { true }
-
-    if (!regex) return { other -> other.contains(pattern) }
+private fun compileMatcher(pattern: String?, regex: Boolean, isTag: Boolean): FieldMatcher {
+    if (pattern == null || !regex) {
+        return FieldMatcher(
+            isTag = isTag,
+            pattern = pattern,
+            regex = false,
+            handle = 0L,
+            fallback = null,
+            expensive = false,
+        )
+    }
 
     // Native linear-time engine first: user filter regexes ran java.util.regex on every line
     // (and exponential shapes were downgraded to plain text). A compiled handle gives the same
@@ -710,52 +906,41 @@ private fun compileMatcher(pattern: String?, regex: Boolean): ((String) -> Boole
     val nativeHandle = filterNativeHandle(pattern)
 
     if (nativeHandle != 0L) {
-        val fallback = if (expensive) null else cachedRegex(pattern)
-
-        return { other ->
-            when (LogFoxNative.containsMatchIn(nativeHandle, other)) {
-                LogFoxNative.MatchResult.MATCHED -> true
-                LogFoxNative.MatchResult.NO_MATCH -> false
-                LogFoxNative.MatchResult.BUDGET_EXCEEDED ->
-                    fallback?.containsMatchIn(other) ?: other.contains(pattern)
-                LogFoxNative.MatchResult.UNAVAILABLE -> {
-                    if (fallback != null) {
-                        fallback.containsMatchIn(other)
-                    } else {
-                        // The only way here for an expensive pattern is that its handle was
-                        // evicted from the bounded cache (or the native registry released it).
-                        // Recompile once through the same cache instead of silently matching the
-                        // regex source as literal text; nested re-entry is not allowed.
-                        val fresh = if (LogFoxNative.available) filterNativeHandle(pattern) else 0L
-
-                        when {
-                            fresh == 0L -> other.contains(pattern)
-                            fresh == nativeHandle -> other.contains(pattern)
-                            else -> when (LogFoxNative.containsMatchIn(fresh, other)) {
-                                LogFoxNative.MatchResult.MATCHED -> true
-                                LogFoxNative.MatchResult.NO_MATCH -> false
-                                LogFoxNative.MatchResult.BUDGET_EXCEEDED,
-                                LogFoxNative.MatchResult.UNAVAILABLE,
-                                -> other.contains(pattern)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        return FieldMatcher(
+            isTag = isTag,
+            pattern = pattern,
+            regex = true,
+            handle = nativeHandle,
+            fallback = if (expensive) null else cachedRegex(pattern),
+            expensive = expensive,
+        )
     }
 
     // A nested-quantifier pattern (e.g. (a+)+, (x|xx)+) backtracks exponentially in
     // java.util.regex: one long line (a merged crash dump is tens of KB) can freeze the whole
     // list pass for minutes. Without the native engine refuse to run it as an expression and
     // search for it literally.
-    if (expensive) return { other -> other.contains(pattern) }
+    if (expensive) {
+        return FieldMatcher(
+            isTag = isTag,
+            pattern = pattern,
+            regex = true,
+            handle = 0L,
+            fallback = null,
+            expensive = true,
+        )
+    }
 
     // null means "this filter is unusable": the caller drops the whole filter instead of
-    // treating a broken pattern as a match (see filterByExtendedFilters)
-    val compiled = cachedRegex(pattern) ?: return null
-
-    return { other -> compiled.containsMatchIn(other) }
+    // treating a broken pattern as a match (see filterByExtendedFilters).
+    return FieldMatcher(
+        isTag = isTag,
+        pattern = pattern,
+        regex = true,
+        handle = 0L,
+        fallback = cachedRegex(pattern),
+        expensive = false,
+    )
 }
 
 /**

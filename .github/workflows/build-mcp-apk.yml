@@ -126,6 +126,13 @@ jobs:
           PY
           unzip -l feature/logging/impl/src/main/assets/vdisplay/vd-adaptive.jar
 
+      - name: MCP wire regression tests
+        run: |
+          chmod +x ./gradlew
+          # Pure-JVM tests of the MCP request/body parsing (the 1.161 parsedJson regression),
+          # nesting guard and UTF-8 byte budget. Runs on every build as a release gate.
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
       - name: Build release APK
         run: |
           chmod +x ./gradlew

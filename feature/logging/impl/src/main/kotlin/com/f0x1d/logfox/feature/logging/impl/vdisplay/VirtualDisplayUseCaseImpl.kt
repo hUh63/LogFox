@@ -324,18 +324,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 return@withContext null
             }
 
-            return@withContext when (val probe = probeState()) {
-                is StateProbe.Running -> confirmRunningProbe(probe, now)
+            val first = probeStateAndHost()
+
+            return@withContext when (val probe = first.state) {
+                is StateProbe.Running -> confirmRunningProbe(probe, now, first.host)
 
                 StateProbe.None -> {
-                    lastEmptyStateAt = now
-                    // The cached geometry belongs to the host that just vanished; keeping it
-                    // let runningDisplaySize() answer with a size for a display that is gone
-                    knownSize = null
-                    sizeProbedFor = null
-                    // A host that vanished on its own must not leave the display's log
-                    // recording open for the rest of the process
-                    finishLogRecordingIfActive()
+                    handleStateNone(now)
                     null
                 }
 
@@ -343,25 +338,28 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // is what showed "The virtual display is not running" while the host was
                 // drawing fine and the log window had just been started on it. Retry once: a
                 // single binder blip must not make callers stop their capture loop.
-                StateProbe.Unknown -> when (val retry = probeState()) {
-                    is StateProbe.Running -> confirmRunningProbe(retry, now)
+                StateProbe.Unknown -> {
+                    val retry = probeStateAndHost()
 
-                    StateProbe.None -> {
-                        lastEmptyStateAt = now
-                        knownSize = null
-                        sizeProbedFor = null
-                        finishLogRecordingIfActive()
-                        null
+                    when (val probe = retry.state) {
+                        is StateProbe.Running -> confirmRunningProbe(probe, now, retry.host)
+
+                        StateProbe.None -> {
+                            handleStateNone(now)
+                            null
+                        }
+
+                        StateProbe.Unknown -> null
                     }
-
-                    StateProbe.Unknown -> null
                 }
             }
         }
 
         // The cached id is suspect: verify the host before reporting it. A query that fails
         // (Unknown) keeps the previous answer and never kills a host.
-        val stateId = when (val probe = probeState()) {
+        val combined = probeStateAndHost()
+
+        val stateId = when (val probe = combined.state) {
             is StateProbe.Running -> {
                 knownSize = probe.size
                 probe.displayId
@@ -371,19 +369,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         if (stateId == null) {
-            knownDisplayId = null
-            knownDisplayIdVerifiedAt = 0L
-            hostSuspectDead = false
-            lastEmptyStateAt = SystemClock.elapsedRealtime()
-            // The session is over: steps of a script that is still running must not be injected
-            // into whatever display takes this id next
-            sessionEpoch.incrementAndGet()
-            finishLogRecordingIfActive()
-
+            handleStateNone(SystemClock.elapsedRealtime())
             return@withContext null
         }
 
-        return@withContext when (probeHostAlive()) {
+        return@withContext when (combined.host) {
             HostProbe.Alive -> {
                 knownDisplayId = stateId
                 knownDisplayIdVerifiedAt = SystemClock.elapsedRealtime()
@@ -406,8 +396,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * display as running and `input -d <id>` (which exits 0 for a nonexistent display) kept
      * reporting success on a dead id.
      */
-    private suspend fun confirmRunningProbe(probe: StateProbe.Running, now: Long): Int? {
-        return when (probeHostAlive()) {
+    private suspend fun confirmRunningProbe(
+        probe: StateProbe.Running,
+        now: Long,
+        host: HostProbe = probeStateAndHost().host,
+    ): Int? {
+        return when (host) {
             HostProbe.Alive -> {
                 knownDisplayId = probe.displayId
                 knownDisplayIdVerifiedAt = now
@@ -476,6 +470,23 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /**
+     * The state file says "no display": clear the verified id/size caches and invalidate the
+     * in-flight session so scripts, taps and recordings cannot keep targeting a dead display.
+     */
+    private fun handleStateNone(now: Long) {
+        lastEmptyStateAt = now
+        knownDisplayId = null
+        knownDisplayIdVerifiedAt = 0L
+        knownSize = null
+        sizeProbedFor = null
+        hostSuspectDead = false
+        logWindowVisible = false
+        lastLogWindowProbe = null
+        sessionEpoch.incrementAndGet()
+        finishLogRecordingIfActive()
+    }
+
+    /**
      * Finalizes the display's own log recording when the display disappeared on its own.
      *
      * Fire and forget: this runs on the status/preview read path (see [runningDisplayId]) where
@@ -538,11 +549,11 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         null
     }
 
-    /** Probes the state once more when the first query failed (a single binder blip). */
-    private suspend fun probeStateWithRetry(): StateProbe {
-        val first = probeState()
+    /** Probes state and host once more when the first query failed (a single binder blip). */
+    private suspend fun probeStateAndHostWithRetry(): CombinedProbe {
+        val first = probeStateAndHost()
 
-        return if (first is StateProbe.Unknown) probeState() else first
+        return if (first.state is StateProbe.Unknown) probeStateAndHost() else first
     }
 
     /**
@@ -554,26 +565,25 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * when the cached answer is stale - one `dumpsys` for the window.
      */
     override suspend fun state(): VirtualDisplayUseCase.State = withContext(ioDispatcher) {
-        val probe = probeStateWithRetry()
+        val probe = probeStateAndHostWithRetry()
 
         val now = SystemClock.elapsedRealtime()
 
-        if (probe !is StateProbe.Running) {
-            if (probe == StateProbe.None) {
-                lastEmptyStateAt = now
-                finishLogRecordingIfActive()
+        if (probe.state !is StateProbe.Running) {
+            if (probe.state == StateProbe.None) {
+                handleStateNone(now)
             }
 
             return@withContext VirtualDisplayUseCase.State(
-                logWindowKnown = probe == StateProbe.None,
+                logWindowKnown = probe.state == StateProbe.None,
                 hostFailure = lastHostFailure,
             )
         }
 
-        val displayId = probe.displayId
-        // A residual state file alone is not proof of a running host: check the host process
-        // before refreshing knownDisplayIdVerifiedAt (which input/taps rely on for 15 s).
-        when (probeHostAlive()) {
+        val displayId = probe.state.displayId
+        // A residual state file alone is not proof of a running host: the combined probe checks
+        // the host pid before refreshing knownDisplayIdVerifiedAt (taps rely on it for 15 s).
+        when (probe.host) {
             HostProbe.Gone -> {
                 handleGoneHost(now)
                 finishLogRecordingIfActive()
@@ -586,7 +596,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             HostProbe.Alive -> {
                 knownDisplayId = displayId
                 knownDisplayIdVerifiedAt = now
-                if (probe.size != null) knownSize = probe.size
+                if (probe.state.size != null) knownSize = probe.state.size
             }
 
             HostProbe.Unknown -> Unit
@@ -602,7 +612,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             displayId = displayId,
             // A running host with no `size=` line is the bundled legacy host (fixed 720x1280):
             // reporting null left the preview without geometry, so every tap was dropped
-            geometry = probe.size ?: knownSize ?: LEGACY_GEOMETRY,
+            geometry = probe.state.size ?: knownSize ?: LEGACY_GEOMETRY,
             logWindowVisible = window == LogWindowProbe.VISIBLE ||
                 (window == LogWindowProbe.UNKNOWN && logWindowVisible),
             logWindowKnown = window != LogWindowProbe.UNKNOWN,
@@ -691,17 +701,19 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 // A transient binder failure must not start a second host on top of a
                 // running one: retry the probe once before giving up
-                val existingProbe = probeStateWithRetry()
+                val existingProbe = probeStateAndHostWithRetry()
 
-                if (existingProbe is StateProbe.Unknown) {
+                if (existingProbe.state is StateProbe.Unknown) {
                     return@withContext VirtualDisplayUseCase.Result.Failed(
                         "Could not read the virtual display state (Shizuku did not answer)",
                     )
                 }
 
-                val existing = (existingProbe as? StateProbe.Running)?.displayId
+                val existing = (existingProbe.state as? StateProbe.Running)?.displayId
 
-                if (existingProbe is StateProbe.Running) knownSize = existingProbe.size
+                if (existingProbe.state is StateProbe.Running) {
+                    knownSize = existingProbe.state.size
+                }
 
                 if (existing != null) {
                     knownDisplayId = existing
@@ -709,7 +721,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                     // Unknown counts as alive here: starting a second host on top of a live
                     // one would leave two displays and one state file
-                    if (probeHostAlive() != HostProbe.Gone) {
+                    if (existingProbe.host != HostProbe.Gone) {
                         if (stopRequestedSince(entryGeneration)) {
                             return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                         }
@@ -948,9 +960,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             VirtualDisplayUseCase.Result.Ready(displayId)
         } else if (!showOnDisplay(displayId, filter)) {
-            VirtualDisplayUseCase.Result.Failed(
-                "Display $displayId was created but the log window could not be started on it.",
-            )
+            val reason = "Display $displayId was created but the log window could not be started on it."
+            lastHostFailure = reason
+            VirtualDisplayUseCase.Result.Failed(reason)
         } else {
             VirtualDisplayUseCase.Result.Ready(displayId)
         }
@@ -1658,10 +1670,13 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private suspend fun streamCommand(script: String, timeoutMs: Long): ByteArray? = runCatching {
         val process = shizukuTerminal.execute("sh", "-c", script) ?: return@runCatching null
 
+        var cancelReader: (() -> Unit)? = null
+
         try {
             val future = captureReaders.submit(Callable {
                 runCatching { process.output.use { it.readBytes() } }.getOrNull()
             })
+            cancelReader = { future.cancel(true) }
 
             // Polled with a short timeout instead of one blocking get(): a cancelled caller
             // (preview page left, MCP request timed out) used to stay parked for the whole
@@ -1687,6 +1702,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             Timber.d(throwable, "Streaming virtual display capture failed")
             null
         } finally {
+            // Cancel the blocked reader before closing the pipe and destroying the process:
+            // closing an InputStream does not wake an in-progress read() on a lingering child.
+            runCatching { cancelReader?.invoke() }
             runCatching { process.output.close() }
             runCatching { process.destroy() }
         }
@@ -2203,11 +2221,29 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // Nothing to look for: do not invent a failure
         if (simpleName.isEmpty()) return true
 
+        // `grep -E` treats `.` and `$` as metacharacters: a nested activity like Main$Inner
+        // never matched and the fallback reported failure even after a successful launch.
+        val escapedName = simpleName
+            .replace("\\", "\\\\")
+            .replace(".", "\\.")
+            .replace("$", "\\$")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
+            .replace("+", "\\+")
+            .replace("?", "\\?")
+            .replace("(", "\\(")
+            .replace(")", "\\)")
+            .replace("|", "\\|")
+            .replace("^", "\\^")
+            .replace("*", "\\*")
+            .replace("{", "\\{")
+            .replace("}", "\\}")
+
         val result = executeNowCatching(
             "sh",
             "-c",
             "dumpsys activity activities 2>/dev/null | " +
-                "grep -E '^[[:space:]]*Display #|$simpleName'",
+                "grep -E '^[[:space:]]*Display #|$escapedName'",
             what = "Verifying $component on display $displayId failed",
         ) ?: return false
 
@@ -2252,9 +2288,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
                 text.all { character -> character.code in 0x20..0x7E } ->
                     "input -d \$D text '$escapedInput' || " +
-                        "(cmd clipboard set-text '$escaped' >/dev/null 2>&1 || " +
+                        "((cmd clipboard set-text '$escaped' >/dev/null 2>&1 || " +
                         "cmd clipboard set-primary-clip '$escaped' >/dev/null 2>&1) && " +
-                        "input -d \$D keyevent 279"
+                        "input -d \$D keyevent 279)"
 
                 else ->
                     "(cmd clipboard set-text '$escaped' >/dev/null 2>&1 || " +
@@ -2808,9 +2844,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
-                "touch $STOP_PATH; i=0; while pgrep -f 'vd[.]VdMai[n]' >/dev/null 2>&1 && " +
+                "touch $STOP_PATH; pid=\$(sed -n 's/^pid=//p' $STATE_PATH 2>/dev/null); " +
+                    "i=0; while { " +
+                    "case \"\$pid\" in " +
+                    "''|*[!0-9]*) pgrep -f 'vd[.]VdMai[n] --serve';; " +
+                    "*) kill -0 \"\$pid\" 2>/dev/null;; " +
+                    "esac; } >/dev/null 2>&1 && " +
                     "[ \$i -lt $STOP_WAIT_CHECKS ]; do sleep 0.1; i=\$((i+1)); done; " +
-                    "pkill -f 'vd[.]VdMai[n]'; rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH $STREAM_PATH; " +
+                    "case \"\$pid\" in ''|*[!0-9]*) ;; *) kill -9 \"\$pid\" 2>/dev/null;; esac; " +
+                    "pkill -f 'vd[.]VdMai[n] --serve' 2>/dev/null; " +
+                    "rm -f $STATE_PATH $STOP_PATH $CAPTURE_PATH $PREVIEW_PATH $LAUNCH_PATH $STREAM_PATH; " +
                     "echo STOPPED",
             )
         }.onFailure { Timber.w(it, "Stopping the virtual display failed") }
@@ -2896,29 +2939,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
     private enum class HostProbe { Alive, Gone, Unknown }
 
-    /**
-     * Whether the host process is still running - three ways round on purpose.
-     *
-     * The old Boolean check returned false whenever the Shizuku call itself failed (timeout,
-     * user service reset), and that false was taken as proof of a dead host: the display was
-     * killed and the dialog said "not running" while everything was fine.
-     */
-    private suspend fun probeHostAlive(): HostProbe {
-        val result = executeNowCatching(
-            "sh",
-            "-c",
-            "pgrep -f 'vd[.]VdMai[n]' > /dev/null 2>&1 && echo VD_HOST_ALIVE || echo VD_HOST_GONE",
-            what = "Probing whether the virtual display host is alive failed",
-        ) ?: return HostProbe.Unknown
-
-        val output = result.output
-
-        return when {
-            output.contains("VD_HOST_ALIVE") -> HostProbe.Alive
-            output.contains("VD_HOST_GONE") -> HostProbe.Gone
-            else -> HostProbe.Unknown
-        }
-    }
+    private data class CombinedProbe(val state: StateProbe, val host: HostProbe)
 
     private sealed interface StateProbe {
         data class Running(val displayId: Int, val size: String?) : StateProbe
@@ -2931,43 +2952,80 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     }
 
     /**
-     * Reads the host state file with an explicit "no state" marker.
+     * Reads the state file AND verifies the host process in one privileged shell call.
      *
-     * `cat 2>/dev/null` returned empty both for "file missing" and for "the Shizuku call
-     * failed", so a single failed binder round trip was indistinguishable from a stopped
-     * display - which is exactly how the UI ended up showing "not running" right after a
-     * successful start, and how starting again created a second host on top of the first.
+     * Previously `state()` ran `cat` then `pgrep` as two `sh -c` commands (a TOCTOU window
+     * between them), and every status refresh paid two binder round trips. The host now
+     * writes `pid=` into [STATE_PATH] (see VdMain.java), so the same command checks that exact
+     * pid with `kill -0`; the global `pgrep` remains only as a fallback for a legacy state file
+     * without `pid=`. Both markers are matched as whole lines so text in the state file can
+     * never be mistaken for a probe marker.
      */
-    private suspend fun probeState(): StateProbe {
+    private suspend fun probeStateAndHost(): CombinedProbe {
+        val hostCheck =
+            "{ pid=\$(sed -n 's/^pid=//p' $STATE_PATH 2>/dev/null); " +
+                "case \"\$pid\" in " +
+                "''|*[!0-9]*) pgrep -f 'vd[.]VdMai[n]' >/dev/null 2>&1 && echo VD_PROBE_HOST=ALIVE || echo VD_PROBE_HOST=GONE;; " +
+                "*) kill -0 \"\$pid\" 2>/dev/null && echo VD_PROBE_HOST=ALIVE || echo VD_PROBE_HOST=GONE;; " +
+                "esac; }"
+
+        val command =
+            "{ if [ -s $STATE_PATH ]; then cat $STATE_PATH; else echo VD_STATE_NO_FILE; fi; }; $hostCheck"
+
         val result = executeNowCatching(
             "sh",
             "-c",
-            "if [ -s $STATE_PATH ]; then cat $STATE_PATH; else echo VD_NO_STATE; fi",
+            command,
             what = "Probing the virtual display state failed",
-        ) ?: return StateProbe.Unknown
+        ) ?: return CombinedProbe(StateProbe.Unknown, HostProbe.Unknown)
 
         val output = result.output
 
-        if (output.isBlank()) return StateProbe.Unknown
+        if (output.isBlank()) return CombinedProbe(StateProbe.Unknown, HostProbe.Unknown)
 
-        if (output.contains("VD_NO_STATE")) return StateProbe.None
+        val lines = output.lineSequence().map { it.trim() }.toList()
 
-        val lines = output.lineSequence().toList()
+        val host = when {
+            "VD_PROBE_HOST=ALIVE" in lines -> HostProbe.Alive
+            "VD_PROBE_HOST=GONE" in lines -> HostProbe.Gone
+            else -> HostProbe.Unknown
+        }
 
-        val displayId = lines
-            .firstOrNull { it.startsWith("display=") }
-            ?.removePrefix("display=")
-            ?.trim()
-            ?.toIntOrNull() ?: return StateProbe.None
+        val state = if ("VD_STATE_NO_FILE" in lines) {
+            StateProbe.None
+        } else {
+            val displayId = lines
+                .firstOrNull { it.startsWith("display=") }
+                ?.removePrefix("display=")
+                ?.trim()
+                ?.toIntOrNull()
 
-        val size = lines
-            .firstOrNull { it.startsWith("size=") }
-            ?.removePrefix("size=")
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+            if (displayId == null) {
+                StateProbe.None
+            } else {
+                val size = lines
+                    .firstOrNull { it.startsWith("size=") }
+                    ?.removePrefix("size=")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
 
-        return StateProbe.Running(displayId, size)
+                StateProbe.Running(displayId, size)
+            }
+        }
+
+        return CombinedProbe(state, host)
     }
+
+    /** Probes state and host once more when the first query failed (a single binder blip). */
+    private suspend fun probeStateAndHostWithRetry(): CombinedProbe {
+        val first = probeStateAndHost()
+
+        return if (first.state is StateProbe.Unknown) probeStateAndHost() else first
+    }
+
+    private suspend fun probeState(): StateProbe = probeStateAndHost().state
+
+    private suspend fun probeHostAlive(): HostProbe = probeStateAndHost().host
 
     private companion object {
         private val KEY_PATTERN = Regex("[A-Za-z0-9_]+")
