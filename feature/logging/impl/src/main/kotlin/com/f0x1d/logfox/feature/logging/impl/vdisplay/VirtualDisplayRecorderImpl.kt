@@ -449,7 +449,10 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
             if (!temporary.renameTo(target)) {
                 val backup = File(target.parentFile, "${target.name}.bak")
                 val backedUp = target.exists() &&
-                    runCatching { target.copyTo(backup, overwrite = true) }.getOrDefault(false)
+                    runCatching {
+                        target.copyTo(backup, overwrite = true)
+                        true
+                    }.getOrDefault(false)
 
                 try {
                     writeDurably(target, text)

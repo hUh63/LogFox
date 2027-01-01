@@ -2524,13 +2524,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         // Compare content, not only size: a rebuild that happens to keep the same byte count
         // (a comment tweak in VdMain) used to leave the old jar deployed on the device
-        val remoteHash = runCatching {
-            shizukuTerminal.executeNow("sh", "-c", "sha256sum $jarPath 2>/dev/null")
-                .output
-                .trim()
-                .substringBefore(' ')
-        }.getOrNull().orEmpty()
-
         var remoteHash = runCatching {
             shizukuTerminal.executeNow("sh", "-c", "sha256sum $jarPath 2>/dev/null")
                 .output
