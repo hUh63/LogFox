@@ -84,8 +84,8 @@ class McpWireTest {
 
         assertNotNull(first)
         assertNotNull(second)
-        assertEquals(0L, first!! % bucket)
-        assertEquals(0L, second!! % bucket)
+        assertEquals("from=$first bucket=$bucket", 0L, first!! % bucket)
+        assertEquals("from=$second bucket=$bucket", 0L, second!! % bucket)
         assertTrue(kotlin.math.abs(first - second) <= bucket)
         assertTrue(first <= System.currentTimeMillis() - 60_000)
 
