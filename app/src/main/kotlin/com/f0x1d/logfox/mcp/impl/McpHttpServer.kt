@@ -44,8 +44,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 
-private typealias HttpRequest = McpRequest
-private typealias JsonBody = McpJsonBody
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -67,6 +65,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+
+private typealias HttpRequest = McpRequest
+private typealias JsonBody = McpJsonBody
 
 /**
  * Minimal, dependency-free HTTP server exposing LogFox logs over MCP
@@ -1905,16 +1906,13 @@ internal class McpHttpServer(
 
         copiedResult.add("_meta", meta)
 
-        val copied = MeasuredJsonObject().apply {
-            response.entrySet().forEach { (key, value) ->
-                if (key != "result") add(key, value)
-            }
-            add("result", copiedResult)
-            (response as? MeasuredJsonObject)?.let {
-                contentBytes = it.contentBytes
-                dataBytes = it.dataBytes
-            }
+        val copied = JsonObject()
+
+        response.entrySet().forEach { (key, value) ->
+            if (key != "result") copied.add(key, value)
         }
+
+        copied.add("result", copiedResult)
 
         return copied
     }
@@ -2497,12 +2495,10 @@ internal class McpHttpServer(
                 val omitting = omitText && structuredPresent
                 val blocks = if (omitting) null else blocksJson(result.content, textBudget)
 
-                val envelope = MeasuredJsonObject()
-                envelope.dataBytes = fitBytes
+                val envelope = JsonObject()
 
                 if (blocks != null) {
                     envelope.add("content", blocks.content)
-                    envelope.contentBytes = blocks.usedBytes
                 }
 
                 when (fit) {
@@ -2524,7 +2520,6 @@ internal class McpHttpServer(
                     }
 
                     envelope.add("content", JsonArray().apply { add(note) })
-                    envelope.contentBytes = structuredBytes(note)
                 }
 
                 envelope
@@ -3309,7 +3304,7 @@ internal class McpHttpServer(
         var payloadHint = 0
         var contentHint = 0
 
-        val json = MeasuredJsonObject().apply {
+        val json = JsonObject().apply {
             when (result) {
                 is ToolResult.Value -> {
                     // Same structured-first reservation as toolResultJson: reserve exact
@@ -3355,13 +3350,12 @@ internal class McpHttpServer(
             }
         }
 
-        json.contentBytes = contentHint
-        json.dataBytes = payloadHint
-
         writeJson(
             output,
             json,
             status = restStatus(result),
+            payloadHint = payloadHint,
+            contentBytesHint = contentHint,
         )
     }
 
@@ -4269,6 +4263,8 @@ internal class McpHttpServer(
         status: String = "200 OK",
         extraHeaders: Map<String, String> = emptyMap(),
         ifNoneMatch: String? = null,
+        payloadHint: Int = 0,
+        contentBytesHint: Int = 0,
     ) {
         // gson.toJson(value) builds the whole response as a String and .toByteArray() then
         // copies it again: for a 2000-line log dump (~1 MB) that is 3 MB of peak garbage per
@@ -4279,7 +4275,7 @@ internal class McpHttpServer(
         // itself on every step; the size hint below avoids that. [payloadHint] is the exact
         // size of a part of the answer that was already measured elsewhere (the structured
         // payload): it replaces that part's estimate instead of being added to it.
-        val buffer = ResponseBuffer(estimateJsonBytes(value))
+        val buffer = ResponseBuffer(estimateJsonBytes(value, payloadHint, contentBytesHint))
 
         OutputStreamWriter(buffer, Charsets.UTF_8).use { writer -> gson.toJson(value, writer) }
 
@@ -4327,12 +4323,12 @@ internal class McpHttpServer(
      * serialisation this is meant to save. [payloadHint] is an already-measured exact size for
      * the structured/data part and replaces its tree estimate instead of being added to it.
      */
-    private fun estimateJsonBytes(value: JsonElement): Int {
+    private fun estimateJsonBytes(
+        value: JsonElement,
+        payloadHint: Int = 0,
+        contentHint: Int = 0,
+    ): Int {
         var estimate = 512
-
-        val hints = value as? MeasuredJsonObject
-        val contentHint = hints?.contentBytes ?: 0
-        val payloadHint = hints?.dataBytes ?: 0
 
         // The envelope lives at the top level on the REST surface ({ok, content, data}) and one
         // level down in JSON-RPC ({jsonrpc, id, result: {content, structuredContent}}). Only
@@ -4721,31 +4717,10 @@ internal class McpHttpServer(
 
     private fun parseJson(body: String): JsonObject? = parseJsonBody(body).value
 
-    private fun successResponse(id: JsonElement?, result: JsonElement): JsonObject {
-        val response = JsonObject().apply {
-            addProperty("jsonrpc", "2.0")
-            add("id", id ?: com.google.gson.JsonNull.INSTANCE)
-            add("result", result)
-        }
-
-        // Carry already-measured byte sizes from toolResultJson all the way to writeJson so the
-        // response buffer can be pre-sized without re-walking content[].text a second time.
-        val measured = result as? MeasuredJsonObject ?: return response
-
-        return MeasuredJsonObject(response).apply {
-            contentBytes = measured.contentBytes
-            dataBytes = measured.dataBytes
-        }
-    }
-
-    /** A JsonObject that carries exact byte sizes measured while it was built. */
-    private class MeasuredJsonObject(source: JsonObject? = null) : JsonObject() {
-        var contentBytes: Int = 0
-        var dataBytes: Int = 0
-
-        init {
-            source?.entrySet()?.forEach { (key, value) -> add(key, value) }
-        }
+    private fun successResponse(id: JsonElement?, result: JsonElement): JsonObject = JsonObject().apply {
+        addProperty("jsonrpc", "2.0")
+        add("id", id ?: com.google.gson.JsonNull.INSTANCE)
+        add("result", result)
     }
 
     private fun errorResponse(id: JsonElement?, code: Int, message: String): JsonObject = JsonObject().apply {
