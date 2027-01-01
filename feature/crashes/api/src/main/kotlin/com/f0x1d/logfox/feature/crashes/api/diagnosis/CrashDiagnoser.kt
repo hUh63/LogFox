@@ -41,6 +41,12 @@ object CrashDiagnoser {
         val headline = event.headline
         val lowerHeadline = headline.lowercase()
         val topFrame = CrashTranslator.topUserFrame(event)
+        // The top frame's translation (module + semantics, several regexes and a lower-case per
+        // frame) was rebuilt three times per diagnosis: once here for the module guess, once
+        // for the "top frame is framework/ROM" check and once more inside the fallback branch.
+        val topFrameRow = topFrame?.let { frame ->
+            runCatching { CrashTranslator.toFrame(0, frame, event.packageName) }.getOrNull()
+        }
         val packageName = event.packageName
         val contextLog = event.contextLog
 
@@ -169,7 +175,7 @@ object CrashDiagnoser {
                     title = symptom.title
                     severity = symptom.severity
                     root = symptom.rootCause
-                    module = symptom.module.ifEmpty { inferModule(topFrame, packageName) }
+                    module = symptom.module.ifEmpty { inferModule(topFrame, packageName, topFrameRow?.module) }
                     evidence = symptom.evidence.ifEmpty {
                         if (topFrame != null) "最可能位置：$topFrame" else ""
                     }
@@ -202,7 +208,7 @@ object CrashDiagnoser {
                         }
                     }
 
-                    module = inferModule(topFrame, packageName)
+                    module = inferModule(topFrame, packageName, topFrameRow?.module)
                     if (topFrame != null) {
                         evidence = "最可能位置：$topFrame"
                     }
@@ -232,7 +238,7 @@ object CrashDiagnoser {
                     }
 
                     if (topFrame != null) {
-                        val owner = CrashTranslator.toFrame(0, topFrame, packageName).module.orEmpty()
+                        val owner = topFrameRow?.module.orEmpty()
                         if (owner.contains("系统框架") || owner.contains("ROM")) {
                             root += " 顶层帧位于系统框架，可能是 ROM 兼容问题或应用传入参数非法。"
                             penalties += "顶层帧位于系统框架"
@@ -300,9 +306,10 @@ object CrashDiagnoser {
     private const val CONFIDENCE_BASE = 20
 
     /** 责任模块兜底：优先用顶层帧的类名判断，其次按包名，最后给通用文案。 */
-    private fun inferModule(topFrame: String?, packageName: String): String {
+    private fun inferModule(topFrame: String?, packageName: String, translatedModule: String? = null): String {
         if (topFrame != null) {
-            val owner = runCatching { CrashTranslator.toFrame(0, topFrame, packageName).module }.getOrNull()
+            val owner = translatedModule
+                ?: runCatching { CrashTranslator.toFrame(0, topFrame, packageName).module }.getOrNull()
             if (!owner.isNullOrEmpty()) return owner
             val classMatch = topFrameClassRegex.find(topFrame)
             if (classMatch != null) {

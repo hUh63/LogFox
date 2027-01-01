@@ -242,6 +242,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
     private var cachedDisplayId: Int? = null
     private var lastGeometryRefreshAt = 0L
+
+    /**
+     * Bytes of the frame last decoded and shown. The screencap fallback caches its screenshot
+     * for a second while the polling loop asks every 200 ms, so the very same array came back
+     * ~4 times in a row - and was decoded (two BitmapFactory passes) and redrawn each time.
+     */
+    private var lastDecodedFrame: ByteArray? = null
     private var displayWidth = 0
     private var displayHeight = 0
 
@@ -374,15 +381,14 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                     displayId == null -> if (displayState != DISPLAY_STOPPED) onDisplayStopped()
 
                     displayState != DISPLAY_RUNNING -> {
-                        // Re-verify with runningDisplayId() right before onDisplayStarted(): a
-                        // display that vanished during the probe must not resurrect the page
-                        val confirmed = withContext(Dispatchers.IO) {
-                            safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-                        }
+                        // `displayId` was just read from runningDisplayId() above (null takes the
+                        // first branch); probing a third time right before onDisplayStarted() was
+                        // another privileged round trip (up to two processes) for the same answer
+                        val id = displayId ?: return@launch
 
-                        if (!isSessionCurrent(generation) || confirmed == null) return@launch
+                        if (!isSessionCurrent(generation)) return@launch
 
-                        onDisplayStarted(confirmed)
+                        onDisplayStarted(id)
                     }
 
                     captureJob?.isActive != true -> startCaptureLoop()
@@ -1204,11 +1210,16 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         val frame = safely { virtualDisplayUseCase.capturePreview() }.getOrNull()
 
+        // Same array instance = the cached screenshot of the previous capture, i.e. the same
+        // pixels: nothing to decode and nothing to redraw.
+        if (frame != null && frame === lastDecodedFrame) return true
+
         val bitmap = frame?.let { bytes ->
             withContext(Dispatchers.Default) { decodePreview(bytes) }
         }
 
         if (bitmap != null) {
+            lastDecodedFrame = frame
             displayFrame(bitmap)
             return true
         }
@@ -1263,8 +1274,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
         // Geometry/display-id probing needs two privileged calls; running them synchronously on
         // the main thread blocked the preview stream and caused FIFO back-pressure frame drops.
-        // Refresh them in a low-frequency background job and display only the local cache here.
-        if (lastGeometryRefreshAt == 0L || now - lastGeometryRefreshAt >= GEOMETRY_REFRESH_MS) {
+        // Refresh them in a background job and display only the local cache here.
+        //
+        // Probed once per display session and then only while a value is still unknown: the old
+        // check re-probed every 750 ms for the whole session (two privileged processes each
+        // time, ~160 binder round trips per minute) although both values only change on
+        // start/stop, which reset `lastGeometryRefreshAt`.
+        if (lastGeometryRefreshAt == 0L ||
+            cachedDisplayId == null ||
+            displayWidth <= 0 ||
+            displayHeight <= 0
+        ) {
             lastGeometryRefreshAt = now
             scheduleGeometryRefresh()
         }
@@ -1456,19 +1476,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
 
                 when (val result = safely { virtualDisplayUseCase.start(filter) }.getOrNull()) {
                     is VirtualDisplayUseCase.Result.Ready -> {
-                        // Confirm the display is still there before switching the page to RUNNING
-                        // and starting a capture loop (a concurrent stop may have released it)
-                        val confirmed = withContext(Dispatchers.IO) {
-                            safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-                        }
-
+                        // The result already carries the display id start() verified and cached;
+                        // asking runningDisplayId() again right away was one more privileged probe
+                        // (up to two processes) for an answer that was just handed over
                         if (!isSessionCurrent(generation)) return@launch
 
-                        if (confirmed != null) {
-                            onDisplayStarted(confirmed)
-                        } else {
-                            restoreNotRunningStatus()
-                        }
+                        onDisplayStarted(result.displayId)
                     }
 
                     is VirtualDisplayUseCase.Result.Failed -> {
@@ -1526,6 +1539,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         frameWidth = 0
         frameHeight = 0
         firstFrameAt = 0L
+        lastDecodedFrame = null
         resetZoom()
         binding.placeholderButton.isEnabled = true
         hasFrame = false
@@ -1574,6 +1588,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         hasFrame = false
         firstFrameAt = 0L
         cachedDisplayId = null
+        lastDecodedFrame = null
         displayWidth = 0
         displayHeight = 0
         frameWidth = 0
@@ -1712,11 +1727,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         // A newer capture/stop owns the state once the generation moved on
                         if (!isSessionCurrent(generation)) return@launch
                         starting = false
-                        val confirmed = withContext(Dispatchers.IO) {
-                            safely { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
-                        }
-                        if (!isSessionCurrent(generation)) return@launch
-                        if (confirmed != null) onDisplayStarted(confirmed) else onDisplayStopped()
+                        onDisplayStarted(result.displayId)
                     }
 
                     is VirtualDisplayUseCase.Result.Failed -> {

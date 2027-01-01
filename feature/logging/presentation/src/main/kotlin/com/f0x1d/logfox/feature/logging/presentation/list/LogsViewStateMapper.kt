@@ -79,6 +79,12 @@ internal class LogsViewStateMapper @Inject constructor(
         val query: String?,
         val caseSensitive: Boolean,
         val searchMode: LogSearchMode,
+        /**
+         * Date/time format + zone + locale the formatted text was produced with. Without it a
+         * format change in the settings left every cached row (all rows on screen) rendered in
+         * the old format until it was evicted from the buffer.
+         */
+        val dateTimeFormat: String,
     )
 
     private class CacheEntry(val line: LogLine, val format: FormatKey, val item: LogLineItem)
@@ -637,6 +643,7 @@ internal class LogsViewStateMapper @Inject constructor(
         query = visibility.highlightQuery,
         caseSensitive = visibility.highlightCaseSensitive,
         searchMode = visibility.highlightSearchMode,
+        dateTimeFormat = dateTimeFormatter.formatKey,
     )
 
     /** Formats one line, reusing the cached item when nothing it depends on changed. */

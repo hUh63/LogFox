@@ -25,7 +25,12 @@ object CrashSymptomRulesExtra {
         val msg = event.message.lowercase()
         val causes = event.causes.joinToString("\n").lowercase()
         val frames = event.frames.joinToString("\n").lowercase()
-        val all = (head + "\n" + msg + "\n" + causes + "\n" + frames).lowercase()
+        // The four parts are already lower-cased: concatenating them in one builder avoids four
+        // intermediate strings (up to ~15 KB of frames each) and a second pass of `lowercase()`
+        // over the whole ~15 KB text that could not change anything.
+        val all = buildString(head.length + msg.length + causes.length + frames.length + 3) {
+            append(head).append('\n').append(msg).append('\n').append(causes).append('\n').append(frames)
+        }
         val top = event.frames.firstOrNull { it.trimStart().startsWith("at ") }?.trim().orEmpty()
         val frameEvidence = if (top.isEmpty()) "" else "关键帧：${top.take(160)}"
 

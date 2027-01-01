@@ -746,7 +746,13 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
         // filtered window first (the previous version) cost an O(n) regex pass plus a full
         // list copy on the main thread for every checkbox tap and every tick that evicted a
         // selected line.
-        for (id in ids.sorted()) {
+        //
+        // Sorted as a primitive array: `ids.sorted()` boxed every id (a "select all" of a full
+        // buffer is thousands of Longs) and sorted them through a comparator.
+        val sortedIds = ids.toLongArray()
+        sortedIds.sort()
+
+        for (id in sortedIds) {
             val index = logs.indexOfId(id)
 
             if (index < 0) continue

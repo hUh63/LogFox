@@ -286,9 +286,16 @@ object CrashTranslator {
      *
      * @param detailed 为 false 时逐帧对照只列前 12 帧（原实现行为）
      */
-    fun full(event: ParsedCrashEvent, detailed: Boolean = true): String = buildString {
+    fun full(
+        event: ParsedCrashEvent,
+        detailed: Boolean = true,
+        // Reusable inputs: `analyze` already computed both and the old signature recomputed
+        // them here (every frame translated twice, two summaries built, one of each discarded)
+        frameRows: List<TranslatedFrame> = rows(event),
+        summaryText: String = summary(event, detailed),
+    ): String = buildString {
         append("──────── 中文翻译 ────────\n")
-        append(summary(event, detailed))
+        append(summaryText)
         append('\n')
 
         val info = CrashKnowledgeBase.exceptionInfo(event.headline)
@@ -301,7 +308,6 @@ object CrashTranslator {
 
         if (event.frames.isNotEmpty()) {
             append("\n堆栈逐帧对照：\n")
-            val frameRows = rows(event)
             val size = if (detailed) frameRows.size else minOf(frameRows.size, SHORT_ROW_LIMIT)
             for (index in 0 until size) {
                 val row = frameRows[index]

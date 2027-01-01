@@ -139,8 +139,16 @@ internal object LogLineFastParser {
 
         // logcat pads the tag to 8 characters ("Tag     : ..."), and the regex path trims it;
         // without trimEnd the padding ended up in the model, the formatted line, exports and
-        // tag filters created from a line
-        val tag = line.substring(index, colon).trimEnd()
+        // tag filters created from a line.
+        //
+        // The end is found before slicing (backwards scan, same result as trimEnd): slicing
+        // first allocated the padded tag and then a second String for the trimmed copy, on
+        // every line of the fast path.
+        var tagEnd = colon
+
+        while (tagEnd > index && line[tagEnd - 1].isWhitespace()) tagEnd--
+
+        val tag = line.substring(index, tagEnd)
 
         var contentStart = colon + 1
 

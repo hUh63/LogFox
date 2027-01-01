@@ -54,13 +54,32 @@ internal class CrashDetailsEffectHandler @Inject constructor(
     /** Last diagnosed log text and its result: DB writes unrelated to the log reuse it. */
     private var lastDiagnosedLog: String? = null
     private var lastDiagnosis: String? = null
+    private var lastDiagnosedLength: Int = -1
+    private var lastDiagnosedHash: Int = 0
 
     private suspend fun diagnoseCached(crashLog: String?): String? {
         if (crashLog == null) return null
-        if (crashLog === lastDiagnosedLog) lastDiagnosis?.let { return it }
+
+        // Value comparison, not identity: the flow re-reads and re-traces the log on every
+        // AppCrash row update, so each emission is a brand new String instance and `===` never
+        // matched - every unrelated DB write re-ran the whole analyse() (1 MB parse, diagnosis,
+        // 240 frame translations) on identical text. Length + hash gate the full equals().
+        val cached = lastDiagnosedLog
+        if (cached != null && lastDiagnosis != null &&
+            crashLog.length == lastDiagnosedLength &&
+            crashLog.hashCode() == lastDiagnosedHash &&
+            crashLog == cached
+        ) {
+            return lastDiagnosis
+        }
+
         val result = withContext(defaultDispatcher) { diagnose(crashLog) }
+
         lastDiagnosedLog = crashLog
         lastDiagnosis = result
+        lastDiagnosedLength = crashLog.length
+        lastDiagnosedHash = crashLog.hashCode()
+
         return result
     }
 

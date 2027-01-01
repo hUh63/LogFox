@@ -117,13 +117,23 @@ object CrashLogAnalyzer {
         val event = parseEvent(rawLog)
         if (!event.hasContent) return CrashAnalysis.EMPTY
 
+        // frames / summary are computed once and handed to full(): it used to recompute both
+        // (a second pass of frame translation and a second summary) and throw the result away
+        val frames = CrashTranslator.rows(event)
+        val summary = CrashTranslator.summary(event, detailed = true)
+
         return CrashAnalysis(
             event = event,
             diagnosis = CrashDiagnoser.diagnose(event),
-            frames = CrashTranslator.rows(event),
+            frames = frames,
             headlineText = CrashTranslator.headlineText(event),
-            summary = CrashTranslator.summary(event, detailed = true),
-            translation = CrashTranslator.full(event, detailed = true),
+            summary = summary,
+            translation = CrashTranslator.full(
+                event,
+                detailed = true,
+                frameRows = frames,
+                summaryText = summary,
+            ),
             causes = CrashTranslator.translateCauses(event),
         )
     }
@@ -136,8 +146,12 @@ object CrashLogAnalyzer {
     fun parseEvent(rawLog: String): ParsedCrashEvent {
         if (rawLog.isBlank()) return ParsedCrashEvent()
 
-        val text = focusSegment(rawLog)
-        val focus = findFocusMarker(text)
+        // focusSegment also reports the marker it cut around: the four `lastIndexOf` scans of
+        // findFocusMarker over a multi-MB log ran a second time on the segment, where the
+        // marker can only be the same one at `index - start`.
+        val segment = focusSegment(rawLog)
+        val text = segment.text
+        val focus = segment.marker
 
         // One native pass annotates every line of the dump: prefix body start plus blank /
         // Java-frame / native-frame / exception-class flags. The four loops below consume that
@@ -193,13 +207,22 @@ object CrashLogAnalyzer {
 
         var anrPid = 0
         var nativePid = 0
+        // Both regexes are anchored on the line body, and `PID:` / `pid:` occur in a couple of
+        // lines of a whole dump. The plain `contains` gate is free (no allocation) and skips the
+        // body extraction (a binary search into the scan table plus a substring) and two Regex
+        // finds on every other line - this pass used to repeat the per-line work the main loop
+        // below does, on every line of every ordinary Java crash.
         forEachLineInRange(text, blockStart, blockEnd) { lineStart, line ->
-            val body = bodyForLine(line, lineStart, lineScan).trim()
-            if (anrPid == 0) {
-                pidRegex.find(body)?.let { anrPid = it.groupValues[1].toIntOrNull() ?: 0 }
-            }
-            if (nativePid == 0) {
-                nativePidRegex.find(body)?.let { nativePid = it.groupValues[1].toIntOrNull() ?: 0 }
+            if ((anrPid == 0 && line.contains("PID:")) ||
+                (nativePid == 0 && line.contains("pid:"))
+            ) {
+                val body = bodyForLine(line, lineStart, lineScan).trim()
+                if (anrPid == 0) {
+                    pidRegex.find(body)?.let { anrPid = it.groupValues[1].toIntOrNull() ?: 0 }
+                }
+                if (nativePid == 0) {
+                    nativePidRegex.find(body)?.let { nativePid = it.groupValues[1].toIntOrNull() ?: 0 }
+                }
             }
             anrPid == 0 || nativePid == 0
         }
@@ -245,8 +268,13 @@ object CrashLogAnalyzer {
 
         forEachLineInRange(text, blockStart, blockEnd) { lineStart, line ->
             // A prefix from another process means we left the target crash's stack section.
-            val linePid = prefixPidOf(line)
-            if (writerPid > 0 && linePid > 0 && linePid != writerPid) return@forEachLineInRange false
+            // Only probed when there is a writer pid to compare against: `prefixPidOf` runs up
+            // to two Regex.find (and allocates a MatchResult) per line and its answer was
+            // thrown away on every line when no printed prefix had a pid.
+            if (writerPid > 0) {
+                val linePid = prefixPidOf(line)
+                if (linePid > 0 && linePid != writerPid) return@forEachLineInRange false
+            }
 
             val body = bodyForLine(line, lineStart, lineScan).trim()
             if (body.isEmpty()) return@forEachLineInRange true
@@ -606,17 +634,30 @@ object CrashLogAnalyzer {
     }
 
     /** 超长输入只保留崩溃起点附近的一段（找不到起点则取末尾一段）。 */
-    private fun focusSegment(text: String): String {
-        if (text.length <= MAX_INPUT_CHARS) return text
+    private class FocusSegment(val text: String, val marker: FocusMarker?)
 
-        val markerIndex = findFocusMarker(text)?.index ?: -1
+    private fun focusSegment(text: String): FocusSegment {
+        val marker = findFocusMarker(text)
+
+        if (text.length <= MAX_INPUT_CHARS) return FocusSegment(text, marker)
+
+        val markerIndex = marker?.index ?: -1
         val start = if (markerIndex > 0) {
             maxOf(0, markerIndex - FOCUS_LOOKBACK_CHARS)
         } else {
             maxOf(0, text.length - MAX_INPUT_CHARS)
         }
         val end = minOf(text.length, start + MAX_INPUT_CHARS)
-        return text.substring(start, end)
+
+        // The marker is the last occurrence of every crash marker in the whole text, so no
+        // marker follows it inside the window either: its position in the segment is exact.
+        val markerInSegment = if (markerIndex < 0) {
+            null
+        } else {
+            FocusMarker(markerIndex - start, marker!!.marker)
+        }
+
+        return FocusSegment(text.substring(start, end), markerInSegment)
     }
 
     /** 与 [focusSegment] 完全相同的触发词选取顺序（平局时按 crashMarkers 顺序）。 */

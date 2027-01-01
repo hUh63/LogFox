@@ -393,6 +393,11 @@ class PcapAnalyzer @Inject constructor() {
         // uncancellable until the whole file was read
         var reportedPackets = -1
 
+        // Reused across blocks: a fresh ByteArray per block was up to 16 MB of garbage per large
+        // block and ~40 000 allocations for a 64 MB capture of 1.5 KB frames. Grow-only; every
+        // consumer below is given `bodyLength`, never the scratch capacity.
+        var bodyScratch = ByteArray(0)
+
         while (true) {
             context.ensureActive()
 
@@ -493,7 +498,12 @@ class PcapAnalyzer @Inject constructor() {
             }
 
             val bodyLength = (totalLength - 12).toInt()
-            val body = ByteArray(bodyLength)
+
+            if (bodyScratch.size < bodyLength) {
+                bodyScratch = ByteArray(maxOf(bodyLength, bodyScratch.size * 2))
+            }
+
+            val body = bodyScratch
 
             if (readFully(stream, body, 0, bodyLength) < bodyLength) {
                 danglingNotes.add("the file ends inside a block")
@@ -509,7 +519,7 @@ class PcapAnalyzer @Inject constructor() {
 
             when (blockType) {
                 PCAPNG_INTERFACE_DESCRIPTION -> {
-                    if (body.size < 8) continue
+                    if (bodyLength < 8) continue
 
                     // The body and trailing length have already been read, so ignoring this block
                     // cannot desynchronise the stream. Out-of-range interface ids in packets fall
@@ -524,7 +534,7 @@ class PcapAnalyzer @Inject constructor() {
 
                     val linkType = u16(body, 0, little)
                     val parser = PcapPacketParser(linkType)
-                    val scale = readInterfaceScale(body, little)
+                    val scale = readInterfaceScale(body, bodyLength, little)
                     val snaplen = u32(body, 4, little).toInt()
 
                     if (collector == null) {
@@ -561,7 +571,7 @@ class PcapAnalyzer @Inject constructor() {
                             scale = scale,
                             snaplen = snaplen,
                             parser = parser,
-                            offsetMs = readInterfaceOffset(body, little),
+                            offsetMs = readInterfaceOffset(body, bodyLength, little),
                         ),
                     )
                 }
@@ -572,7 +582,7 @@ class PcapAnalyzer @Inject constructor() {
                             "not a pcapng capture: a packet arrives before any interface is described",
                         )
 
-                    if (body.size < 20) {
+                    if (bodyLength < 20) {
                         active.notes.add("an enhanced packet block is too short")
 
                         continue
@@ -594,7 +604,7 @@ class PcapAnalyzer @Inject constructor() {
                     // above Int.MAX_VALUE, which passed the size check and then blew up (or read
                     // garbage) in copyOfRange: the sum is only ever compared, so it is done as a
                     // subtraction of what actually holds the packet
-                    if (capturedLength < 0 || capturedLength > body.size - PCAPNG_EPB_HEADER_BYTES) {
+                    if (capturedLength < 0 || capturedLength > bodyLength - PCAPNG_EPB_HEADER_BYTES) {
                         active.notes.add("a packet claims $capturedLength bytes it does not hold")
 
                         continue
@@ -620,11 +630,11 @@ class PcapAnalyzer @Inject constructor() {
                 PCAPNG_SIMPLE_PACKET -> {
                     val active = collector ?: continue
 
-                    if (body.size < 4) continue
+                    if (bodyLength < 4) continue
 
                     // A simple packet block carries no timestamp: the packet is counted, it just
                     // cannot take part in the time range of the summary
-                    val available = body.size - 4
+                    val available = bodyLength - 4
                     val desc = interfaces.firstOrNull()
                     val snaplen = desc?.snaplen ?: Int.MAX_VALUE
                     val capturedLength = if (snaplen in 1 until available) snaplen else available
@@ -661,17 +671,17 @@ class PcapAnalyzer @Inject constructor() {
      * `if_tsresol` (option 9): the number of decimal or binary digits of a timestamp unit. The
      * default of pcapng is microseconds.
      */
-    private fun readInterfaceScale(body: ByteArray, little: Boolean): Double {
+    private fun readInterfaceScale(body: ByteArray, bodyLength: Int, little: Boolean): Double {
         var offset = 8
 
-        while (offset + 4 <= body.size) {
+        while (offset + 4 <= bodyLength) {
             val code = u16(body, offset, little)
             val length = u16(body, offset + 2, little)
 
             offset += 4
 
             if (code == PCAPNG_OPTION_END) break
-            if (length <= 0 || offset + length > body.size) break
+            if (length <= 0 || offset + length > bodyLength) break
 
             if (code == PCAPNG_OPTION_IF_TSRESOL) {
                 val value = body[offset].toInt() and 0xFF
@@ -695,17 +705,17 @@ class PcapAnalyzer @Inject constructor() {
      * `if_tsoffset` (option 14): a signed 64-bit count of *seconds* added to the timestamps of
      * this interface (the system clock was set after the capture started).
      */
-    private fun readInterfaceOffset(body: ByteArray, little: Boolean): Long {
+    private fun readInterfaceOffset(body: ByteArray, bodyLength: Int, little: Boolean): Long {
         var offset = 8
 
-        while (offset + 4 <= body.size) {
+        while (offset + 4 <= bodyLength) {
             val code = u16(body, offset, little)
             val length = u16(body, offset + 2, little)
 
             offset += 4
 
             if (code == PCAPNG_OPTION_END) break
-            if (length <= 0 || offset + length > body.size) break
+            if (length <= 0 || offset + length > bodyLength) break
 
             if (code == PCAPNG_OPTION_IF_TSOFFSET && length >= 8) {
                 val low = u32(body, offset, little)
@@ -757,6 +767,9 @@ class PcapAnalyzer @Inject constructor() {
 
         private val addresses = HashSet<String>()
 
+        /** Which of the bounded tables above already reported their limit to [notes]. */
+        private var addressLimitNoted = false
+
         val notes = NoteBuffer()
 
         var packets = 0
@@ -800,8 +813,16 @@ class PcapAnalyzer @Inject constructor() {
 
             if (ip.version == 4) ipv4Packets++ else ipv6Packets++
 
-            addresses.add(ip.sourceAddress)
-            addresses.add(ip.destinationAddress)
+            // Bounded like every other table of this collector: a hand-crafted capture of
+            // packets with unique IPv6 addresses filled an unbounded HashSet (up to 400 000
+            // strings, tens of MB) just to report one count
+            if (addresses.size < MAX_ADDRESSES) {
+                addresses.add(ip.sourceAddress)
+                addresses.add(ip.destinationAddress)
+            } else if (!addressLimitNoted) {
+                addressLimitNoted = true
+                notes.add("address table limit of $MAX_ADDRESSES reached, extra addresses not counted")
+            }
 
             if (ip.truncated) truncatedPackets++
 
@@ -1093,6 +1114,9 @@ class PcapAnalyzer @Inject constructor() {
         private companion object {
             /** Distinct notes one summary keeps; the rest is counted in one trailing note. */
             const val MAX_NOTES = 8
+
+        /** Upper bound of distinct IP addresses the summary counts (see Collector.addresses). */
+        const val MAX_ADDRESSES = 4_096
         }
     }
 

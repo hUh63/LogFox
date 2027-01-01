@@ -107,6 +107,13 @@ class CompiledLogQuery private constructor(
     @Volatile
     private var nativeHandle: Long = initialNativeHandle
 
+    /**
+     * The pattern uses a lazy quantifier (`*?`, `+?`, `??`, `{m,n}?`), which the native span
+     * engine does not honour. Decided once per compiled query: it used to be re-scanned over
+     * the whole pattern for every highlighted line, twice (content and tag).
+     */
+    private val lazyQuantifier: Boolean = query != null && hasLazyQuantifier(query)
+
     /** Frees the native handle; called when this query leaves the cache. Safe to call twice. */
     @Synchronized
     fun releaseNative() {
@@ -351,9 +358,7 @@ class CompiledLogQuery private constructor(
 
         if (handle == 0L || limit <= 0 || source.isEmpty()) return null
 
-        val pattern = query ?: return null
-
-        if (hasLazyQuantifier(pattern)) return null
+        if (lazyQuantifier) return null
 
         val text = if (source.length <= MAX_REGEX_TEXT_CHARS) {
             source

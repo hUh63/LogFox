@@ -49,15 +49,21 @@ constructor(
     @Volatile
     private var cachedTime: CachedFormatter? = null
 
-    override fun formatDate(time: Long): String = tryFormatBy(
-        dateFormatterFor(dateFormatFlow.value),
-        time,
-    )
+    // The format strings are read through [environment] (one SharedPreferences read per
+    // pattern per second instead of one per formatted row): `formatDate`/`formatTime` used to
+    // call `dateFormatFlow.value` / `timeFormatFlow.value` for every row, so a full 10 000-line
+    // pass did 20 000 synchronous preference reads.
+    override fun formatDate(time: Long): String {
+        val environment = environment()
 
-    override fun formatTime(time: Long): String = tryFormatBy(
-        timeFormatterFor(timeFormatFlow.value),
-        time,
-    )
+        return tryFormatBy(dateFormatterFor(environment.datePattern, environment), time)
+    }
+
+    override fun formatTime(time: Long): String {
+        val environment = environment()
+
+        return tryFormatBy(timeFormatterFor(environment.timePattern, environment), time)
+    }
 
     override fun formatForExport(time: Long) = formatDate(time)
         .withReplacedBadSymbolsForFileName + "-" +
@@ -66,23 +72,21 @@ constructor(
 
     override val formatKey: String
         get() {
-            val datePattern = dateFormatFlow.value.takeIf { it.isNotBlank() }
-                ?: DateTimeSettingsRepository.DATE_FORMAT_DEFAULT
-            val timePattern = timeFormatFlow.value.takeIf { it.isNotBlank() }
-                ?: DateTimeSettingsRepository.TIME_FORMAT_DEFAULT
+            val environment = environment()
 
-            return "$datePattern|$timePattern|${environmentKey()}"
+            return environment.datePattern + "|" + environment.timePattern + "|" +
+                environment.timeZoneId + "|" + environment.locale.toLanguageTag()
         }
 
-    private fun environmentKey(): String {
-        val environment = environment()
-
-        return environment.timeZoneId + "|" + environment.locale.toLanguageTag()
-    }
-
+    /**
+     * Everything the formatters depend on: default zone, locale and the two format patterns.
+     * Sampled together once per [ENVIRONMENT_TTL_MS], so the hot path reads no preference.
+     */
     private class Environment(
         val timeZoneId: String,
         val locale: Locale,
+        val datePattern: String,
+        val timePattern: String,
         val fetchedAt: Long,
     )
 
@@ -107,6 +111,10 @@ constructor(
         val fresh = Environment(
             timeZoneId = TimeZone.getDefault().id,
             locale = Locale.getDefault(),
+            datePattern = dateFormatFlow.value.takeIf { it.isNotBlank() }
+                ?: DateTimeSettingsRepository.DATE_FORMAT_DEFAULT,
+            timePattern = timeFormatFlow.value.takeIf { it.isNotBlank() }
+                ?: DateTimeSettingsRepository.TIME_FORMAT_DEFAULT,
             fetchedAt = now,
         )
 
@@ -115,10 +123,12 @@ constructor(
         return fresh
     }
 
-    private fun dateFormatterFor(pattern: String?): SimpleDateFormat {
+    private fun dateFormatterFor(
+        pattern: String?,
+        environment: Environment = environment(),
+    ): SimpleDateFormat {
         val normalizedPattern = pattern?.takeIf { it.isNotBlank() }
             ?: DateTimeSettingsRepository.DATE_FORMAT_DEFAULT
-        val environment = environment()
         val timeZoneId = environment.timeZoneId
         val locale = environment.locale
 
@@ -139,10 +149,12 @@ constructor(
         ).also { cachedDate = it }.formatter
     }
 
-    private fun timeFormatterFor(pattern: String?): SimpleDateFormat {
+    private fun timeFormatterFor(
+        pattern: String?,
+        environment: Environment = environment(),
+    ): SimpleDateFormat {
         val normalizedPattern = pattern?.takeIf { it.isNotBlank() }
             ?: DateTimeSettingsRepository.TIME_FORMAT_DEFAULT
-        val environment = environment()
         val timeZoneId = environment.timeZoneId
         val locale = environment.locale
 

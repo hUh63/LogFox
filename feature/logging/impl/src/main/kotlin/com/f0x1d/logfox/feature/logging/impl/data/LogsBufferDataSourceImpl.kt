@@ -206,8 +206,20 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
          * pointers, so an identity scan is cheap next to the mutation it protects.
          */
         fun references(block: Array<LogLine?>): Boolean {
-            for (index in blockRefs.indices) {
-                if (blockRefs[index] === block) return true
+            val refs = blockRefs
+
+            if (refs.isEmpty()) return false
+
+            // The two blocks the copy-on-write check asks about on the hot paths are the tail
+            // block (every appended line: is the live snapshot still writing into it?) and the
+            // head block (every eviction). Testing those two first turns the per-line check
+            // from a scan over all ~400 block references of a 100k-line window into two
+            // identity compares; anything else still scans the middle.
+            if (refs[refs.size - 1] === block) return true
+            if (refs[0] === block) return true
+
+            for (index in 1 until refs.size - 1) {
+                if (refs[index] === block) return true
             }
 
             return false
