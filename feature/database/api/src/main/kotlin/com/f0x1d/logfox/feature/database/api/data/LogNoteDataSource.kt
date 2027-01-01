@@ -6,11 +6,10 @@ import kotlinx.coroutines.flow.Flow
 
 interface LogNoteDataSource {
 
-    fun getAllAsFlow(): Flow<List<LogNoteEntity>>
+    /** Listing queries: both long fields are cut to a preview inside SQLite. */
+    fun getSummariesAsFlow(previewLength: Int): Flow<List<LogNoteSummaryEntity>>
 
-    fun searchAsFlow(query: String): Flow<List<LogNoteEntity>>
-
-    suspend fun getAll(): List<LogNoteEntity>
+    fun searchSummariesAsFlow(query: String, previewLength: Int): Flow<List<LogNoteSummaryEntity>>
 
     /** One page of log notes with both long fields cut to a preview inside SQLite. */
     suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<LogNoteSummaryEntity>
@@ -21,7 +20,12 @@ interface LogNoteDataSource {
 
     suspend fun update(note: LogNoteEntity)
 
+    /** Targeted note-text update: avoids rewriting a long `content` column on every edit. */
+    suspend fun updateNoteText(id: Long, note: String)
+
     suspend fun delete(note: LogNoteEntity)
+
+    suspend fun deleteById(id: Long)
 
     suspend fun deleteAll()
 }

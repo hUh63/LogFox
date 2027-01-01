@@ -230,6 +230,11 @@ internal fun JsonObject.parseLevelField(name: String): LogLevel? {
  *
  * `span_ms` is turned into an absolute `from_ms` once, here: reading the clock in each tool made
  * two tools in the same chain disagree about the window by a few milliseconds.
+ *
+ * The relative bound is quantised to a bucket of at most `span_ms / 32` (and at most 1s): the
+ * raw millisecond clock made `LogSnapshotScan`'s cache key change on every call, giving 0% prefix
+ * hits and a full window rescan per poll. Quantising the bound itself keeps every tool in the
+ * same chain on the exact same window while making the key stable for a whole bucket.
  */
 internal fun JsonObject.parseTimeRange(): Pair<Long?, Long?> {
     val fromElement = get("from_ms")?.takeIf { !it.isJsonNull }
@@ -248,7 +253,14 @@ internal fun JsonObject.parseTimeRange(): Pair<Long?, Long?> {
 
     val fromMs = when {
         fromElement != null -> parseStrictLongField(fromElement, "from_ms")
-        spanMs != null -> System.currentTimeMillis() - spanMs
+        spanMs != null -> {
+            // A relative window moves with the clock: snap its lower bound down to a stable
+            // bucket so repeated polls share one LogSnapshotScan cache key. The error is at
+            // most span_ms/32 (<= 3.1%, <= 1s) and applies to the window reported by every
+            // tool consistently, never to explicit from_ms calls.
+            val bucket = (spanMs / 32).coerceIn(1L, 1_000L)
+            (System.currentTimeMillis() - spanMs) / bucket * bucket
+        }
         else -> null
     }
 

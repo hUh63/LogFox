@@ -14,14 +14,13 @@ internal class LogNoteDataSourceImpl @Inject constructor(
     private val logNoteDao: LogNoteDao,
 ) : LogNoteDataSource {
 
-    override fun getAllAsFlow(): Flow<List<LogNoteEntity>> =
-        logNoteDao.getAllAsFlow().map { notes -> notes.map { it.toEntity() } }
+    override fun getSummariesAsFlow(previewLength: Int): Flow<List<LogNoteSummaryEntity>> =
+        logNoteDao.getSummariesAsFlow(previewLength)
 
-    override fun searchAsFlow(query: String): Flow<List<LogNoteEntity>> =
-        logNoteDao.searchAsFlow(query).map { notes -> notes.map { it.toEntity() } }
-
-    override suspend fun getAll(): List<LogNoteEntity> =
-        logNoteDao.getAll().map { it.toEntity() }
+    override fun searchSummariesAsFlow(
+        query: String,
+        previewLength: Int,
+    ): Flow<List<LogNoteSummaryEntity>> = logNoteDao.searchSummariesAsFlow(query, previewLength)
 
     override suspend fun getSummaries(
         limit: Int,
@@ -35,7 +34,11 @@ internal class LogNoteDataSourceImpl @Inject constructor(
 
     override suspend fun update(note: LogNoteEntity) = logNoteDao.update(note.toRoomEntity())
 
+    override suspend fun updateNoteText(id: Long, note: String) = logNoteDao.updateNoteText(id, note)
+
     override suspend fun delete(note: LogNoteEntity) = logNoteDao.delete(note.toRoomEntity())
+
+    override suspend fun deleteById(id: Long) = logNoteDao.deleteById(id)
 
     override suspend fun deleteAll() = logNoteDao.deleteAll()
 }

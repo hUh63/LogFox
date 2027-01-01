@@ -23,7 +23,6 @@ import com.f0x1d.logfox.feature.notes.R
 import com.f0x1d.logfox.feature.notes.databinding.FragmentLogNotesBinding
 import com.f0x1d.logfox.feature.notes.model.LogNote
 import com.f0x1d.logfox.feature.strings.Strings
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -32,7 +31,9 @@ import timber.log.Timber
 /**
  * Notes that were attached to single log lines.
  *
- * Tap = copy the record (line + note), long-press = a small action sheet (copy / edit / delete).
+ * The list reads only SQLite-side previews; tap = load the full row by id and copy it,
+ * long-press = a small action sheet (copy / edit / delete) keyed by id alone so no large
+ * text is captured in a dialog spec across rotation.
  */
 @AndroidEntryPoint
 internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
@@ -46,8 +47,8 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
     private var renderedCount = -1
 
     private val adapter = LogNotesAdapter(
-        onClick = { note -> copyToClipboard(note) },
-        onLongClick = { note -> showActions(note) },
+        onClick = { note -> copyToClipboard(note.id) },
+        onLongClick = { note -> showActions(note.id) },
     )
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -117,12 +118,13 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
         }
     }
 
-    private fun showActions(note: LogNote) {
+    private fun showActions(id: Long) {
         val context = context ?: return
 
-        // Host-owned callback dialog: survives a rotation and resolves the current fragment
+        // Host-owned callback dialog: survives a rotation and resolves the current fragment.
+        // Only the id is captured, never the full log line or note text.
         context.showCallbackDialog(
-            tag = "log_note_actions_${note.id}",
+            tag = "log_note_actions_$id",
             configure = { dialogContext, _, builder ->
                 builder.setItems(
                     arrayOf(
@@ -134,52 +136,62 @@ internal class LogNotesFragment : Fragment(R.layout.fragment_log_notes) {
                     val fragment = dialogContext.currentFragment<LogNotesFragment>() ?: return@setItems
 
                     when (which) {
-                        0 -> fragment.copyToClipboard(note)
-                        1 -> fragment.editNote(note)
-                        else -> fragment.viewModel.delete(note)
+                        0 -> fragment.copyToClipboard(id)
+                        1 -> fragment.editNote(id)
+                        else -> fragment.viewModel.delete(id)
                     }
                 }
             },
         )
     }
 
-    private fun editNote(note: LogNote) {
+    private fun editNote(id: Long) {
         val context = context ?: return
 
-        context.showEditTextDialog(
-            title = context.getString(Strings.note_edit),
-            initialText = note.note,
-            draftId = "log_note_${note.id}",
-            onSave = { dialogContext, text ->
-                val trimmed = text.orEmpty().trim()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val note = runCatching { viewModel.getNote(id) }.getOrNull() ?: return@launch
+            if (!isAdded || this@LogNotesFragment.context == null) return@launch
 
-                // Clearing the text used to do nothing at all: the dialog closed, the old text
-                // stayed and the edit was silently lost. It now removes the note and says so.
-                if (trimmed.isEmpty()) {
-                    viewModel.delete(note)
-                    dialogContext.toast(Strings.log_note_empty_deleted)
-                } else {
-                    viewModel.updateNote(note, trimmed)
-                }
-            },
-        )
+            context.showEditTextDialog(
+                title = context.getString(Strings.note_edit),
+                initialText = note.note,
+                draftId = "log_note_${note.id}",
+                onSave = { dialogContext, text ->
+                    val trimmed = text.orEmpty().trim()
+
+                    // Clearing the text used to do nothing at all: the dialog closed, the old text
+                    // stayed and the edit was silently lost. It now removes the note and says so.
+                    if (trimmed.isEmpty()) {
+                        viewModel.delete(note.id)
+                        dialogContext.toast(Strings.log_note_empty_deleted)
+                    } else {
+                        viewModel.updateNote(note.id, trimmed)
+                    }
+                },
+            )
+        }
     }
 
-    private fun copyToClipboard(note: LogNote) {
+    private fun copyToClipboard(id: Long) {
         val context = context ?: return
 
-        val text = buildString {
-            append('[').append(note.level.letter).append("] ")
+        viewLifecycleOwner.lifecycleScope.launch {
+            val note = runCatching { viewModel.getNote(id) }.getOrNull() ?: return@launch
+            if (!isAdded || this@LogNotesFragment.context == null) return@launch
 
-            if (note.tag.isNotEmpty()) {
-                append(note.tag).append(": ")
-            }
+            context.copyText(formatCopyText(note))
+        }
+    }
 
-            append(note.content)
-            append("\n\n")
-            append(note.note)
+    private fun formatCopyText(note: LogNote): String = buildString {
+        append('[').append(note.level.letter).append("] ")
+
+        if (note.tag.isNotEmpty()) {
+            append(note.tag).append(": ")
         }
 
-        context.copyText(text)
+        append(note.content)
+        append("\n\n")
+        append(note.note)
     }
 }

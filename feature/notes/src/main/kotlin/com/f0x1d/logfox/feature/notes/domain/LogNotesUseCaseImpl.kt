@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.notes.domain
 
 import com.f0x1d.logfox.feature.database.api.data.LogNoteDataSource
 import com.f0x1d.logfox.feature.database.api.entity.LogNoteEntity
+import com.f0x1d.logfox.feature.database.api.entity.LogNoteSummaryEntity
 import com.f0x1d.logfox.feature.notes.data.toModel
 import com.f0x1d.logfox.feature.notes.model.LogNote
 import com.f0x1d.logfox.feature.notes.model.LogNoteSummary
@@ -10,18 +11,22 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 
+/** Preview length for listing queries; full content/note is only read on tap by id. */
+private const val LIST_PREVIEW_LENGTH = 512
+
 internal class LogNotesFlowUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,
 ) : LogNotesFlowUseCase {
-    override fun invoke(): Flow<List<LogNote>> =
-        dataSource.getAllAsFlow().map { notes -> notes.map { it.toModel() } }
+    override fun invoke(): Flow<List<LogNoteSummary>> =
+        dataSource.getSummariesAsFlow(LIST_PREVIEW_LENGTH).map { notes -> notes.map { it.toModel() } }
 }
 
 internal class SearchLogNotesUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,
 ) : SearchLogNotesUseCase {
-    override fun invoke(query: String): Flow<List<LogNote>> =
-        dataSource.searchAsFlow(query).map { notes -> notes.map { it.toModel() } }
+    override fun invoke(query: String): Flow<List<LogNoteSummary>> =
+        dataSource.searchSummariesAsFlow(query, LIST_PREVIEW_LENGTH)
+            .map { notes -> notes.map { it.toModel() } }
 }
 
 internal class AddLogNoteUseCaseImpl @Inject constructor(
@@ -43,35 +48,13 @@ internal class AddLogNoteUseCaseImpl @Inject constructor(
 internal class UpdateLogNoteUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,
 ) : UpdateLogNoteUseCase {
-    override suspend fun invoke(note: LogNote) = dataSource.update(
-        LogNoteEntity(
-            id = note.id,
-            logId = note.logId,
-            dateAndTime = note.dateAndTime,
-            level = note.level.name,
-            tag = note.tag,
-            content = note.content,
-            note = note.note,
-            createdAt = note.createdAt,
-        ),
-    )
+    override suspend fun invoke(id: Long, note: String) = dataSource.updateNoteText(id, note)
 }
 
 internal class DeleteLogNoteUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,
 ) : DeleteLogNoteUseCase {
-    override suspend fun invoke(note: LogNote) = dataSource.delete(
-        LogNoteEntity(
-            id = note.id,
-            logId = note.logId,
-            dateAndTime = note.dateAndTime,
-            level = note.level.name,
-            tag = note.tag,
-            content = note.content,
-            note = note.note,
-            createdAt = note.createdAt,
-        ),
-    )
+    override suspend fun invoke(id: Long) = dataSource.deleteById(id)
 }
 
 internal class ClearLogNotesUseCaseImpl @Inject constructor(
@@ -84,21 +67,21 @@ internal class GetLogNoteSummariesUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,
 ) : GetLogNoteSummariesUseCase {
     override suspend fun invoke(limit: Int, offset: Int, previewLength: Int): List<LogNoteSummary> =
-        dataSource.getSummaries(limit, offset, previewLength).map { summary ->
-            LogNoteSummary(
-                id = summary.id,
-                logId = summary.logId,
-                dateAndTime = summary.dateAndTime,
-                level = runCatching { LogLevel.valueOf(summary.level) }.getOrDefault(LogLevel.INFO),
-                tag = summary.tag,
-                contentPreview = summary.contentPreview,
-                contentLength = summary.contentLength,
-                notePreview = summary.notePreview,
-                noteLength = summary.noteLength,
-                createdAt = summary.createdAt,
-            )
-        }
+        dataSource.getSummaries(limit, offset, previewLength).map { it.toModel() }
 }
+
+internal fun LogNoteSummaryEntity.toModel(): LogNoteSummary = LogNoteSummary(
+    id = id,
+    logId = logId,
+    dateAndTime = dateAndTime,
+    level = runCatching { LogLevel.valueOf(level) }.getOrDefault(LogLevel.INFO),
+    tag = tag,
+    contentPreview = contentPreview,
+    contentLength = contentLength,
+    notePreview = notePreview,
+    noteLength = noteLength,
+    createdAt = createdAt,
+)
 
 internal class GetLogNoteOnceUseCaseImpl @Inject constructor(
     private val dataSource: LogNoteDataSource,

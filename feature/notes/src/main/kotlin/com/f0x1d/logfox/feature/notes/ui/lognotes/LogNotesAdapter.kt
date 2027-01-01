@@ -7,19 +7,21 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.feature.logging.api.model.LogLevel
 import com.f0x1d.logfox.feature.notes.databinding.ItemLogNoteBinding
-import com.f0x1d.logfox.feature.notes.model.LogNote
+import com.f0x1d.logfox.feature.notes.model.LogNoteSummary
 import com.f0x1d.logfox.feature.notes.ui.formatRelativeTime
 
 internal class LogNotesAdapter(
-    private val onClick: (LogNote) -> Unit,
-    private val onLongClick: (LogNote) -> Unit,
-) : ListAdapter<LogNote, LogNotesAdapter.Holder>(DIFF) {
+    private val onClick: (LogNoteSummary) -> Unit,
+    private val onLongClick: (LogNoteSummary) -> Unit,
+) : ListAdapter<LogNoteSummary, LogNotesAdapter.Holder>(DIFF) {
 
     private companion object {
-        val DIFF = object : DiffUtil.ItemCallback<LogNote>() {
-            override fun areItemsTheSame(oldItem: LogNote, newItem: LogNote) = oldItem.id == newItem.id
+        val DIFF = object : DiffUtil.ItemCallback<LogNoteSummary>() {
+            override fun areItemsTheSame(oldItem: LogNoteSummary, newItem: LogNoteSummary) =
+                oldItem.id == newItem.id
 
-            override fun areContentsTheSame(oldItem: LogNote, newItem: LogNote) = oldItem == newItem
+            override fun areContentsTheSame(oldItem: LogNoteSummary, newItem: LogNoteSummary) =
+                oldItem == newItem
         }
     }
 
@@ -36,19 +38,22 @@ internal class LogNotesAdapter(
         binding.level.text = note.level.letter
         binding.level.setTextColor(levelColor(note.level))
 
+        val content = note.contentPreview + if (note.contentLength > note.contentPreview.length) "…" else ""
         binding.logLine.text = if (note.tag.isNotEmpty()) {
-            "${note.tag}: ${note.content}"
+            "${note.tag}: $content"
         } else {
-            note.content
+            content
         }
 
-        binding.noteText.text = note.note
+        binding.noteText.text = note.notePreview +
+            if (note.noteLength > note.notePreview.length) "…" else ""
 
         // The reference time is read inside formatRelativeTime (see NotesTime): this list is
         // bounded by the notes of the log session, so the per-bind call stays cheap
         binding.time.text = formatRelativeTime(note.createdAt)
 
-        // A tap copies the whole thing: the note alone is useless without its log line
+        // A tap copies the whole thing: the note alone is useless without its log line.
+        // The full row is loaded by id on tap, not carried by this preview item.
         binding.card.setOnClickListener { onClick(note) }
         binding.card.setOnLongClickListener {
             onLongClick(note)

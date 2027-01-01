@@ -12,22 +12,29 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 internal interface LogNoteDao {
 
-    @Query("SELECT * FROM LogNote ORDER BY created_at DESC")
-    fun getAllAsFlow(): Flow<List<LogNoteRoomEntity>>
-
-    @Query("SELECT * FROM LogNote ORDER BY created_at DESC")
-    suspend fun getAll(): List<LogNoteRoomEntity>
-
     // instr() instead of LIKE: user input containing % or _ would otherwise act as
     // wildcards, and LIKE needed an ESCAPE clause to be correct at all
     @Query(
-        "SELECT * FROM LogNote WHERE " +
+        "SELECT id, log_id AS logId, date_and_time AS dateAndTime, level, tag, " +
+            "substr(content, 1, :previewLength) AS contentPreview, length(content) AS contentLength, " +
+            "substr(note, 1, :previewLength) AS notePreview, length(note) AS noteLength, " +
+            "created_at AS createdAt " +
+            "FROM LogNote ORDER BY created_at DESC, id DESC",
+    )
+    fun getSummariesAsFlow(previewLength: Int): Flow<List<LogNoteSummaryEntity>>
+
+    @Query(
+        "SELECT id, log_id AS logId, date_and_time AS dateAndTime, level, tag, " +
+            "substr(content, 1, :previewLength) AS contentPreview, length(content) AS contentLength, " +
+            "substr(note, 1, :previewLength) AS notePreview, length(note) AS noteLength, " +
+            "created_at AS createdAt " +
+            "FROM LogNote WHERE " +
             "instr(lower(note), lower(:query)) > 0 OR " +
             "instr(lower(content), lower(:query)) > 0 OR " +
             "instr(lower(tag), lower(:query)) > 0 " +
-            "ORDER BY created_at DESC",
+            "ORDER BY created_at DESC, id DESC",
     )
-    fun searchAsFlow(query: String): Flow<List<LogNoteRoomEntity>>
+    fun searchSummariesAsFlow(query: String, previewLength: Int): Flow<List<LogNoteSummaryEntity>>
 
     /**
      * Paged read with both long columns truncated in SQLite: the content is a whole log line and
@@ -53,6 +60,12 @@ internal interface LogNoteDao {
 
     @Update
     suspend fun update(note: LogNoteRoomEntity)
+
+    @Query("UPDATE LogNote SET note = :note WHERE id = :id")
+    suspend fun updateNoteText(id: Long, note: String)
+
+    @Query("DELETE FROM LogNote WHERE id = :id")
+    suspend fun deleteById(id: Long)
 
     @Delete
     suspend fun delete(note: LogNoteRoomEntity)

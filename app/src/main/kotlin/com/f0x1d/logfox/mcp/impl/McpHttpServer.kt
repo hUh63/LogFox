@@ -101,6 +101,22 @@ internal class McpHttpServer(
     // can reach it; an explicit host (e.g. 127.0.0.1) restricts it.
     private val bindHost: String = "0.0.0.0",
 ) {
+    /**
+     * Exact byte counts measured while a tool result is built, carried back to `writeJson` so
+     * JSON-RPC responses pre-size their buffer in one shot (same as the REST path). Gson's
+     * JsonObject is final, so the hints travel beside it instead of as a subclass field.
+     */
+    private class ToolHints {
+        var payloadHint: Int = 0
+        var contentBytesHint: Int = 0
+    }
+
+    private class ToolEnvelope(
+        val json: JsonObject,
+        val payloadHint: Int = 0,
+        val contentBytesHint: Int = 0,
+    )
+
 
     private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         Timber.e(throwable, "[MCP] Uncaught exception in server scope")
@@ -1723,13 +1739,19 @@ internal class McpHttpServer(
         // a global id map let another client's notifications/cancelled (or a same-id request)
         // abort this session's long tool call
         val sessionScope = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
-            ?.let { "http:$it" } ?: "http-anon:${request.peerHost.ifEmpty { request.connectionId }}"
+            ?.let { "http:$it" } ?: "http-anon:$peerHost:${request.connectionId}"
 
+        val hints = ToolHints()
         val response = try {
             val outcome = withTimeoutOrNull(toolTimeoutMs(rpcToolName(message))) {
                 RpcOutcome(
                     withCancellable(sessionScope, message.get("id")) {
-                        handleJsonRpc(message, sessionScope, clientProtocolVersion = requestedProtocol)
+                        handleJsonRpc(
+                            message,
+                            sessionScope,
+                            clientProtocolVersion = requestedProtocol,
+                            hints = hints,
+                        )
                     },
                 )
             }
@@ -1753,12 +1775,28 @@ internal class McpHttpServer(
             errorResponse(message.get("id"), -32603, "Internal error (${e::class.java.simpleName})")
         }
 
-        val extraHeaders = if (newSessionId != null) mapOf(HEADER_SESSION_ID to newSessionId) else emptyMap()
+        // If initialize failed or was cancelled, no client ever received this session id:
+        // drop it now instead of letting it occupy a slot until LRU eviction.
+        if (newSessionId != null && (response == null || response.get("result") == null)) {
+            removeHttpSession(newSessionId)
+        }
+
+        val extraHeaders = if (newSessionId != null && response?.get("result") != null) {
+            mapOf(HEADER_SESSION_ID to newSessionId)
+        } else {
+            emptyMap()
+        }
 
         if (response == null) {
             writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, ByteArray(0), extraHeaders)
         } else {
-            writeJson(output, response, extraHeaders = extraHeaders)
+            writeJson(
+                output,
+                response,
+                extraHeaders = extraHeaders,
+                payloadHint = hints.payloadHint,
+                contentBytesHint = hints.contentBytesHint,
+            )
         }
     }
 
@@ -1798,6 +1836,7 @@ internal class McpHttpServer(
         scope: String,
         session: McpSession? = null,
         clientProtocolVersion: String? = null,
+        hints: ToolHints? = null,
     ): JsonObject? {
         val method = message.stringOrNull("method")
         val id = message.get("id")
@@ -1852,7 +1891,7 @@ internal class McpHttpServer(
                 id,
                 toolsListJson(message.objOrNull("params")?.stringOrNull("detail")),
             )
-            METHOD_TOOLS_CALL -> handleToolsCall(id, message.objOrNull("params"), session)
+            METHOD_TOOLS_CALL -> handleToolsCall(id, message.objOrNull("params"), session, hints)
             METHOD_RESOURCES_LIST -> successResponse(id, resourcesListJson())
             METHOD_RESOURCES_READ -> {
                 val params = message.objOrNull("params")
@@ -2044,6 +2083,7 @@ internal class McpHttpServer(
         id: JsonElement,
         params: JsonObject?,
         session: McpSession? = null,
+        hints: ToolHints? = null,
     ): JsonObject {
         val name = params?.stringOrNull("name")
 
@@ -2073,7 +2113,12 @@ internal class McpHttpServer(
             ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }
             ?.asBoolean == true
 
-        val response = successResponse(id, callTool(params, omitText))
+        val envelope = callTool(params, omitText)
+        hints?.let {
+            it.payloadHint = envelope.payloadHint
+            it.contentBytesHint = envelope.contentBytesHint
+        }
+        val response = successResponse(id, envelope.json)
 
         // MCP progress: a client that sent `_meta.progressToken` gets a notification carrying it
         // on the session's SSE stream before the result. A single long tool call runs to
@@ -2114,14 +2159,14 @@ internal class McpHttpServer(
         return response
     }
 
-    private suspend fun callTool(params: JsonObject?, omitText: Boolean = false): JsonObject {
+    private suspend fun callTool(params: JsonObject?, omitText: Boolean = false): ToolEnvelope {
         val name = params?.stringOrNull("name").orEmpty()
         val tool = tools[name]
 
         if (tool == null) {
             // handleToolsCall already answered -32602 for an unknown tool; this is the safety
             // net for a direct callTool (a resource resolving a tool by name)
-            return toolErrorJson("Unknown tool: $name (available: ${tools.keys.joinToString()})")
+            return ToolEnvelope(toolErrorJson("Unknown tool: $name (available: ${tools.keys.joinToString()})"))
         }
 
         val arguments = params?.objOrNull("arguments") ?: JsonObject()
@@ -2460,7 +2505,7 @@ internal class McpHttpServer(
         result: ToolResult,
         outputSchema: JsonObject? = null,
         omitText: Boolean = false,
-    ): JsonObject =
+    ): ToolEnvelope =
         when (result) {
             is ToolResult.Value -> {
                 // Structured-first budget reservation: fitStructured decides Full vs schema
@@ -2472,9 +2517,11 @@ internal class McpHttpServer(
                 val fit = fitStructured(result.structured, MAX_CONTENT_BYTES, outputSchema)
 
                 if (fit is StructuredFit.Fail) {
-                    return toolErrorJson(
-                        "The result does not fit the $MAX_CONTENT_BYTES byte response budget; " +
-                            "narrow the query (count, limit, since_id, ...)",
+                    return ToolEnvelope(
+                        toolErrorJson(
+                            "The result does not fit the $MAX_CONTENT_BYTES byte response budget; " +
+                                "narrow the query (count, limit, since_id, ...)",
+                        ),
                     )
                 }
 
@@ -2522,10 +2569,14 @@ internal class McpHttpServer(
                     envelope.add("content", JsonArray().apply { add(note) })
                 }
 
-                envelope
+                ToolEnvelope(
+                    json = envelope,
+                    payloadHint = fitBytes,
+                    contentBytesHint = blocks?.usedBytes ?: 0,
+                )
             }
 
-            is ToolResult.Error -> toolErrorJson(result.message)
+            is ToolResult.Error -> ToolEnvelope(toolErrorJson(result.message))
         }
 
     /** What is left of the machine-readable payload after the response budget was applied. */

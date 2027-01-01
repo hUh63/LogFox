@@ -6,7 +6,7 @@ import com.f0x1d.logfox.feature.notes.model.LogNoteSummary
 import kotlinx.coroutines.flow.Flow
 
 interface LogNotesFlowUseCase {
-    operator fun invoke(): Flow<List<LogNote>>
+    operator fun invoke(): Flow<List<LogNoteSummary>>
 }
 
 /**
@@ -25,7 +25,7 @@ data class LogNoteSource(
 
 /** Full-text search over note text, log body and tag (executed by SQLite, not in memory). */
 interface SearchLogNotesUseCase {
-    operator fun invoke(query: String): Flow<List<LogNote>>
+    operator fun invoke(query: String): Flow<List<LogNoteSummary>>
 }
 
 interface AddLogNoteUseCase {
@@ -33,11 +33,11 @@ interface AddLogNoteUseCase {
 }
 
 interface UpdateLogNoteUseCase {
-    suspend operator fun invoke(note: LogNote)
+    suspend operator fun invoke(id: Long, note: String)
 }
 
 interface DeleteLogNoteUseCase {
-    suspend operator fun invoke(note: LogNote)
+    suspend operator fun invoke(id: Long)
 }
 
 interface ClearLogNotesUseCase {
