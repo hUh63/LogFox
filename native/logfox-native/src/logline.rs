@@ -550,8 +550,8 @@ mod tests {
         assert!(!parse_lines_into_limited(&units, &mut out, 65_536));
         assert!(out.is_empty());
 
-        let small: Vec<u16> = "a\nb\n".encode_utf16().collect();
-        assert!(parse_lines_into_limited(&small, &mut out, 3));
+        let small: Vec<u16> = "a\nb".encode_utf16().collect();
+        assert!(parse_lines_into_limited(&small, &mut out, 2));
         assert_eq!(out.len(), 2 * RECORD_STRIDE);
     }
 
