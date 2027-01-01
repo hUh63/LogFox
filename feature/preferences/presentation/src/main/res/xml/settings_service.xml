@@ -10,7 +10,8 @@
 
         <Preference
             android:title="@string/terminal"
-            android:key="pref_selected_terminal_index"
+            android:key="pref_terminal_selector_entry"
+            app:persistent="false"
             app:iconSpaceReserved="true"     android:icon="@drawable/ic_terminal"
                 app:widgetLayout="@layout/preference_chevron_widget"
             />

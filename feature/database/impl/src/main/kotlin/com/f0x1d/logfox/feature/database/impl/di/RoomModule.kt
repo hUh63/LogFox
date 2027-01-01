@@ -24,21 +24,10 @@ internal object RoomModule {
     @Singleton
     fun provideAppDatabase(@ApplicationContext ctx: Context): AppDatabase = Room
         .databaseBuilder(ctx, AppDatabase::class.java, "main_database")
-        .addMigrations(
-            AppDatabase.MIGRATION_2_3,
-            AppDatabase.MIGRATION_3_4,
-            AppDatabase.MIGRATION_4_5,
-            AppDatabase.MIGRATION_5_6,
-            AppDatabase.MIGRATION_6_7,
-            AppDatabase.MIGRATION_7_8,
-            AppDatabase.MIGRATION_8_9,
-            AppDatabase.MIGRATION_9_10,
-            AppDatabase.MIGRATION_10_11,
-            AppDatabase.MIGRATION_11_12,
-            AppDatabase.MIGRATION_19_20,
-            AppDatabase.MIGRATION_20_21,
-            AppDatabase.MIGRATION_21_22,
-        ).build()
+        // No migration chain any more: a database written by an older build is recreated from
+        // the current schema (the old one was an accumulation of 21 patches)
+        .fallbackToDestructiveMigration(dropAllTables = true)
+        .build()
 
     @Provides
     fun provideAppCrashDao(database: AppDatabase): AppCrashDao = database.appCrashes()

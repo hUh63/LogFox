@@ -197,38 +197,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
     }
 
     /**
-     * Scans [lines] in one native call (each line matched on its own with the same per-line
-     * work budget as [containsMatchIn]) and returns the indices of the matching lines.
-     *
-     * Returns null when the batch path cannot be used and the caller must fall back to
-     * per-line [containsMatchIn]: the native handle is missing/released, or a line contains
-     * '\n' (the joined text would be split into several lines and shift every index). A last
-     * line that is empty is fine: the native splitter treats a trailing newline as that empty
-     * line, exactly like a Kotlin list joined with '\n'.
-     *
-     * Throws [RegexBudgetExceededException] when a line hits [MAX_WORK_PER_MATCH], exactly like
-     * [containsMatchIn] does for that line.
-     */
-    fun scanLines(lines: List<String>): IntArray? {
-        if (lines.isEmpty()) return IntArray(0)
-        if (!hasNativeHandle) return null
-
-        for (index in lines.indices) {
-            if (lines[index].indexOf('\n') >= 0) return null
-        }
-
-        val text = buildString {
-            for (index in lines.indices) {
-                if (index > 0) append('\n')
-                append(lines[index])
-            }
-        }
-
-        return scanLinesText(text)
-    }
-
-    /**
-     * Same as [scanLines] over lines that are already joined with '\n' (a trailing newline is
+     * Scans lines that are already joined with '\n' (a trailing newline is
      * an empty last line). The caller has checked that no line contains '\n' itself.
      *
      * Throws [RegexBudgetExceededException] when a line hits [MAX_WORK_PER_MATCH].

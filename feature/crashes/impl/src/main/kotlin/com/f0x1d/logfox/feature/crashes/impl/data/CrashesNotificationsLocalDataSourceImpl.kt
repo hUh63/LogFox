@@ -146,10 +146,6 @@ constructor(
     override fun cancelCrashNotificationFor(appCrash: AppCrash) {
         context.notificationManagerCompat.run {
             cancel(CRASH_TAG_PREFIX + appCrash.packageName, appCrash.notificationId)
-
-            // Notifications posted by builds before the prefix existed used the bare package
-            // name as the tag, they would otherwise stay in the shade forever
-            cancel(appCrash.packageName, appCrash.notificationId)
         }
     }
 
@@ -162,13 +158,8 @@ constructor(
         }
     }
 
-    private fun isCrashNotificationTag(tag: String?): Boolean {
-        if (tag == null) return false
-        if (tag.startsWith(CRASH_TAG_PREFIX)) return true
-
-        // Legacy tag: a bare package name
-        return runCatching { context.packageManager.getPackageInfo(tag, 0) }.isSuccess
-    }
+    private fun isCrashNotificationTag(tag: String?): Boolean =
+        tag != null && tag.startsWith(CRASH_TAG_PREFIX)
 
     companion object {
         private const val CRASHES_CHANNEL_ID = "crashes"

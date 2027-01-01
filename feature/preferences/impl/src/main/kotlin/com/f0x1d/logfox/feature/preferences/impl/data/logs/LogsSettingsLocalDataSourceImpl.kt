@@ -1,114 +1,23 @@
 package com.f0x1d.logfox.feature.preferences.impl.data.logs
 
 import android.content.Context
-import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.preferences.api.data.LogsSettingsRepository
 import com.f0x1d.logfox.feature.preferences.impl.base.BasePreferences
-import com.f0x1d.logfox.feature.preferences.impl.base.LazyMigratedPreference
 import com.fredporciuncula.flow.preferences.Preference
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     @ApplicationContext context: Context,
-    @IODispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : BasePreferences(context),
     LogsSettingsLocalDataSource {
 
-    /** Guards [migrateLegacyDisplayLimit] against two threads running it at the same time. */
-    private val migrationLock = Any()
-
-    @Volatile
-    private var migrationDone = false
-
-    private val migrationScope = CoroutineScope(SupervisorJob() + ioDispatcher)
-
-    init {
-        // Run the one-shot migration on IO at pre-initialization: never touch the disk on the
-        // Main thread when Hilt constructs this singleton.
-        migrationScope.launch {
-            runCatching { ensureMigratedSuspend() }
-        }
-    }
-
-    /**
-     * Moves the old numeric defaults to "unlimited" - once.
-     *
-     * Runs only on [ioDispatcher] (pre-warmed above or awaited on the IO dispatcher by the
-     * first read/collection). Once [migrationDone] is true the fast path in [logsDisplayLimit]
-     * reads the cached in-memory value without locks or disk I/O.
-     */
-    private fun migrateLegacyDisplayLimit() {
-        if (migrationDone) return
-
-        synchronized(migrationLock) {
-            if (migrationDone) return
-
-            val prefs = sharedPreferences
-
-            if (!prefs.getBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, false)) {
-                val stored = prefs.getInt(
-                    KEY_LOGS_DISPLAY_LIMIT,
-                    LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
-                )
-
-                val editor = prefs.edit()
-
-                if (stored in LEGACY_DISPLAY_LIMITS) {
-                    editor.putInt(
-                        KEY_LOGS_DISPLAY_LIMIT,
-                        LogsSettingsRepository.LOGS_DISPLAY_LIMIT_UNLIMITED,
-                    )
-                }
-
-                // Only mark the migration done when the marker really reached the disk.
-                val committed = runCatching {
-                    editor.putBoolean(KEY_LOGS_DISPLAY_LIMIT_MIGRATED, true).commit()
-                }.getOrDefault(false)
-
-                if (!committed) return
-            }
-
-            // Warm the underlying Preference (and SharedPreferences XML load) on IO so later
-            // Main-thread .get() reads are pure memory lookups.
-            logsDisplayLimitPreferenceInternal
-            migrationDone = true
-        }
-    }
-
-    private suspend fun ensureMigratedSuspend() {
-        if (migrationDone) return
-        withContext(ioDispatcher) {
-            migrateLegacyDisplayLimit()
-        }
-    }
-
-    private fun ensureMigratedBlocking() {
-        if (migrationDone) return
-        runBlocking { ensureMigratedSuspend() }
-    }
-
-    private val logsDisplayLimitPreferenceInternal: Preference<Int> by lazy {
+    private val logsDisplayLimitPreference: Preference<Int> by lazy {
         intPreference(
             key = KEY_LOGS_DISPLAY_LIMIT,
             defaultValue = LogsSettingsRepository.LOGS_DISPLAY_LIMIT_DEFAULT,
-        )
-    }
-
-    private val logsDisplayLimitPreference: Preference<Int> by lazy {
-        LazyMigratedPreference(
-            delegate = { logsDisplayLimitPreferenceInternal },
-            isMigrated = { migrationDone },
-            migrateBlocking = { ensureMigratedBlocking() },
-            migrateSuspend = { ensureMigratedSuspend() },
         )
     }
 
@@ -122,11 +31,7 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
         defaultValue = LogsSettingsRepository.LOGS_TEXT_SIZE_DEFAULT,
     )
 
-    override fun logsDisplayLimit(): Preference<Int> {
-        // Zero I/O here: called from PreferencesUIViewModel's constructor on the Main thread.
-        // Returns a cached wrapper; migration is pre-warmed on IO and completed before first read.
-        return logsDisplayLimitPreference
-    }
+    override fun logsDisplayLimit(): Preference<Int> = logsDisplayLimitPreference
 
     override fun logsLevelFilters(): Preference<String> = stringPreference(
         key = KEY_LOGS_LEVEL_FILTERS,
@@ -209,15 +114,6 @@ internal class LogsSettingsLocalDataSourceImpl @Inject constructor(
     )
 
     private companion object {
-        /**
-         * Defaults older builds wrote into `pref_logs_display_limit`: the flat 10_000 first,
-         * then the heap-derived values (see `LogsSettingsRepository.logsDisplayLimitForHeap`).
-         */
-        val LEGACY_DISPLAY_LIMITS = setOf(10_000, 12_000, 24_000, 40_000, 60_000)
-
-        /** One-shot marker for [migrateLegacyDisplayLimit]. */
-        const val KEY_LOGS_DISPLAY_LIMIT_MIGRATED = "pref_logs_display_limit_migrated"
-
         const val KEY_LOGS_UPDATE_INTERVAL = "pref_logs_update_interval"
         const val KEY_LOGS_TEXT_SIZE = "pref_logs_text_size"
         const val KEY_LOGS_LEVEL_FILTERS = "pref_logs_level_filters"

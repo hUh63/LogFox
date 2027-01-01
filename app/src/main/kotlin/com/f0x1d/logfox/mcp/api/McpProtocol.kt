@@ -18,7 +18,8 @@ object McpProtocol {
 
     /**
      * Revisions answered during `initialize`, newest first. A client asking for one of these
-     * gets it back; anything else receives [VERSION].
+     * gets it back; anything else receives [SESSION_VERSION] (a handshake client must not be
+     * told the stateless revision - see negotiateProtocolVersion).
      */
     val SUPPORTED_VERSIONS = listOf("2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -30,19 +31,13 @@ object McpProtocol {
 
     /** Stateless request headers introduced by 2026-07-28 (lower-case as stored by the parser). */
     const val HEADER_PROTOCOL_VERSION = "mcp-protocol-version"
-    const val HEADER_METHOD = "mcp-method"
-    const val HEADER_NAME = "mcp-name"
 
     /** `params._meta` / result `_meta` keys of the stateless revision. */
     const val META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
-    const val META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
-    const val META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
     const val META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 
     /** The one RPC a 2026-07-28 client can call before knowing anything about the server. */
     const val METHOD_SERVER_DISCOVER = "server/discover"
-
-    const val TRANSPORT_DESCRIPTION = "streamable-http (/mcp) with legacy sse (/sse)"
 
     /** Hard cap on remembered sessions, so a client that keeps re-initializing cannot grow it. */
     const val MAX_SESSIONS = 64

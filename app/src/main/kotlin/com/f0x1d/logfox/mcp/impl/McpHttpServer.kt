@@ -2868,7 +2868,7 @@ internal class McpHttpServer(
                 continue
             }
 
-            val text = block.text ?: block.data?.toString().orEmpty()
+            val text = block.text.orEmpty()
             val comma = if (array.size() > 0) 1 else 0
             val textBudget = remaining - comma - TEXT_BLOCK_WRAPPER_BYTES
 
@@ -5088,7 +5088,6 @@ internal class McpHttpServer(
 
     companion object {
 
-        const val HOST = "0.0.0.0"
 
     /**
      * A parsed request body, or the reason it was rejected.
@@ -5108,9 +5107,6 @@ internal class McpHttpServer(
      * `catch (Exception)` in this file and used to kill the whole app process. Text inside a
      * string is skipped - a `{` in a log message is not nesting.
      */
-    private fun jsonNestingTooDeep(raw: String): Boolean =
-        mcpJsonNestingTooDeep(raw, MAX_JSON_DEPTH)
-
         // Private ranges only: matches() is a full match, no anchors needed
         private val LAN_HOST = Regex(
             """(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})""",

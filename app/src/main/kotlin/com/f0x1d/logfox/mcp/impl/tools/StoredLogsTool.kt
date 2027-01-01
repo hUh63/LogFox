@@ -184,8 +184,7 @@ class StoredLogsTool(
             ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
             ?.let { runCatching { it.asString }.getOrNull() }
             ?.takeIf { it.isNotEmpty() }
-        val legacyRegexFlag = runCatching { regexElement?.asBoolean }.getOrNull() ?: false
-        val wantRegex = params.booleanOrNull("regex", false) || legacyRegexFlag || regexString != null
+        val wantRegex = params.booleanOrNull("regex", false) || regexString != null
 
         if (regexString != null && query != null) {
             return ToolResult.Error(

@@ -256,31 +256,15 @@ class McpServerManagerImpl @Inject constructor(
 
         // Stored in its own file and excluded from Auto Backup / device transfer: the token
         // is the only thing guarding a server that listens on every interface, and the
-        // default preferences file is backed up. The migration runs before the auth toggle is
-        // checked - a token left behind by an older build must not stay in the backed-up file
-        // even while auth is disabled.
+        // default preferences file is backed up.
         val secret = context.getSharedPreferences(SECRET_PREFS_NAME, Context.MODE_PRIVATE)
-
-        val migrated = secret.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }
-            ?: preferences.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }
-                ?.also { token ->
-                    runCatching {
-                        secret.edit().putString(PREF_MCP_SERVER_TOKEN, token).apply()
-                    }
-                }
-
-        // Always drop the legacy copy from the default prefs file (the one included in Auto
-        // Backup): previously it was only removed while migrating, so a token already in the
-        // secret file stayed in the backed-up file forever
-        if (preferences.contains(PREF_MCP_SERVER_TOKEN)) {
-            runCatching { preferences.edit().remove(PREF_MCP_SERVER_TOKEN).apply() }
-        }
 
         // The toggle exists so LAN access can be used without a token when the user accepts
         // the risk; an empty token disables the check in McpHttpServer
         if (!preferences.getBoolean(PREF_MCP_SERVER_AUTH_ENABLED, true)) return@withContext ""
 
-        if (migrated != null) return@withContext migrated
+        val existing = secret.getString(PREF_MCP_SERVER_TOKEN, null)?.takeIf { it.isNotBlank() }
+        if (existing != null) return@withContext existing
 
         val generated = UUID.randomUUID().toString().replace("-", "")
 

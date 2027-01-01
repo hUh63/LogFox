@@ -81,21 +81,6 @@ internal class PreferencesServiceFragment :
     private var logcatBufferDialog: LogcatBufferDialog? = null
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
-        val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(requireContext())
-
-        if (!sharedPreferences.contains(PREF_MCP_SERVER_ENABLED_DEFAULT_V2)) {
-            val editor = sharedPreferences.edit()
-                .putBoolean(PREF_MCP_SERVER_ENABLED_DEFAULT_V2, true)
-
-            // Off for fresh installs: exposing logcat over the network is opt-in. Existing
-            // users keep the value they chose (the key already exists for them).
-            if (!sharedPreferences.contains(PREF_MCP_SERVER_ENABLED)) {
-                editor.putBoolean(PREF_MCP_SERVER_ENABLED, false)
-            }
-
-            editor.apply()
-        }
-
         addPreferencesFromResource(R.xml.settings_service)
 
         findPreference<SwitchPreferenceCompat>("pref_start_on_boot")?.apply {
@@ -746,7 +731,7 @@ internal class PreferencesServiceFragment :
     }
 
     override fun render(state: PreferencesServiceViewState) {
-        findPreference<Preference>("pref_selected_terminal_index")?.apply {
+        findPreference<Preference>("pref_terminal_selector_entry")?.apply {
             // Fall back to the raw keys while the names have not been loaded yet: returning
             // early left the item without any click listener, so it looked dead
             val terminalNamesArray = state.terminalNames
@@ -852,7 +837,6 @@ internal class PreferencesServiceFragment :
         private const val MCP_SERVICE_ACTION_RESTART = "mcp.RESTART_SERVER"
 
         private const val PREF_MCP_SERVER_ENABLED = "pref_mcp_server_enabled"
-        private const val PREF_MCP_SERVER_ENABLED_DEFAULT_V2 = "pref_mcp_server_enabled_default_v2"
 
         // Keys from res/xml/settings_service.xml
         private const val PREF_ADB_PAIRING = "pref_adb_pairing"

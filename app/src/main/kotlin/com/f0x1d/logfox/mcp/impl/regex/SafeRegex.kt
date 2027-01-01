@@ -36,7 +36,7 @@ internal class SafeRegex private constructor(
         fast?.containsMatchIn(text) ?: linear!!.containsMatchIn(text)
 
     /**
-     * True when [scanLineIndices] can scan a batch of lines in one native call.
+     * True when [scanLineText] can scan a batch of joined lines in one native call.
      *
      * Only the linear engine has a native batch scanner; a fast JDK pattern stays per-line
      * (it runs in-process and is already cheap). When the native library is missing the flag
@@ -46,16 +46,7 @@ internal class SafeRegex private constructor(
         get() = linear?.hasNativeHandle == true
 
     /**
-     * Indices of [lines] matched by the pattern, scanned in one native call, or null when the
-     * batch path is not usable (fast pattern, native missing, a line contains '\n') and the
-     * caller must fall back to per-line [containsMatchIn].
-     *
-     * @throws RegexBudgetExceededException when a line hits the per-match work budget.
-     */
-    fun scanLineIndices(lines: List<String>): IntArray? = linear?.scanLines(lines)
-
-    /**
-     * Same as [scanLineIndices] over lines already joined with '\n' (see
+     * Indices of the matched lines of text already joined with '\n' (see
      * [LinearRegex.scanLinesText]). Null when this is not a linear pattern with a native handle.
      *
      * @throws RegexBudgetExceededException when a line hits the per-match work budget.

@@ -24,9 +24,7 @@ sealed interface TerminalType {
     }
 
     companion object {
-        // Appended at the end on purpose: the old `pref_selected_terminal_index` preference
-        // stored an index into this list, so Default/Root/Shizuku must keep their positions
-        // for the migration in TerminalSettingsLocalDataSourceImpl to stay correct.
+        // Adb appended last (the order is part of the settings list dialog)
         val entries: List<TerminalType> = listOf(Default, Root, Shizuku, Adb)
 
         fun fromKey(key: String): TerminalType = when (key) {

@@ -168,15 +168,13 @@ class SearchLogsTool(
         val query = params.stringOrNull("query").orEmpty()
         val levelText = params.stringOrNull("level")?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val tagQuery = params.stringOrNull("tag")?.trim()?.takeIf { it.isNotEmpty() }
-        // regex as a boolean is this tool's original flag; a string is a pattern, like in the
-        // other log tools. use_regex spells the flag unambiguously.
+        // `regex` is a pattern string like in the other log tools; use_regex spells the flag.
         val regexElement = params.get("regex")
         val regexString = regexElement
             ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
             ?.let { runCatching { it.asString }.getOrNull() }
             ?.takeIf { it.isNotEmpty() }
-        val legacyRegex = runCatching { regexElement?.asBoolean }.getOrNull() ?: false
-        val useRegex = (params.booleanOrNull("use_regex", false) || legacyRegex) || regexString != null
+        val useRegex = params.booleanOrNull("use_regex", false) || regexString != null
         if (regexString != null && query.isNotBlank()) {
             return ToolResult.Error(
                 "Pass either 'query' (text) or 'regex' (pattern), not both",

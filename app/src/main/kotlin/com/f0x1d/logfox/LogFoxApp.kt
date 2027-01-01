@@ -21,7 +21,6 @@ import com.f0x1d.logfox.core.context.notificationManagerCompat
 import com.f0x1d.logfox.core.logging.TimberFileTree
 import com.f0x1d.logfox.core.tea.SideEffectPersistenceProvider
 import com.f0x1d.logfox.data.SharedPreferencesSideEffectPersistence
-import com.f0x1d.logfox.feature.crashes.api.data.cleanupLegacyCrashChannels
 import com.f0x1d.logfox.feature.notifications.api.ADB_PAIRING_CHANNEL_ID
 import com.f0x1d.logfox.feature.notifications.api.LOGGING_STATUS_CHANNEL_ID
 import com.f0x1d.logfox.feature.notifications.api.MCP_SERVER_CHANNEL_ID
@@ -170,13 +169,6 @@ class LogFoxApp : Application(), ImageLoaderFactory {
                 repairLegacyProxyBackup()
             }
 
-            // Older builds created one crash notification channel per (type, package). Those
-            // channels, their groups and their notifications are removed once - the marker
-            // below keeps this from walking every channel of the app on every start.
-            StartupGuard.step("legacyCrashChannels") {
-                cleanupLegacyCrashChannelsOnce()
-            }
-
             // "MCP server is running" lives in SharedPreferences and is only cleared on a clean
             // stop. After a force-stop or update it stayed true, so Settings kept showing a
             // running server with a link that could not work.
@@ -321,21 +313,6 @@ class LogFoxApp : Application(), ImageLoaderFactory {
     }
 
     /**
-     * [cleanupLegacyCrashChannels] walks every channel, group and live notification of the app
-     * through the NotificationManager. It is a one-shot migration, so a marker keeps it from
-     * being repeated on every cold start.
-     */
-    private fun cleanupLegacyCrashChannelsOnce() {
-        val preferences = PreferenceManager.getDefaultSharedPreferences(this)
-
-        if (preferences.getBoolean(PREF_LEGACY_CRASH_CHANNELS_CLEANED, false)) return
-
-        cleanupLegacyCrashChannels()
-
-        preferences.edit().putBoolean(PREF_LEGACY_CRASH_CHANNELS_CLEANED, true).apply()
-    }
-
-    /**
      * Restores the system `http_proxy` value a killed capture left behind.
      *
      * The backup lives on disk (see [HttpCaptureState]). Only the proxy module can put the value
@@ -365,20 +342,8 @@ class LogFoxApp : Application(), ImageLoaderFactory {
     private fun setupMcpServer() {
         val preferences = PreferenceManager.getDefaultSharedPreferences(this)
 
-        if (!preferences.contains(PREF_MCP_SERVER_ENABLED_DEFAULT_V2)) {
-            preferences.edit().apply {
-                // Only fill in a default for users who never made a choice. The default is
-                // OFF: an MCP server that listens on the LAN and hands out logcat to whoever
-                // finds the port must be opt-in, not something a fresh install starts.
-                // Existing users already have the key and keep whatever they chose.
-                if (!preferences.contains(McpServerService.PREF_MCP_SERVER_ENABLED)) {
-                    putBoolean(McpServerService.PREF_MCP_SERVER_ENABLED, false)
-                }
-
-                putBoolean(PREF_MCP_SERVER_ENABLED_DEFAULT_V2, true)
-            }.apply()
-        }
-
+        // Default OFF: an MCP server that listens on the LAN and hands out logcat to whoever
+        // finds the port must be opt-in, not something a fresh install starts.
         val enabled = preferences.getBoolean(McpServerService.PREF_MCP_SERVER_ENABLED, false)
 
         if (!enabled) {
@@ -395,7 +360,6 @@ class LogFoxApp : Application(), ImageLoaderFactory {
     companion object {
         private const val LOGGING_ENABLED = false
 
-        private const val PREF_MCP_SERVER_ENABLED_DEFAULT_V2 = "pref_mcp_server_enabled_default_v2"
         private const val PREF_MCP_SERVER_RUNNING = "pref_mcp_server_running"
 
         /** Bump when a channel is added, or its name/importance/description changes. */
@@ -404,8 +368,6 @@ class LogFoxApp : Application(), ImageLoaderFactory {
 
         /** Number of channels [createNotificationChannels] is supposed to build. */
         private const val CHANNELS_COUNT = 4
-
-        private const val PREF_LEGACY_CRASH_CHANNELS_CLEANED = "pref_legacy_crash_channels_cleaned"
 
     }
 }
