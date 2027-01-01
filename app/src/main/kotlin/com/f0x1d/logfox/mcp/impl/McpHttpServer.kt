@@ -477,7 +477,10 @@ internal class McpHttpServer(
                 // an EOF/ECONNRESET right after sending a non-idempotent request
                 // Also honour the client's Connection: close / HTTP/1.0: the header used to
                 // say keep-alive while the server closed the socket right after the response
-                if (!streaming) output.closing = !request.keepAlive || served + 1 >= MAX_REQUESTS_PER_CONNECTION
+                // Streaming paths own the socket until the client leaves, so any early error
+                // they write must also announce Connection: close; otherwise the client tries
+                // to reuse a socket this loop closes right after route() returns.
+                output.closing = !request.keepAlive || served + 1 >= MAX_REQUESTS_PER_CONNECTION || streaming
 
                 if (streaming) {
                     // Streams own the socket until the client leaves; they are bounded by
@@ -1154,14 +1157,23 @@ internal class McpHttpServer(
             path == "/logs/clear" && request.method == "POST" ->
                 handleToolByName("logs", CLEAR_LOGS_BODY, output)
 
-            path == "/query" -> handleToolByName("query", QUERY_GET_BODY, output)
+            path == "/query" && (request.method == "GET" || request.method == "HEAD") ->
+                handleToolByName("query", QUERY_GET_BODY, output)
 
             path == "/query/set" && request.method == "POST" ->
                 handleToolByName("query", querySetBody(request.body), output)
 
             // get_filters was folded into server_info (the environment report); the alias keeps
             // the endpoint (its `data.filters` field is the old response)
-            path == "/filters" -> handleToolByName(TOOL_SERVER_INFO, "", output)
+            path == "/filters" && (request.method == "GET" || request.method == "HEAD") ->
+                handleToolByName(TOOL_SERVER_INFO, "", output)
+
+            path == "/query" || path == "/filters" -> writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Method Not Allowed") },
+                status = "405 Method Not Allowed",
+                extraHeaders = mapOf("Allow" to "GET, HEAD", "Connection" to "close"),
+            )
 
             // `?detail=names|brief|full` (default full, the historical payload): a client that
             // only wants the tool names should not have to parse 20 JSON schemas per poll
@@ -2680,15 +2692,30 @@ internal class McpHttpServer(
 
         override fun write(cbuf: CharArray, off: Int, len: Int) {
             var added = 0
+            val end = off + len
+            var index = off
 
-            for (index in off until off + len) {
-                val code = cbuf[index].code
+            while (index < end) {
+                val char = cbuf[index]
+                val code = char.code
+
+                if (Character.isHighSurrogate(char) && index + 1 < end &&
+                    Character.isLowSurrogate(cbuf[index + 1])
+                ) {
+                    // A valid surrogate pair is one 4-byte UTF-8 character; counting each half
+                    // as 3 charged 2 extra bytes and could truncate responses near the cap.
+                    added += 4
+                    index += 2
+                    continue
+                }
 
                 added += when {
                     code < 0x80 -> 1
                     code < 0x800 -> 2
                     else -> 3
                 }
+
+                index++
             }
 
             bytes += added
@@ -4478,20 +4505,20 @@ internal class McpHttpServer(
      * `contains("gzip")` shortcut accepts `gzip;q=0` - a client asking *not* to be compressed.
      */
     /** Memoised `Accept-Encoding` verdict: the header is identical on every request of a client. */
-    @Volatile
-    private var cachedGzipHeader: String? = null
+    private class GzipVerdict(val header: String?, val accepted: Boolean)
 
     @Volatile
-    private var cachedGzipVerdict: Boolean = false
+    private var cachedGzipVerdict: GzipVerdict? = null
 
     private fun acceptsGzip(header: String?): Boolean {
         if (header.isNullOrEmpty()) return false
 
-        if (header == cachedGzipHeader) return cachedGzipVerdict
+        // One volatile reference for both fields: two separate ones could interleave across
+        // concurrent connections and pair a "gzip;q=0" header with a true verdict.
+        cachedGzipVerdict?.let { if (it.header == header) return it.accepted }
 
         val verdict = parseAcceptsGzip(header)
-        cachedGzipVerdict = verdict
-        cachedGzipHeader = header
+        cachedGzipVerdict = GzipVerdict(header, verdict)
 
         return verdict
     }
@@ -4768,8 +4795,20 @@ internal class McpHttpServer(
          */
         val jobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
 
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
         fun track(job: Job) {
+            if (closed.get()) {
+                // cancelJobs() already ran before this job was registered (SSE ended right
+                // after scope.launch); without this check the job would outlive the session,
+                // hold a semaphore permit and send into a closed channel.
+                job.cancel()
+                return
+            }
+
             jobs.add(job)
+
+            if (closed.get() && jobs.remove(job)) job.cancel()
         }
 
         fun untrack(job: Job) {
@@ -4777,8 +4816,12 @@ internal class McpHttpServer(
         }
 
         fun cancelJobs() {
-            jobs.forEach { it.cancel() }
+            closed.set(true)
+            val snapshot = jobs.toList()
             jobs.clear()
+            snapshot.forEach { it.cancel() }
+            // Re-check after clearing: a concurrent track() that added between the snapshot
+            // and clear() is already covered by the closed flag in track().
         }
 
         private val queuedBytes = java.util.concurrent.atomic.AtomicInteger(0)
@@ -4854,9 +4897,29 @@ internal class McpHttpServer(
             if (headerDone) return
 
             if (head.size() + len > MAX_HEADERS_BYTES_FOR_HEAD) {
-                // Pathological header: give up on the filtering and let it through unchanged
-                finishHead()
-                delegate.write(b, off, len)
+                // A single oversized write can contain both a huge response head and its body.
+                // Never pass the whole block through: RFC 9110 forbids a body on HEAD, and any
+                // leaked bytes would be parsed as the next response on a keep-alive socket.
+                // Find the header terminator inside this block and write only up to it.
+                var localTail = tail
+                var endOfHeader = -1
+
+                for (i in off until off + len) {
+                    localTail = (localTail shl 8) or (b[i].toInt() and 0xFF)
+
+                    if (localTail == CRLFCRLF) {
+                        endOfHeader = i + 1
+                        break
+                    }
+                }
+
+                if (endOfHeader > off) {
+                    if (head.size() > 0) delegate.write(head.toByteArray())
+                    delegate.write(b, off, endOfHeader - off)
+                }
+
+                headerDone = true
+                headWritten = true
                 return
             }
 

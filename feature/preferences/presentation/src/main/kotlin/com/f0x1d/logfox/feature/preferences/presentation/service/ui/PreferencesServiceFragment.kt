@@ -562,7 +562,14 @@ internal class PreferencesServiceFragment :
         val view = view ?: return
 
         listOf(MCP_REFRESH_DELAY_MS, MCP_REFRESH_DELAY_MS * 3, MCP_REFRESH_DELAY_MS * 6).forEach { delayMs ->
-            val refresh = Runnable {
+            lateinit var refresh: Runnable
+
+            refresh = Runnable {
+                // Remove the executed callback so the list (and the view it captures) does not
+                // grow with every MCP setting toggle until the view is destroyed.
+                pendingMcpRefreshes.remove(refresh)
+                view.removeCallbacks(refresh)
+
                 if (isAdded && this.view === view) refreshMcpPreferences()
             }
 

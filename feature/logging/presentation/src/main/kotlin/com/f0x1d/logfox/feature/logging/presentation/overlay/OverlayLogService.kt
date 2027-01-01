@@ -831,6 +831,17 @@ class OverlayLogService : LifecycleService() {
         // was (rebuilding the tail window would shift the lines under the finger as the buffer
         // evicts/appends) and only the unread counter moves; tapping the chip jumps back.
         if (!followTail) {
+            // A cleared buffer restarts ids from 0: a shrinking tail id means the anchor
+            // belongs to the previous session and would give a bogus unread count.
+            val tailId = lines.lastOrNull()?.id ?: -1L
+
+            if (lastPaintedTailId > 0L && tailId >= 0L && tailId < lastPaintedTailId) {
+                lastPaintedTailId = tailId
+                unreadLines = 0
+                updateNewLogsButton()
+                return
+            }
+
             val unread = countLinesAfter(lines, lastPaintedTailId)
 
             if (unread != unreadLines) {

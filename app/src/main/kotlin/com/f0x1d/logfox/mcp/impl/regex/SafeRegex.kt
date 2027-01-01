@@ -77,8 +77,9 @@ internal class SafeRegex private constructor(
         private var cacheWeight = 0
 
         /**
-         * Bumped by [clearCache]: a per-thread cached entry from an older generation is ignored
-         * and dropped on the next lookup instead of pinning an engine that was cleared.
+         * Bumped by [clearCache] and by [trimCache] when it evicts an entry: a per-thread cached
+         * entry from an older generation is ignored and dropped on the next lookup instead of
+         * pinning an engine that was cleared or whose native handle was released.
          */
         @Volatile
         private var cacheGeneration = 0
@@ -92,7 +93,15 @@ internal class SafeRegex private constructor(
          * serialised on it. The per-thread slot answers the repeated-pattern case with no lock
          * at all; everything else still takes the lock, as before.
          */
-        private class LastCompile(val key: String, val generation: Int, val compiled: SafeRegex)
+        private class LastCompile(
+            val key: String,
+            val generation: Int,
+            compiled: SafeRegex,
+        ) {
+            // Weak so clearCache() can reclaim the Kotlin NFA even on a thread that never
+            // compiles another regex; the generation check already prevents stale reuse.
+            val compiled = java.lang.ref.WeakReference(compiled)
+        }
 
         private val lastCompile = ThreadLocal<LastCompile?>()
 
@@ -119,7 +128,7 @@ internal class SafeRegex private constructor(
             val last = lastCompile.get()
 
             if (last != null && last.generation == cacheGeneration && last.key == key) {
-                return last.compiled
+                last.compiled.get()?.let { return it }
             }
 
             val compiled = compileLocked(key, pattern, ignoreCase)
@@ -167,16 +176,20 @@ internal class SafeRegex private constructor(
 
         private fun trimCache() {
             val iterator = cache.entries.iterator()
+            var evicted = false
 
             while (iterator.hasNext() && (cache.size > CACHE_SIZE || cacheWeight > CACHE_MAX_WEIGHT)) {
                 val eldest = iterator.next()
                 cacheWeight -= eldest.value.weight
-                // Release the evicted engine's native handle (idempotent). Its Kotlin NFA is
-                // unreferenced once evicted, and shared per-thread scratch never points back
-                // to it, so eviction needs no per-thread ThreadLocal cleanup.
+                // Release the evicted engine's native handle (idempotent). Bump the generation
+                // below so a thread whose lastCompile still points at this SafeRegex does not
+                // keep returning a handle that has just been freed.
                 eldest.value.linear?.releaseThreadLocals()
                 iterator.remove()
+                evicted = true
             }
+
+            if (evicted) cacheGeneration++
         }
     }
 }

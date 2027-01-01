@@ -771,7 +771,7 @@ private fun List<LogLine>.filterByExtendedFilters(filters: List<UserFilter>): Li
  */
 private class FieldMatcher(
     val isTag: Boolean,
-    pattern: String?,
+    private val pattern: String?,
     regex: Boolean,
     handle: Long,
     fallback: Regex?,

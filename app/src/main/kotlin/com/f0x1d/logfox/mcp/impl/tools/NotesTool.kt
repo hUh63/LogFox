@@ -162,7 +162,7 @@ class NotesTool(
     }
 
     override suspend fun call(params: JsonObject): ToolResult = try {
-        when (val action = params.stringOrNull("action")?.trim()?.lowercase(Locale.ROOT) ?: ACTION_LIST) {
+        when (val action = params.strictStringOrNull("action")?.trim()?.lowercase(Locale.ROOT) ?: ACTION_LIST) {
             ACTION_LIST -> list(params)
             ACTION_SEARCH -> search(params)
             ACTION_LIST_LINES -> listLogNotes(params)

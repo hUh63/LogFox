@@ -573,7 +573,11 @@ class ReadLogsTool(
 
                 scannedUpToId = lines.last().id
 
-                if (lines.size - start > MAX_SCAN_PER_WAIT || spec.isEmpty) {
+                // Only an empty spec (no filter at all) can return on backlog size alone. With
+                // a non-empty spec, ending the wait on "too many lines arrived" reported
+                // "No logs found" with timed_out=false while the client was still supposed to
+                // wait; the native batch scan below handles large windows in one call.
+                if (spec.isEmpty) {
                     windowStart = start
                     return@firstOrNull true
                 }
@@ -779,7 +783,6 @@ class ReadLogsTool(
         private const val MAX_WAIT_MS = 20_000
 
         /** Upper bound on backlog inspected inside a wait before answering immediately. */
-        private const val MAX_SCAN_PER_WAIT = 20_000
 
         /** Initial StringBuilder size cap for a formatted window (chars). */
         private const val OUTPUT_PRESIZE_CHARS = 32 * 1024

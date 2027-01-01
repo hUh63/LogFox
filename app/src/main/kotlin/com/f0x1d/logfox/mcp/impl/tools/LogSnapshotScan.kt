@@ -426,7 +426,10 @@ internal class LogSnapshotScan private constructor(
                 if ((visited and SCAN_CHECK_MASK) == 0) {
                     currentCoroutineContext().ensureActive()
 
-                    if (System.nanoTime() - startedAtNs > MAX_SCAN_NANOS || prefix.scanned >= MAX_SCAN_LINES) {
+                    // MAX_SCAN_LINES bounds lines visited by THIS scan, not the prefix's
+                    // lifetime total. Counting the cumulative total marked an already-complete
+                    // cached window truncated after ~100k appended lines, forcing a full rescan.
+                    if (System.nanoTime() - startedAtNs > MAX_SCAN_NANOS || visited >= MAX_SCAN_LINES) {
                         prefix.truncated = true
 
                         return false
