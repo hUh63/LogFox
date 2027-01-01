@@ -24,14 +24,19 @@ internal class NoteDataSourceImpl @Inject constructor(
         limit: Int,
         offset: Int,
         previewLength: Int,
-    ): List<NoteSummaryEntity> = noteDao.getSummaries(limit, offset, previewLength)
+        sinceMs: Long?,
+        untilMs: Long?,
+    ): List<NoteSummaryEntity> = noteDao.getSummaries(limit, offset, previewLength, sinceMs, untilMs)
 
     override suspend fun searchSummaries(
         query: String,
         limit: Int,
         offset: Int,
         previewLength: Int,
-    ): List<NoteSummaryEntity> = noteDao.searchSummaries(query, limit, offset, previewLength)
+        sinceMs: Long?,
+        untilMs: Long?,
+    ): List<NoteSummaryEntity> =
+        noteDao.searchSummaries(query, limit, offset, previewLength, sinceMs, untilMs)
 
     override fun getSummariesAsFlow(previewLength: Int): Flow<List<NoteSummaryEntity>> =
         noteDao.getSummariesAsFlow(previewLength)

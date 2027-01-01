@@ -2,6 +2,7 @@ package com.f0x1d.logfox.feature.notes.domain
 
 import com.f0x1d.logfox.feature.database.api.data.NoteDataSource
 import com.f0x1d.logfox.feature.database.api.entity.NoteEntity
+import com.f0x1d.logfox.feature.database.api.entity.NoteSummaryEntity
 import com.f0x1d.logfox.feature.notes.data.toModel
 import com.f0x1d.logfox.feature.notes.model.Note
 import com.f0x1d.logfox.feature.notes.model.NoteSummary
@@ -140,17 +141,14 @@ internal class DeleteNoteUseCaseImpl @Inject constructor(
 internal class GetNoteSummariesUseCaseImpl @Inject constructor(
     private val dataSource: NoteDataSource,
 ) : GetNoteSummariesUseCase {
-    override suspend fun invoke(limit: Int, offset: Int, previewLength: Int): List<NoteSummary> =
-        dataSource.getSummaries(limit, offset, previewLength).map { summary ->
-            NoteSummary(
-                id = summary.id,
-                title = summary.title,
-                preview = summary.preview,
-                bodyLength = summary.bodyLength,
-                createdAt = summary.createdAt,
-                updatedAt = summary.updatedAt,
-            )
-        }
+    override suspend fun invoke(
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+        sinceMs: Long?,
+        untilMs: Long?,
+    ): List<NoteSummary> =
+        dataSource.getSummaries(limit, offset, previewLength, sinceMs, untilMs).map { it.toModel() }
 }
 
 internal class SearchNoteSummariesUseCaseImpl @Inject constructor(
@@ -161,15 +159,18 @@ internal class SearchNoteSummariesUseCaseImpl @Inject constructor(
         limit: Int,
         offset: Int,
         previewLength: Int,
-    ): List<NoteSummary> = dataSource.searchSummaries(query, limit, offset, previewLength)
-        .map { summary ->
-            NoteSummary(
-                id = summary.id,
-                title = summary.title,
-                preview = summary.preview,
-                bodyLength = summary.bodyLength,
-                createdAt = summary.createdAt,
-                updatedAt = summary.updatedAt,
-            )
-        }
+        sinceMs: Long?,
+        untilMs: Long?,
+    ): List<NoteSummary> =
+        dataSource.searchSummaries(query, limit, offset, previewLength, sinceMs, untilMs)
+            .map { it.toModel() }
 }
+
+private fun NoteSummaryEntity.toModel(): NoteSummary = NoteSummary(
+    id = id,
+    title = title,
+    preview = preview,
+    bodyLength = bodyLength,
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+)

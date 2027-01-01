@@ -51,7 +51,13 @@ interface SearchNoteSummariesFlowUseCase {
  * Listing used to read the whole table (bodies included) and then drop all but a page in memory.
  */
 interface GetNoteSummariesUseCase {
-    suspend operator fun invoke(limit: Int, offset: Int, previewLength: Int): List<NoteSummary>
+    suspend operator fun invoke(
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+        sinceMs: Long? = null,
+        untilMs: Long? = null,
+    ): List<NoteSummary>
 }
 
 /** One page of notes matching [query] (title or body), body truncated by SQLite. */
@@ -61,6 +67,8 @@ interface SearchNoteSummariesUseCase {
         limit: Int,
         offset: Int,
         previewLength: Int,
+        sinceMs: Long? = null,
+        untilMs: Long? = null,
     ): List<NoteSummary>
 }
 

@@ -15,7 +15,13 @@ interface NoteDataSource {
      *
      * Listing used to read every note (bodies included) and slice the result in memory.
      */
-    suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<NoteSummaryEntity>
+    suspend fun getSummaries(
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+        sinceMs: Long? = null,
+        untilMs: Long? = null,
+    ): List<NoteSummaryEntity>
 
     /** Live list of summaries, body truncated by SQLite. */
     fun getSummariesAsFlow(previewLength: Int): Flow<List<NoteSummaryEntity>>
@@ -29,6 +35,8 @@ interface NoteDataSource {
         limit: Int,
         offset: Int,
         previewLength: Int,
+        sinceMs: Long? = null,
+        untilMs: Long? = null,
     ): List<NoteSummaryEntity>
 
     suspend fun getById(id: Long): NoteEntity?

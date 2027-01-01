@@ -33,9 +33,18 @@ internal interface NoteDao {
     @Query(
         "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
             "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
-            "FROM Note ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset",
+            "FROM Note " +
+            "WHERE (:sinceMs IS NULL OR updated_at >= :sinceMs) " +
+            "AND (:untilMs IS NULL OR updated_at <= :untilMs) " +
+            "ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset",
     )
-    suspend fun getSummaries(limit: Int, offset: Int, previewLength: Int): List<NoteSummaryEntity>
+    suspend fun getSummaries(
+        limit: Int,
+        offset: Int,
+        previewLength: Int,
+        sinceMs: Long? = null,
+        untilMs: Long? = null,
+    ): List<NoteSummaryEntity>
 
     /**
      * Paged search over title/body with the body truncated in SQLite.
@@ -47,8 +56,10 @@ internal interface NoteDao {
     @Query(
         "SELECT id, title, substr(body, 1, :previewLength) AS preview, " +
             "length(body) AS bodyLength, created_at AS createdAt, updated_at AS updatedAt " +
-            "FROM Note WHERE instr(lower(title), lower(:query)) > 0 " +
-            "OR instr(lower(body), lower(:query)) > 0 " +
+            "FROM Note WHERE (instr(lower(title), lower(:query)) > 0 " +
+            "OR instr(lower(body), lower(:query)) > 0) " +
+            "AND (:sinceMs IS NULL OR updated_at >= :sinceMs) " +
+            "AND (:untilMs IS NULL OR updated_at <= :untilMs) " +
             "ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset",
     )
     suspend fun searchSummaries(
@@ -56,6 +67,8 @@ internal interface NoteDao {
         limit: Int,
         offset: Int,
         previewLength: Int,
+        sinceMs: Long? = null,
+        untilMs: Long? = null,
     ): List<NoteSummaryEntity>
 
     /**

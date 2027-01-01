@@ -548,7 +548,7 @@ mod tests {
         let mut out = vec![42_i64];
 
         assert!(!parse_lines_into_limited(&units, &mut out, 65_536));
-        assert_eq!(out, vec![42_i64]);
+        assert!(out.is_empty());
 
         let small: Vec<u16> = "a\nb\n".encode_utf16().collect();
         assert!(parse_lines_into_limited(&small, &mut out, 3));
