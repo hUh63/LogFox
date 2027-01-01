@@ -1129,7 +1129,10 @@ public class VdMain {
                 }
 
                 if (!streamingRequested) {
-                    Thread.sleep(15);
+                    // 10 wakeups/s instead of 66: this thread lives for the whole host session
+                    // and an idle preview (the common case: only the log window is used) kept
+                    // the process out of deep sleep for 5 minutes
+                    Thread.sleep(100);
                     continue;
                 }
 

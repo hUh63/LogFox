@@ -90,6 +90,25 @@ internal class LogsViewStateMapper @Inject constructor(
     private class CacheEntry(val line: LogLine, val format: FormatKey, val item: LogLineItem)
 
     /**
+     * The base formatted text of a line, independent of the query.
+     *
+     * [FormatKey] carries the query (the highlighted text depends on it), so typing in the
+     * search box missed the item cache for *every* buffered line and re-ran `formatOriginal` -
+     * two ICU `SimpleDateFormat` calls per row - for the whole buffer on every keystroke. The
+     * base text only depends on the shown values and the date/time format, so it lives in its
+     * own cache and survives query, mode and case toggles.
+     */
+    private class TextEntry(
+        val line: LogLine,
+        val values: ShowLogValues,
+        val dateTimeFormat: String,
+        val text: String,
+    )
+
+    /** Formatted base text per line id; bounded and pruned together with [itemCache]. */
+    private val textCache = LongSparseArray<TextEntry>(512)
+
+    /**
      * The filter/query/level predicate, compiled once per change instead of once per pass.
      *
      * Compiling the matcher means walking every user filter and resolving its (cached) regex - not
@@ -575,13 +594,17 @@ internal class LogsViewStateMapper @Inject constructor(
         // also what the incremental pass touches.
         val cacheLimit = minOf(input.size + CACHE_SLACK, CACHE_MAX_ENTRIES)
 
-        if (itemCache.size() > cacheLimit) {
+        // `>=`: the cache floor only ever inserts CACHE_MAX_ENTRIES entries, so with `>` this
+        // sweep never ran in the steady state - the evicted-head entries stayed until the buffer
+        // shrank (and then `dropBelow` removed them one by one with removeAt(0))
+        if (itemCache.size() >= cacheLimit) {
             val oldestVisible = rows.firstLineId()
 
             if (oldestVisible < 0) {
                 // Nothing is rendered, so nothing can be reused by the next pass either; ids
                 // restart from 0 after a clear, and the cache key includes the timestamp
                 itemCache.clear()
+                textCache.clear()
             } else {
                 // Keys are stored in ascending order, so the prefix below the cutoff is dropped
                 // with removeAt(0) instead of building a key set and a predicate per entry
@@ -597,7 +620,10 @@ internal class LogsViewStateMapper @Inject constructor(
                     }
 
                     // Ids restart from 0 after a clear, leaving entries above the new head behind
-                    if (itemCache.size() > cacheLimit) itemCache.clear()
+                    if (itemCache.size() > cacheLimit) {
+                        itemCache.clear()
+                        textCache.clear()
+                    }
                 }
             }
         }
@@ -688,8 +714,13 @@ internal class LogsViewStateMapper @Inject constructor(
 
     /** Drops every cached entry whose id is below [cutoff] (keys are kept in ascending order). */
     private fun dropBelow(cutoff: Long) {
-        while (itemCache.size() > 0 && itemCache.keyAt(0) < cutoff) {
-            itemCache.removeAt(0)
+        dropBelow(itemCache, cutoff)
+        dropBelow(textCache, cutoff)
+    }
+
+    private fun <T> dropBelow(cache: LongSparseArray<T>, cutoff: Long) {
+        while (cache.size() > 0 && cache.keyAt(0) < cutoff) {
+            cache.removeAt(0)
         }
     }
 
@@ -740,11 +771,25 @@ internal class LogsViewStateMapper @Inject constructor(
         }
 
         val values = state.showLogValues
-        val formatted = line.formatOriginal(
-            values = values,
-            formatDate = formatDate,
-            formatTime = formatTime,
-        )
+        val cachedText = textCache.get(line.id)
+
+        val formatted = if (cachedText != null &&
+            cachedText.line === line &&
+            cachedText.values == values &&
+            cachedText.dateTimeFormat == formatKey.dateTimeFormat
+        ) {
+            cachedText.text
+        } else {
+            line.formatOriginal(
+                values = values,
+                formatDate = formatDate,
+                formatTime = formatTime,
+            ).also { text ->
+                if (line.id >= cacheFloor) {
+                    textCache.put(line.id, TextEntry(line, values, formatKey.dateTimeFormat, text))
+                }
+            }
+        }
 
         return line.toPresentationModel(
             // The current query is marked in the rendered text, with the very same matcher that

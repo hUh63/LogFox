@@ -6,6 +6,11 @@ import com.f0x1d.logfox.core.recycler.adapter.RowsChange
 /** Rows per block. Larger blocks copy more on shrink, smaller ones make more blocks. */
 private const val BLOCK = 256
 
+/** [BLOCK] as a shift/mask: the row-to-block conversion runs per row, and `position / BLOCK`
+ * is not turned into a shift by ART. */
+private const val BLOCK_SHIFT = 8
+private const val BLOCK_MASK = BLOCK - 1
+
 /** How many revisions of history a reader may lag behind and still get a change. */
 private const val MAX_CHAIN = 8
 
@@ -143,9 +148,9 @@ internal class LogRows private constructor(
         if (index < 0 || index >= size) throw IndexOutOfBoundsException("index=$index, size=$size")
 
         val position = headSkip + index
-        val blockIndex = position / BLOCK
+        val blockIndex = position ushr BLOCK_SHIFT
 
-        return blocks[blockIndex].items[position - blockIndex * BLOCK]!!
+        return blocks[blockIndex].items[position and BLOCK_MASK]!!
     }
 
     fun firstLineId(): Long = if (size == 0) -1L else this[0].logLineId
@@ -443,7 +448,7 @@ internal class LogRows private constructor(
 
         for (index in 0 until size) {
             val position = headSkip + index
-            val blockIndex = position / BLOCK
+            val blockIndex = position ushr BLOCK_SHIFT
 
             if (blockIndex != openBlockIndex) {
                 // The previous block is finished: publish its copy when it has one
@@ -455,7 +460,7 @@ internal class LogRows private constructor(
                 openBlock = null
             }
 
-            val offset = position - blockIndex * BLOCK
+            val offset = position and BLOCK_MASK
             val block = blocks[blockIndex]
             val updated = transform(block.items[offset]!!) ?: continue
 
