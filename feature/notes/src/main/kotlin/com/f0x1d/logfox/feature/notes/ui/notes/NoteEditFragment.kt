@@ -177,10 +177,11 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
 
-        // Only a bounded draft goes into the Bundle (never a multi-MB crash log).
+        // Only a bounded draft goes into the Bundle (never a multi-MB crash log). The title is
+        // bounded (200 chars) and saved independently so a large body never drops the title too.
+        outState.putString(STATE_KEY_TITLE, _binding?.titleInput?.text?.toString().orEmpty())
         val body = _binding?.bodyInput?.text?.toString().orEmpty()
         if (body.length <= MAX_SAVED_DRAFT_CHARS) {
-            outState.putString(STATE_KEY_TITLE, _binding?.titleInput?.text?.toString().orEmpty())
             outState.putString(STATE_KEY_BODY, body)
         }
     }

@@ -443,12 +443,27 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
             writeDurably(temporary, text)
 
             // renameTo() refuses to replace an existing file on some file systems. The old
-            // fallback deleted the target first and then renamed: a rename that failed after the
-            // delete left recordings.json gone entirely. Writing the same bytes straight over
-            // the target keeps the previous contents when that write fails instead.
+            // fallback deleted the target first (losing the file if rename then failed), and
+            // writing straight over it truncated the original if the write failed. Back up the
+            // existing file before the fallback write and restore it on any failure.
             if (!temporary.renameTo(target)) {
-                writeDurably(target, text)
-                runCatching { temporary.delete() }
+                val backup = File(target.parentFile, "${target.name}.bak")
+                val backedUp = target.exists() &&
+                    runCatching { target.copyTo(backup, overwrite = true) }.getOrDefault(false)
+
+                try {
+                    writeDurably(target, text)
+                    runCatching { temporary.delete() }
+                    if (backedUp) runCatching { backup.delete() }
+                } catch (error: Throwable) {
+                    if (backedUp) {
+                        runCatching {
+                            backup.copyTo(target, overwrite = true)
+                            backup.delete()
+                        }
+                    }
+                    throw error
+                }
             }
 
             // The rename is only durable once the directory entry is on the disk too

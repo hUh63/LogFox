@@ -958,15 +958,21 @@ class VirtualDisplayTool(
         val previewDir = File(context.filesDir, "virtual_display")
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
             .format(java.util.Date())
-        val file = File(previewDir, "preview-$stamp-${previewCounter.incrementAndGet()}.$extension")
+        val file = File(
+            previewDir,
+            "preview-$stamp-${previewCounter.incrementAndGet().toString().padStart(6, '0')}.$extension",
+        )
         runCatching {
             previewDir.mkdirs()
             file.writeBytes(imageBytes)
-            // Keep only the ten newest preview frames, ordered by name: the name is the stamp
-            // plus the counter, so it sorts the same way as before but no longer ties when two
-            // files were written in the same millisecond
+            // Keep only the ten newest preview frames. Padding the counter keeps name order
+            // aligned with creation order across 9→10 / 99→100, and lastModified is the
+            // tie-breaker for files from an older build with unpadded names.
             previewDir.listFiles { f -> f.isFile && f.name.startsWith("preview-") }
-                ?.sortedByDescending { f -> f.name }
+                ?.sortedWith(
+                    compareByDescending<File> { it.lastModified() }
+                        .thenByDescending { it.name },
+                )
                 ?.drop(PREVIEW_FILES_KEPT)
                 ?.forEach { old -> old.delete() }
         }.onFailure { Timber.w(it, "Saving the virtual display frame failed") }

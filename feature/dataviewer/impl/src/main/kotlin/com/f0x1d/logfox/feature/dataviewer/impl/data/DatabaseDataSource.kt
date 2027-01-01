@@ -16,7 +16,12 @@ internal interface DatabaseDataSource {
      * written to by the app itself, so a read-only handle on the original file either misses the
      * un-checkpointed part of the data or fails to open at all (`-shm` needs write access).
      */
-    fun copyForRead(databasePath: String): File
+    /**
+     * Runs [block] on the cached copy of [databasePath] while holding a read lease: the copy
+     * cannot be replaced until [block] returns. Used by exports that stream the file directly
+     * instead of opening a SQLite handle.
+     */
+    fun <T> withCopyForRead(databasePath: String, block: (File) -> T): T
 
     suspend fun tables(databasePath: String): List<String>
 

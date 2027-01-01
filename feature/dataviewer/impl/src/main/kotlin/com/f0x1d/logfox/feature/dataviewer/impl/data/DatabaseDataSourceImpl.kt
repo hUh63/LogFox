@@ -97,7 +97,15 @@ internal class DatabaseDataSourceImpl @Inject constructor(
      * its `-wal`/`-shm`/`-journal` companions, so a checkpoint or a new WAL frame still forces a
      * fresh copy.
      */
-    override fun copyForRead(databasePath: String): File = lock.withLock { freshCopyLocked(databasePath).file }
+    override fun <T> withCopyForRead(databasePath: String, block: (File) -> T): T {
+        val copy = acquire(databasePath)
+
+        try {
+            return block(copy.file)
+        } finally {
+            release(copy)
+        }
+    }
 
     override suspend fun tables(databasePath: String): List<String> = withContext(ioDispatcher) {
         withDatabase(databasePath) { database ->

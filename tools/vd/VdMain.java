@@ -67,7 +67,21 @@ public class VdMain {
      * for a 1080x2400 display and would run at the refresh rate for nothing. The app touches
      * `vdisplay.capture`; the reader thread notices, writes one JPEG and clears the request.
      */
-    static volatile boolean captureRequested = false;
+    /**
+     * Number of unsatisfied capture requests. A plain boolean lost a newer request when an
+     * older onImageAvailable callback finished saving and cleared the flag for the new one,
+     * causing the app's capture script to time out and blame the host.
+     */
+    static final java.util.concurrent.atomic.AtomicInteger captureRequests =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    static boolean captureRequested() {
+        return captureRequests.get() > 0;
+    }
+
+    static void clearCaptureRequests() {
+        captureRequests.set(0);
+    }
 
     /** When the pending capture was requested, so a still screen can fall back to the cache. */
     static volatile long captureRequestedAt = 0L;
@@ -1156,7 +1170,7 @@ public class VdMain {
 
                 // A one-shot capture request (preview action / MCP) has priority over the live
                 // stream: let the ImageReader listener take the next frame for it
-                if (captureRequested) {
+                if (captureRequested()) {
                     Thread.sleep(2);
                     continue;
                 }
@@ -1444,7 +1458,7 @@ public class VdMain {
         reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
             public void onImageAvailable(ImageReader r) {
                 Image img = null;
-                boolean wantCapture = captureRequested;
+                boolean wantCapture = captureRequested();
                 boolean saved = false;
 
                 // The stream thread owns frame acquisition while a live preview is attached
@@ -1470,7 +1484,9 @@ public class VdMain {
                     if (img != null) img.close();
                     // A frame that could not be saved must not consume the request: the serve
                     // loop retries from the cache instead of the app timing out for nothing
-                    if (wantCapture && saved) captureRequested = false;
+                    if (wantCapture && saved) {
+                        captureRequests.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                    }
                 }
             }
         }, new Handler(ht.getLooper()));
@@ -1550,17 +1566,17 @@ public class VdMain {
                     captureWidth = parseWidth(request);
                     captureRequestedAt = SystemClock.uptimeMillis();
                     cacheCaptureFailures = 0;
-                    captureRequested = true;
-                } else if (captureRequested
+                    captureRequests.incrementAndGet();
+                } else if (captureRequested()
                         && SystemClock.uptimeMillis() - captureRequestedAt > STALE_CAPTURE_MS) {
                     // Nothing is drawing: encode the last frame instead of waiting for a new
                     // one that will never come
                     if (writeJpegFromCache()) {
-                        captureRequested = false;
+                        clearCaptureRequests();
                     } else if (++cacheCaptureFailures >= MAX_CACHE_CAPTURE_FAILURES) {
                         // No cached frame either: release the request, otherwise the live stream
                         // loop keeps yielding to a request that can never be served
-                        captureRequested = false;
+                        clearCaptureRequests();
                         System.out.println("CAPTURE_FAIL cache");
                     }
                 }

@@ -279,18 +279,11 @@ internal class McpHttpServer(
     private val longPollSemaphore = Semaphore(MAX_CONCURRENT_LONG_POLLS)
 
     private var serverSocket: ServerSocket? = null
+    private val lifecycleLock = Any()
 
     // suspend + IO: binding a ServerSocket on the main thread throws
     // NetworkOnMainThreadException under StrictMode and blocks the UI otherwise
     suspend fun start() = withContext(ioDispatcher) {
-        // A stopped instance is dead for good: the manager creates a new one on restart
-        check(!stopped.get()) { "server was stopped" }
-
-        // stop() cancels the scope, so a restarted instance needs a fresh one
-        if (scope.coroutineContext[Job]?.isActive != true) {
-            scope = CoroutineScope(SupervisorJob() + ioDispatcher + scopeExceptionHandler)
-        }
-
         val socket = ServerSocket()
 
         try {
@@ -302,30 +295,39 @@ internal class McpHttpServer(
             throw e
         }
 
-        // stop() landed while binding: close what we just bound instead of leaving an
-        // unowned listening socket behind
-        if (stopped.get()) {
-            runCatching { socket.close() }
-            throw IllegalStateException("server was stopped while binding")
+        // A stopped instance is dead for good, and start/stop must not interleave between
+        // checking `stopped` and publishing the socket + launching acceptLoop: without this
+        // lock stop() could see serverSocket == null and cancel the scope just before start()
+        // launched into it, leaking a listening socket while reporting the server as running.
+        synchronized(lifecycleLock) {
+            if (stopped.get()) {
+                runCatching { socket.close() }
+                throw IllegalStateException("server was stopped while binding")
+            }
+
+            // stop() cancels the scope, so a restarted instance needs a fresh one
+            if (scope.coroutineContext[Job]?.isActive != true) {
+                scope = CoroutineScope(SupervisorJob() + ioDispatcher + scopeExceptionHandler)
+            }
+
+            serverSocket = socket
+            running.set(true)
+
+            // The `server_diagnostics` tool lives in the tool map, which is built before this
+            // instance exists: it reaches the live counters through this binding instead of
+            // needing a second snapshot implementation. Bound on start, cleared on stop, so a
+            // stopped server is never kept alive by the tool.
+            McpRuntimeStats.bind(this) { metricsJson() }
+
+            // Blocking ServerSocket.accept() runs on its own single-thread view (acceptDispatcher),
+            // never on ioDispatcher's 16 work slots.
+            scope.launch(acceptDispatcher) { acceptLoop(socket) }
         }
-
-        serverSocket = socket
-        running.set(true)
-
-        // The `server_diagnostics` tool lives in the tool map, which is built before this
-        // instance exists: it reaches the live counters through this binding instead of
-        // needing a second snapshot implementation. Bound on start, cleared on stop, so a
-        // stopped server is never kept alive by the tool.
-        McpRuntimeStats.bind(this) { metricsJson() }
-
-        // Blocking ServerSocket.accept() runs on its own single-thread view (acceptDispatcher),
-        // never on ioDispatcher's 16 work slots.
-        scope.launch(acceptDispatcher) { acceptLoop(socket) }
 
         Timber.d("[MCP] Server started successfully on port $port")
     }
 
-    fun stop() {
+    fun stop() = synchronized(lifecycleLock) {
         stopped.set(true)
         running.set(false)
 
@@ -482,6 +484,7 @@ internal class McpHttpServer(
                 // Streams (SSE) are never compressed - they are already incremental and a
                 // compressor in the middle would delay every event by its buffer.
                 output.gzipAllowed = !streaming && acceptsGzip(request.headers["accept-encoding"])
+                output.responseStarted = false
 
                 // HEAD must get the headers of the GET response but no body (RFC 9110). Writing
                 // the body left those bytes in the keep-alive socket, where the client parsed
@@ -650,6 +653,19 @@ internal class McpHttpServer(
         Timber.e(throwable, "[MCP] ${request.method} ${request.path} failed")
 
         errorResponses.incrementAndGet()
+
+        val started = when (output) {
+            is ConnectionOutput -> output.responseStarted
+            is HeadOnlyOutputStream -> output.responseStarted
+            else -> false
+        }
+
+        if (started) {
+            // A 500 appended after response bytes would be parsed as part of the body (e.g. a
+            // truncated export). Closing the connection lets the client detect the short read.
+            markClosing(output)
+            return false
+        }
 
         runCatching {
             writeJson(
@@ -1739,7 +1755,7 @@ internal class McpHttpServer(
         // a global id map let another client's notifications/cancelled (or a same-id request)
         // abort this session's long tool call
         val sessionScope = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
-            ?.let { "http:$it" } ?: "http-anon:$peerHost:${request.connectionId}"
+            ?.let { "http:$it" } ?: "http-anon:${request.peerHost}:${request.connectionId}"
 
         val hints = ToolHints()
         val response = try {
@@ -4305,6 +4321,11 @@ internal class McpHttpServer(
 
         // Explicit charset: the head is ASCII but the platform default charset is not something
         // a wire format should depend on
+        when (output) {
+            is ConnectionOutput -> output.responseStarted = true
+            is HeadOnlyOutputStream -> output.responseStarted = true
+            else -> Unit
+        }
         output.write(header.toByteArray(Charsets.UTF_8))
     }
 
@@ -4341,17 +4362,32 @@ internal class McpHttpServer(
         val gzipEligible = gzipAllowed(output) && buffer.size() >= GZIP_MIN_BYTES
 
         // Conditional GET. The ETag is a hash of exactly these bytes: it is computed here, not
-        // cached, so it can never describe an older payload. It is taken straight from the
-        // buffer's own array - `toByteArray()` copied the whole 512 KB response just to hash it.
-        val etag = ifNoneMatch?.let { etagFor(buffer, gzipEligible) }
+        // cached, so it can never describe an older payload. Checking the identity validator
+        // before compressing keeps 304 free of deflate work; only the representation actually
+        // sent gets the -gzip suffix (an incompressible payload that falls back to identity
+        // must not claim to be the gzip variant).
+        val identityEtag = if (ifNoneMatch != null) etagFor(buffer, false) else null
 
-        if (etag != null && etagMatches(ifNoneMatch.orEmpty(), etag)) {
-            writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(etag, extraHeaders))
+        if (identityEtag != null && etagMatches(ifNoneMatch.orEmpty(), identityEtag)) {
+            writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(identityEtag, extraHeaders))
             output.flush()
             return
         }
 
-        val compressed = if (gzipEligible) gzipStream(buffer, buffer.size()) else null
+        var compressed = if (gzipEligible) gzipStream(buffer, buffer.size()) else null
+        val etag = when {
+            identityEtag == null -> null
+            compressed != null -> {
+                val gzipEtag = identityEtag + GZIP_ETAG_SUFFIX
+                if (etagMatches(ifNoneMatch.orEmpty(), gzipEtag)) {
+                    writeHead(output, STATUS_NOT_MODIFIED, CONTENT_TYPE_JSON, 0, notModifiedHeaders(gzipEtag, extraHeaders))
+                    output.flush()
+                    return
+                }
+                gzipEtag
+            }
+            else -> identityEtag
+        }
 
         val headers = if (etag == null) extraHeaders else extraHeaders + ("ETag" to etag)
 
@@ -4905,6 +4941,12 @@ internal class McpHttpServer(
                 delegate.closing = value
             }
 
+        var responseStarted: Boolean
+            get() = delegate.responseStarted
+            set(value) {
+                delegate.responseStarted = value
+            }
+
         /** Same negotiation as the GET response whose head this one repeats. */
         val gzipAllowed: Boolean get() = delegate.gzipAllowed
 
@@ -4995,6 +5037,14 @@ internal class McpHttpServer(
          */
         @Volatile
         var gzipAllowed = false
+
+        /**
+         * Set as soon as this request's response head has been written. A later failure must
+         * not append a second HTTP response to an already-started body (e.g. a truncated
+         * /exports download), so [routeGuarded] only writes 500 while this is false.
+         */
+        @Volatile
+        var responseStarted = false
 
         override fun write(b: Int) = delegate.write(b)
 

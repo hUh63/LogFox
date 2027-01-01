@@ -866,7 +866,12 @@ fn fill_records(env: &mut JNIEnv, text: &JString, out: &mut Vec<i64>) -> bool {
             return false;
         }
 
-        logline::parse_lines_into(&units, out);
+        // Reject before parse_lines_into reserves line_count * RECORD_STRIDE i64s: a huge
+        // newline-only text must not abort the allocator before the guard below can run.
+        if !logline::parse_lines_into_limited(&units, out, MAX_PARSE_LINES) {
+            release_large(&mut units, PINNED_UNITS);
+            return false;
+        }
 
         release_large(&mut units, PINNED_UNITS);
 

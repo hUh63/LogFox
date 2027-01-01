@@ -359,6 +359,15 @@ pub fn parse_lines(units: &[u16]) -> Vec<i64> {
 
 /// Same as [`parse_lines`], appending into a reusable buffer.
 pub fn parse_lines_into(units: &[u16], out: &mut Vec<i64>) {
+    parse_lines_into_limited(units, out, usize::MAX);
+}
+
+/// Parses into `out` only when the newline count is within `max_lines`.
+///
+/// Checking before `reserve` is essential: a 3M-newline input would otherwise reserve ~288 MB
+/// before the JNI caller got a chance to reject it (an allocator abort cannot be caught).
+/// Returns false without touching `out` when the limit is exceeded.
+pub fn parse_lines_into_limited(units: &[u16], out: &mut Vec<i64>, max_lines: usize) -> bool {
     out.clear();
 
     // Count the actual lines first: the old units.len()/16 estimate reserved ~3-4x more than a
@@ -368,11 +377,17 @@ pub fn parse_lines_into(units: &[u16], out: &mut Vec<i64>) {
     // reject the whole chunk and fall back to per-line parsing.
     let line_count = units.iter().filter(|&&unit| unit == b'\n' as u16).count() + 1;
 
+    if line_count > max_lines {
+        return false;
+    }
+
     out.reserve(line_count * RECORD_STRIDE);
 
     for line in lines_keep_trailing(units) {
         write_record(line, out);
     }
+
+    true
 }
 
 /// Iterates the lines of a buffer split on `\n`; a trailing newline does not produce an extra
@@ -525,6 +540,19 @@ mod tests {
         let units: Vec<u16> = line.encode_utf16().collect();
 
         String::from_utf16(&units[field.0 as usize..(field.0 + field.1) as usize]).unwrap()
+    }
+
+    #[test]
+    fn parse_lines_into_limited_rejects_before_allocating() {
+        let units: Vec<u16> = "\n".repeat(3_000_000).encode_utf16().collect();
+        let mut out = vec![42_i64];
+
+        assert!(!parse_lines_into_limited(&units, &mut out, 65_536));
+        assert_eq!(out, vec![42_i64]);
+
+        let small: Vec<u16> = "a\nb\n".encode_utf16().collect();
+        assert!(parse_lines_into_limited(&small, &mut out, 3));
+        assert_eq!(out.len(), 2 * RECORD_STRIDE);
     }
 
     #[test]

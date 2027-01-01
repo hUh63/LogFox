@@ -204,11 +204,21 @@ private fun View.forEachWidget(block: (View) -> Unit) {
     }
 }
 
+private const val MAX_SAVED_EDIT_TEXT_CHARS = 64_000
+
 private fun saveWidgetState(root: View?, outState: Bundle) {
     root ?: return
     root.forEachWidget { view ->
         when (view) {
-            is EditText -> outState.putCharSequence(KEY_TEXT_PREFIX + view.id, view.text)
+            // An unbounded note text in a saved-instance Bundle can trigger
+            // TransactionTooLargeException on rotation. Drafts are kept by EditTextDialog;
+            // only bounded widget text is restored from the Bundle.
+            is EditText -> {
+                val text = view.text
+                if (text != null && text.length <= MAX_SAVED_EDIT_TEXT_CHARS) {
+                    outState.putCharSequence(KEY_TEXT_PREFIX + view.id, text)
+                }
+            }
             is CompoundButton -> outState.putBoolean(KEY_CHECKED_PREFIX + view.id, view.isChecked)
         }
     }

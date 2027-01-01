@@ -43,13 +43,13 @@ internal class DataViewerRepositoryImpl @Inject constructor(
             // The export goes through the same cache copy the viewer reads: a database of this
             // app is in WAL mode, the rows that still live in the -wal file would be missing
             // otherwise
-            val source = databaseDataSource.copyForRead(databasePath)
+            databaseDataSource.withCopyForRead(databasePath) { source ->
+                val output = context.contentResolver.openOutputStream(uri)
+                    ?: throw FileNotFoundException("cannot open $uri")
 
-            val output = context.contentResolver.openOutputStream(uri)
-                ?: throw FileNotFoundException("cannot open $uri")
-
-            output.use { stream ->
-                source.inputStream().use { input -> input.copyTo(stream) }
+                output.use { stream ->
+                    source.inputStream().use { input -> input.copyTo(stream) }
+                }
             }
         }
     }

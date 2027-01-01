@@ -2531,36 +2531,53 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 .substringBefore(' ')
         }.getOrNull().orEmpty()
 
-        if (remoteHash.equals(localHash, ignoreCase = true)) return null
+        var remoteHash = runCatching {
+            shizukuTerminal.executeNow("sh", "-c", "sha256sum $jarPath 2>/dev/null")
+                .output
+                .trim()
+                .substringBefore(' ')
+        }.getOrNull().orEmpty()
 
-        // Only a real digest may skip the upload. A device without `sha256sum` prints
-        // `sh: sha256sum: not found`, whose first word is neither the local hash nor the name of
-        // the tool, so the size fallback below was never reached and the whole jar was pushed
-        // over the binder again on every single start.
-        if (!SHA256_HEX_PATTERN.matches(remoteHash)) {
-            val existing = runCatching {
-                shizukuTerminal.executeNow("sh", "-c", "wc -c < $jarPath 2>/dev/null")
-                    .output.trim()
-                    .toIntOrNull()
-            }.getOrNull()
+        if (SHA256_HEX_PATTERN.matches(remoteHash)) {
+            if (remoteHash.equals(localHash, ignoreCase = true)) return null
+        } else {
+            // Toybox without sha256sum: fall back to md5 of the content, never to file size
+            // alone (a same-size rebuild or a truncated file would otherwise stay deployed).
+            val localMd5 = runCatching {
+                java.security.MessageDigest.getInstance("MD5").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+            }.getOrNull().orEmpty()
 
-            if (existing == bytes.size) return null
+            if (localMd5.isNotEmpty()) {
+                remoteHash = runCatching {
+                    shizukuTerminal.executeNow("sh", "-c", "md5sum $jarPath 2>/dev/null")
+                        .output
+                        .trim()
+                        .substringBefore(' ')
+                }.getOrNull().orEmpty()
+
+                if (remoteHash.equals(localMd5, ignoreCase = true)) return null
+            }
         }
 
         // One argument through `echo`: the Shizuku user service splits its argument string on a
         // unit separator, so raw binary would not survive the transport
         val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
+        val tmpPath = "$jarPath.tmp"
         val result = try {
             shizukuTerminal.executeNow(
                 "sh",
                 "-c",
-                "echo '$encoded' | base64 -d > $jarPath && chmod 644 $jarPath && wc -c < $jarPath",
+                "echo '$encoded' | base64 -d > $tmpPath && " +
+                    "[ \"\$(wc -c < $tmpPath)\" = \"$bytes.size\" ] && " +
+                    "mv -f $tmpPath $jarPath && chmod 644 $jarPath && wc -c < $jarPath",
             )
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
             Timber.w(throwable, "Deploying $asset failed")
+            runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $tmpPath") }
 
             return throwable.localizedMessage ?: "Could not write the virtual display host"
         }
@@ -2568,6 +2585,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return if (result.output.trim().toIntOrNull() == bytes.size) {
             null
         } else {
+            runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $tmpPath") }
+
             "Could not write $jarPath (${result.errorOutput.take(200)})"
         }
     }
