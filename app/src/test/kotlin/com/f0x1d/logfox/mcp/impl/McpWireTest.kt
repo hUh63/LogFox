@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.mcp.impl
 
 import com.f0x1d.logfox.mcp.impl.mcpUtf8Length
+import com.google.gson.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -71,6 +72,25 @@ class McpWireTest {
         val text = """{"text":"a { b [ c \"} not nesting"}"""
         assertFalse(mcpJsonNestingTooDeep(text, maxDepth = 4))
         assertTrue(mcpJsonNestingTooDeep("""{"a":{"b":{"c":1}}}""", maxDepth = 2))
+    }
+
+    @Test
+    fun `relative span_ms quantises the lower bound for a stable scan cache key`() {
+        val params = JsonObject().apply { addProperty("span_ms", 60_000) }
+        val bucket = 60_000L / 32
+
+        val first = params.parseTimeRange().first
+        val second = params.parseTimeRange().first
+
+        assertNotNull(first)
+        assertNotNull(second)
+        assertEquals(0L, first!! % bucket)
+        assertEquals(0L, second!! % bucket)
+        assertTrue(kotlin.math.abs(first - second) <= bucket)
+        assertTrue(first <= System.currentTimeMillis() - 60_000)
+
+        val explicit = JsonObject().apply { addProperty("from_ms", 1_700_000_000_123L) }
+        assertEquals(1_700_000_000_123L, explicit.parseTimeRange().first)
     }
 
     @Test
