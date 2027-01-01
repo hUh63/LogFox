@@ -399,7 +399,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private suspend fun confirmRunningProbe(
         probe: StateProbe.Running,
         now: Long,
-        host: HostProbe = probeStateAndHost().host,
+        host: HostProbe,
     ): Int? {
         return when (host) {
             HostProbe.Alive -> {
@@ -3014,13 +3014,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         return CombinedProbe(state, host)
-    }
-
-    /** Probes state and host once more when the first query failed (a single binder blip). */
-    private suspend fun probeStateAndHostWithRetry(): CombinedProbe {
-        val first = probeStateAndHost()
-
-        return if (first.state is StateProbe.Unknown) probeStateAndHost() else first
     }
 
     private suspend fun probeState(): StateProbe = probeStateAndHost().state

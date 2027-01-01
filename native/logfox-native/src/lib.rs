@@ -118,6 +118,9 @@ pub fn state_count(handle: u64) -> u32 {
 /// huge window made Rust's allocator abort the process on OOM, which `catch_unwind` cannot see.
 const MAX_UNITS: usize = 4_000_000;
 
+/// Max lines the `nativeParseLines` entry point will emit (12 i64 per line = 96 bytes/record).
+const MAX_PARSE_LINES: usize = 65_536;
+
 /// Scratch larger than this is released after the call: a `Vec::clear()` keeps its capacity,
 /// so one huge request used to pin tens of MB per worker thread for the life of the process.
 const PINNED_UNITS: usize = 1 << 18;
@@ -594,6 +597,14 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePar
                 return std::ptr::null_mut();
             }
 
+            // ~4M newline bytes could produce 4M records = 48M i64 in the Rust Vec plus the
+            // same-size JVM long[], i.e. ~768 MB and an uncatchable allocator abort. Above
+            // this line cap let the Kotlin parser handle the input instead.
+            if records.len() > MAX_PARSE_LINES * 12 {
+                release_large(&mut records, PINNED_RECORDS);
+                return std::ptr::null_mut();
+            }
+
             let array = match env.new_long_array(records.len() as jsize) {
                 Ok(array) => array,
                 Err(_) => {
@@ -669,6 +680,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
                     });
 
                     if !readable {
+                        release_large(&mut matched, PINNED_RECORDS);
                         return std::ptr::null_mut();
                     }
 

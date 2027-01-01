@@ -125,14 +125,23 @@ internal class DatabaseDataSourceImpl @Inject constructor(
             val rowsWanted = limit.coerceIn(1, MAX_PAGE_ROWS)
             val from = offset.coerceAtLeast(0)
             val tableName = table.replace("\"", "\"\"")
-            val query = "SELECT * FROM \"$tableName\" LIMIT ${rowsWanted + 1} OFFSET $from"
+            val (columns, blobs) = tableColumns(database, tableName)
+            val projection = columns.joinToString(", ") { column ->
+                val escaped = column.replace("\"", "\"\"")
+                // Ask SQLite for the length instead of selecting the blob: getBlob() copies
+                // the entire BLOB into the heap just to show "<blob N bytes>".
+                if (column in blobs) "length(\"$escaped\") AS \"$escaped\"" else "\"$escaped\""
+            }
+            val query = "SELECT $projection FROM \"$tableName\" LIMIT ${rowsWanted + 1} OFFSET $from"
 
             database.rawQuery(query, null).use { cursor ->
-                val columns = (0 until cursor.columnCount).map { index -> cursor.getColumnName(index) }
+                val blobIndices = columns.indices.filter { columns[it] in blobs }.toSet()
                 val rows = mutableListOf<List<String>>()
 
                 while (cursor.moveToNext()) {
-                    rows.add((0 until cursor.columnCount).map { index -> cellValue(cursor, index) })
+                    rows.add((0 until cursor.columnCount).map { index ->
+                        cellValue(cursor, index, index in blobIndices)
+                    })
                 }
 
                 val hasMore = rows.size > rowsWanted
@@ -292,11 +301,42 @@ internal class DatabaseDataSourceImpl @Inject constructor(
         return builder.toString()
     }
 
-    private fun cellValue(cursor: Cursor, index: Int): String = when (cursor.getType(index)) {
-        Cursor.FIELD_TYPE_NULL -> NULL_VALUE
+    private data class TableSchema(val columns: List<String>, val blobs: Set<String>)
 
-        Cursor.FIELD_TYPE_BLOB -> blobValue(cursor, index)
+    private val tableSchemas = java.util.concurrent.ConcurrentHashMap<String, TableSchema>()
 
+    /** Column names and BLOB columns of [tableName], cached per database copy. */
+    private fun tableColumns(
+        database: SQLiteDatabase,
+        tableName: String,
+    ): Pair<List<String>, Set<String>> {
+        val escaped = tableName.replace("\"", "\"\"")
+        val schema = tableSchemas.getOrPut(database.path + "\u0000" + tableName) {
+            database.rawQuery("PRAGMA table_info(\"$escaped\")", null).use { cursor ->
+                val nameIndex = cursor.getColumnIndex("name")
+                val typeIndex = cursor.getColumnIndex("type")
+                val names = mutableListOf<String>()
+                val blobs = mutableSetOf<String>()
+
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameIndex) ?: continue
+                    names.add(name)
+                    if (cursor.getString(typeIndex).orEmpty().contains("BLOB", ignoreCase = true)) {
+                        blobs.add(name)
+                    }
+                }
+
+                TableSchema(names, blobs)
+            }
+        }
+
+        return schema.columns to schema.blobs
+    }
+
+    private fun cellValue(cursor: Cursor, index: Int, blobLengthColumn: Boolean = false): String = when {
+        blobLengthColumn -> "<blob ${cursor.getLong(index)} bytes>"
+        cursor.getType(index) == Cursor.FIELD_TYPE_NULL -> NULL_VALUE
+        cursor.getType(index) == Cursor.FIELD_TYPE_BLOB -> blobValue(cursor, index)
         else -> truncate(cursor.getString(index) ?: NULL_VALUE)
     }
 

@@ -115,6 +115,16 @@ internal class CrashDetailsFragment :
     /** Last blacklist flag whose menu icon/title was applied. */
     private var appliedBlacklisted: Boolean? = null
 
+    private data class MenuFlags(
+        val notifications: Boolean,
+        val wrapLines: Boolean,
+        val dumpAvailable: Boolean,
+        val mappingAvailable: Boolean,
+        val diagnosisAvailable: Boolean,
+    )
+
+    private var lastMenuFlags: MenuFlags? = null
+
     private val zipCrashLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip"),
     ) {
@@ -166,6 +176,7 @@ internal class CrashDetailsFragment :
         shownExitReasons = emptyList()
         appliedTextSize = -1f
         appliedBlacklisted = null
+        lastMenuFlags = null
         crashMissingHandled = false
     }
 
@@ -324,24 +335,32 @@ internal class CrashDetailsFragment :
     }
 
     override fun render(state: CrashDetailsViewState) {
-        binding.toolbar.menu.findItem(R.id.notifications_item).isVisible =
-            notificationsChannelsAvailable && state.useSeparateNotificationsChannelsForCrashes
+        val diagnosisAvailable = !state.diagnosisText.isNullOrEmpty()
+        val flags = MenuFlags(
+            notifications = notificationsChannelsAvailable &&
+                state.useSeparateNotificationsChannelsForCrashes,
+            wrapLines = state.wrapCrashLogLines,
+            dumpAvailable = state.crash?.logDumpFile != null,
+            mappingAvailable = state.mappingAvailable,
+            diagnosisAvailable = diagnosisAvailable,
+        )
 
-        binding.toolbar.menu.findItem(R.id.wrap_lines_item).isChecked = state.wrapCrashLogLines
-
-        // Only crashes collected with a dump have one to open
-        binding.toolbar.menu.findItem(R.id.dump_item).isVisible = state.crash?.logDumpFile != null
-        binding.toolbar.menu.findItem(R.id.clear_mapping_item).isVisible = state.mappingAvailable
-        binding.toolbar.menu.findItem(R.id.copy_diagnosis_item).isVisible =
-            !state.diagnosisText.isNullOrEmpty()
-        binding.toolbar.menu.findItem(R.id.ai_explain_item).isVisible =
-            !state.diagnosisText.isNullOrEmpty()
-        binding.toolbar.menu.findItem(R.id.export_report_md_item).isVisible =
-            !state.diagnosisText.isNullOrEmpty()
-        binding.toolbar.menu.findItem(R.id.export_report_json_item).isVisible =
-            !state.diagnosisText.isNullOrEmpty()
-        binding.toolbar.menu.findItem(R.id.export_report_txt_item).isVisible =
-            !state.diagnosisText.isNullOrEmpty()
+        // Touching MenuItem.isVisible/isChecked unconditionally goes through MenuItemImpl's
+        // invalidate path; a render happens on every search debounce, wrap toggle and font size.
+        if (flags != lastMenuFlags) {
+            lastMenuFlags = flags
+            binding.toolbar.menu.apply {
+                findItem(R.id.notifications_item).isVisible = flags.notifications
+                findItem(R.id.wrap_lines_item).isChecked = flags.wrapLines
+                findItem(R.id.dump_item).isVisible = flags.dumpAvailable
+                findItem(R.id.clear_mapping_item).isVisible = flags.mappingAvailable
+                findItem(R.id.copy_diagnosis_item).isVisible = flags.diagnosisAvailable
+                findItem(R.id.ai_explain_item).isVisible = flags.diagnosisAvailable
+                findItem(R.id.export_report_md_item).isVisible = flags.diagnosisAvailable
+                findItem(R.id.export_report_json_item).isVisible = flags.diagnosisAvailable
+                findItem(R.id.export_report_txt_item).isVisible = flags.diagnosisAvailable
+            }
+        }
 
         // Chinese crash diagnosis card (CrashLens engine): only re-set the text when it changed
         // so that typing in search or toggling wrap does not reset its text selection/scroll

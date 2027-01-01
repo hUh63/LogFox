@@ -286,17 +286,25 @@ internal class RecordingLocalDataSourceImpl @Inject constructor(
 
         if (batch.isEmpty()) return@withLock
 
-        // One settings snapshot for the whole batch: per-line formatForExport allocated 9
-        // Preference wrappers and hit SharedPreferences for every recorded line
-        val content = logLineFormatterRepository.formatForExport(batch).joinToString("\n")
-
+        // Check the target file BEFORE formatting: if record()/end() switched or cleared the
+        // recording while this dump waited on dumpMutex, the whole formatted batch was wasted.
         val targetFile = fileMutex.withLock { recordingFile }
 
         if (targetFile == null) return@withLock
 
-        // A write failure must not escape: it used to break the whole logcat collection flow
+        // One settings snapshot for the whole batch: per-line formatForExport allocated 9
+        // Preference wrappers and hit SharedPreferences for every recorded line. Stream the
+        // lines straight into the writer instead of building formatted list + joined String +
+        // concatenated trailing newline (three copies of the batch on the heap).
+        val formatted = logLineFormatterRepository.formatForExport(batch)
+
         val written = runCatching {
-            targetFile.appendText(content + "\n")
+            java.io.FileOutputStream(targetFile, true).bufferedWriter().use { writer ->
+                for (line in formatted) {
+                    writer.write(line)
+                    writer.newLine()
+                }
+            }
         }.onFailure { throwable ->
             Log.e(TAG, "Failed to write ${batch.size} recorded lines", throwable)
         }.isSuccess

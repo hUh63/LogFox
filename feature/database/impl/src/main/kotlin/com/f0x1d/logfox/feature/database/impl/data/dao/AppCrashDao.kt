@@ -282,7 +282,7 @@ internal interface AppCrashDao {
     suspend fun update(appCrashes: List<AppCrashRoomEntity>)
 
     suspend fun delete(appCrash: AppCrashRoomEntity) {
-        update(appCrash.copy(isDeleted = true, deletedTime = System.currentTimeMillis()))
+        markDeleted(appCrash.id)
     }
 
     @Query(

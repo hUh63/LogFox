@@ -47,6 +47,10 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     @Volatile
     private var cached: ProguardRetrace? = null
 
+    /** File stamp of [cached], so an externally replaced mapping is reparsed. */
+    @Volatile
+    private var cachedStamp: Long = -1L
+
     /**
      * The stored mapping failed to parse, and at which file stamp.
      *
@@ -145,6 +149,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
             }
 
             cached = retrace
+            cachedStamp = mappingFile.lastModified()
             failureRemembered = false
             failedStamp = -1L
 
@@ -190,6 +195,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     override suspend fun clearMapping() = withContext(ioDispatcher) {
         runCatching { mappingFile.delete() }
         cached = null
+        cachedStamp = -1L
         failureRemembered = false
         failedStamp = -1L
     }
@@ -205,7 +211,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     }
 
     private fun retrace(): ProguardRetrace? {
-        cached?.let { return it }
+        cached?.let { if (cachedStamp == mappingFile.lastModified()) return it }
 
         if (!mappingFile.exists()) return null
 
@@ -225,7 +231,10 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
             null
         }
 
-        if (parsed != null) cached = parsed
+        if (parsed != null) {
+            cached = parsed
+            cachedStamp = stamp
+        }
 
         return parsed
     }

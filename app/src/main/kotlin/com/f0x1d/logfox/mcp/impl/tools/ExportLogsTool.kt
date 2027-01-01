@@ -693,19 +693,25 @@ class ExportLogsTool(
         val stem = name.substringBeforeLast('.', name)
         val extension = name.substringAfterLast('.', "log")
 
-        var candidate = File(dir, name)
+        fun claim(candidate: File): Boolean = candidate.createNewFile()
 
-        var index = 1
-        while (candidate.exists() && index < MAX_NAME_ATTEMPTS) {
-            candidate = File(dir, "$stem-$index.$extension")
-            index++
+        // Atomic creation, not exists(): MCP allows 16 concurrent tools/call, so two exports
+        // in the same second used to claim the same path and truncate each other's header.
+        val first = File(dir, name)
+
+        if (claim(first)) return first
+
+        for (index in 1 until MAX_NAME_ATTEMPTS) {
+            val candidate = File(dir, "$stem-$index.$extension")
+
+            if (claim(candidate)) return candidate
         }
 
-        if (candidate.exists()) {
-            candidate = File(dir, "$stem-${System.nanoTime()}.$extension")
-        }
+        val fallback = File(dir, "$stem-${System.nanoTime()}-${(kotlin.random.Random.nextLong() and 0xFFFFFFL)}.$extension")
 
-        return candidate
+        if (!claim(fallback)) throw java.io.IOException("Could not create a unique export file")
+
+        return fallback
     }
 
     internal companion object {

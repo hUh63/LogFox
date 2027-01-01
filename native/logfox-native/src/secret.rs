@@ -16,7 +16,9 @@ pub fn contains_secret(units: &[u16]) -> bool {
         return true;
     }
 
-    if has_separator(units) && contains_labeled_secret(units) {
+    // contains_labeled_secret already requires `=` or `:` right after the label; a separate
+    // whole-line has_separator() pre-pass only added another linear scan of every line.
+    if contains_labeled_secret(units) {
         return true;
     }
 
@@ -99,10 +101,6 @@ const LABELS: [&[u8]; 12] = [
     b"access_key",
     b"accesskey",
 ];
-
-fn has_separator(units: &[u16]) -> bool {
-    units.iter().any(|&unit| unit == 0x3D || unit == 0x3A)
-}
 
 #[inline]
 fn ascii_lower(unit: u16) -> u16 {

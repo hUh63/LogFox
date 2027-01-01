@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -94,8 +95,10 @@ internal class RecordingsRepositoryImpl @Inject constructor(
 
             // A row pointing at a file that was never written opened an empty recording
             throw e
-        } catch (_: TimeoutCancellationException) {
-            // Collection of logs finished!
+        } catch (e: TimeoutCancellationException) {
+            // A timeout IS a cancellation: swallowing it left a half-written 0-row file and
+            // skipped the cleanup below. dumpLogs() ends normally via withTimeoutOrNull.
+            if (!currentCoroutineContext().isActive) throw e
         } catch (e: Throwable) {
             // Cancellation (or anything else) in the middle of writing used to leave a file
             // with no database row behind, and nothing ever cleaned those up

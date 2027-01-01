@@ -79,6 +79,10 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     @Volatile
     private var cached: List<VirtualDisplayRecording>? = null
 
+    /** Stamp of the file [cached] was read from, so external edits are picked up. */
+    @Volatile
+    private var cachedStamp: Long = -1L
+
     /** Set when the last persist() had something to store but the write failed. */
     @Volatile
     private var writeFailed = false
@@ -251,11 +255,14 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
      * recordings" and must never be the base of a read-modify-write.
      */
     private fun readExistingLocked(): List<VirtualDisplayRecording>? {
-        cached?.let { return it }
+        val stamp = file.lastModified()
+
+        cached?.let { if (cachedStamp == stamp) return it }
 
         val parsed = read() ?: return null
 
         cached = parsed
+        cachedStamp = file.lastModified()
 
         return parsed
     }
@@ -454,6 +461,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
         }
 
         cached = recordings
+        cachedStamp = file.lastModified()
         true
     }.onFailure { throwable ->
         Timber.w(throwable, "Writing virtual display recordings failed")
