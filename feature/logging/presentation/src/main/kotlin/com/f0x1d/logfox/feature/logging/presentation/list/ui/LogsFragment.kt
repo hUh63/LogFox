@@ -100,6 +100,7 @@ internal class LogsFragment :
     internal lateinit var virtualDisplayUseCase: VirtualDisplayUseCase
 
     private var lastLevelFilters: Set<LogLevel>? = null
+    private var lastCrashOnly: Boolean? = null
 
     /**
      * Whether the list should follow new rows.
@@ -146,6 +147,7 @@ internal class LogsFragment :
 
     /** Inputs of the last rendered level-filter summary; see processQueryAndFilters. */
     private var lastSummaryLevels: Set<LogLevel>? = null
+    private var lastSummaryCrashOnly: Boolean = false
     private var lastSummaryCount: Int = -1
 
     /** When the count-only part of the summary was last refreshed (throttled, see above). */
@@ -327,11 +329,13 @@ internal class LogsFragment :
         // previous view: forgetting the last rendered level set makes the first render a no-op
         // for the change checks (the summary/chips are still rendered unconditionally)
         lastLevelFilters = null
+        lastCrashOnly = null
 
         // A new view also has empty summary/chip widgets: reset the "already rendered"
         // bookkeeping, otherwise the idempotence checks would skip the first render and the
         // level summary / unread chip would stay blank
         lastSummaryLevels = null
+        lastSummaryCrashOnly = false
         lastSummaryCount = -1
         lastNewLogsCount = -1L
         followedLastVisibleId = -1L
@@ -412,23 +416,15 @@ internal class LogsFragment :
             }
         }
 
-        // Presets are shortcuts over the ordinary level chips. The reducer owns both the new
-        // level set and the crash-focus flag, so the preset chips can never disagree with the
-        // level chips: tapping an active preset clears the levels it stands for, tapping another
-        // one switches over instead of stacking two highlighted presets
+        // The only special level preset is "errors and above" = exactly E/F/S. "Only crashes
+        // & errors" lives in the overflow menu as an independent content focus so it never
+        // overlaps this button or hides INFO/WARN crash-context lines.
         levelPresetAll.setOnClickListener {
             send(LogsCommand.ToggleAllLevels)
             resumeIfPaused()
         }
         levelPresetErrors.setOnClickListener {
             send(LogsCommand.ToggleErrorLevels)
-            resumeIfPaused()
-        }
-
-        // "Only crashes & errors" is the third preset of the same row: it selects the error
-        // levels and switches the crash focus on, and tapping it again clears both
-        levelPresetCrashOnly.setOnClickListener {
-            send(LogsCommand.ToggleCrashOnly)
             resumeIfPaused()
         }
 
@@ -471,6 +467,10 @@ internal class LogsFragment :
             }
             setClickListenerOn(R.id.filters_item) {
                 send(LogsCommand.OpenFiltersScreen)
+            }
+            setClickListenerOn(R.id.crash_only_item) {
+                send(LogsCommand.ToggleCrashOnly)
+                resumeIfPaused()
             }
             setClickListenerOn(R.id.clear_quick_filters_item) {
                 send(LogsCommand.ClearQuickFilters)
@@ -702,6 +702,7 @@ internal class LogsFragment :
         summaryRefreshJob?.cancel()
         summaryRefreshJob = null
         pendingSummaryLevels = null
+        pendingSummaryCrashOnly = false
         pendingSummaryVisibleCount = -1
 
         mirrorFilterJob?.cancel()
@@ -1097,6 +1098,7 @@ internal class LogsFragment :
     /** Pending deferred number-only summary refresh (see processQueryAndFilters). */
     private var summaryRefreshJob: Job? = null
     private var pendingSummaryLevels: Set<LogLevel>? = null
+    private var pendingSummaryCrashOnly: Boolean = false
     private var pendingSummaryVisibleCount: Int = -1
 
     private fun showLogsStats() {
@@ -1297,19 +1299,31 @@ internal class LogsFragment :
         val levelsChanged = previousLevels != null && levelFilters != previousLevels
         lastLevelFilters = levelFilters
 
+        val previousCrashOnly = lastCrashOnly
+        val crashOnly = domain.crashOnly
+        val crashOnlyChanged = previousCrashOnly != null && crashOnly != previousCrashOnly
+        lastCrashOnly = crashOnly
+
         // The toast must never depend on the widgets below succeeding
-        if (levelsChanged) {
+        if (levelsChanged || crashOnlyChanged) {
             step("toast") {
-                when {
+                val levelText = when {
                     // Every level selected is the unfiltered state
-                    LogLevelPresets.isAll(levelFilters) -> snackbar(Strings.level_filter_all)
+                    LogLevelPresets.isAll(levelFilters) -> getString(Strings.level_filter_all)
                     // Nothing selected: a real filter state now, not "all"
-                    levelFilters.isEmpty() -> snackbar(Strings.level_filter_none)
-                    else -> snackbar(
+                    levelFilters.isEmpty() -> getString(Strings.level_filter_none)
+                    else -> getString(
                         Strings.level_filter_active,
                         levelFilters.joinToString(" ") { it.letter },
                     )
                 }
+                snackbar(
+                    if (crashOnly) {
+                        levelText + " · " + getString(Strings.logs_crash_only)
+                    } else {
+                        levelText
+                    },
+                )
             }
         }
 
@@ -1419,33 +1433,27 @@ internal class LogsFragment :
             }
         }
         step("level_presets") {
-            // Read from the store (not the mapped state, which lags): the three preset chips
-            // and the ordinary level chips must be rendered from the same level set, because
-            // a preset is a shortcut over those chips and nothing else. They are mutually
-            // exclusive by construction: "all" = every level and no crash focus, "errors+" =
-            // exactly E/F/S with no crash focus, "only crashes" = exactly E/F/S *with* crash
-            // focus. At most one of them is checked at any moment.
+            // Two level presets ("all", "errors+" = exactly E/F/S) are shortcuts over the
+            // ordinary level chips and are mutually exclusive by construction. Crash focus is
+            // NOT a level preset: it is an independent content filter that stacks with any
+            // level set, so it must not affect these chips at all.
             val levels = domain.levelFilters
-            val crashOnly = domain.crashOnly
 
-            // render() is not a FragmentLogsBinding extension (only onViewCreated is), so the
-            // chip views have to be reached through binding here
-            val allChecked = !crashOnly && LogLevelPresets.isAll(levels)
-
+            val allChecked = LogLevelPresets.isAll(levels)
             if (binding.levelPresetAll.isChecked != allChecked) {
                 binding.levelPresetAll.isChecked = allChecked
             }
 
-            val errorsChecked = !crashOnly && LogLevelPresets.isErrors(levels)
-
+            val errorsChecked = LogLevelPresets.isErrors(levels)
             if (binding.levelPresetErrors.isChecked != errorsChecked) {
                 binding.levelPresetErrors.isChecked = errorsChecked
             }
 
-            val crashOnlyChecked = crashOnly && LogLevelPresets.isErrors(levels)
-
-            if (binding.levelPresetCrashOnly.isChecked != crashOnlyChecked) {
-                binding.levelPresetCrashOnly.isChecked = crashOnlyChecked
+            // Menu check state must also be idempotent: an overflow menu item survives
+            // configuration changes with stale state until the next render.
+            val crashOnlyChecked = domain.crashOnly
+            binding.toolbar.menu.findItem(R.id.crash_only_item)?.let { item ->
+                if (item.isChecked != crashOnlyChecked) item.isChecked = crashOnlyChecked
             }
         }
         step("level_buttons") {
@@ -1579,7 +1587,8 @@ internal class LogsFragment :
         // Refresh runs every few hundred milliseconds: only touch the TextView when the
         // rendered summary would actually change (setText with the same text still walks
         // the layout machinery)
-        val summaryLevelsChanged = levels != lastSummaryLevels
+        val crashOnly = viewModel.domainState.value.crashOnly
+        val summaryLevelsChanged = levels != lastSummaryLevels || crashOnly != lastSummaryCrashOnly
 
         if (summaryLevelsChanged || visibleCount != lastSummaryCount) {
             // The count moves on every refresh tick (new rows arrive), but 3 Hz text relayouts
@@ -1591,12 +1600,13 @@ internal class LogsFragment :
             if (summaryLevelsChanged || elapsed >= SUMMARY_MIN_INTERVAL_MS) {
                 summaryRefreshJob?.cancel()
                 summaryRefreshJob = null
-                applyLevelSummary(levels, visibleCount, now)
+                applyLevelSummary(levels, crashOnly, visibleCount, now)
             } else {
                 // Throttled - but never dropped: if the pipeline goes quiet right after a
                 // throttled tick there may be no next render, and the summary used to stay on
                 // the old count forever. Apply the latest values when the window ends.
                 pendingSummaryLevels = levels
+                pendingSummaryCrashOnly = crashOnly
                 pendingSummaryVisibleCount = visibleCount
 
                 if (summaryRefreshJob?.isActive != true) {
@@ -1604,14 +1614,23 @@ internal class LogsFragment :
                         delay(SUMMARY_MIN_INTERVAL_MS - elapsed)
 
                         val pendingLevels = pendingSummaryLevels ?: return@launch
+                        val pendingCrashOnly = pendingSummaryCrashOnly
                         val pendingCount = pendingSummaryVisibleCount
 
                         if (!isAdded || view == null) return@launch
-                        if (pendingLevels == lastSummaryLevels && pendingCount == lastSummaryCount) {
+                        if (pendingLevels == lastSummaryLevels &&
+                            pendingCrashOnly == lastSummaryCrashOnly &&
+                            pendingCount == lastSummaryCount
+                        ) {
                             return@launch
                         }
 
-                        binding.applyLevelSummary(pendingLevels, pendingCount, SystemClock.uptimeMillis())
+                        binding.applyLevelSummary(
+                            pendingLevels,
+                            pendingCrashOnly,
+                            pendingCount,
+                            SystemClock.uptimeMillis(),
+                        )
                     }
                 }
             }
@@ -1619,9 +1638,9 @@ internal class LogsFragment :
 
         // Read from the cache so the per-tick path does not re-format the string just to
         // test whether a level summary is active
-        // A level filter is active for every selection except "every level selected"
         val summaryLevels = lastSummaryLevels
-        val hasLevelSummary = summaryLevels != null && !LogLevelPresets.isAll(summaryLevels)
+        val hasLevelSummary = (summaryLevels != null && !LogLevelPresets.isAll(summaryLevels)) ||
+            lastSummaryCrashOnly
         val hasSubtitle = query != null || filters.isNotEmpty() || quickLabel != null
 
         // Every input of the subtitle is compared: the mode and the quick filter are part of
@@ -1685,21 +1704,29 @@ internal class LogsFragment :
     /** Applies the "showing levels: ... · N" summary and records what was applied. */
     private fun FragmentLogsBinding.applyLevelSummary(
         levels: Set<LogLevel>,
+        crashOnly: Boolean,
         visibleCount: Int,
         now: Long,
     ) {
         lastSummaryLevels = levels
+        lastSummaryCrashOnly = crashOnly
         lastSummaryCount = visibleCount
         lastSummaryUpdateAt = now
 
-        val levelSummary = when {
-            // Every level selected is the unfiltered state: no summary line
+        val levelPart = when {
+            // Every level selected is the unfiltered state
             LogLevelPresets.isAll(levels) -> null
-            // Nothing selected is a real filter state ("showing levels: none · 0")
-            levels.isEmpty() -> getString(Strings.level_filter_none) +
-                " · " + formatCount(visibleCount)
-            else -> getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter }) +
-                " · " + formatCount(visibleCount)
+            // Nothing selected is a real filter state ("showing levels: none")
+            levels.isEmpty() -> getString(Strings.level_filter_none)
+            else -> getString(Strings.level_filter_active, levels.joinToString(" ") { it.letter })
+        }
+        val focusPart = if (crashOnly) getString(Strings.logs_crash_only) else null
+        val prefix = listOfNotNull(levelPart, focusPart).joinToString(" · ")
+
+        val levelSummary = if (prefix.isEmpty()) {
+            null
+        } else {
+            prefix + " · " + formatCount(visibleCount)
         }
 
         if (levelFilterSummary.text?.toString() != levelSummary) {
@@ -2101,6 +2128,11 @@ internal class LogsFragment :
         // to answer "nothing to show" instead of throwing
         val root = view ?: return
         Snackbar.make(root, messageRes, Snackbar.LENGTH_SHORT).show()
+    }
+
+    private fun snackbar(message: String) {
+        val root = view ?: return
+        Snackbar.make(root, message, Snackbar.LENGTH_SHORT).show()
     }
 
     private fun snackbar(messageRes: Int, vararg args: Any) {

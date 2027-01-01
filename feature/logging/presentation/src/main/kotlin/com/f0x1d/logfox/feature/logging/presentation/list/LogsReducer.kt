@@ -501,9 +501,6 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             state.copy(
                 levelFilters = levels,
-                // Crash focus only makes sense on top of the error levels: a different level
-                // set means the preset chip it belongs to is no longer active
-                crashOnly = state.crashOnly && LogLevelPresets.isErrors(levels),
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
@@ -516,14 +513,13 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             state.copy(
                 levelFilters = levels,
-                crashOnly = state.crashOnly && LogLevelPresets.isErrors(levels),
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
         is LogsCommand.ToggleAllLevels -> {
             // A preset chip is a shortcut over the ordinary level chips: tapping an active
             // "all levels" clears the selection instead of being a dead button
-            val levels = if (!state.crashOnly && LogLevelPresets.isAll(state.levelFilters)) {
+            val levels = if (LogLevelPresets.isAll(state.levelFilters)) {
                 emptySet()
             } else {
                 LogLevelPresets.ALL
@@ -531,12 +527,11 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             state.copy(
                 levelFilters = levels,
-                crashOnly = false,
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
         is LogsCommand.ToggleErrorLevels -> {
-            val active = !state.crashOnly && LogLevelPresets.isErrors(state.levelFilters)
+            val active = LogLevelPresets.isErrors(state.levelFilters)
             val levels = if (active) {
                 // Cancel the levels the preset stands for; anything else the user had picked
                 // stays selected
@@ -547,46 +542,21 @@ internal class LogsReducer @Inject constructor() : Reducer<LogsState, LogsComman
 
             state.copy(
                 levelFilters = levels,
-                crashOnly = false,
             ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
         }
 
         is LogsCommand.ToggleCrashOnly -> {
-            if (state.crashOnly) {
-                // Tapping the active preset cancels it: the focus goes off and the error levels
-                // it had selected are cleared again
-                val levels = state.levelFilters - LogLevelPresets.ERRORS
-
-                state.copy(
-                    levelFilters = levels,
-                    crashOnly = false,
-                ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
-            } else {
-                // Selecting the preset selects the ordinary level chips it stands for, so the
-                // chip row always agrees with what is actually shown
-                val levels = LogLevelPresets.ERRORS
-
-                state.copy(
-                    levelFilters = levels,
-                    crashOnly = true,
-                ).withSideEffects(LogsSideEffect.PersistLevelFilters(levels))
-            }
+            // Independent content focus: it never changes the level chips. Selecting E/F/S
+            // through another button must not silently turn crash focus on, and crash focus
+            // must not silently select E/F/S (which hid INFO/WARN crash-context lines).
+            state.copy(crashOnly = !state.crashOnly).noSideEffects()
         }
 
         is LogsCommand.SetCrashOnly -> {
-            if (command.enabled) {
-                if (state.crashOnly && LogLevelPresets.isErrors(state.levelFilters)) {
-                    state.noSideEffects()
-                } else {
-                    state.copy(
-                        levelFilters = LogLevelPresets.ERRORS,
-                        crashOnly = true,
-                    ).withSideEffects(LogsSideEffect.PersistLevelFilters(LogLevelPresets.ERRORS))
-                }
-            } else if (state.crashOnly) {
-                state.copy(crashOnly = false).noSideEffects()
-            } else {
+            if (state.crashOnly == command.enabled) {
                 state.noSideEffects()
+            } else {
+                state.copy(crashOnly = command.enabled).noSideEffects()
             }
         }
 

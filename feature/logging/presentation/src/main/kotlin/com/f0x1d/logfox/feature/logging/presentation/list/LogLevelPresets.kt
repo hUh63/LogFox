@@ -9,15 +9,16 @@ import com.f0x1d.logfox.feature.logging.api.model.LogLevel
  * when its level is in the set. An empty set therefore means "no level selected" (the list is
  * empty on purpose), while "every level selected" is the ordinary, unfiltered state.
  *
- * The three preset chips ("all levels", "errors and above", "only crashes & errors") are
- * shortcuts over this set, never an independent state of their own:
+ * The two level preset chips ("all levels", "errors and above") are shortcuts over this set,
+ * never an independent state of their own:
  *
- *  - "all levels" is checked exactly when every level is selected (and crash-focus is off),
- *  - "errors and above" is checked when the set is exactly [ERRORS] (and crash-focus is off),
- *  - "only crashes & errors" is checked when the set is exactly [ERRORS] *and* crash-focus is on.
+ *  - "all levels" is checked exactly when every level is selected,
+ *  - "errors and above" is checked when the set is exactly [ERRORS] (E/F/S).
  *
- * They are disjoint by construction, so at most one of them is ever highlighted, and tapping a
- * highlighted one clears the levels it stands for.
+ * They are disjoint by construction and are the only level presets. "Only crashes & errors"
+ * is a separate content-focus switch in the overflow menu: it does NOT select E/F/S and is
+ * never shown as a level preset, so it stacks with any level set and keeps INFO/WARN crash
+ * context lines visible when those levels are enabled.
  */
 internal object LogLevelPresets {
 

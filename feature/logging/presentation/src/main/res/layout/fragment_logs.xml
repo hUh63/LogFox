@@ -58,19 +58,10 @@
                     app:checkedIconVisible="false"
                     app:chipMinHeight="32dp" />
 
-                <!-- "Only crashes & errors" used to be an overflow menu check mark; it is an
-                     independent switch that stacks with the level chips, so it sits in this row
-                     of filter chips where the rest of the level filtering lives -->
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/level_preset_crash_only"
-                    style="@style/Widget.Material3.Chip.Filter"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="4dp"
-                    android:checkable="true"
-                    android:text="@string/logs_crash_only"
-                    app:checkedIconVisible="false"
-                    app:chipMinHeight="32dp" />
+                <!-- One special level preset only: "errors and above" = exactly E/F/S.
+                     "Only crashes & errors" is an independent content focus in the overflow
+                     menu that stacks with any level set (it must not select E/F/S too, or both
+                     special buttons would look identical and hide crash-context info lines). -->
 
                 <View
                     android:layout_width="1dp"
