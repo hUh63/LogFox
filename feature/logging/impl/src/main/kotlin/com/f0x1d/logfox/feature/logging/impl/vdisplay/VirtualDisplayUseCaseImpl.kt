@@ -2231,7 +2231,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
 
     private fun VirtualDisplayAction.toShellCommand(): String? = when (this) {
-        is VirtualDisplayAction.Tap -> "input -d \$D tap $x $y"
+        // Clamp negatives just like VirtualDisplayScript.parseLine: MCP's direct `tap` action
+        // bypasses parseLine and `input tap -5 ...` can be parsed as option flags by `input`.
+        is VirtualDisplayAction.Tap -> "input -d \$D tap ${x.coerceAtLeast(0)} ${y.coerceAtLeast(0)}"
 
         is VirtualDisplayAction.Swipe ->
             "input -d \$D swipe $fromX $fromY $toX $toY ${durationMs.coerceIn(1, MAX_SWIPE_MS)}"

@@ -230,6 +230,9 @@ class StoredLogsTool(
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        // Parameter validation errors are client faults (HTTP 400 on REST, not 500).
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP get_stored_logs failed")
         ToolResult.Error("Failed to read stored logs: ${e.message}")

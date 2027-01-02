@@ -55,12 +55,11 @@ internal fun JsonObject.strictLongOrNull(key: String): Long? {
     text.toLongOrNull()?.let { return it }
 
     if (primitive.isNumber) {
-        val asDouble = text.toDoubleOrNull()
-        if (asDouble != null && asDouble.isFinite() && asDouble == Math.floor(asDouble) &&
-            asDouble >= Long.MIN_VALUE.toDouble() && asDouble <= Long.MAX_VALUE.toDouble()
-        ) {
-            return asDouble.toLong()
-        }
+        // BigDecimal.longValueExact() checks BOTH integrality and the exact Long range without
+        // Double rounding: converting via Double rounded `-9223372036854775809` up to -2^63
+        // (accepting an out-of-range value as Long.MIN_VALUE).
+        val exact = runCatching { java.math.BigDecimal(text).longValueExact() }.getOrNull()
+        if (exact != null) return exact
     }
 
     throw IllegalArgumentException("'$key' must be an integer, got '${text.take(32)}'")
@@ -94,37 +93,20 @@ internal fun JsonObject.strictStringOrNull(key: String): String? {
     return element.asJsonPrimitive.asString
 }
 
-internal fun JsonObject.intOrNull(key: String): Int? {
-    val element = get(key) ?: return null
+/**
+ * Integer argument, strict when present (see [strictIntOrNull]).
+ *
+ * Used to return null for `"abc"`, booleans or objects and let every caller substitute its
+ * default (`count` default page size, `offset` = 0, `status` filter dropped) — so a client
+ * typo silently ran a *different* query and got an apparently successful answer. It also used
+ * `primitive.asInt`, which truncates `3.7` to `3` and wraps 64-bit JSON numbers modulo 2^32
+ * (`4294967296` became `0`). Now absent/null returns null and a bad value throws
+ * [IllegalArgumentException] (mapped by every tool to a `badRequest` tool error / HTTP 400).
+ */
+internal fun JsonObject.intOrNull(key: String): Int? = strictIntOrNull(key)
 
-    if (!element.isJsonPrimitive) return null
-
-    val primitive = element.asJsonPrimitive
-
-    if (primitive.isBoolean) return null
-
-    return try {
-        if (primitive.isNumber) primitive.asInt else primitive.asString.trim().toIntOrNull()
-    } catch (error: NumberFormatException) {
-        null
-    }
-}
-
-internal fun JsonObject.longOrNull(key: String): Long? {
-    val element = get(key) ?: return null
-
-    if (!element.isJsonPrimitive) return null
-
-    val primitive = element.asJsonPrimitive
-
-    if (primitive.isBoolean) return null
-
-    return try {
-        if (primitive.isNumber) primitive.asLong else primitive.asString.trim().toLongOrNull()
-    } catch (error: NumberFormatException) {
-        null
-    }
-}
+/** Long argument, strict when present (see [intOrNull] and [strictLongOrNull]). */
+internal fun JsonObject.longOrNull(key: String): Long? = strictLongOrNull(key)
 
 /**
  * Reads a boolean flag.

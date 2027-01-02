@@ -13,6 +13,7 @@ import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.f0x1d.logfox.feature.notes.model.NoteSummary
 import com.f0x1d.logfox.mcp.impl.intOrNull
+import com.f0x1d.logfox.mcp.impl.longOrNull
 import com.f0x1d.logfox.mcp.impl.strictLongOrNull
 import com.f0x1d.logfox.mcp.impl.strictStringOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
@@ -215,8 +216,6 @@ class NotesTool(
         )
     }
 
-    /** A `long` argument: absent/null → null, present but not an integer → IllegalArgumentException. */
-    private fun JsonObject.longOrNull(key: String): Long? = strictLongOrNull(key)
 
     /**
      * Full-text search, executed by SQLite.

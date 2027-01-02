@@ -71,8 +71,15 @@ private const val SCRATCH_SHRINK_THRESHOLD = 4_096
 /** Steps between two budget checks (a power of two, it is used as a mask). */
 private const val WORK_CHECK_EVERY = 64
 
-/** Thrown when a run hits [MAX_WORK_PER_MATCH]; the tools report it as "pattern too expensive". */
-internal class RegexBudgetExceededException(message: String) : RuntimeException(message)
+/**
+ * Thrown when a run hits [MAX_WORK_PER_MATCH]; the tools report it as "pattern too expensive".
+ *
+ * Subclasses [IllegalArgumentException] (like [RegexUnsupportedException]) so the shared
+ * parameter-error catches in every tool and in McpHttpServer map it to a `badRequest` tool
+ * error / HTTP 400 automatically — previously it was a plain RuntimeException that fell into
+ * generic `catch (Exception)` branches as a "server failed" (HTTP 500, logged at ERROR).
+ */
+internal class RegexBudgetExceededException(message: String) : IllegalArgumentException(message)
 
 private fun unsupported(reason: String) =
     RegexUnsupportedException("Linear regex engine cannot handle $reason")

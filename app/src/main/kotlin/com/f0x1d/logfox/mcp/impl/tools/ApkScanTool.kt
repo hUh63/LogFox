@@ -93,6 +93,8 @@ class ApkScanTool(
         result ?: ToolResult.Error("Package '$packageName' is not installed", badRequest = true)
     } catch (cancellation: CancellationException) {
         throw cancellation
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (throwable: Throwable) {
         if (throwable is CancellationException) throw throwable
 

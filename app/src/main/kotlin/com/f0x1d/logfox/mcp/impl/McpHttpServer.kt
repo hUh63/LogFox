@@ -802,11 +802,15 @@ internal class McpHttpServer(
 
         if (arguments.stringOrNull("mode")?.trim()?.lowercase(Locale.ROOT) == READ_LOGS_MODE_LIVE) return true
 
-        // wait_ms alone is a plain read: only since_id + wait_ms blocks waiting for new lines
-        val waitMs = arguments.intOrNull("wait_ms") ?: 0
-        val sinceId = arguments.longOrNull("since_id")
-
-        return waitMs > 0 && sinceId != null
+        // wait_ms alone is a plain read: only since_id + wait_ms blocks waiting for new lines.
+        // Admission runs BEFORE route()/tool validation and outside routeGuarded's try block:
+        // malformed numbers must never throw out of classifyAdmission, they are reported by
+        // the tool itself once admitted.
+        return runCatching {
+            val waitMs = arguments.intOrNull("wait_ms") ?: 0
+            val sinceId = arguments.longOrNull("since_id")
+            waitMs > 0 && sinceId != null
+        }.getOrDefault(false)
     }
 
     /**
@@ -2010,10 +2014,7 @@ internal class McpHttpServer(
         }
     }
 
-    /**
-     * Optional server -> client stream. This server has nothing to push on its own, so the
-     * stream only keeps the connection alive; that is enough for clients that always open it.
-     */
+    /** Open SSE streams (`/sse`, `/logs`, `GET /mcp` push stream) for stream-slot admission. */
     private val activeStreams = java.util.concurrent.atomic.AtomicInteger()
 
     private fun handleMcpDelete(request: HttpRequest, output: OutputStream) {
@@ -2494,8 +2495,17 @@ internal class McpHttpServer(
     }
 
     /** `completion/complete`: prompt argument suggestions (see [evaluateCompletionComplete]). */
+    private val toolCompletionSchemas: Map<String, JsonObject> by lazy {
+        tools.mapValues { (_, tool) -> tool.inputSchema }
+    }
+
     private fun handleCompletionComplete(id: JsonElement?, params: JsonObject?): JsonObject {
-        val result = evaluateCompletionComplete(params, McpPrompts.ALL, RESOURCES.map { it.uri })
+        val result = evaluateCompletionComplete(
+            params,
+            McpPrompts.ALL,
+            RESOURCES.map { it.uri },
+            toolCompletionSchemas,
+        )
 
         result.error?.let { return errorResponse(id, -32602, it) }
 

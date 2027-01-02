@@ -187,6 +187,8 @@ class DexStringsTool(
         ToolResult.text(text, structured)
     } catch (cancellation: CancellationException) {
         throw cancellation
+    } catch (e: IllegalArgumentException) {
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (throwable: Throwable) {
         if (throwable is CancellationException) throw throwable
 

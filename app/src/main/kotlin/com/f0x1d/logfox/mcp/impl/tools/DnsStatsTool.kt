@@ -127,6 +127,9 @@ class DnsStatsTool(
         ToolResult.text(summarize(matched.size, returned, stats.total), json)
     } catch (cancellation: CancellationException) {
         throw cancellation
+    } catch (e: IllegalArgumentException) {
+        // Parameter validation errors are client faults (HTTP 400 on REST, not 500).
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP dns_stats failed")
 

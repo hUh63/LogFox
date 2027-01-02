@@ -171,6 +171,10 @@ class UiDumpTool(
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (e: IllegalArgumentException) {
+            ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
         } catch (throwable: Throwable) {
             Timber.e(throwable, "MCP ui_dump failed")
 

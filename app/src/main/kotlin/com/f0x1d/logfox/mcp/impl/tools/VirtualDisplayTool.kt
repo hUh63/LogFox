@@ -431,7 +431,16 @@ class VirtualDisplayTool(
                 ),
                 action,
             )
-            "text" -> run(listOf(VirtualDisplayAction.Text(params.stringOrNull("text").orEmpty())), action)
+            "text" -> {
+                val text = params.stringOrNull("text").orEmpty()
+                if (text.isEmpty()) {
+                    return ToolResult.Error(
+                        "text is required and must not be empty for action=text",
+                        badRequest = true,
+                    )
+                }
+                run(listOf(VirtualDisplayAction.Text(text)), action)
+            }
             "key" -> {
                 // A missing key used to become Key("") and be dropped as "unrunnable", so the
                 // tool answered "nothing to run: no valid step was parsed" for a typo in the
@@ -460,6 +469,10 @@ class VirtualDisplayTool(
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: IllegalArgumentException) {
+        // Parameter typos (missing x/y, non-integer duration_ms, out-of-range numbers) are
+        // client errors: badRequest=true makes the REST alias answer 400 instead of 500.
+        ToolResult.Error(e.message ?: "Invalid arguments", badRequest = true)
     } catch (e: Exception) {
         Timber.e(e, "MCP virtual_display failed")
         ToolResult.Error("virtual_display failed: ${e.message}")
@@ -1399,11 +1412,11 @@ class VirtualDisplayTool(
 
         val speed = params.get("speed")?.let { element ->
             runCatching { element.asFloat }.getOrNull()
-                ?: return ToolResult.Error("speed must be a number")
+                ?: return ToolResult.Error("speed must be a number", badRequest = true)
         } ?: 1f
 
         if (!VirtualDisplayRecording.isValidSpeed(speed)) {
-            return ToolResult.Error("speed must be a finite number greater than 0")
+            return ToolResult.Error("speed must be a finite number greater than 0", badRequest = true)
         }
 
         val repeat = (params.intOrNull("repeat") ?: 1).coerceIn(1, MAX_REPEAT)
