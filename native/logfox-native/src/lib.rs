@@ -15,13 +15,14 @@
 pub mod contains;
 pub mod crashlog;
 pub mod logline;
+pub mod pcap;
 pub mod regex;
 pub mod secret;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use regex::{CompiledRegex, Outcome, Runner};
 
@@ -365,6 +366,221 @@ fn read_utf16(env: &mut JNIEnv, text: &JString, out: &mut Vec<u16>) -> bool {
     }
 
     true
+}
+
+// ---- capture file analysis (pcap / pcapng / snoop) -----------------------------------------
+
+fn pcap_registry() -> &'static Mutex<HashMap<u64, crate::pcap::PcapSession>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, crate::pcap::PcapSession>>> = OnceLock::new();
+
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static PCAP_NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+/// `LogFoxNative.nativePcapOpen(...): Long`
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapOpen<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    max_file_bytes: jlong,
+    max_packets: jint,
+    max_streams: jint,
+    max_stream_bytes: jint,
+    max_dns_records: jint,
+    max_http_transactions: jint,
+) -> jlong {
+    guarded(0, || {
+        if max_file_bytes <= 0
+            || max_packets <= 0
+            || max_streams <= 0
+            || max_stream_bytes <= 0
+            || max_dns_records < 0
+            || max_http_transactions < 0
+        {
+            return 0;
+        }
+
+        let limits = crate::pcap::Limits {
+            max_file_bytes: max_file_bytes as u64,
+            max_packets: max_packets as u32,
+            max_streams: max_streams as usize,
+            max_stream_bytes: max_stream_bytes as usize,
+            max_dns_records: max_dns_records as usize,
+            max_http_transactions: max_http_transactions as usize,
+        };
+
+        let handle = PCAP_NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+
+        pcap_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(handle, crate::pcap::PcapSession::new(limits));
+
+        handle as jlong
+    })
+}
+
+/// `LogFoxNative.nativePcapFeed(handle: Long, data: ByteArray, offset: Int, length: Int, eof: Boolean): Int`
+///
+/// 0 = keep feeding, 1 = the parse failed (see nativePcapError), 2 = the parse ended early
+/// (packet limit / file limit reached), -1 = unknown handle.
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapFeed<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    data: jni::objects::JByteArray<'local>,
+    offset: jint,
+    length: jint,
+    eof: jboolean,
+) -> jint {
+    guarded(-1, || {
+        if handle <= 0 || offset < 0 || length < 0 {
+            return -1;
+        }
+
+        let bytes = match env.convert_byte_array(&data) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _ = env.exception_clear();
+
+                return -1;
+            }
+        };
+
+        let offset = offset as usize;
+        let length = length as usize;
+
+        if offset.saturating_add(length) > bytes.len() {
+            return -1;
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(offset) as *const u8, length) };
+
+        let mut registry = pcap_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        match registry.get_mut(&(handle as u64)) {
+            Some(session) => session.feed(slice, eof != 0),
+            None => -1,
+        }
+    })
+}
+
+/// `LogFoxNative.nativePcapPackets(handle: Long): Int`
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapPackets<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    guarded(0, || {
+        let registry = pcap_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        registry
+            .get(&(handle as u64))
+            .map(|session| session.packets() as jint)
+            .unwrap_or(0)
+    })
+}
+
+/// `LogFoxNative.nativePcapError(handle: Long): String?`
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapError<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jni::sys::jstring {
+    guarded(std::ptr::null_mut(), || {
+        let registry = pcap_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let message = registry
+            .get(&(handle as u64))
+            .and_then(|session| session.error())
+            .map(|text| text.to_string());
+
+        drop(registry);
+
+        match message {
+            Some(text) => match env.new_string(text) {
+                Ok(value) => value.into_raw(),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    std::ptr::null_mut()
+                }
+            },
+            None => std::ptr::null_mut(),
+        }
+    })
+}
+
+/// `LogFoxNative.nativePcapFinish(handle: Long, sourceName: String?, fileSize: Long): String`
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapFinish<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    source_name: JObject<'local>,
+    file_size: jlong,
+) -> jni::sys::jstring {
+    guarded(std::ptr::null_mut(), || {
+        let name = if source_name.is_null() {
+            None
+        } else {
+            let string = unsafe { JString::from_raw(source_name.as_raw()) };
+
+            env.get_string(&string)
+                .ok()
+                .and_then(|value| value.to_str().ok().map(|text| text.to_string()))
+        };
+
+        let size = if file_size < 0 {
+            None
+        } else {
+            Some(file_size as u64)
+        };
+
+        let mut registry = pcap_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let json = match registry.get_mut(&(handle as u64)) {
+            Some(session) => session.finish(name, size),
+            None => crate::pcap::error_to_json("unknown capture session"),
+        };
+
+        drop(registry);
+
+        match env.new_string(json) {
+            Ok(value) => value.into_raw(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// `LogFoxNative.nativePcapClose(handle: Long)`
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapClose<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    guarded((), || {
+        pcap_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(handle as u64));
+    });
 }
 
 /// `LogFoxNative.nativeCompile(pattern: String, ignoreCase: Boolean): Long`

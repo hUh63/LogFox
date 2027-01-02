@@ -18,14 +18,26 @@ android {
             .environmentVariable("VERSION_CODE")
             .orNull
             ?.toIntOrNull()
-            ?: 252
+            ?: 253
         versionName = providers
             .environmentVariable("VERSION_NAME")
-            .getOrElse("2.1.10-hUh63-1.172")
+            .getOrElse("2.1.10-hUh63-1.173")
     }
 
     buildFeatures {
         viewBinding = true
+    }
+
+    testOptions {
+        unitTests.all {
+            // The JVM unit tests load the host build of liblogfox_native (see the native build
+            // step in CI): the capture analyzer and the other native hot paths have no Kotlin
+            // fallback, so a test run without the host library would silently skip them.
+            it.systemProperty(
+                "java.library.path",
+                rootProject.file("native/logfox-native/target/release").absolutePath,
+            )
+        }
     }
 
     packaging {

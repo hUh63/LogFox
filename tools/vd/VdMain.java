@@ -893,10 +893,17 @@ public class VdMain {
         // When this was set only from inside run(), a newly opened FIFO could already have a
         // pending frame while fifoWriterRunningGen was still -1 (or the previous generation) -
         // the healthy connection was torn down on every reconnect.
-        fifoWriterRunningGen = gen;
+        // Set under FIFO_LOCK, same lock the finally block below uses, so a previous writer
+        // finishing late can never overwrite the generation of this new writer with -1 and
+        // make the scaler tear down a healthy connection
+        synchronized (FIFO_LOCK) {
+            fifoWriterRunningGen = gen;
+        }
         Thread w = new Thread(new Runnable() {
             public void run() {
-                fifoWriterRunningGen = gen;
+                synchronized (FIFO_LOCK) {
+                    if (fifoWriterGen.get() == gen) fifoWriterRunningGen = gen;
+                }
                 try {
                     fifoWriterLoop(gen, myOut);
                 } catch (Throwable t) {
@@ -909,7 +916,9 @@ public class VdMain {
                     } catch (Throwable ignored) {
                     }
                 } finally {
-                    if (fifoWriterRunningGen == gen) fifoWriterRunningGen = -1;
+                    synchronized (FIFO_LOCK) {
+                        if (fifoWriterRunningGen == gen) fifoWriterRunningGen = -1;
+                    }
                 }
             }
         }, "fifowrite");

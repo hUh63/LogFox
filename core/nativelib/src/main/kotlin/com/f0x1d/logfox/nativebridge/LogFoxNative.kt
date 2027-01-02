@@ -95,6 +95,130 @@ object LogFoxNative {
             if (contentLength == 0) "" else line.substring(contentStart, contentStart + contentLength)
     }
 
+    // ---- capture file analysis (pcap / pcapng / snoop) ---------------------------------------
+
+    private external fun nativePcapOpen(
+        maxFileBytes: Long,
+        maxPackets: Int,
+        maxStreams: Int,
+        maxStreamBytes: Int,
+        maxDnsRecords: Int,
+        maxHttpTransactions: Int,
+    ): Long
+
+    private external fun nativePcapFeed(
+        handle: Long,
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        eof: Boolean,
+    ): Int
+
+    private external fun nativePcapPackets(handle: Long): Int
+
+    private external fun nativePcapError(handle: Long): String?
+
+    private external fun nativePcapFinish(handle: Long, sourceName: String?, fileSize: Long): String
+
+    private external fun nativePcapClose(handle: Long)
+
+    /**
+     * A streaming capture analysis session backed by the Rust parser (`pcap` module of the
+     * native crate): pcap, pcapng and snoop containers, packet decoding, DNS/HTTP extraction and
+     * TCP reassembly all run natively; the JVM only reads the input stream and decodes the JSON
+     * result.
+     */
+    class PcapSession internal constructor(private val handle: Long) {
+
+        /**
+         * Feeds one chunk. Returns 0 to keep feeding, 1 when the parse failed (see [error]),
+         * 2 when the parse ended early (packet/file limit reached), -1 on an unknown handle.
+         */
+        fun feed(data: ByteArray, offset: Int, length: Int, eof: Boolean): Int {
+            if (handle == 0L) return -1
+
+            return try {
+                nativePcapFeed(handle, data, offset, length, eof)
+            } catch (error: Throwable) {
+                -1
+            }
+        }
+
+        /** Packets seen so far, for the progress line. */
+        fun packets(): Int {
+            if (handle == 0L) return 0
+
+            return try {
+                nativePcapPackets(handle)
+            } catch (error: Throwable) {
+                0
+            }
+        }
+
+        /** Why the parse failed, or null when it did not. */
+        fun error(): String? {
+            if (handle == 0L) return null
+
+            return try {
+                nativePcapError(handle)
+            } catch (error: Throwable) {
+                null
+            }
+        }
+
+        /** Ends the parse and returns the JSON result (`{"ok":true,...}` / `{"ok":false,...}`). */
+        fun finish(sourceName: String?, fileSize: Long?): String? {
+            if (handle == 0L) return null
+
+            return try {
+                nativePcapFinish(handle, sourceName, fileSize ?: -1L)
+            } catch (error: Throwable) {
+                null
+            }
+        }
+
+        /** Releases the native session. Safe to call twice or after a failure. */
+        fun close() {
+            if (handle == 0L) return
+
+            try {
+                nativePcapClose(handle)
+            } catch (error: Throwable) {
+                // Nothing to recover: the session is released either way
+            }
+        }
+    }
+
+    /**
+     * Opens a capture analysis session, or null when the native library is missing or refused
+     * the limits. The caller feeds the file and closes the session in a `finally`.
+     */
+    fun openPcapSession(
+        maxFileBytes: Long,
+        maxPackets: Int,
+        maxStreams: Int,
+        maxStreamBytes: Int,
+        maxDnsRecords: Int,
+        maxHttpTransactions: Int,
+    ): PcapSession? {
+        if (!available) return null
+
+        val handle = try {
+            nativePcapOpen(
+                maxFileBytes,
+                maxPackets,
+                maxStreams,
+                maxStreamBytes,
+                maxDnsRecords,
+                maxHttpTransactions,
+            )
+        } catch (error: Throwable) {
+            0L
+        }
+
+        return if (handle == 0L) null else PcapSession(handle)
+    }
+
     // ---- raw JNI ---------------------------------------------------------------------------
 
     /** Compiles [pattern]; 0 means "this engine cannot handle that pattern". */

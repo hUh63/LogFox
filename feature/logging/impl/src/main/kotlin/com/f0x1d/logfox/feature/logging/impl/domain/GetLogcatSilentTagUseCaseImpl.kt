@@ -4,6 +4,7 @@ import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogcatSilentTagUseCase
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import javax.inject.Inject
 
 internal class GetLogcatSilentTagUseCaseImpl @Inject constructor(
@@ -21,7 +22,7 @@ internal class GetLogcatSilentTagUseCaseImpl @Inject constructor(
     // used to fork `getprop` and block readText() on Main every time the log screen opened
     override suspend fun invoke(): String? = withContext(ioDispatcher) {
         for (key in KEYS) {
-            val value = systemProperty(key)?.trim()?.uppercase() ?: continue
+            val value = systemProperty(key)?.trim()?.uppercase(Locale.ROOT) ?: continue
 
             if (value in SILENT_VALUES) return@withContext "$key=$value"
         }

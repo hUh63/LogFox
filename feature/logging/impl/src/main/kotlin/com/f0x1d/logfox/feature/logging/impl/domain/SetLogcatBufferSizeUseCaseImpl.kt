@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.util.Locale
 import javax.inject.Inject
 import kotlin.math.abs
 
@@ -65,7 +66,7 @@ internal class SetLogcatBufferSizeUseCaseImpl @Inject constructor(
             val terminal = resolvePrivilegedTerminalUseCase.resolve(getSelectedTerminalUseCase())
             val before = getLogcatBufferSizesUseCase().getOrThrow()
 
-            val requested = buffers.map { it.trim().lowercase() }
+            val requested = buffers.map { it.trim().lowercase(Locale.ROOT) }
                 .filter { it.isNotEmpty() }
                 .distinct()
 

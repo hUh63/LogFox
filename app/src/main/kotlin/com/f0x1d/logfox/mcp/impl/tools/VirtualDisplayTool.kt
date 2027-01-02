@@ -21,6 +21,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.toScriptLine
 import com.f0x1d.logfox.mcp.api.ContentBlock
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.mcp.impl.booleanOrNull
 import com.f0x1d.logfox.mcp.impl.intOrNull
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
@@ -529,14 +530,8 @@ class VirtualDisplayTool(
         )
 
         val size = params.stringOrNull("size")?.takeIf { it.isNotBlank() }
-        val showLogs = params.get("show_logs")
-            ?.takeIf { !it.isJsonNull }
-            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
-            ?: true
-        val recordLogs = params.get("record_logs")
-            ?.takeIf { !it.isJsonNull }
-            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
-            ?: false
+        val showLogs = params.booleanOrNull("show_logs", true)
+        val recordLogs = params.booleanOrNull("record_logs", false)
 
         return when (val result = virtualDisplayUseCase.start(filter, size, showLogs)) {
             is VirtualDisplayUseCase.Result.Ready -> {
@@ -565,10 +560,7 @@ class VirtualDisplayTool(
     }
 
     private suspend fun logWindow(params: JsonObject): ToolResult {
-        val show = params.get("show")
-            ?.takeIf { !it.isJsonNull }
-            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
-            ?: true
+        val show = params.booleanOrNull("show", true)
 
         if (show) {
             val levels = params.jsonArrayOrNull("levels")
@@ -799,10 +791,8 @@ class VirtualDisplayTool(
         }
 
     /** Shared `case_sensitive` parsing so filter / log_window / start agree. */
-    private fun caseSensitiveParam(params: JsonObject): Boolean = params.get("case_sensitive")
-        ?.takeIf { !it.isJsonNull }
-        ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
-        ?: true
+    private fun caseSensitiveParam(params: JsonObject): Boolean =
+        params.booleanOrNull("case_sensitive", true)
 
     /** `", N bytes dropped"` when a recording lost lines, empty otherwise. */
     private fun droppedBytesSuffix(droppedBytes: Long): String =
@@ -977,10 +967,7 @@ class VirtualDisplayTool(
                 ?.forEach { old -> old.delete() }
         }.onFailure { Timber.w(it, "Saving the virtual display frame failed") }
 
-        val inline = params.get("inline")
-            ?.takeIf { !it.isJsonNull }
-            ?.let { element -> runCatching { element.asBoolean }.getOrNull() }
-            ?: true
+        val inline = params.booleanOrNull("inline", true)
 
         // An image that could not be re-encoded is only attached while it is small: a raw
         // full-size `screencap` PNG is several megabytes, and base64 of that in one JSON answer
@@ -1353,9 +1340,7 @@ class VirtualDisplayTool(
         val repeat = (params.intOrNull("repeat") ?: 1).coerceIn(1, MAX_REPEAT)
         val requestedIntervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
 
-        val background = params.get("background")?.let { element ->
-            runCatching { element.asBoolean }.getOrNull()
-        } == true
+        val background = params.booleanOrNull("background", false)
 
         // The pause budget is capped on both paths, not only for background replays: a
         // foreground replay pins the request open for the whole run, so repeat=100 with

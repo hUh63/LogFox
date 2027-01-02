@@ -1,6 +1,7 @@
 package com.f0x1d.logfox.sensitive
 
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 
 /**
  * Pure-Kotlin credential / algorithm sniffer: what of a log line is worth showing in the
@@ -86,11 +87,22 @@ object SensitiveDetector {
         """(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])""",
     )
 
-    private val algorithmRegex = Regex(
-        """(?i)(?<![A-Za-z0-9])(?:AES|DES|3DES|RSA|RC4|ChaCha20|Blowfish|SM3|SM4|GCM|CBC|ECB|CTR|CFB|OFB""" +
-            """|SHA-?1|SHA-?224|SHA-?256|SHA-?384|SHA-?512|MD5|HMAC|PBKDF2|OAEP|PKCS5Padding|ECDSA|ECDH""" +
-            """|X25519|RIPEMD)(?![A-Za-z0-9])""",
+    /**
+     * Cipher / digest names mentioned as whole words.
+     *
+     * Matched by a hand-written scanner instead of a regex: this pass ran on every log line of
+     * the process (the store is always collecting) and a regex `findAll` over ordinary prose
+     * was the fixed cost of the detector. The patterns are plain ASCII words with an alnum
+     * look-around, so the scan is a few character comparisons and allocates nothing on a miss.
+     */
+    private val ALGORITHM_WORDS: Array<String> = arrayOf(
+        "AES", "DES", "3DES", "RSA", "RC4", "ChaCha20", "Blowfish", "SM3", "SM4",
+        "GCM", "CBC", "ECB", "CTR", "CFB", "OFB",
+        "MD5", "HMAC", "PBKDF2", "OAEP", "PKCS5Padding", "ECDSA", "ECDH", "X25519", "RIPEMD",
     )
+
+    /** `SHA-?1|SHA-?224|SHA-?256|SHA-?384|SHA-?512`, tried in this order like the regex did. */
+    private val ALGORITHM_SHA_SUFFIXES: Array<String> = arrayOf("1", "224", "256", "384", "512")
 
     private const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -160,7 +172,7 @@ object SensitiveDetector {
                 // `Authorization: Bearer <token>`: "Bearer" is the scheme, not the credential.
                 // The token behind it is picked up by the JWT or base64 pass, and reporting the
                 // scheme word would only add a row that tells nobody anything
-                if (value.value.lowercase() in HTTP_AUTH_SCHEMES) continue
+                if (value.value.lowercase(Locale.ROOT) in HTTP_AUTH_SCHEMES) continue
 
                 add(
                     kind = SensitiveKind.LABELED_SECRET,
@@ -216,12 +228,14 @@ object SensitiveDetector {
         var algorithmMentions = 0
         val seenAlgorithms = HashSet<String>(4)
 
-        for (match in algorithmRegex.findAll(content)) {
+        for (range in findAlgorithmMentions(content)) {
             if (matches.size >= MAX_MATCHES_PER_LINE || algorithmMentions >= MAX_ALGORITHM_MENTIONS) break
 
-            val token = match.value
+            val token = content.substring(range.first, range.last + 1)
 
-            if (!seenAlgorithms.add(token.uppercase())) continue
+            // Locale.ROOT: under a Turkish locale "ripemd".uppercase() is "RİPEMD" and the
+            // same word written in two cases was counted as two different algorithms
+            if (!seenAlgorithms.add(token.uppercase(Locale.ROOT))) continue
 
             algorithmMentions++
 
@@ -229,12 +243,90 @@ object SensitiveDetector {
                 kind = SensitiveKind.ALGORITHM_MENTION,
                 value = token,
                 description = "algorithm name",
-                range = match.range,
+                range = range,
             )
         }
 
         return matches
     }
+
+    /**
+     * Ranges of the cipher / digest words of [content], left to right, without overlaps.
+     *
+     * Exact same matches as the regex
+     * `(?i)(?<![A-Za-z0-9])(?:AES|DES|3DES|...|RIPEMD)(?![A-Za-z0-9])`:
+     * a word must not touch another ASCII letter/digit on either side, alternatives are tried in
+     * the same order (so `3DES` wins over `DES` at the same start, `SHA-256` over `SHA` prefixes)
+     * and a rejected alternative falls through to the next one at the same position.
+     */
+    private fun findAlgorithmMentions(content: String): List<IntRange> {
+        val length = content.length
+        var result: ArrayList<IntRange>? = null
+        var index = 0
+
+        while (index < length) {
+            if (index > 0 && isAsciiAlphanumeric(content[index - 1])) {
+                index++
+                continue
+            }
+
+            val end = matchAlgorithmAt(content, index)
+
+            if (end > index) {
+                (result ?: ArrayList<IntRange>(4).also { result = it }).add(index until end)
+                index = end
+            } else {
+                index++
+            }
+        }
+
+        return result ?: emptyList()
+    }
+
+    private fun matchAlgorithmAt(content: String, start: Int): Int {
+        for (word in ALGORITHM_WORDS) {
+            val end = matchAsciiIgnoreCase(content, start, word)
+
+            if (end >= 0 && isWordBoundary(content, end)) return end
+        }
+
+        // SHA family: "SHA-1" and "SHA1" both match; the longest specific spelling that ends on
+        // a word boundary wins in the regex order (1, 224, 256, 384, 512)
+        val sha = matchAsciiIgnoreCase(content, start, "SHA")
+
+        if (sha >= 0) {
+            val digitsStart = if (sha < content.length && content[sha] == '-') sha + 1 else sha
+
+            for (suffix in ALGORITHM_SHA_SUFFIXES) {
+                val end = matchAsciiIgnoreCase(content, digitsStart, suffix)
+
+                if (end >= 0 && isWordBoundary(content, end)) return end
+            }
+        }
+
+        return -1
+    }
+
+    private fun matchAsciiIgnoreCase(content: String, start: Int, word: String): Int {
+        val end = start + word.length
+
+        if (end > content.length) return -1
+
+        for (offset in word.indices) {
+            if (asciiLower(content[start + offset]) != asciiLower(word[offset])) return -1
+        }
+
+        return end
+    }
+
+    private fun isWordBoundary(content: String, index: Int): Boolean =
+        index >= content.length || !isAsciiAlphanumeric(content[index])
+
+    private fun isAsciiAlphanumeric(char: Char): Boolean =
+        char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9'
+
+    private fun asciiLower(char: Char): Char =
+        if (char in 'A'..'Z') char + ('a' - 'A') else char
 
     private fun hexKind(length: Int): SensitiveKind = when (length) {
         32 -> SensitiveKind.HEX_MD5
