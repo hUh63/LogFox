@@ -3943,9 +3943,9 @@ internal class McpHttpServer(
         // An unparsable or overflowing Content-Length used to become 0: the body was left in
         // the socket and parsed as the next request line. Refuse the request (closes the
         // connection) instead of misreading it.
-        val contentLengthLong = rawContentLength?.trim()?.toLongOrNull()
+        val contentLengthLong = parseContentLengthHeader(rawContentLength)
 
-        if (rawContentLength != null && (contentLengthLong == null || contentLengthLong < 0)) {
+        if (rawContentLength != null && contentLengthLong == null) {
             return RequestReadResult.Failure(STATUS_BAD_REQUEST, "Invalid Content-Length")
         }
 
@@ -4006,12 +4006,12 @@ internal class McpHttpServer(
         // HTTP/1.1 defaults to keep-alive; HTTP/1.0 only when it asked for it explicitly.
         // A chunked body is never decoded, so the socket still holds unread bytes and must not
         // be reused for another request either (route() answers 411 for it).
-        val connectionHeader = headers["connection"]?.lowercase(Locale.ROOT).orEmpty()
+        val connectionTokens = parseConnectionTokens(headers["connection"])
 
         val keepAlive = when {
             chunked -> false
-            connectionHeader.contains("close") -> false
-            http10 -> connectionHeader.contains("keep-alive")
+            "close" in connectionTokens -> false
+            http10 -> "keep-alive" in connectionTokens
             else -> true
         }
 
@@ -4144,7 +4144,16 @@ internal class McpHttpServer(
                     }
 
                     if (filled < 0) {
-                        if (!used) return null
+                        if (!used && !pendingCarriageReturn) return null
+
+                        // A trailing CR without LF is a bare CR, not CRLF. Returning it lets
+                        // isFieldValue reject the line; dropping it silently accepted a
+                        // malformed header as if the peer had sent a clean line.
+                        if (pendingCarriageReturn) {
+                            if (lineBuffer.size() >= MAX_LINE_BYTES) throw LineTooLongException()
+                            lineBuffer.write('\r'.code)
+                            used = true
+                        }
 
                         return if (lineBuffer.size() == 0) null else lineBuffer.toString("UTF-8")
                     }
@@ -5090,6 +5099,27 @@ internal class McpHttpServer(
     )
 
     companion object {
+
+    /**
+     * RFC 9112 6.3: `Content-Length = 1*DIGIT`.
+     *
+     * Kotlin's `toLongOrNull` also accepts a leading '+' (and "-0"), which is not a legal
+     * Content-Length; accepting it let two different spellings of the same length slip past
+     * the duplicate-header check.
+     */
+    internal fun parseContentLengthHeader(raw: String?): Long? {
+        if (raw == null || raw.isEmpty() || raw.any { it !in '0'..'9' }) return null
+
+        return raw.toLongOrNull()
+    }
+
+    /** RFC 9112 7.6: a comma-separated list of connection options, compared as whole tokens. */
+    internal fun parseConnectionTokens(raw: String?): List<String> = raw
+        ?.split(',')
+        ?.map { it.trim().lowercase(Locale.ROOT) }
+        ?.filter { it.isNotEmpty() }
+        .orEmpty()
+
 
 
     /**

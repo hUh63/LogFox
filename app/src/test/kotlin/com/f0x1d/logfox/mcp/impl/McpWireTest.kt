@@ -94,6 +94,27 @@ class McpWireTest {
     }
 
     @Test
+    fun `content-length accepts only decimal digits`() {
+        assertEquals(0L, McpHttpServer.parseContentLengthHeader("0"))
+        assertEquals(4096L, McpHttpServer.parseContentLengthHeader("4096"))
+        assertNull(McpHttpServer.parseContentLengthHeader(null))
+        assertNull(McpHttpServer.parseContentLengthHeader(""))
+        assertNull(McpHttpServer.parseContentLengthHeader("+42"))
+        assertNull(McpHttpServer.parseContentLengthHeader("-0"))
+        assertNull(McpHttpServer.parseContentLengthHeader("42, 42"))
+        assertNull(McpHttpServer.parseContentLengthHeader("999999999999999999999999"))
+    }
+
+    @Test
+    fun `connection options are matched as whole tokens`() {
+        assertEquals(listOf("close"), McpHttpServer.parseConnectionTokens("Close"))
+        assertEquals(listOf("keep-alive", "upgrade"), McpHttpServer.parseConnectionTokens(" keep-alive , Upgrade "))
+        assertEquals(listOf("closer"), McpHttpServer.parseConnectionTokens("closer"))
+        assertEquals(listOf("not-keep-alive"), McpHttpServer.parseConnectionTokens("not-keep-alive"))
+        assertEquals(emptyList<String>(), McpHttpServer.parseConnectionTokens(null))
+    }
+
+    @Test
     fun `utf8Length counts surrogate pairs as four bytes`() {
         val emoji = "\uD83D\uDE00"
         assertEquals(4, mcpUtf8Length(emoji))

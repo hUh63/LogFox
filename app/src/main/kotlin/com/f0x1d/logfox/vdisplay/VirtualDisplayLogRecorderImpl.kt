@@ -579,14 +579,17 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
                 val count = selected.size
 
                 if (count > 0) {
-                    // One settings snapshot per batch instead of 8 preference reads per line
-                    val chunk = logLineFormatterRepository.formatForExport(selected).joinToString("\n")
+                    // One settings snapshot per batch instead of 8 preference reads per line.
+                    // Encode each formatted line straight into the bounded buffer: joining the
+                    // batch into one String and then adding "\n" built two extra full-batch copies
+                    // on every burst (only to encode them to UTF-8 and discard them).
+                    val formatted = logLineFormatterRepository.formatForExport(selected)
 
                     // Buffering makes the batch accepted before it is on the disk: a batch that
                     // could not be buffered (no stream) is the only case that still has to be
                     // dropped here. A later write failure aborts the whole session visibly
                     // instead of losing lines silently
-                    val droppedLines = appendChunk(chunk + "\n")
+                    val droppedLines = appendLines(formatted)
 
                     if (droppedLines >= 0) {
                         writtenLines = writtenLines + count - droppedLines
@@ -640,11 +643,14 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
      * of [runRecording], which also fsyncs them.
      */
     /** Returns -1 when there is no writer, otherwise the number of whole lines dropped by the cap. */
-    private fun appendChunk(text: String): Int = synchronized(writeLock) {
+    private fun appendLines(lines: List<String>): Int = synchronized(writeLock) {
         if (writer == null) {
             -1
         } else {
-            pending.write(text.toByteArray(Charsets.UTF_8))
+            for (line in lines) {
+                pending.write(line.toByteArray(Charsets.UTF_8))
+                pending.write('\n'.code)
+            }
 
             // A failed flush is not answered here: the bytes are still in the buffer and the
             // retry loop of [flushPendingWithRetry] (ticker, then stop) owns the decision to

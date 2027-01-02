@@ -497,8 +497,10 @@ public class VdMain {
 
     /**
      * Decodes an RGBA frame into a reused bitmap scaled to no wider than [maxWidth].
-     * Caller must hold [WRITE_LOCK]. The returned bitmap is owned by the host and must not be
-     * recycled by the caller.
+     * Caller must hold [WRITE_LOCK] when [sc] is one of the shared scratches
+     * ([CAPTURE_SCRATCH] / [CACHE_SCRATCH]); the stream pipeline passes a per-StreamJob scratch
+     * that no other thread touches, so it deliberately runs without [WRITE_LOCK]. The returned
+     * bitmap is owned by the host and must not be recycled by the caller.
      */
     static Bitmap decodeInto(Scratch sc, int width, int height, int rowStride, int pixelStride,
                              ByteBuffer buffer, int maxWidth) {
@@ -1233,6 +1235,8 @@ public class VdMain {
                         if (fifoOut != null) {
                             Image.Plane plane = img.getPlanes()[0];
 
+                            // Per-job scratch is private to this scaler thread; no WRITE_LOCK
+                            // needed, so JPEG encoding of the previous job can overlap.
                             job.out = decodeInto(
                                     job.scratch,
                                     img.getWidth(),

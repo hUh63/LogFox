@@ -3,8 +3,8 @@
 //! `ApkScanTool` used to run ~48 independent Boyer-Moore-Horspool scans over every dex entry
 //! (up to 24 MiB), i.e. ~1.1 GiB of memory traffic per APK. All keywords are lowercase ASCII,
 //! so a single Aho-Corasick automaton over the ASCII-folded byte stream finds every keyword in
-//! one linear pass with a dense `[u32; 256]` transition table (no per-byte branches other than
-//! the fold, no failure-link walks during scanning).
+//! one linear pass with a dense `[u32; 256]` transition table whose uppercase slots alias their
+//! lowercase targets (no per-byte case-fold branch, no failure-link walks during scanning).
 //!
 //! Semantics match the Kotlin implementation exactly: each byte in `0x41..=0x5A` is folded by
 //! `+ 32`, all other bytes (including `>= 0x80`) are compared unchanged, and a keyword matches
@@ -14,8 +14,10 @@ const ALPHABET: usize = 256;
 
 #[derive(Clone)]
 struct Node {
-    next: [u32; ALPHABET],
-    fail: u32,
+    // 47 keywords produce a few hundred states, so u16 indices halve the per-state footprint
+    // (544 B vs 1064 B) and roughly double the cache-line hit rate in the scanning loop.
+    next: [u16; ALPHABET],
+    fail: u16,
     outputs: Vec<u32>,
 }
 
@@ -55,7 +57,12 @@ impl KeywordMatcher {
                 let next = nodes[state].next[lower] as usize;
 
                 if next == 0 {
-                    let fresh = nodes.len() as u32;
+                    // u16 state indices keep the dense transition table compact; a keyword set
+                    // that needs more states simply falls back to the Kotlin BMH path.
+                    if nodes.len() >= u16::MAX as usize {
+                        return None;
+                    }
+                    let fresh = nodes.len() as u16;
                     nodes[state].next[lower] = fresh;
                     nodes.push(Node::new());
                     state = fresh as usize;
@@ -70,14 +77,14 @@ impl KeywordMatcher {
         // Complete the goto table with failure transitions in BFS order. Propagating outputs
         // from the fail state makes the scan loop a single table lookup per byte, with no
         // failure-chain traversal and no output collection on failure.
-        let mut queue = Vec::with_capacity(nodes.len());
+        let mut queue = Vec::<u16>::with_capacity(nodes.len());
 
         for byte in 0..ALPHABET {
             let child = nodes[0].next[byte] as usize;
 
             if child != 0 {
                 nodes[child].fail = 0;
-                queue.push(child as u32);
+                queue.push(child as u16);
             }
         }
 
@@ -101,10 +108,19 @@ impl KeywordMatcher {
                         nodes[child].outputs.extend(inherited);
                     }
 
-                    queue.push(child as u32);
+                    queue.push(child as u16);
                 } else {
                     nodes[current].next[byte] = nodes[fail].next[byte];
                 }
+            }
+        }
+
+        // Duplicate every lowercase transition into its uppercase slot. The scan loop then needs
+        // no per-byte case fold branch at all: one bounds-free array lookup per input byte.
+        for node in &mut nodes {
+            for byte in b'A'..=b'Z' {
+                let lower = (byte + 32) as usize;
+                node.next[byte as usize] = node.next[lower];
             }
         }
 
@@ -130,13 +146,7 @@ impl KeywordMatcher {
         let mut state = 0usize;
 
         for &raw in bytes {
-            let folded = if raw >= b'A' && raw <= b'Z' {
-                raw + 32
-            } else {
-                raw
-            } as usize;
-
-            state = self.nodes[state].next[folded] as usize;
+            state = self.nodes[state].next[raw as usize] as usize;
 
             for &index in &self.nodes[state].outputs {
                 let slot = index as usize;
