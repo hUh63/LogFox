@@ -9,6 +9,7 @@ android {
 
 dependencies {
     implementation(projects.feature.crashes.api)
+    implementation(projects.core.nativelib)
     implementation(projects.feature.appsPicker.api)
     implementation(projects.feature.database.api)
     implementation(projects.feature.preferences.api)

@@ -4,6 +4,7 @@ import com.f0x1d.logfox.core.di.DefaultDispatcher
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.crashes.api.diagnosis.CrashLogAnalyzer
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import com.f0x1d.logfox.feature.crashes.api.domain.CheckAppDisabledUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.ClearMappingUseCase
 import com.f0x1d.logfox.feature.crashes.api.domain.DeleteCrashUseCase
@@ -274,6 +275,31 @@ internal class CrashDetailsEffectHandler @Inject constructor(
 
     private fun findMatches(text: String, query: String): List<IntRange> {
         if (query.isEmpty() || text.isEmpty()) return emptyList()
+
+        // One native pass with the exact `indexOf(ignoreCase)` folding rule: the Kotlin loop
+        // below compared every character through locale-aware character helpers, which on a
+        // multi-megabyte ANR trace took tens of milliseconds per query keystroke
+        val native = runCatching {
+            LogFoxNative.scanContainsRanges(
+                text = text,
+                needle = query,
+                ignoreCase = true,
+                maxMatches = MAX_SEARCH_MATCHES,
+            )
+        }.getOrNull()
+
+        if (native != null) {
+            val ranges = ArrayList<IntRange>(native.size / 2)
+
+            for (index in native.indices step 2) {
+                val start = native[index]
+                val length = native[index + 1]
+
+                ranges += start until start + length
+            }
+
+            return ranges
+        }
 
         // Match on the original text case-insensitively. Indices into a lowercased copy do not
         // line up with the original when lowercasing changes the length (e.g. 'İ' -> "i̇"):

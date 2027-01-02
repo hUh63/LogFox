@@ -1257,6 +1257,65 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeSca
     })
 }
 
+/// `LogFoxNative.nativeScanContainsRanges(text, needle, ignoreCase, maxMatches): IntArray?`
+///
+/// Non-overlapping `[count, start0, len0, start1, len1, ...]` matches of `needle` in `text`,
+/// the Kotlin highlight loop `indexOf(query, index, ignoreCase)` + `index += query.length` in
+/// one native pass (see [`contains::find_ranges_folded`] for the exact folding rule). Null when
+/// a string cannot be read or the needle is empty (the caller falls back to the Kotlin loop).
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeScanContainsRanges<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+    needle: JString<'local>,
+    ignore_case: jboolean,
+    max_matches: jint,
+) -> jintArray {
+    guarded(std::ptr::null_mut(), || {
+        // A highlight search runs once per query change; the only allocation that matters is
+        // the haystack UTF-16 copy, which goes through the shared thread-local buffer
+        UNITS.with(|units| {
+            let mut units = units.borrow_mut();
+
+            if !read_utf16(&mut env, &text, &mut units) {
+                release_large(&mut units, PINNED_UNITS);
+                return std::ptr::null_mut();
+            }
+
+            let mut needle_units: Vec<u16> = Vec::new();
+
+            if !read_utf16(&mut env, &needle, &mut needle_units) || needle_units.is_empty() {
+                release_large(&mut units, PINNED_UNITS);
+                return std::ptr::null_mut();
+            }
+
+            let result = {
+                let folded = contains::FoldedNeedle::new(&needle_units);
+                let mut ranges = Vec::new();
+
+                contains::find_ranges_folded(
+                    &units,
+                    &folded,
+                    ignore_case != 0,
+                    max_matches.max(0) as usize,
+                    &mut ranges,
+                );
+
+                let mut packed = Vec::with_capacity(ranges.len() / 2 + 1);
+                packed.push((ranges.len() / 2) as jint);
+                packed.extend(ranges.iter().map(|&value| value as jint));
+
+                new_int_array(&mut env, &packed)
+            };
+
+            release_large(&mut units, PINNED_UNITS);
+
+            result
+        })
+    })
+}
+
 /// `LogFoxNative.nativeStripPrefixBodyStart(line: String): Int`
 ///
 /// Index in `line` where the crash-log body starts after a standard logcat prefix

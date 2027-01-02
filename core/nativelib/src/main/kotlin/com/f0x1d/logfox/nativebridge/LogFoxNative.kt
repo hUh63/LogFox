@@ -619,6 +619,40 @@ object LogFoxNative {
     }
 
     /**
+     * Non-overlapping match ranges of [needle] in [text], packed as
+     * `[start0, length0, start1, length1, ...]`, or null when the engine is unavailable or the
+     * scan could not run (the caller falls back to the Kotlin `indexOf` loop).
+     *
+     * This is the Kotlin search-highlight loop `indexOf(query, index, ignoreCase)` +
+     * `index += query.length` in one native pass; the folding rule matches
+     * `String.regionMatches(ignoreCase)` exactly, so the highlights land on the same characters.
+     */
+    fun scanContainsRanges(
+        text: String,
+        needle: String,
+        ignoreCase: Boolean,
+        maxMatches: Int,
+    ): IntArray? {
+        if (!available || needle.isEmpty() || maxMatches <= 0) return null
+
+        val packed = try {
+            nativeScanContainsRanges(text, needle, ignoreCase, maxMatches)
+        } catch (error: Throwable) {
+            null
+        } ?: return null
+
+        // [count, ...pairs] - hand back the pairs only
+        return if (packed.size <= 1) IntArray(0) else packed.copyOfRange(1, packed.size)
+    }
+
+    private external fun nativeScanContainsRanges(
+        text: String,
+        needle: String,
+        ignoreCase: Boolean,
+        maxMatches: Int,
+    ): IntArray?
+
+    /**
      * Parses every `\n`-separated line of [text] with the strict logcat fast path.
      *
      * Returns one entry per line (see [ParsedLine]) or null per line when the line is not in
