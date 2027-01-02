@@ -25,6 +25,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -1454,10 +1455,17 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     null
                 } ?: return@channelFlow
 
-                send(first)
+                // The watchdog can close `frames` while `send(first)` is suspended on a slow
+                // collector; that is a quiet end-of-stream (caller falls back to polling), not
+                // a flow failure. Cancellation still propagates unchanged.
+                try {
+                    send(first)
 
-                for (frame in frames) {
-                    send(frame)
+                    for (frame in frames) {
+                        send(frame)
+                    }
+                } catch (_: ClosedSendChannelException) {
+                    Unit
                 }
             } finally {
                 readerJob.cancel()

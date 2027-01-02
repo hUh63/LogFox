@@ -110,9 +110,9 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
             return@withContext MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
         }
 
-        // Step 2: parse straight from the file, one line at a time.
+        // Step 2: parse straight from the file into the native index (Kotlin fallback if needed).
         val retrace = runCatching {
-            temporaryFile.bufferedReader().use { reader -> ProguardRetrace.parse(reader) }
+            ProguardRetrace.parseFile(temporaryFile)
         }.getOrElse { throwable ->
             temporaryFile.delete()
 
@@ -148,6 +148,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
                 Files.move(temporaryFile.toPath(), mappingFile.toPath(), REPLACE_EXISTING)
             }
 
+            cached?.close()
             cached = retrace
             cachedStamp = mappingFile.lastModified()
             failureRemembered = false
@@ -160,6 +161,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
             Timber.e(throwable, "Failed to store ProGuard mapping")
             temporaryFile.delete()
 
+            cached?.close()
             cached = null
             failureRemembered = false
             failedStamp = -1L
@@ -194,6 +196,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
 
     override suspend fun clearMapping() = withContext(ioDispatcher) {
         runCatching { mappingFile.delete() }
+        cached?.close()
         cached = null
         cachedStamp = -1L
         failureRemembered = false
@@ -220,8 +223,8 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
         if (failureRemembered && failedStamp == stamp) return null
 
         val parsed = runCatching {
-            // Streamed: a mapping of tens of MB no longer needs to fit in a String first
-            mappingFile.bufferedReader().use { reader -> ProguardRetrace.parse(reader) }
+            // Streamed into the native index: no full-file String, no JVM-heap method table
+            ProguardRetrace.parseFile(mappingFile)
         }.getOrElse { throwable ->
             Timber.e(throwable, "Failed to parse stored ProGuard mapping")
 
@@ -232,6 +235,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
         }
 
         if (parsed != null) {
+            cached?.close()
             cached = parsed
             cachedStamp = stamp
         }

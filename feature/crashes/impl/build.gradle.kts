@@ -4,6 +4,18 @@ plugins {
 
 android.namespace = "com.f0x1d.logfox.feature.crashes.impl"
 
+android {
+    testOptions {
+        unitTests.all {
+            // JVM parity tests load the host build of liblogfox_native, the same way :app does.
+            it.systemProperty(
+                "java.library.path",
+                rootProject.file("native/logfox-native/target/release").absolutePath,
+            )
+        }
+    }
+}
+
 dependencies {
     implementation(projects.feature.logging.api)
     implementation(projects.feature.notifications.api)
@@ -18,6 +30,7 @@ dependencies {
     implementation(projects.feature.preferences.api)
     implementation(projects.feature.datetime.api)
     implementation(projects.core.ui.icons)
+    implementation(projects.core.nativelib)
 
     api(projects.feature.crashes.api)
 

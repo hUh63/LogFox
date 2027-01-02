@@ -336,6 +336,46 @@ object LogFoxNative {
         }
     }
 
+    // ---- ProGuard/R8 mapping index (proguard module of the native crate) --------------------
+
+    private external fun nativeProguardParse(path: String, maxMethods: Int): Long
+
+    private external fun nativeProguardRetrace(handle: Long, text: String): String?
+
+    private external fun nativeProguardFree(handle: Long)
+
+    /**
+     * Parses a mapping file straight from disk into a native index and returns its handle, or a
+     * negative status: -1 not a mapping, -2 too many methods, -3 unsupported content (fall back
+     * to the Kotlin parser), -4 unreadable.
+     */
+    fun openProguardMapping(path: String, maxMethods: Int): Long {
+        if (!available) return -3L
+
+        return try {
+            nativeProguardParse(path, maxMethods)
+        } catch (error: Throwable) {
+            -4L
+        }
+    }
+
+    /** Retraces [text] with a native mapping handle; null means "use the Kotlin retracer". */
+    fun retraceProguard(handle: Long, text: String): String? {
+        if (!available || handle <= 0L) return null
+
+        return try {
+            nativeProguardRetrace(handle, text)
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
+    fun closeProguardMapping(handle: Long) {
+        if (!available || handle <= 0L) return
+
+        runCatching { nativeProguardFree(handle) }
+    }
+
     // ---- raw JNI ---------------------------------------------------------------------------
 
     /** Compiles [pattern]; 0 means "this engine cannot handle that pattern". */

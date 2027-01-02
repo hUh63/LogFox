@@ -1,6 +1,9 @@
 package com.f0x1d.logfox.feature.crashes.impl.retrace
 
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import java.io.BufferedReader
+import java.io.Closeable
+import java.io.File
 
 /**
  * A minimal but faithful implementation of ProGuard/R8 stack trace retracing.
@@ -46,9 +49,27 @@ class NotAMappingException : IllegalArgumentException("File is not a ProGuard/R8
 
 class ProguardRetrace private constructor(
     private val classes: HashMap<String, ClassInfo>,
-) {
+    private val nativeHandle: Long = 0L,
+) : Closeable {
+
+    @Volatile
+    private var closed = false
+
+    /** True when the Rust index backs this instance (used by parity tests). */
+    internal val isNative: Boolean get() = nativeHandle != 0L
+
+    private fun nativeRetrace(text: String): String? =
+        if (!closed && nativeHandle != 0L) LogFoxNative.retraceProguard(nativeHandle, text) else null
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        if (nativeHandle != 0L) LogFoxNative.closeProguardMapping(nativeHandle)
+    }
 
     fun retrace(text: String): String {
+        nativeRetrace(text)?.let { return it }
+
         val out = StringBuilder(text.length + 256)
         var start = 0
 
@@ -69,6 +90,8 @@ class ProguardRetrace private constructor(
     }
 
     fun retraceLine(line: String): String {
+        nativeRetrace(line)?.let { return it }
+
         retraceFrame(line)?.let { return it }
 
         return retraceHeader(line)
@@ -335,6 +358,23 @@ class ProguardRetrace private constructor(
             if (classes.isEmpty()) throw NotAMappingException()
 
             return ProguardRetrace(classes)
+        }
+
+        /**
+         * Streams [file] straight into the Rust index when the native library is available,
+         * keeping the million-method table off the JVM heap. Unsupported content (non-ASCII
+         * mappings, bare CR line endings) or an unreadable file falls back to [parse].
+         */
+        fun parseFile(file: File, maxMethods: Int = adaptiveMaxMethods()): ProguardRetrace {
+            if (LogFoxNative.available) {
+                when (val handle = LogFoxNative.openProguardMapping(file.absolutePath, maxMethods)) {
+                    -1L -> throw NotAMappingException()
+                    -2L -> throw TooManyMethodsException(maxMethods)
+                    else -> if (handle > 0L) return ProguardRetrace(HashMap(), nativeHandle = handle)
+                }
+            }
+
+            return file.bufferedReader().use { reader -> parse(reader) }
         }
 
         /** `com.example.Foo -> a.b.c:` */

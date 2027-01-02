@@ -18,6 +18,7 @@ pub mod crashlog;
 pub mod dex;
 pub mod logline;
 pub mod pcap;
+pub mod proguard;
 pub mod regex;
 pub mod secret;
 
@@ -1431,6 +1432,136 @@ fn fill_records(env: &mut JNIEnv, text: &JString, out: &mut Vec<i64>) -> bool {
         release_large(&mut units, PINNED_UNITS);
 
         true
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// ProGuard/R8 mapping index: parse once from a file path, retrace UTF-16 stack traces in place.
+// ---------------------------------------------------------------------------------------------
+
+struct ProguardRegistry {
+    next_handle: u64,
+    entries: HashMap<u64, Arc<proguard::ProguardMapping>>,
+}
+
+fn proguard_registry() -> &'static RwLock<ProguardRegistry> {
+    static REGISTRY: OnceLock<RwLock<ProguardRegistry>> = OnceLock::new();
+
+    REGISTRY.get_or_init(|| {
+        RwLock::new(ProguardRegistry {
+            next_handle: 1,
+            entries: HashMap::new(),
+        })
+    })
+}
+
+fn proguard_write_registry() -> std::sync::RwLockWriteGuard<'static, ProguardRegistry> {
+    proguard_registry()
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn proguard_read_registry() -> std::sync::RwLockReadGuard<'static, ProguardRegistry> {
+    proguard_registry()
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Copies UTF-16 code units into a new Java String via `NewString`, preserving surrogate pairs
+/// (unlike `JNIEnv::new_string`, which goes through CESU-8).
+fn write_utf16<'local>(env: &mut JNIEnv<'local>, units: &[u16]) -> Option<JString<'local>> {
+    let raw = env.get_native_interface();
+    let table: *const jni::sys::JNINativeInterface_ = unsafe { *raw };
+    let new_string = unsafe { (*table).NewString }?;
+
+    if units.len() > i32::MAX as usize {
+        return None;
+    }
+
+    let result = unsafe { new_string(raw, units.as_ptr(), units.len() as jni::sys::jsize) };
+
+    if result.is_null() {
+        return None;
+    }
+
+    Some(unsafe { JString::from_raw(result) })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeProguardParse<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+    max_methods: jint,
+) -> jlong {
+    guarded(-4, || {
+        let path = match env.get_string(&path) {
+            Ok(path) => path,
+            Err(_) => return -4,
+        };
+        let path = String::from(path);
+
+        match proguard::parse_file(&path, max_methods.max(0) as usize) {
+            Ok(mapping) => {
+                let mut registry = proguard_write_registry();
+                let handle = registry.next_handle;
+                registry.next_handle += 1;
+                registry.entries.insert(handle, Arc::new(mapping));
+                handle as jlong
+            }
+            Err(proguard::ParseError::NotAMapping) => -1,
+            Err(proguard::ParseError::TooManyMethods(_)) => -2,
+            Err(proguard::ParseError::Unsupported) => -3,
+            Err(proguard::ParseError::Io) => -4,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeProguardRetrace<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+) -> JString<'local> {
+    guarded(
+        unsafe { JString::from_raw(std::ptr::null_mut()) },
+        || {
+            let handle = match u64::try_from(handle) {
+                Ok(handle) if handle > 0 => handle,
+                _ => return unsafe { JString::from_raw(std::ptr::null_mut()) },
+            };
+
+            let mapping = match proguard_read_registry().entries.get(&handle) {
+                Some(mapping) => Arc::clone(mapping),
+                None => return unsafe { JString::from_raw(std::ptr::null_mut()) },
+            };
+
+            let mut units = Vec::new();
+
+            if !read_utf16(&mut env, &text, &mut units) {
+                return unsafe { JString::from_raw(std::ptr::null_mut()) };
+            }
+
+            let retraced = mapping.retrace(&units);
+            release_large(&mut units, PINNED_UNITS);
+
+            write_utf16(&mut env, &retraced)
+                .unwrap_or_else(|| unsafe { JString::from_raw(std::ptr::null_mut()) })
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeProguardFree<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    guarded((), || {
+        if let Ok(handle) = u64::try_from(handle) {
+            proguard_write_registry().entries.remove(&handle);
+        }
     })
 }
 

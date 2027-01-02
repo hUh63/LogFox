@@ -25,6 +25,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.f0x1d.logfox.feature.filters.api.domain.GetAllEnabledFiltersFlowUseCase
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import com.f0x1d.logfox.feature.filters.api.model.LogFilterMatcher
 import com.f0x1d.logfox.feature.filters.api.model.UserFilter
 import com.f0x1d.logfox.feature.filters.api.model.compileMatcher
@@ -663,16 +664,20 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         // (up to hundreds of thousands of lines): only the newest MAX_MATCH_SCAN_ROWS count
         val scanFloor = (lines.size - MAX_MATCH_SCAN_ROWS).coerceAtLeast(0)
 
-        var index = if (matchedUpToId < 0L) 0 else firstIndexAfterId(lines, matchedUpToId)
-
-        if (index < scanFloor) index = scanFloor
+        val scanStart = maxOf(scanFloor, if (matchedUpToId < 0L) 0 else firstIndexAfterId(lines, matchedUpToId))
+        var index = scanStart
 
         val stableEnd = lines.size - 1
+
+        // Batch the text query through the native folded scanner instead of running a
+        // per-line Kotlin `contains(ignoreCase)` for every new row. Lines containing '\n'
+        // are skipped by the batch and keep their per-line fallback.
+        val queryHits = batchQueryHits(lines, index, stableEnd, snapshot)
 
         while (index < stableEnd) {
             val line = lines[index]
 
-            if (matches(line, snapshot)) {
+            if (matches(line, snapshot, queryHits?.get(index - scanStart))) {
                 matchedLines.addLast(line)
 
                 if (matchedLines.size > MAX_ROWS) matchedLines.removeFirst()
@@ -693,7 +698,7 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         while (matchedLines.isNotEmpty() && matchedLines.first().id < floorId) matchedLines.removeFirst()
 
         val tailLine = lines.last()
-        val tailMatches = matches(tailLine, snapshot)
+        val tailMatches = matches(tailLine, snapshot, queryHits?.get(stableEnd - scanStart))
 
         val total = matchedLines.size + if (tailMatches) 1 else 0
         val skip = (total - MAX_ROWS).coerceAtLeast(0)
@@ -709,10 +714,63 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
         return result
     }
 
-    private fun matches(line: LogLine, snapshot: FilterSnapshot): Boolean {
+    /**
+     * One native folded-substring scan per field for the range [start..end] (inclusive), where
+     * `end` is the tail line that may be re-evaluated on every tick. Returns null when the
+     * native engine is unavailable, the query is empty, or a line contains '\n' - in all those
+     * cases [matches] falls back to per-line Kotlin containment.
+     */
+    private fun batchQueryHits(
+        lines: List<LogLine>,
+        start: Int,
+        end: Int,
+        snapshot: FilterSnapshot,
+    ): BooleanArray? {
+        val query = snapshot.query
+
+        if (query.isNullOrEmpty() || !LogFoxNative.available || start > end) return null
+
+        val count = end - start + 1
+        val tags = StringBuilder()
+        val contents = StringBuilder()
+
+        for (position in start..end) {
+            val line = lines[position]
+
+            // A newline inside a field would shift the batch line indices, so keep the
+            // per-line Kotlin path for the whole range instead of mis-attributing verdicts.
+            if (line.tag.indexOf('\n') >= 0 || line.content.indexOf('\n') >= 0) return null
+
+            if (position > start) {
+                tags.append('\n')
+                contents.append('\n')
+            }
+
+            tags.append(line.tag)
+            contents.append(line.content)
+        }
+
+        val ignoreCase = !snapshot.caseSensitive
+        val tagHits = LogFoxNative.scanContainsLines(tags.toString(), query, ignoreCase)
+        val contentHits = LogFoxNative.scanContainsLines(contents.toString(), query, ignoreCase)
+            ?: return null
+
+        if (tagHits == null) return null
+
+        val hits = BooleanArray(count)
+
+        for (index in tagHits) hits[index] = true
+        for (index in contentHits) hits[index] = true
+
+        return hits
+    }
+
+    private fun matches(line: LogLine, snapshot: FilterSnapshot, queryMatch: Boolean? = null): Boolean {
         if (snapshot.levels.isNotEmpty() && line.level !in snapshot.levels) return false
 
         if (snapshot.userFilters.isNotEmpty() && snapshot.matcher?.matches(line) != true) return false
+
+        if (queryMatch != null) return queryMatch
 
         val query = snapshot.query ?: return true
         val ignoreCase = !snapshot.caseSensitive
