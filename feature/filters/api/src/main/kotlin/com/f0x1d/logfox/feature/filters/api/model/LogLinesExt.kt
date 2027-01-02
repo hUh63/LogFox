@@ -690,11 +690,18 @@ interface LogFilterMatcher {
 
     /**
      * Batch verdicts of the whole filter chain for [lines]: `1` passed, `0` rejected, `-1`
-     * unknown (caller must fall back to [matches] for that row). null when no native regex
-     * filter is present or the batch scan cannot run, i.e. there is no JNI work to save.
+     * unknown (caller must fall back to [matches] for that row), or null to run [matches]
+     * per row.
      *
-     * One joined `'\n'`-separated scan per native regex field per 4096-line chunk replaces up
-     * to two `nativeMatches` calls per filter per line.
+     * The filter chain matcher intentionally returns null (the default): joining 4096-line
+     * chunks into per-field buffers and scanning them via `scanLines` copies the whole buffer
+     * into StringBuilders, again into Strings, and again into Rust `Vec<u16>` buffers. Measured
+     * against direct per-row [matches] on this bridge (5 runs median, 3 regex fields):
+     * 50k short rows (rare pattern) 31.2 ms sequential vs 36.6 ms joined (0.85x); 50k dense
+     * pattern 86.4 vs 101.9 ms (0.85x); 5k 1-KiB rows 24.1 vs 26.7 ms (0.91x). Joining also
+     * loses the short-circuit in `excluding`/`including`/`tag||content`, and its shared
+     * builders previously misattributed chunk 0 hits to every chunk after 4096. Running
+     * [matches] directly is both faster and allocation-free here.
      */
     fun batchMatches(lines: List<LogLine>): ByteArray? = null
 }
@@ -708,93 +715,6 @@ private class LogFilterMatcherImpl(
 
         return includingFilters.isEmpty() || includingFilters.any { it.lineSuits(logLine) }
     }
-
-    override fun batchMatches(lines: List<LogLine>): ByteArray? {
-        if (lines.isEmpty()) return null
-
-        // Assign one batch slot to every distinct native regex field. Shared FieldMatcher
-        // instances (the same pattern on tag and content) reuse their slot.
-        val fields = ArrayList<FieldMatcher>()
-
-        for (filter in includingFilters + excludingFilters) {
-            for (field in listOf(filter.tagMatcher, filter.contentMatcher)) {
-                if (field.nativeHandle != 0L && field.batchIndex < 0) {
-                    field.batchIndex = fields.size
-                    fields.add(field)
-                }
-            }
-        }
-
-        if (fields.isEmpty()) return null
-
-        val fieldCount = fields.size
-        val verdicts = ByteArray(lines.size) { -1 }
-        val builders = Array(fieldCount) { StringBuilder() }
-        val mapping = IntArray(minOf(lines.size, BATCH_QUERY_LINES))
-        val fieldVerdicts = IntArray(minOf(lines.size, BATCH_QUERY_LINES) * fieldCount)
-
-        var chunkStart = 0
-
-        while (chunkStart < lines.size) {
-            val chunkEnd = minOf(chunkStart + BATCH_QUERY_LINES, lines.size)
-            var count = 0
-
-            for (position in chunkStart until chunkEnd) {
-                val line = lines[position]
-                val tag = line.tag
-                val content = line.content
-
-                if (tag.indexOf('\n') >= 0 || content.indexOf('\n') >= 0) continue
-                if (tag.length > MAX_REGEX_TEXT_CHARS || content.length > MAX_REGEX_TEXT_CHARS) continue
-
-                if (count > 0) {
-                    for (builder in builders) builder.append('\n')
-                }
-
-                for (field in fields) {
-                    builderFor(builders, field).append(if (field.isTag) tag else content)
-                }
-
-                mapping[count++] = position
-            }
-
-            if (count > 0) {
-                // All eligible rows start with "unknown" for every field; a budget overrun
-                // must abort the whole batch rather than treat the tail as "no match".
-                java.util.Arrays.fill(fieldVerdicts, 0, count * fieldCount, 0)
-
-                for (field in fields) {
-                    val index = field.batchIndex
-                    val scan = LogFoxNative.scanLines(field.nativeHandle, builders[index].toString())
-                        ?: return null
-
-                    if (scan.budgetExceeded) return null
-
-                    for (matched in scan.matchedLines) {
-                        if (matched in 0 until count) fieldVerdicts[matched * fieldCount + index] = 1
-                    }
-                }
-
-                for (row in 0 until count) {
-                    val line = lines[mapping[row]]
-                    val offset = row * fieldCount
-
-                    val excluded = excludingFilters.any { it.lineSuits(line, fieldVerdicts, offset) }
-                    val included = includingFilters.isEmpty() ||
-                        includingFilters.any { it.lineSuits(line, fieldVerdicts, offset) }
-
-                    verdicts[mapping[row]] = if (!excluded && included) 1 else 0
-                }
-            }
-
-            chunkStart = chunkEnd
-        }
-
-        return verdicts
-    }
-
-    private fun builderFor(builders: Array<StringBuilder>, field: FieldMatcher): StringBuilder =
-        builders[field.batchIndex]
 }
 
 /** Compiles [this] once - reuse the result for every line instead of calling [suits]. */
@@ -877,23 +797,16 @@ private class FieldMatcher(
     private val handleRef = AtomicLong(handle)
     private val literal: String? = if (regex || pattern == null) null else pattern
     private val expensiveLiteral: String? = if (regex && expensive && handle == 0L) pattern else null
+
     private val regexFallback: Regex? = if (regex && handle != 0L) fallback else
         if (regex && !expensive && handle == 0L) cachedRegex(pattern ?: "") else null
 
     /** An invalid regex with no native engine makes the whole filter unusable. */
     val unusable: Boolean = regex && handle == 0L && !expensive && regexFallback == null
 
-    /** Slot in the current batch pass, or -1 when this field has no native handle. */
-    var batchIndex: Int = -1
-
     val nativeHandle: Long get() = handleRef.get()
 
-    fun matches(other: String, verdict: Int = -1): Boolean {
-        when (verdict) {
-            1 -> return true
-            0 -> return false
-        }
-
+    fun matches(other: String): Boolean {
         literal?.let { return other.contains(it) }
         expensiveLiteral?.let { return other.contains(it) }
 
@@ -938,28 +851,15 @@ private class CompiledFilter(
     val tagMatcher: FieldMatcher,
     val contentMatcher: FieldMatcher,
 ) {
-    fun lineSuits(
-        logLine: LogLine,
-        verdicts: IntArray? = null,
-        offset: Int = 0,
-    ) = with(filter) {
+    fun lineSuits(logLine: LogLine): Boolean = with(filter) {
         (allowedLevels.isEmpty() || allowedLevels.contains(logLine.level)) &&
             uid.equalsOrTrueIfNull(logLine.uid) &&
             pid.equalsOrTrueIfNull(logLine.pid) &&
             tid.equalsOrTrueIfNull(logLine.tid) &&
             packageName.equalsOrTrueIfNull(logLine.packageName ?: "") &&
-            tagMatcher.matches(
-                logLine.tag,
-                verdictAt(verdicts, offset, tagMatcher.batchIndex),
-            ) &&
-            contentMatcher.matches(
-                logLine.content,
-                verdictAt(verdicts, offset, contentMatcher.batchIndex),
-            )
+            tagMatcher.matches(logLine.tag) &&
+            contentMatcher.matches(logLine.content)
     }
-
-    private fun verdictAt(verdicts: IntArray?, offset: Int, index: Int): Int =
-        if (verdicts != null && index >= 0) verdicts[offset + index] else -1
 }
 
 private fun UserFilter.compile(): CompiledFilter? {

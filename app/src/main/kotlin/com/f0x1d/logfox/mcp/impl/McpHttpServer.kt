@@ -2283,11 +2283,7 @@ internal class McpHttpServer(
             ToolResult.Error(invalid.message ?: "Invalid argument", badRequest = true)
         }
 
-        // A write through the notes tool must not be hidden by the resource cache: an agent
-        // that creates a note and immediately reads logfox://notes saw the old list
-        if (name == TOOL_NOTES) {
-            notesResourceCache = null
-        }
+        afterToolCallResourceCaches(name, arguments, result)
 
         return toolResultJson(result, tool.outputSchema, omitText)
     }
@@ -2424,9 +2420,9 @@ internal class McpHttpServer(
 
     /**
      * `resources/subscribe`: registers the session for `notifications/resources/updated`
-     * pushes. Only `logfox://buffer` emits updates (the log buffer is the one resource that
-     * changes while the server runs); subscribing to anything else would promise pushes that
-     * never come, so it is rejected instead of silently accepted.
+     * pushes. Supported URIs: `logfox://buffer` (buffer changes), `logfox://notes` (a note
+     * write succeeded) and `logfox://virtual_display` (a virtual_display tool call succeeded).
+     * Anything else would promise pushes that never come and is rejected with -32602.
      */
     private fun handleResourcesSubscribe(
         id: JsonElement?,
@@ -2441,10 +2437,10 @@ internal class McpHttpServer(
             // The stateless transport revision has no session to attach the subscription to
             session == null -> errorResponse(id, -32601, "Subscriptions need an SSE session")
 
-            uri != RESOURCE_BUFFER -> errorResponse(
+            !isSubscribableResourceUri(uri) -> errorResponse(
                 id,
                 -32602,
-                "Resource does not emit updates: only $RESOURCE_BUFFER can be subscribed to",
+                "Resource does not emit updates: subscribable URIs are $SUBSCRIBABLE_URIS_DESCRIPTION",
             )
 
             else -> {
@@ -2487,6 +2483,55 @@ internal class McpHttpServer(
      * sent and the rest are conflated — the subscriber always ends up with the latest state
      * on the next read.
      */
+    /**
+     * Invalidates resource caches after a successful tool call and pushes
+     * `notifications/resources/updated` to sessions subscribed to the affected resource.
+     *
+     * - `notes`: only mutating actions (`create`/`update`/`delete`) invalidate - previously
+     *   every read (`get`/`list`) dropped the cache too, defeating the 2 s window entirely.
+     *   Failed calls never invalidate (nothing on disk changed).
+     * - `virtual_display`: every successful call invalidates `virtualDisplayCache` so an
+     *   agent that ran `start`/`stop` and immediately read `logfox://virtual_display` no longer
+     *   gets the stale pre-start `running` state for the rest of the 2 s TTL.
+     */
+    private suspend fun afterToolCallResourceCaches(
+        toolName: String,
+        arguments: JsonObject,
+        result: ToolResult,
+    ) {
+        if (result !is ToolResult.Value) return
+
+        when (toolName) {
+            TOOL_NOTES -> if (isNotesMutationArguments(arguments)) {
+                notesResourceCache = null
+                notifyResourceSubscribers(RESOURCE_NOTES)
+            }
+
+            TOOL_VIRTUAL_DISPLAY -> {
+                virtualDisplayCache = null
+                notifyResourceSubscribers(RESOURCE_VIRTUAL_DISPLAY)
+            }
+        }
+    }
+
+    /** Pushes `notifications/resources/updated` for [uri] to every session subscribed to it. */
+    private suspend fun notifyResourceSubscribers(uri: String) {
+        for (session in sessions.values) {
+            if (uri in session.subscribedResources) {
+                try {
+                    enqueueSessionResponse(
+                        session,
+                        resourceUpdatedNotification(uri),
+                        "resource update $uri",
+                    )
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    Timber.d(e, "[MCP] Failed to push resource update for %s", uri)
+                }
+            }
+        }
+    }
+
     private fun launchResourceUpdateWatcher() {
         scope.launch {
             var lastSentAt = 0L
@@ -2501,15 +2546,7 @@ internal class McpHttpServer(
 
                         lastSentAt = now
 
-                        for (session in sessions.values) {
-                            if (RESOURCE_BUFFER in session.subscribedResources) {
-                                enqueueSessionResponse(
-                                    session,
-                                    resourceUpdatedNotification(RESOURCE_BUFFER),
-                                    "resource update",
-                                )
-                            }
-                        }
+                        notifyResourceSubscribers(RESOURCE_BUFFER)
                     }
             } catch (throwable: Throwable) {
                 if (throwable is CancellationException) throw throwable
@@ -3609,9 +3646,8 @@ internal class McpHttpServer(
             ToolResult.Error(e.message ?: "Tool failed")
         }
 
-        // Same invalidation as the JSON-RPC path: a write through /tools/notes/call must not
-        // be hidden by the 2 s notes resource cache
-        if (name == TOOL_NOTES) notesResourceCache = null
+        // Same invalidation as the JSON-RPC path: writes never leave a stale 2 s resource cache
+        afterToolCallResourceCaches(name, arguments, result)
 
         writeRestResult(output, result, tool.outputSchema)
     }
