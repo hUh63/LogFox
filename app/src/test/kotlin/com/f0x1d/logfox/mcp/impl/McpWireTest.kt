@@ -122,4 +122,17 @@ class McpWireTest {
         assertEquals(3, mcpUtf8Length("中"))
         assertEquals(8, mcpUtf8Length("a$emoji" + "中"))
     }
+
+    @Test
+    fun `resource update notification is a bare JSON-RPC notification with the uri`() {
+        val notification = resourceUpdatedNotification("logfox://buffer")
+
+        assertEquals("2.0", notification.get("jsonrpc").asString)
+        assertEquals("notifications/resources/updated", notification.get("method").asString)
+
+        // Notifications must NOT carry an id - a client would treat it as a request
+        assertNull(notification.get("id"))
+
+        assertEquals("logfox://buffer", notification.getAsJsonObject("params").get("uri").asString)
+    }
 }

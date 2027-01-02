@@ -44,6 +44,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 
@@ -325,6 +326,9 @@ internal class McpHttpServer(
             // Blocking ServerSocket.accept() runs on its own single-thread view (acceptDispatcher),
             // never on ioDispatcher's 16 work slots.
             scope.launch(acceptDispatcher) { acceptLoop(socket) }
+
+            // Buffer revision watcher for resources/subscribe; cancelled with the scope on stop
+            launchResourceUpdateWatcher()
         }
 
         Timber.d("[MCP] Server started successfully on port $port")
@@ -1942,6 +1946,8 @@ internal class McpHttpServer(
             }
             METHOD_RESOURCES_TEMPLATES_LIST ->
                 successResponse(id, JsonObject().apply { add("resourceTemplates", JsonArray()) })
+            METHOD_RESOURCES_SUBSCRIBE -> handleResourcesSubscribe(id, message.objOrNull("params"), session)
+            METHOD_RESOURCES_UNSUBSCRIBE -> handleResourcesUnsubscribe(id, message.objOrNull("params"), session)
             METHOD_NOTIFICATIONS_INITIALIZED -> successResponse(id, JsonObject())
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
@@ -2011,7 +2017,8 @@ internal class McpHttpServer(
         add(
             "resources",
             JsonObject().apply {
-                addProperty("subscribe", false)
+                // `logfox://buffer` emits `notifications/resources/updated` to subscribers
+                addProperty("subscribe", true)
                 addProperty("listChanged", false)
             },
         )
@@ -2286,6 +2293,103 @@ internal class McpHttpServer(
                 }
 
             is ToolResult.Error -> JsonObject().apply { addProperty("error", result.message) }
+        }
+    }
+
+    /**
+     * `resources/subscribe`: registers the session for `notifications/resources/updated`
+     * pushes. Only `logfox://buffer` emits updates (the log buffer is the one resource that
+     * changes while the server runs); subscribing to anything else would promise pushes that
+     * never come, so it is rejected instead of silently accepted.
+     */
+    private fun handleResourcesSubscribe(
+        id: JsonElement?,
+        params: JsonObject?,
+        session: McpSession?,
+    ): JsonObject {
+        val uri = params?.stringOrNull("uri")
+
+        return when {
+            uri.isNullOrEmpty() -> errorResponse(id, -32602, "Missing resource uri")
+
+            // The stateless transport revision has no session to attach the subscription to
+            session == null -> errorResponse(id, -32601, "Subscriptions need an SSE session")
+
+            uri != RESOURCE_BUFFER -> errorResponse(
+                id,
+                -32602,
+                "Resource does not emit updates: only $RESOURCE_BUFFER can be subscribed to",
+            )
+
+            else -> {
+                session.subscribedResources.add(uri)
+
+                successResponse(id, JsonObject())
+            }
+        }
+    }
+
+    /** `resources/unsubscribe`: idempotent — removing an absent uri still succeeds. */
+    private fun handleResourcesUnsubscribe(
+        id: JsonElement?,
+        params: JsonObject?,
+        session: McpSession?,
+    ): JsonObject {
+        val uri = params?.stringOrNull("uri")
+
+        return when {
+            uri.isNullOrEmpty() -> errorResponse(id, -32602, "Missing resource uri")
+
+            session == null -> errorResponse(id, -32601, "Subscriptions need an SSE session")
+
+            else -> {
+                session.subscribedResources.remove(uri)
+
+                successResponse(id, JsonObject())
+            }
+        }
+    }
+
+    /**
+     * One collector per server: every buffer revision pushes a
+     * `notifications/resources/updated` to each subscribed session through the same bounded
+     * queue the JSON-RPC responses use, so a client that stopped reading back-pressures and
+     * gets the notification dropped by the existing budget instead of leaking memory.
+     *
+     * Throttled: logcat batches can land many times per second and a notification only says
+     * "re-read the resource", so at most one push per [RESOURCE_UPDATE_MIN_INTERVAL_MS] is
+     * sent and the rest are conflated — the subscriber always ends up with the latest state
+     * on the next read.
+     */
+    private fun launchResourceUpdateWatcher() {
+        scope.launch {
+            var lastSentAt = 0L
+
+            try {
+                getLogsFlowUseCase()
+                    .conflate()
+                    .collect {
+                        val now = SystemClock.elapsedRealtime()
+
+                        if (now - lastSentAt < RESOURCE_UPDATE_MIN_INTERVAL_MS) return@collect
+
+                        lastSentAt = now
+
+                        for (session in sessions.values) {
+                            if (RESOURCE_BUFFER in session.subscribedResources) {
+                                enqueueSessionResponse(
+                                    session,
+                                    resourceUpdatedNotification(RESOURCE_BUFFER),
+                                    "resource update",
+                                )
+                            }
+                        }
+                    }
+            } catch (throwable: Throwable) {
+                if (throwable is CancellationException) throw throwable
+
+                Timber.d(throwable, "[MCP] Resource update watcher stopped")
+            }
         }
     }
 
@@ -4868,6 +4972,14 @@ internal class McpHttpServer(
         /** One-time token for this session's `/messages?sessionId=..&token=..` URL. */
         val messageToken: String,
     ) {
+        /**
+         * Resource URIs this session subscribed to via `resources/subscribe`. Lives on the
+         * session on purpose: when the SSE stream ends the whole session object is dropped,
+         * so the subscription is cleaned up without a separate unregister walk.
+         */
+        val subscribedResources: MutableSet<String> =
+            java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
         // Bounded, and blocking instead of dropping. Dropping silently lost responses for
         // requests that already received 202 Accepted - the client just waited until its
         // own timeout. Backpressure suspends the producing coroutine (which holds a request
@@ -5169,6 +5281,9 @@ internal class McpHttpServer(
         private const val RESOURCE_NOTES = "logfox://notes"
         private const val RESOURCE_VIRTUAL_DISPLAY = "logfox://virtual_display"
 
+        /** Minimum gap between two `notifications/resources/updated` pushes (see the watcher). */
+        private const val RESOURCE_UPDATE_MIN_INTERVAL_MS = 500L
+
         private const val NOTES_RESOURCE_LIMIT = 20
         private const val NOTES_RESOURCE_PREVIEW = 160
 
@@ -5224,6 +5339,8 @@ internal class McpHttpServer(
         private const val METHOD_RESOURCES_LIST = "resources/list"
         private const val METHOD_RESOURCES_READ = "resources/read"
         private const val METHOD_RESOURCES_TEMPLATES_LIST = "resources/templates/list"
+        private const val METHOD_RESOURCES_SUBSCRIBE = "resources/subscribe"
+        private const val METHOD_RESOURCES_UNSUBSCRIBE = "resources/unsubscribe"
         private const val METHOD_NOTIFICATIONS_INITIALIZED = "notifications/initialized"
         private const val METHOD_NOTIFICATIONS_CANCELLED = "notifications/cancelled"
 

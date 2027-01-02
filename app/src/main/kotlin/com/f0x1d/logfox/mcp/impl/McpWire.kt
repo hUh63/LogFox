@@ -114,3 +114,19 @@ internal fun mcpJsonNestingTooDeep(raw: String, maxDepth: Int = DEFAULT_MAX_JSON
 
     return false
 }
+
+/**
+ * The `notifications/resources/updated` JSON-RPC notification for [uri], as sent over the SSE
+ * `message` event to every session that subscribed via `resources/subscribe`.
+ *
+ * A plain `JsonObject` (no `id`): notifications must not carry one, and the SSE writer takes
+ * the serialised form as-is.
+ */
+internal fun resourceUpdatedNotification(uri: String): JsonObject = JsonObject().apply {
+    addProperty("jsonrpc", "2.0")
+    addProperty("method", "notifications/resources/updated")
+    add(
+        "params",
+        JsonObject().apply { addProperty("uri", uri) },
+    )
+}
