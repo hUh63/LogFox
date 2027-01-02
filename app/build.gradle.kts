@@ -18,10 +18,10 @@ android {
             .environmentVariable("VERSION_CODE")
             .orNull
             ?.toIntOrNull()
-            ?: 265
+            ?: 266
         versionName = providers
             .environmentVariable("VERSION_NAME")
-            .getOrElse("2.1.10-hUh63-1.185")
+            .getOrElse("2.1.10-hUh63-1.186")
     }
 
     buildFeatures {
@@ -29,6 +29,10 @@ android {
     }
 
     testOptions {
+        // Loopback HTTP/SSE transport tests run on the plain JVM (no Robolectric android-all
+        // download): android.os.SystemClock returns 0, which only makes elapsed-time guards
+        // treat every instant as t=0 while the real socket and coroutine timeouts still work.
+        unitTests.isReturnDefaultValues = true
         unitTests.all {
             // The JVM unit tests load the host build of liblogfox_native (see the native build
             // step in CI): the capture analyzer and the other native hot paths have no Kotlin

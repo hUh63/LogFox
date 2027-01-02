@@ -28,6 +28,7 @@
     <string name="broadcast_log_events_desc">Send every log line as a com.f0x1d.logfox.LOG_EVENT broadcast, so Tasker, MacroDroid or Automate can react to it (max 50 events/second)</string>
     <string name="search">Search</string>
     <string name="clear">Clear</string>
+    <string name="more_options">More options</string>
     <string name="query">Query</string>
     <string name="logging_status">Logging status</string>
     <string name="logging">Logging</string>

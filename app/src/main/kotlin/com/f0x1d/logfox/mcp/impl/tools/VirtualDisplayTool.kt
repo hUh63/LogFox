@@ -9,6 +9,7 @@ import com.f0x1d.logfox.feature.logging.api.domain.PlayResult
 import com.f0x1d.logfox.feature.logging.api.domain.PlayVirtualDisplayRecordingUseCase
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayFilter
+import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayInvalidLine
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecorder
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayLogRecordingState
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayRecordStart
@@ -363,6 +364,14 @@ class VirtualDisplayTool(
         "log_recording_title" to prop("string"),
         "log_recording_lines" to prop("integer"),
         "last_write_error" to prop("string"),
+        "log_recording_write_error" to prop("string"),
+        "log_recording_partial" to prop("boolean"),
+        "log_recording_partial_lines" to prop("integer"),
+        "recordings" to arraySchema("object"),
+        "stopping" to prop("boolean"),
+        "invalid_script_lines" to prop("integer"),
+        "invalid_script_line_numbers" to arraySchema("integer"),
+        "preview_mime_type" to prop("string"),
         "recording" to prop("boolean"),
         "recording_id" to prop("string"),
         "independent" to prop("boolean"),
@@ -400,10 +409,7 @@ class VirtualDisplayTool(
             "filter" -> filter(params)
             "log_window" -> logWindow(params)
             "log_record" -> logRecord(params)
-            "script" -> run(
-                VirtualDisplayScript.parse(params.stringOrNull("script").orEmpty()),
-                action,
-            )
+            "script" -> scriptAction(params)
             "tap" -> run(
                 listOf(
                     VirtualDisplayAction.Tap(
@@ -929,18 +935,17 @@ class VirtualDisplayTool(
         val frame = virtualDisplayUseCase.capturePreview()
             ?: return ToolResult.Error("no frame: the display is not running or the capture failed")
 
-        // The full frame is written next to the recordings, and a downscaled copy is returned
-        // as an MCP image block: an agent cannot use a hidden display unless it can see it,
-        // and base64 inside a text answer forced every client to decode it by hand. 720 px is
-        // enough to read a log line and keeps the whole answer in the low hundreds of KB.
-        // The host already encodes a bounded JPEG; only a fallback screencap PNG needs work.
-        // Re-encoding every frame to an 8-bit PNG was the slowest part of this tool (decode +
-        // scale + PNG-compress, several hundred ms and megabytes of garbage).
+        // The FULL-resolution frame is written to disk (`size` and `mime_type` describe that
+        // file - previously the downscaled preview JPEG was written while `size` reported the
+        // original byte count, so the saved "full" frame had silently lost resolution and the
+        // reported byte count did not match `ls -l`). A downscaled copy is attached as the MCP
+        // image block (720 px is enough to read a log line and keeps the answer small).
         val prepared = prepareImage(frame, MAX_PREVIEW_WIDTH)
         val imageBytes = prepared?.bytes ?: frame
-        val mimeType = prepared?.mimeType ?: sniffImageMime(frame)
+        val previewMimeType = prepared?.mimeType ?: sniffImageMime(frame)
+        val frameMimeType = sniffImageMime(frame)
 
-        val extension = if (mimeType == "image/png") "png" else "jpg"
+        val extension = if (frameMimeType == "image/png") "png" else "jpg"
         // Unique name per capture: concurrent clients used to overwrite each other's file
         // while the structured result still pointed at the shared path. The millisecond stamp
         // alone was not unique - two captures in the same millisecond overwrote one file - so a
@@ -953,7 +958,7 @@ class VirtualDisplayTool(
         )
         runCatching {
             previewDir.mkdirs()
-            file.writeBytes(imageBytes)
+            file.writeBytes(frame)
             // Keep only the ten newest preview frames. Padding the counter keeps name order
             // aligned with creation order across 9→10 / 99→100, and lastModified is the
             // tie-breaker for files from an older build with unpadded names.
@@ -1006,6 +1011,7 @@ class VirtualDisplayTool(
             if (image != null) {
                 addProperty("preview_width", image.width)
                 addProperty("preview_height", image.height)
+                addProperty("preview_mime_type", previewMimeType)
             } else {
                 // Decoding / scaling the frame failed (OOM, a truncated image): the raw bytes are
                 // still attached, so say that the reported size is not the preview's
@@ -1032,7 +1038,7 @@ class VirtualDisplayTool(
             }
         }
 
-        structured.addProperty("mime_type", mimeType)
+        structured.addProperty("mime_type", frameMimeType)
         if (!attachImage && inline) structured.addProperty("image_omitted", true)
 
         if (!attachImage) return ToolResult.text(text, structured)
@@ -1040,7 +1046,7 @@ class VirtualDisplayTool(
         return ToolResult.Value(
             listOf(
                 ContentBlock.text(text),
-                ContentBlock.image(Base64.encodeToString(imageBytes, Base64.NO_WRAP), mimeType),
+                ContentBlock.image(Base64.encodeToString(imageBytes, Base64.NO_WRAP), previewMimeType),
             ),
             structured.apply {
                 addProperty("preview_size", imageBytes.size)
@@ -1119,7 +1125,25 @@ class VirtualDisplayTool(
         else -> "image/jpeg"
     }
 
-    private suspend fun run(actions: List<VirtualDisplayAction>, action: String): ToolResult {
+    private suspend fun scriptAction(params: JsonObject): ToolResult {
+        val report = VirtualDisplayScript.parseDetailed(params.stringOrNull("script").orEmpty())
+        if (report.actions.isEmpty()) {
+            val detail = if (report.invalidLines.isNotEmpty()) {
+                " (${report.invalidLines.size} invalid line(s): ${formatLineNumbers(report.invalidLines)})"
+            } else {
+                ""
+            }
+            return ToolResult.Error("nothing to run: no valid step was parsed$detail")
+        }
+
+        return run(report.actions, "script", report.invalidLines)
+    }
+
+    private suspend fun run(
+        actions: List<VirtualDisplayAction>,
+        action: String,
+        invalidLines: List<VirtualDisplayInvalidLine> = emptyList(),
+    ): ToolResult {
         if (actions.isEmpty()) {
             return ToolResult.Error("nothing to run: no valid step was parsed")
         }
@@ -1154,6 +1178,11 @@ class VirtualDisplayTool(
             if (result.droppedWaitMs > 0L) {
                 append(" - ").append(result.droppedWaitMs).append(" ms of waiting was cut")
             }
+
+            if (invalidLines.isNotEmpty()) {
+                append(" - ignored ").append(invalidLines.size)
+                    .append(" invalid script line(s): ").append(formatLineNumbers(invalidLines))
+            }
         }
 
         return ToolResult.text(
@@ -1168,8 +1197,23 @@ class VirtualDisplayTool(
                 addProperty("wait_budget_exhausted", result.waitBudgetExhausted)
                 if (result.droppedWaitMs > 0L) addProperty("dropped_wait_ms", result.droppedWaitMs)
                 result.reason?.let { reason -> addProperty("reason", reason) }
+                if (invalidLines.isNotEmpty()) {
+                    addProperty("invalid_script_lines", invalidLines.size)
+                    add(
+                        "invalid_script_line_numbers",
+                        JsonArray().apply {
+                            invalidLines.take(MAX_REPORTED_LINE_NUMBERS).forEach { add(it.lineNumber) }
+                        },
+                    )
+                }
             },
         )
+    }
+
+    /** Human-readable line-number list capped at [MAX_REPORTED_LINE_NUMBERS] entries. */
+    private fun formatLineNumbers(lines: List<VirtualDisplayInvalidLine>): String {
+        val shown = lines.take(MAX_REPORTED_LINE_NUMBERS).joinToString(", ") { it.lineNumber.toString() }
+        return if (lines.size > MAX_REPORTED_LINE_NUMBERS) "$shown, ..." else shown
     }
 
     private suspend fun recordStart(params: JsonObject): ToolResult {
@@ -1240,7 +1284,8 @@ class VirtualDisplayTool(
     }
 
     private fun recordSave(params: JsonObject): ToolResult {
-        val steps = VirtualDisplayScript.parse(params.stringOrNull("script").orEmpty())
+        val report = VirtualDisplayScript.parseDetailed(params.stringOrNull("script").orEmpty())
+        val steps = report.actions
 
         if (steps.isEmpty()) return ToolResult.Error("nothing to save: no valid step was parsed")
 
@@ -1249,8 +1294,16 @@ class VirtualDisplayTool(
         val recording = recorder.save(name, steps)
             ?: return ToolResult.Error("could not save the recording")
 
+        val invalidSuffix = if (report.invalidLines.isNotEmpty()) {
+            " (ignored ${report.invalidLines.size} invalid script line(s): " +
+                "${formatLineNumbers(report.invalidLines)})"
+        } else {
+            ""
+
+        }
+
         return ToolResult.text(
-            "saved ${recording.actions.size} step(s) as '${recording.name}' (id ${recording.id})",
+            "saved ${recording.actions.size} step(s) as '${recording.name}' (id ${recording.id})$invalidSuffix",
             JsonObject().apply {
                 addProperty("action", "record_save")
                 addProperty("ok", true)
@@ -1258,6 +1311,16 @@ class VirtualDisplayTool(
                 addProperty("name", recording.name)
                 addProperty("steps", recording.actions.size)
                 addProperty("script", recording.toScript())
+                if (report.invalidLines.isNotEmpty()) {
+                    addProperty("invalid_script_lines", report.invalidLines.size)
+                    add(
+                        "invalid_script_line_numbers",
+                        JsonArray().apply {
+                            report.invalidLines.take(MAX_REPORTED_LINE_NUMBERS)
+                                .forEach { add(it.lineNumber) }
+                        },
+                    )
+                }
             },
         )
     }
@@ -1339,7 +1402,9 @@ class VirtualDisplayTool(
                 ?: return ToolResult.Error("speed must be a number")
         } ?: 1f
 
-        if (speed <= 0f) return ToolResult.Error("speed must be greater than 0")
+        if (!VirtualDisplayRecording.isValidSpeed(speed)) {
+            return ToolResult.Error("speed must be a finite number greater than 0")
+        }
 
         val repeat = (params.intOrNull("repeat") ?: 1).coerceIn(1, MAX_REPEAT)
         val requestedIntervalMs = (params.intOrNull("interval_ms") ?: 0).coerceAtLeast(0).toLong()
@@ -1689,6 +1754,9 @@ class VirtualDisplayTool(
 
         /** Steps shown per recording in a list answer. */
         const val PREVIEW_STEPS = 5
+
+        /** Cap on inline line-number lists in one answer (total count is always exact). */
+        const val MAX_REPORTED_LINE_NUMBERS = 20
 
         /** Upper bound of `record_play` rounds (the schema advertises "max 100"). */
         const val MAX_REPEAT = 100

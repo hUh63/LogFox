@@ -17,9 +17,9 @@ object McpProtocol {
     const val VERSION = "2026-07-28"
 
     /**
-     * Revisions answered during `initialize`, newest first. A client asking for one of these
-     * gets it back; anything else receives [SESSION_VERSION] (a handshake client must not be
-     * told the stateless revision - see negotiateProtocolVersion).
+     * Revisions this server implements overall, newest first. During `initialize` only the
+     * session-based entries qualify; asking for the stateless [VERSION] or an unknown value
+     * yields [SESSION_VERSION] (see [negotiateSessionVersion]).
      */
     val SUPPORTED_VERSIONS = listOf("2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -43,4 +43,20 @@ object McpProtocol {
 
     /** Hard cap on remembered sessions, so a client that keeps re-initializing cannot grow it. */
     const val MAX_SESSIONS = 64
+
+    /**
+     * Revision returned by an `initialize` handshake.
+     *
+     * [VERSION] (2026-07-28) is a *stateless* revision with no handshake and no protocol session:
+     * returning it from `initialize` tells a handshake client to skip the session lifecycle the
+     * server just created. It is therefore excluded from initialize negotiation and any client
+     * asking for it through `initialize` receives [SESSION_VERSION] (the handshake client then
+     * disconnects or re-initializes on a session revision instead of entering a broken hybrid).
+     */
+    fun negotiateSessionVersion(requested: String?): String =
+        if (requested != null && requested in SUPPORTED_VERSIONS && requested != VERSION) {
+            requested
+        } else {
+            SESSION_VERSION
+        }
 }

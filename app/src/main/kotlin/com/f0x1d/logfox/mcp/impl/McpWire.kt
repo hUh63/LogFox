@@ -287,3 +287,31 @@ internal fun nonObjectParamsError(message: JsonObject): String? {
         "Invalid params: params must be an object"
     }
 }
+
+/**
+ * Error response for a failure thrown around `handleJsonRpc` (timeout, busy admission,
+ * unexpected exception). Returns `null` for notifications (`id` absent or `null`):
+ * JSON-RPC forbids answering a notification, and the timeout/busy wrappers used to build
+ * `errorResponse(null, ...)` for them anyway, pushing `{"id":null,"error":...}` onto the
+ * client's stream where it matches no pending request.
+ */
+internal fun jsonRpcRequestErrorOrNull(
+    message: com.google.gson.JsonObject,
+    code: Int,
+    errorMessage: String,
+): com.google.gson.JsonObject? {
+    val id = message.get("id") ?: return null
+    if (id.isJsonNull) return null
+
+    return com.google.gson.JsonObject().apply {
+        addProperty("jsonrpc", "2.0")
+        add("id", id)
+        add(
+            "error",
+            com.google.gson.JsonObject().apply {
+                addProperty("code", code)
+                addProperty("message", errorMessage)
+            },
+        )
+    }
+}

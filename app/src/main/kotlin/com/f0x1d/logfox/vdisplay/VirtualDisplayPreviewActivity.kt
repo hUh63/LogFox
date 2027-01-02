@@ -249,6 +249,17 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
      * ~4 times in a row - and was decoded (two BitmapFactory passes) and redrawn each time.
      */
     private var lastDecodedFrame: ByteArray? = null
+
+    /**
+     * Monotonic ticket taken before decoding a frame. Overlapping jobs (an old capture loop
+     * unwinding while a new one starts, or a forced refresh racing the stream) used to reach
+     * `setImageBitmap` out of decode order: the slower earlier decode overwrote the newer frame,
+     * flickering the preview backwards. `displayFrame` drops any ticket <= the last one shown.
+     */
+    private val frameSequence = java.util.concurrent.atomic.AtomicLong(0L)
+
+    @Volatile
+    private var lastDisplayedSequence = 0L
     private var displayWidth = 0
     private var displayHeight = 0
 
@@ -1180,6 +1191,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
     private suspend fun onStreamFrame(frame: ByteArray): Boolean {
         if (isFinishing || isDestroyed) return false
 
+        val sequence = frameSequence.incrementAndGet()
         val bitmap = withContext(Dispatchers.Default) { decodePreview(frame) }
 
         if (bitmap == null) {
@@ -1199,7 +1211,7 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         }
 
         consecutiveDecodeFailures = 0
-        displayFrame(bitmap)
+        displayFrame(bitmap, sequence)
         return true
     }
 
@@ -1212,13 +1224,13 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         // pixels: nothing to decode and nothing to redraw.
         if (frame != null && frame === lastDecodedFrame) return true
 
+        val sequence = frameSequence.incrementAndGet()
         val bitmap = frame?.let { bytes ->
             withContext(Dispatchers.Default) { decodePreview(bytes) }
         }
 
         if (bitmap != null) {
-            lastDecodedFrame = frame
-            displayFrame(bitmap)
+            if (displayFrame(bitmap, sequence)) lastDecodedFrame = frame
             return true
         }
 
@@ -1252,10 +1264,12 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
         return false
     }
 
-    private suspend fun displayFrame(bitmap: Bitmap) {
+    private suspend fun displayFrame(bitmap: Bitmap, sequence: Long): Boolean {
         // A frame decoded on Dispatchers.Default can arrive after onDestroy already released the
         // decode buffers: handing a recycled bitmap to the ImageView would crash on the next draw.
-        if (isFinishing || isDestroyed || bitmap.isRecycled) return
+        if (isFinishing || isDestroyed || bitmap.isRecycled) return false
+        if (sequence <= lastDisplayedSequence) return false
+        lastDisplayedSequence = sequence
 
         frameWidth = bitmap.width
         frameHeight = bitmap.height
@@ -1332,6 +1346,8 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                 getString(Strings.virtual_display_preview_live, shownWidth, shownHeight)
             }) + fpsSuffix + recSuffix
         }
+
+        return true
     }
 
     /**

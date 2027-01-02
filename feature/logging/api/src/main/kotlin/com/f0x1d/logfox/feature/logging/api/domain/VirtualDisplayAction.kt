@@ -70,12 +70,35 @@ object VirtualDisplayScript {
     // Compiled once: scripts can hold dozens of steps and were recompiling the pattern per step
     private val WHITESPACE = Regex("\\s+")
 
-    fun parse(script: String): List<VirtualDisplayAction> = script
-        .lineSequence()
-        .map { it.trim() }
-        .filter { it.isNotEmpty() && !it.startsWith("#") }
-        .mapNotNull { line -> parseLine(line) }
-        .toList()
+    fun parse(script: String): List<VirtualDisplayAction> = parseDetailed(script).actions
+
+    /**
+     * Parses [script] and also reports the non-comment lines that did not parse (1-based line
+     * numbers and their trimmed text).
+     *
+     * [parse] alone drops those lines silently, so an MCP caller whose script had a typo on
+     * line 2 ran lines 1, 3, 4... and was only told how many *parsed* steps ran. Reporting the
+     * skipped source lines lets the caller tell "ran the whole script" from "ran half of it
+     * because two lines had a typo" without rejecting the valid steps.
+     */
+    fun parseDetailed(script: String): VirtualDisplayScriptParseResult {
+        val actions = ArrayList<VirtualDisplayAction>()
+        val invalid = ArrayList<VirtualDisplayInvalidLine>()
+
+        script.lineSequence().forEachIndexed { index, rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) return@forEachIndexed
+
+            val parsed = parseLine(line)
+            if (parsed != null) {
+                actions.add(parsed)
+            } else {
+                invalid.add(VirtualDisplayInvalidLine(index + 1, line))
+            }
+        }
+
+        return VirtualDisplayScriptParseResult(actions = actions, invalidLines = invalid)
+    }
 
     private fun parseLine(line: String): VirtualDisplayAction? {
         // Split on the first whitespace (a space, a tab, or several of them): the keyword is
@@ -142,3 +165,12 @@ object VirtualDisplayScript {
         }.getOrNull()
     }
 }
+
+/** One non-comment script line that [VirtualDisplayScript.parseDetailed] could not parse. */
+data class VirtualDisplayInvalidLine(val lineNumber: Int, val content: String)
+
+/** Result of [VirtualDisplayScript.parseDetailed]: the runnable steps and skipped lines. */
+data class VirtualDisplayScriptParseResult(
+    val actions: List<VirtualDisplayAction>,
+    val invalidLines: List<VirtualDisplayInvalidLine>,
+)

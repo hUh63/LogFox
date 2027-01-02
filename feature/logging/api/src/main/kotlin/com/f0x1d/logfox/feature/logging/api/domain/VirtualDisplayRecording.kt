@@ -72,6 +72,13 @@ data class VirtualDisplayRecording(
     )
 
     companion object {
+        /**
+         * True for a finite playback speed greater than zero. `Float.NaN` compares false to
+         * `<= 0`, so a plain `speed <= 0f` check let `NaN` through to [scaleWaits] (which then
+         * silently replayed at 1x instead of reporting the bad parameter).
+         */
+        fun isValidSpeed(speed: Float): Boolean = speed.isFinite() && speed > 0f
+
         /** Slowest playback: four times the recorded pauses. */
         const val MIN_SPEED = 0.25
 

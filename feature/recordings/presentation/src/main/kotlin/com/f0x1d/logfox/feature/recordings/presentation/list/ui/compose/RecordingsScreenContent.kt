@@ -106,7 +106,7 @@ private fun TopRecordingsBar(
             IconButton(onClick = onClearClick) {
                 Icon(
                     painter = painterResource(Icons.ic_clear_all),
-                    contentDescription = null,
+                    contentDescription = stringResource(Strings.clear),
                 )
             }
 
@@ -114,7 +114,7 @@ private fun TopRecordingsBar(
             IconButton(onClick = { showMenu = !showMenu }) {
                 Icon(
                     painter = painterResource(Icons.ic_menu_overflow),
-                    contentDescription = null,
+                    contentDescription = stringResource(Strings.more_options),
                 )
             }
             DropdownMenu(
@@ -123,7 +123,11 @@ private fun TopRecordingsBar(
             ) {
                 DropdownMenuItem(
                     text = { Text(text = stringResource(Strings.save_all_logs)) },
-                    onClick = onSaveAllClick,
+                    onClick = {
+                        // Close first so the menu never lingers above the snackbar / next screen
+                        showMenu = false
+                        onSaveAllClick()
+                    },
                 )
             }
         },
@@ -143,7 +147,7 @@ private fun RecordingsItems(
         contentPadding = contentPadding,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        item {
+        item(key = "recording_controls") {
             RecordingControlsItem(
                 recordingState = state.recordingState,
                 onStartStopClick = listener.onStartStopClick,
@@ -152,7 +156,7 @@ private fun RecordingsItems(
         }
 
         if (state.recordings.isEmpty()) {
-            item {
+            item(key = "recordings_placeholder") {
                 ListPlaceholder(
                     modifier = Modifier
                         .animateItem(placementSpec = null)
