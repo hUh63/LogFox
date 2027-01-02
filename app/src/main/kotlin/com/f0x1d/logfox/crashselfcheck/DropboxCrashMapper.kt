@@ -47,10 +47,7 @@ object DropboxCrashMapper {
         if (text.isEmpty()) return null
 
         return runCatching {
-            val format = SimpleDateFormat(TIMESTAMP_PATTERN, Locale.US).apply {
-                timeZone = TimeZone.getDefault()
-                isLenient = false
-            }
+            val format = TIMESTAMP_FORMAT.get()!!
 
             val position = ParsePosition(0)
             val parsed = format.parse(text, position) ?: return@runCatching null
@@ -128,6 +125,14 @@ object DropboxCrashMapper {
         }
 
         return DropboxSyncFailureReason.UNKNOWN
+    }
+
+    /** Thread-local: called for every dropbox entry, and SimpleDateFormat is not thread-safe. */
+    private val TIMESTAMP_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+        SimpleDateFormat(TIMESTAMP_PATTERN, Locale.US).apply {
+            timeZone = TimeZone.getDefault()
+            isLenient = false
+        }
     }
 
     private val NO_PERMISSION_HINTS = listOf(

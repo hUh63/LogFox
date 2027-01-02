@@ -12,6 +12,7 @@
 //! optional: `System.loadLibrary` failing, a pattern this engine cannot compile, or a handle
 //! that was already released all mean "fall back to the Kotlin implementation", never "crash".
 
+pub mod apk_keywords;
 pub mod contains;
 pub mod crashlog;
 pub mod dex;
@@ -800,6 +801,89 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDex
         );
 
         new_jstring(&mut env, json)
+    })
+}
+
+/// `LogFoxNative.nativeApkKeywordScan(bytes: ByteArray, length: Int, keywords: Array<String>): IntArray?`
+///
+/// Single-pass ASCII case-folded multi-keyword scan of raw dex bytes (`bytes[0 until length]`).
+/// Returns the sorted indices of the keywords found in `keywords`, or null when called with
+/// unreadable arguments.
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeApkKeywordScan<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    bytes: jni::objects::JByteArray<'local>,
+    length: jint,
+    keywords: jni::objects::JObjectArray<'local>,
+) -> jni::sys::jintArray {
+    guarded(std::ptr::null_mut(), || {
+        let array_len = match env.get_array_length(&bytes) {
+            Ok(len) => len,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        if length < 0 || length > array_len {
+            return std::ptr::null_mut();
+        }
+
+        // Only copy the valid prefix: the Kotlin caller reuses a growing read buffer whose
+        // capacity can exceed the number of bytes actually read from a zip entry.
+        let mut data = vec![0u8; length as usize];
+
+        if length > 0 {
+            if let Err(_) = env.get_byte_array_region(&bytes, 0, unsafe {
+                std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut i8, data.len())
+            }) {
+                let _ = env.exception_clear();
+                return std::ptr::null_mut();
+            }
+        }
+
+        let count = match env.get_array_length(&keywords) {
+            Ok(count) => count,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        let mut values: Vec<String> = Vec::with_capacity(count.max(0) as usize);
+
+        for index in 0..count {
+            let element = match env.get_object_array_element(&keywords, index) {
+                Ok(element) => element,
+                Err(_) => return std::ptr::null_mut(),
+            };
+
+            if element.is_null() {
+                return std::ptr::null_mut();
+            }
+
+            match read_rust_string(&mut env, &JString::from(element)) {
+                Some(value) => values.push(value),
+                None => return std::ptr::null_mut(),
+            }
+        }
+
+        let matcher = match crate::apk_keywords::KeywordMatcher::new(&values) {
+            Some(matcher) => matcher,
+            None => return std::ptr::null_mut(),
+        };
+
+        let hits: Vec<i32> = matcher.scan(&data).into_iter().map(|index| index as i32).collect();
+
+        match env.new_int_array(hits.len() as jsize) {
+            Ok(array) => {
+                if let Err(_) = env.set_int_array_region(&array, 0, &hits) {
+                    let _ = env.exception_clear();
+                    return std::ptr::null_mut();
+                }
+
+                array.into_raw()
+            }
+            Err(_) => {
+                let _ = env.exception_clear();
+                std::ptr::null_mut()
+            }
+        }
     })
 }
 

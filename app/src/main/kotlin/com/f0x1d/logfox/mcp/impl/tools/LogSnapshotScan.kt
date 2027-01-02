@@ -605,7 +605,7 @@ internal fun topEntries(map: Map<String, Int>, n: Int): List<Map.Entry<String, I
     for (entry in map.entries) {
         if (heap.size < n) {
             heap.add(entry)
-        } else if (entry.value > heap.peek().value) {
+        } else if (entry.value > heap.peek()!!.value) {
             heap.poll()
             heap.add(entry)
         }

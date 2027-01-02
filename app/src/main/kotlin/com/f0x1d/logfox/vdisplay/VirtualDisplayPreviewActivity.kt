@@ -384,11 +384,9 @@ class VirtualDisplayPreviewActivity : AppCompatActivity() {
                         // `displayId` was just read from runningDisplayId() above (null takes the
                         // first branch); probing a third time right before onDisplayStarted() was
                         // another privileged round trip (up to two processes) for the same answer
-                        val id = displayId ?: return@launch
-
                         if (!isSessionCurrent(generation)) return@launch
 
-                        onDisplayStarted(id)
+                        onDisplayStarted(displayId)
                     }
 
                     captureJob?.isActive != true -> startCaptureLoop()

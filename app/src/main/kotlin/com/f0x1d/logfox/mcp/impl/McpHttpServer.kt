@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalCoroutinesApi::class)
+
 package com.f0x1d.logfox.mcp.impl
 
 import android.os.SystemClock
@@ -2126,7 +2128,7 @@ internal class McpHttpServer(
             return errorResponse(id, -32602, "Unknown tool: $name (available: ${tools.keys.joinToString()})")
         }
 
-        val arguments = params?.get("arguments")
+        val arguments = params.get("arguments")
 
         if (arguments != null && !arguments.isJsonNull && !arguments.isJsonObject) {
             return errorResponse(id, -32602, "Invalid params: arguments must be an object")
@@ -2137,7 +2139,7 @@ internal class McpHttpServer(
         // read/search/stat call, doubling response bytes and the client's context; clients that
         // only read `content[].text` keep the default (full text) unchanged.
         val omitText = params
-            ?.get("_meta")
+            .get("_meta")
             ?.takeIf { it.isJsonObject }
             ?.asJsonObject
             ?.get("omit_text")
@@ -2158,7 +2160,7 @@ internal class McpHttpServer(
         // POST /mcp) have no push channel, so nothing is sent there.
         if (session != null) {
             val token = params
-                ?.get("_meta")
+                .get("_meta")
                 ?.takeIf { it.isJsonObject }
                 ?.asJsonObject
                 ?.get("progressToken")
@@ -2299,18 +2301,6 @@ internal class McpHttpServer(
      * Cached for the same short window as the notes resource: a polling client used to cause
      * one privileged `cat` per read whenever no host was running.
      */
-    /**
-     * Like [runCatching] for a suspension point: a cancelled request (client gone, server
-     * stopping) must not be answered from the fallback path as if the probe had failed.
-     */
-    private suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> = try {
-        Result.success(block())
-    } catch (cancellation: CancellationException) {
-        throw cancellation
-    } catch (throwable: Throwable) {
-        Result.failure(throwable)
-    }
-
     private suspend fun virtualDisplayJson(): JsonObject {
         val now = SystemClock.elapsedRealtime()
         val logRecording = virtualDisplayLogRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING

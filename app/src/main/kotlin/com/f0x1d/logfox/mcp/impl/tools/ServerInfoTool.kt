@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import com.f0x1d.logfox.mcp.api.McpProtocol
 import com.f0x1d.logfox.mcp.api.McpTool
+import com.f0x1d.logfox.mcp.impl.runCatchingCancellable
 import com.f0x1d.logfox.mcp.api.ToolResult
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -46,7 +47,7 @@ class ServerInfoTool(
     override suspend fun call(params: JsonObject): ToolResult = try {
         val preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
-        val buffered = runCatching { getBufferedLogsCountUseCase() }.getOrDefault(0)
+        val buffered = runCatchingCancellable { getBufferedLogsCountUseCase() }.getOrDefault(0)
 
         val json = JsonObject().apply {
             addProperty("name", "LogFox")
@@ -68,7 +69,7 @@ class ServerInfoTool(
             // Bounded: the filters come from the database, and an unbounded `first()` hung the
             // whole server_info call (and its request permit) when that query stalled
             val filters = withTimeoutOrNull(FILTERS_LOOKUP_MS) {
-                runCatching { getAllEnabledFiltersFlowUseCase().first() }.getOrDefault(emptyList())
+                runCatchingCancellable { getAllEnabledFiltersFlowUseCase().first() }.getOrDefault(emptyList())
             } ?: emptyList()
 
             add(

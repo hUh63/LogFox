@@ -185,7 +185,7 @@ internal class LinearRegex(pattern: String, private val ignoreCase: Boolean) {
         // (thread, engine). Run is a plain nested class that never references this LinearRegex
         // (or its NFA), so a live worker thread's ThreadLocalMap entry cannot pin an evicted
         // engine or its NFA via `Run -> LinearRegex` strong references.
-        return sharedRun.get().execute(
+        return sharedRun.get()!!.execute(
             nfa = nfa,
             stateCount = stateCount,
             start = start,

@@ -680,9 +680,14 @@ class CrashesTool(
     )
 
     private fun formatTime(time: Long): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(time))
+        TIME_FORMAT.get()!!.format(Date(time))
 
     private companion object {
+        /** Thread-local: SimpleDateFormat is expensive to build and not thread-safe. */
+        val TIME_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        }
+
         const val ACTION_LIST = "list"
         const val ACTION_GET = "get"
         const val ACTION_DIAGNOSE = "diagnose"

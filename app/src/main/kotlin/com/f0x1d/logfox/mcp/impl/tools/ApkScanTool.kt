@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import com.f0x1d.logfox.mcp.api.McpTool
 import com.f0x1d.logfox.mcp.api.ToolResult
+import com.f0x1d.logfox.nativebridge.LogFoxNative
 import com.f0x1d.logfox.mcp.impl.stringOrNull
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -26,8 +27,10 @@ import java.util.zip.ZipFile
  * keywords could never match), read a whole multi-megabyte dex into the Java heap per entry and
  * looked for <uses-permission> inside decompiled .java sources. Here the permission/component
  * data comes from PackageManager (authoritative), and the dex scan searches the raw bytes directly
- * (ASCII case-folded Boyer-Moore-Horspool on ByteArray, no ISO_8859_1 String + lowercase String
- * copies, one reusable read buffer per scan) so it cannot OOM and cannot be fooled by the charset.
+ * (single-pass ASCII case-folded Aho-Corasick automaton in Rust over the raw ByteArray, with a
+ * Boyer-Moore-Horspool Kotlin fallback when the native library is absent, no ISO_8859_1 String +
+ * lowercase String copies, one reusable read buffer per scan) so it cannot OOM and cannot be
+ * fooled by the charset.
  */
 class ApkScanTool(
     private val context: Context,
@@ -241,9 +244,24 @@ class ApkScanTool(
 
                     bytesScanned += slice.size
 
-                    // Scan the raw ByteArray directly with ASCII case-folding + precompiled BMH
-                    // bad-character tables. Zero String(bytes) / lowercase() multi-megabyte copies.
-                    if (remainingKeywords > 0) {
+                    // Rust: one linear pass over the folded byte stream finds all keywords at
+                    // once (instead of ~48 separate BMH passes over the same megabytes).
+                    val nativeHits = if (remainingKeywords > 0) {
+                        LogFoxNative.apkKeywordScan(slice.buffer, slice.size, KEYWORD_STRINGS)
+                    } else {
+                        null
+                    }
+
+                    if (nativeHits != null) {
+                        for (index in nativeHits) {
+                            if (index in hitFound.indices && !hitFound[index]) {
+                                hitFound[index] = true
+                                remainingKeywords--
+                            }
+                        }
+                    } else if (remainingKeywords > 0) {
+                        // Fallback: scan the raw ByteArray directly with ASCII case-folding +
+                        // precompiled BMH bad-character tables (no multi-megabyte String copies).
                         for (index in KEYWORD_PATTERNS.indices) {
                             if ((index and 0x07) == 0) currentCoroutineContext().ensureActive()
                             if (hitFound[index]) continue
@@ -371,7 +389,7 @@ class ApkScanTool(
         const val MAX_DEX_FILES = 16
         const val MAX_TOTAL_DEX_BYTES = 24 * 1024 * 1024
         const val MIN_READ_CHUNK_BYTES = 256 * 1024
-        const val MAX_READ_CHUNK_BYTES = 64 * 1024
+        const val MAX_READ_CHUNK_BYTES = 256 * 1024
 
         val CATEGORIES = listOf(
             Category(
@@ -421,6 +439,9 @@ class ApkScanTool(
             val lower = keyword.lowercase(Locale.ROOT)
             return ByteArray(lower.length) { lower[it].code.toByte() }
         }
+
+        private val KEYWORD_STRINGS: Array<String> =
+            CATEGORIES.flatMap { it.keywords }.toTypedArray()
 
         private val KEYWORD_PATTERNS: List<KeywordPattern> = CATEGORIES.flatMap { category ->
             category.keywords.map { keyword ->

@@ -232,7 +232,7 @@ class ExportLogsTool(
             val reset = resolved.second
 
             val dir = File(context.filesDir, EXPORT_DIR).also { it.mkdirs() }
-            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            val stamp = FILE_STAMP_FORMAT.get()!!.format(Date())
             val base = requestedName
                 ?.replace(UNSAFE_NAME_CHARS, "_")
                 ?.trim('_')
@@ -624,10 +624,8 @@ class ExportLogsTool(
     }
 
     /** ISO-8601 with milliseconds and offset, exactly like the app's CSV/JSON export. */
-    private fun isoDateFormatter(): (Long) -> String {
-        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US)
-
-        return { time -> format.format(Date(time)) }
+    private fun isoDateFormatter(): (Long) -> String = { time ->
+        ISO_DATE_FORMAT.get()!!.format(Date(time))
     }
 
     /**
@@ -715,6 +713,15 @@ class ExportLogsTool(
     }
 
     internal companion object {
+        /** Thread-local: SimpleDateFormat is expensive to build and not thread-safe. */
+        val ISO_DATE_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US)
+        }
+
+        val FILE_STAMP_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+        }
+
         /** Directory under `filesDir` that holds the exported logs (also served by the server). */
         const val EXPORT_DIR = "exports"
 

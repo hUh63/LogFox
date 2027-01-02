@@ -297,7 +297,7 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
     // A fresh formatter per call: SimpleDateFormat is not thread-safe and this is called from
     // the UI (dialog) as well as from MCP tool threads (record_stop / record_save)
-    private fun defaultName(): String = SimpleDateFormat(NAME_FORMAT_PATTERN, Locale.getDefault()).format(Date())
+    private fun defaultName(): String = NAME_FORMAT.get()!!.format(Date())
 
     /** Null means "could not confirm the contents", never "empty". Caller holds [ioLock]. */
     private fun read(): List<VirtualDisplayRecording>? = runCatching {
@@ -523,6 +523,11 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
     }
 
     private companion object {
+        /** Thread-local: SimpleDateFormat is expensive to build and not thread-safe. */
+        val NAME_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat(NAME_FORMAT_PATTERN, Locale.getDefault())
+        }
+
         const val DIR_NAME = "virtual_display"
         const val KEY_RECORDINGS = "recordings"
         const val KEY_ID = "id"

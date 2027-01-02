@@ -313,6 +313,29 @@ object LogFoxNative {
         }
     }
 
+    // ---- APK keyword scan (apk_keywords module of the native crate) --------------------------
+
+    private external fun nativeApkKeywordScan(
+        bytes: ByteArray,
+        length: Int,
+        keywords: Array<String>,
+    ): IntArray?
+
+    /**
+     * Single-pass ASCII case-folded multi-keyword scan over `bytes[0 until length]`. Returns the
+     * matching indices into [keywords], or null when the native library is missing or the call
+     * failed.
+     */
+    fun apkKeywordScan(bytes: ByteArray, length: Int, keywords: Array<String>): IntArray? {
+        if (!available) return null
+
+        return try {
+            nativeApkKeywordScan(bytes, length, keywords)
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
     // ---- raw JNI ---------------------------------------------------------------------------
 
     /** Compiles [pattern]; 0 means "this engine cannot handle that pattern". */

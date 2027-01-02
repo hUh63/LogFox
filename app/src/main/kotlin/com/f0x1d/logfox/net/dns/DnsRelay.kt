@@ -124,7 +124,7 @@ class DnsRelay(
         // One 12 KB buffer per pool thread instead of one per query: a resolver storm allocated
         // and threw away megabytes a second that nothing kept. It is only ever used inside this
         // method on the thread that owns it, and the result is copied out of it
-        val buffer: ByteArray = receiveBuffer.get()
+        val buffer: ByteArray = receiveBuffer.get()!!
 
         for (upstream in upstreams) {
             val response = tryUpstream(upstream, query, txid, buffer)

@@ -372,15 +372,9 @@ class VirtualDisplayLogsActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // StateFlow never completes: retryWhen here could never run, only obscure that
+                // a failed recorder probe is handled by the flow itself
                 virtualDisplayLogRecorder.state
-                    .retryWhen { cause, _ ->
-                        if (cause is CancellationException) return@retryWhen false
-
-                        android.util.Log.w(LOGS_TAG, "virtual display recording state stream failed, resubscribing", cause)
-                        delay(RESUBSCRIBE_DELAY_MS)
-
-                        true
-                    }
                     .collect { state ->
                         val active = state == VirtualDisplayLogRecordingState.RECORDING
 

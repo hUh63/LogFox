@@ -946,8 +946,7 @@ class VirtualDisplayTool(
         // alone was not unique - two captures in the same millisecond overwrote one file - so a
         // counter is appended.
         val previewDir = File(context.filesDir, "virtual_display")
-        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
-            .format(java.util.Date())
+        val stamp = PREVIEW_STAMP_FORMAT.get()!!.format(java.util.Date())
         val file = File(
             previewDir,
             "preview-$stamp-${previewCounter.incrementAndGet().toString().padStart(6, '0')}.$extension",
@@ -1683,6 +1682,11 @@ class VirtualDisplayTool(
         params.intOrNull(name) ?: throw IllegalArgumentException("'$name' is required")
 
     private companion object {
+        /** Thread-local: SimpleDateFormat is expensive to build and not thread-safe. */
+        val PREVIEW_STAMP_FORMAT: ThreadLocal<java.text.SimpleDateFormat> = ThreadLocal.withInitial {
+            java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
+        }
+
         /** Steps shown per recording in a list answer. */
         const val PREVIEW_STEPS = 5
 

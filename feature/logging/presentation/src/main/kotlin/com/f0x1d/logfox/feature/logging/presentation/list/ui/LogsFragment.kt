@@ -1222,13 +1222,13 @@ internal class LogsFragment :
             }
             appendLine()
             appendLine(context.getString(Strings.logs_stats_top_tags))
-            tags.entries.sortedByDescending { it.value }.take(10).forEach {
+            topTenEntries(tags).forEach {
                 appendLine("  ${it.value}  ${it.key}")
             }
             if (packages.isNotEmpty()) {
                 appendLine()
                 appendLine(context.getString(Strings.logs_stats_top_packages))
-                packages.entries.sortedByDescending { it.value }.take(10).forEach {
+                topTenEntries(packages).forEach {
                     appendLine("  ${it.value}  ${it.key}")
                 }
             }
@@ -2189,6 +2189,24 @@ private const val MIRROR_FILTER_DEBOUNCE_MS = 400L
  * A local helper instead of `DeviceSnapshot.fmtBytes`: the fragment only needs three buckets
  * and must not pull the crash-diagnosis model into the log screen's UI code.
  */
+/** Bounded top-10 selection: O(n log 10) instead of sorting every distinct tag/package. */
+private fun topTenEntries(map: Map<String, Int>, n: Int = 10): List<Map.Entry<String, Int>> {
+    if (map.size <= n) return map.entries.sortedByDescending { it.value }
+
+    val heap = java.util.PriorityQueue<Map.Entry<String, Int>>(n, compareBy { it.value })
+
+    for (entry in map.entries) {
+        if (heap.size < n) {
+            heap.add(entry)
+        } else if (entry.value > heap.peek()!!.value) {
+            heap.poll()
+            heap.add(entry)
+        }
+    }
+
+    return heap.toList().sortedByDescending { it.value }
+}
+
 private fun exportSize(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
     bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
