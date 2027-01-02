@@ -1332,6 +1332,13 @@ internal class McpHttpServer(
         if (!session.reserve(cost)) {
             sessionQueueRejects.incrementAndGet()
 
+            // Notifications are droppable: answering a notification with an error frame would
+            // put {"id":null,"error":...} on the SSE stream, which matches no pending request.
+            if (!shouldSendQueueBudgetRefusal(response)) {
+                Timber.d("[MCP] Session queue over its byte budget, dropping notification %s", label)
+                return
+            }
+
             Timber.w("[MCP] Session queue over its byte budget, refusing a %d byte response for %s", cost, label)
 
             if (session.channel.isClosedForSend) return
@@ -1955,6 +1962,7 @@ internal class McpHttpServer(
             METHOD_PROMPTS_LIST -> successResponse(id, promptsListJson())
             METHOD_PROMPTS_GET -> handlePromptsGet(id, message.objOrNull("params"))
             METHOD_COMPLETION_COMPLETE -> handleCompletionComplete(id, message.objOrNull("params"))
+            METHOD_LOGGING_SET_LEVEL -> handleLoggingSetLevel(id, message.objOrNull("params"), session)
             METHOD_NOTIFICATIONS_INITIALIZED -> successResponse(id, JsonObject())
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
@@ -2040,6 +2048,9 @@ internal class McpHttpServer(
 
         // Prompt argument auto-completion (`completion/complete` with ref/prompt)
         add("completions", JsonObject())
+
+        // `logging/setLevel` + `notifications/message` (per session, opt-in only)
+        add("logging", JsonObject())
     }
 
     /** Distinguishes "finished with no response" (a notification) from "timed out". */
@@ -2168,7 +2179,9 @@ internal class McpHttpServer(
             ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }
             ?.asBoolean == true
 
+        val startedAtMs = SystemClock.elapsedRealtime()
         val envelope = callTool(params, omitText)
+        val durationMs = SystemClock.elapsedRealtime() - startedAtMs
         hints?.let {
             it.payloadHint = envelope.payloadHint
             it.contentBytesHint = envelope.contentBytesHint
@@ -2207,6 +2220,36 @@ internal class McpHttpServer(
                 } catch (e: Throwable) {
                     if (e is CancellationException) throw e
                     Timber.w(e, "[MCP] Failed to enqueue progress notification")
+                }
+            }
+        }
+
+        // MCP protocol logging: only sessions that explicitly opted in with logging/setLevel.
+        // Errors go out at `warning`, routine calls at `info`, both filtered by session.logLevel.
+        if (session != null) {
+            val configured = session.logLevel
+            val messageLevel = if (envelope.json.get("isError")?.let { it.isJsonPrimitive && it.asBoolean } == true) {
+                "warning"
+            } else {
+                "info"
+            }
+
+            if (shouldSendMcpLog(configured, messageLevel)) {
+                val logNotification = loggingNotificationJson(
+                    messageLevel,
+                    "logfox.mcp.tools",
+                    JsonObject().apply {
+                        addProperty("tool", name)
+                        addProperty("durationMs", durationMs)
+                        addProperty("isError", messageLevel == "warning")
+                    },
+                )
+
+                try {
+                    enqueueSessionResponse(session, logNotification, "log:${session.id}")
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    Timber.w(e, "[MCP] Failed to enqueue log notification")
                 }
             }
         }
@@ -2291,11 +2334,23 @@ internal class McpHttpServer(
 
     /** `completion/complete`: prompt argument suggestions (see [evaluateCompletionComplete]). */
     private fun handleCompletionComplete(id: JsonElement?, params: JsonObject?): JsonObject {
-        val result = evaluateCompletionComplete(params, McpPrompts.ALL)
+        val result = evaluateCompletionComplete(params, McpPrompts.ALL, RESOURCES.map { it.uri })
 
         result.error?.let { return errorResponse(id, -32602, it) }
 
         return successResponse(id, completionResultJson(result))
+    }
+
+    private fun handleLoggingSetLevel(
+        id: JsonElement?,
+        params: JsonObject?,
+        session: McpSession?,
+    ): JsonObject {
+        loggingSetLevelError(params)?.let { return errorResponse(id, -32602, it) }
+
+        session?.logLevel = params?.stringOrNull("level")
+
+        return successResponse(id, JsonObject())
     }
 
     private fun buildResourcesListJson(): JsonObject = JsonObject().apply {
@@ -5058,6 +5113,10 @@ internal class McpHttpServer(
         val subscribedResources: MutableSet<String> =
             java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+        /** Opt-in protocol log threshold from `logging/setLevel` (null = do not push log notifications). */
+        @Volatile
+        var logLevel: String? = null
+
         // Bounded, and blocking instead of dropping. Dropping silently lost responses for
         // requests that already received 202 Accepted - the client just waited until its
         // own timeout. Backpressure suspends the producing coroutine (which holds a request
@@ -5422,6 +5481,7 @@ internal class McpHttpServer(
         private const val METHOD_PROMPTS_LIST = "prompts/list"
         private const val METHOD_PROMPTS_GET = "prompts/get"
         private const val METHOD_COMPLETION_COMPLETE = "completion/complete"
+        private const val METHOD_LOGGING_SET_LEVEL = "logging/setLevel"
         private const val METHOD_NOTIFICATIONS_INITIALIZED = "notifications/initialized"
         private const val METHOD_NOTIFICATIONS_CANCELLED = "notifications/cancelled"
 

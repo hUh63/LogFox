@@ -103,10 +103,10 @@ class McpCompletionTest {
 
     @Test
     fun `unsupported ref type unknown prompt and unknown argument are rejected`() {
-        val resourceRef = complete(
-            """{"ref":{"type":"ref/resource","uri":"logfox://buffer"},"argument":{"name":"level","value":""}}""",
+        val unknownRefType = complete(
+            """{"ref":{"type":"ref/unknown","name":"x"},"argument":{"name":"level","value":""}}""",
         )
-        assertNotNull(resourceRef.error)
+        assertNotNull(unknownRefType.error)
 
         val unknownPrompt = complete(
             """{"ref":{"type":"ref/prompt","name":"no_such_prompt"},"argument":{"name":"level","value":""}}""",
@@ -154,5 +154,39 @@ class McpCompletionTest {
         )
         assertTrue(result.badRequest)
         assertTrue(result.message.contains("count"))
+    }
+
+    @Test
+    fun `ref resource completes resource uris by prefix`() {
+        val uris = listOf("logfox://status", "logfox://buffer", "logfox://notes")
+
+        val all = evaluateCompletionComplete(
+            JsonParser.parseString(
+                """{"ref":{"type":"ref/resource","uri":"logfox://"},"argument":{"name":"uri","value":""}}""",
+            ).asJsonObject,
+            McpPrompts.ALL,
+            uris,
+        )
+        assertNull(all.error)
+        assertEquals(uris, all.values)
+        assertFalse(all.hasMore)
+
+        val filtered = evaluateCompletionComplete(
+            JsonParser.parseString(
+                """{"ref":{"type":"ref/resource","uri":"logfox://"},"argument":{"name":"uri","value":"LOGFOX://buf"}}""",
+            ).asJsonObject,
+            McpPrompts.ALL,
+            uris,
+        )
+        assertEquals(listOf("logfox://buffer"), filtered.values)
+
+        val missingUri = evaluateCompletionComplete(
+            JsonParser.parseString(
+                """{"ref":{"type":"ref/resource"},"argument":{"name":"uri","value":""}}""",
+            ).asJsonObject,
+            McpPrompts.ALL,
+            uris,
+        )
+        assertNotNull(missingUri.error)
     }
 }

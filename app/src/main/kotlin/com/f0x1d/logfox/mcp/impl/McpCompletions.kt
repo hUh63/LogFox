@@ -37,23 +37,50 @@ internal fun promptArgumentVocabulary(promptName: String, argumentName: String):
 /**
  * Evaluate a `completion/complete` `params` object.
  *
- * - `ref` must be an object of `type: "ref/prompt"` naming an existing prompt (resource
- *   completions are not offered by this server and answer -32602, not an empty list);
- * - `argument.name` must be an argument the prompt actually declares;
+ * - `ref` must be an object of `type: "ref/prompt"` naming an existing prompt, or
+ *   `type: "ref/resource"` with a non-empty `uri` (resource completions filter [resourceUris]
+ *   by the typed value, for clients completing resource URI arguments);
+ * - for `ref/prompt`, `argument.name` must be an argument the prompt actually declares;
  * - `argument.value` is matched as a case-insensitive prefix, results capped at
  *   [COMPLETION_MAX_VALUES] with `hasMore` telling the client whether more exist.
  */
 internal fun evaluateCompletionComplete(
     params: JsonObject?,
     prompts: List<McpPrompt>,
+    resourceUris: List<String> = emptyList(),
 ): McpCompletionResult {
     val ref = params?.objOrNull("ref")
         ?: return McpCompletionResult(error = "Invalid params: completion requires a ref object")
 
     val refType = ref.stringOrNull("type")
+
+    if (refType == "ref/resource") {
+        val uri = ref.stringOrNull("uri")
+        if (uri.isNullOrEmpty()) {
+            return McpCompletionResult(error = "Invalid params: ref/resource requires a non-empty uri")
+        }
+
+        val argument = params.objOrNull("argument")
+            ?: return McpCompletionResult(error = "Invalid params: completion requires an argument object")
+        val typed = argument.stringOrNull("value").orEmpty()
+
+        val matches = if (typed.isEmpty()) {
+            resourceUris
+        } else {
+            resourceUris.filter { it.startsWith(typed, ignoreCase = true) }
+        }
+
+        val capped = matches.size > COMPLETION_MAX_VALUES
+
+        return McpCompletionResult(
+            values = if (capped) matches.take(COMPLETION_MAX_VALUES) else matches,
+            hasMore = capped,
+        )
+    }
+
     if (refType != "ref/prompt") {
         return McpCompletionResult(
-            error = "Unsupported completion ref type: ${refType ?: "missing"} (only ref/prompt is supported)",
+            error = "Unsupported completion ref type: ${refType ?: "missing"} (expected ref/prompt or ref/resource)",
         )
     }
 

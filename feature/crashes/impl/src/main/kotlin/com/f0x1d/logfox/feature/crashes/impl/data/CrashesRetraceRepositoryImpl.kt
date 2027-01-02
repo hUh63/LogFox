@@ -65,6 +65,13 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     @Volatile
     private var failureRemembered = false
 
+    /**
+     * Serialises the parsed-mapping cache AND the replacement/deletion of [mappingFile], so a
+     * parse never races an atomic move (caching old bytes under a new stamp) and two concurrent
+     * callers never parse a multi-MB mapping twice or close each other's freshly cached handle.
+     */
+    private val cacheLock = Any()
+
     override fun isMappingAvailable(): Boolean = mappingFile.exists()
 
     override suspend fun importMapping(uri: Uri): MappingImportResult = withContext(ioDispatcher) {
@@ -148,11 +155,13 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
                 Files.move(temporaryFile.toPath(), mappingFile.toPath(), REPLACE_EXISTING)
             }
 
-            cached?.close()
-            cached = retrace
-            cachedStamp = mappingFile.lastModified()
-            failureRemembered = false
-            failedStamp = -1L
+            synchronized(cacheLock) {
+                cached?.close()
+                cached = retrace
+                cachedStamp = mappingFile.lastModified()
+                failureRemembered = false
+                failedStamp = -1L
+            }
 
             MappingImportResult.Success
         } catch (cancellation: CancellationException) {
@@ -161,10 +170,13 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
             Timber.e(throwable, "Failed to store ProGuard mapping")
             temporaryFile.delete()
 
-            cached?.close()
-            cached = null
-            failureRemembered = false
-            failedStamp = -1L
+            synchronized(cacheLock) {
+                cached?.close()
+                cached = null
+                cachedStamp = -1L
+                failureRemembered = false
+                failedStamp = -1L
+            }
 
             MappingImportResult.Failure(MappingImportResult.Reason.UNREADABLE)
         }
@@ -195,12 +207,14 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
     }
 
     override suspend fun clearMapping() = withContext(ioDispatcher) {
-        runCatching { mappingFile.delete() }
-        cached?.close()
-        cached = null
-        cachedStamp = -1L
-        failureRemembered = false
-        failedStamp = -1L
+        synchronized(cacheLock) {
+            runCatching { mappingFile.delete() }
+            cached?.close()
+            cached = null
+            cachedStamp = -1L
+            failureRemembered = false
+            failedStamp = -1L
+        }
     }
 
     override fun retrace(text: String): String {
@@ -213,7 +227,7 @@ internal class CrashesRetraceRepositoryImpl @Inject constructor(
             }
     }
 
-    private fun retrace(): ProguardRetrace? {
+    private fun retrace(): ProguardRetrace? = synchronized(cacheLock) {
         cached?.let { if (cachedStamp == mappingFile.lastModified()) return it }
 
         if (!mappingFile.exists()) return null

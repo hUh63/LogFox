@@ -261,8 +261,14 @@ internal class VirtualDisplayRecorderImpl @Inject constructor(
 
         val parsed = read() ?: return null
 
-        cached = parsed
-        cachedStamp = file.lastModified()
+        // Only cache when the file was not replaced while read() was decoding it: stamping
+        // the old parsed content with the NEW file's mtime made `cachedStamp == stamp` hit
+        // forever, so external writes stayed invisible until this process wrote the file.
+        val after = file.lastModified()
+        if (after == stamp) {
+            cached = parsed
+            cachedStamp = after
+        }
 
         return parsed
     }
