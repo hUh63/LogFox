@@ -130,3 +130,126 @@ internal fun resourceUpdatedNotification(uri: String): JsonObject = JsonObject()
         JsonObject().apply { addProperty("uri", uri) },
     )
 }
+
+/** One user-fillable argument of a [McpPrompt]. */
+internal data class McpPromptArgument(
+    val name: String,
+    val description: String,
+    val required: Boolean,
+)
+
+/**
+ * One prompt the server exposes via `prompts/list`.
+ *
+ * The [template] renders the user message from the (already validated) arguments, so the
+ * server keeps exactly one implementation of a prompt's text and the wire layer stays free of
+ * Android APIs (unit-testable without Robolectric).
+ */
+internal data class McpPrompt(
+    val name: String,
+    val title: String,
+    val description: String,
+    val arguments: List<McpPromptArgument>,
+    val template: (Map<String, String>) -> String,
+)
+
+/** `prompts/list` result: the static shape, cached by the caller. */
+internal fun promptsListJson(prompts: List<McpPrompt>): JsonObject = JsonObject().apply {
+    add(
+        "prompts",
+        com.google.gson.JsonArray().apply {
+            prompts.forEach { prompt ->
+                add(
+                    JsonObject().apply {
+                        addProperty("name", prompt.name)
+                        addProperty("title", prompt.title)
+                        addProperty("description", prompt.description)
+
+                        if (prompt.arguments.isNotEmpty()) {
+                            add(
+                                "arguments",
+                                com.google.gson.JsonArray().apply {
+                                    prompt.arguments.forEach { argument ->
+                                        add(
+                                            JsonObject().apply {
+                                                addProperty("name", argument.name)
+                                                addProperty("description", argument.description)
+                                                addProperty("required", argument.required)
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    },
+                )
+            }
+        },
+    )
+}
+
+/**
+ * `prompts/get` result for [prompt] filled from [arguments] (all required ones present and
+ * every value non-null - the caller validates that).
+ *
+ * One user message carrying the rendered text, the shape every MCP client renders natively.
+ * Extra unknown arguments are ignored rather than rejected: a client template that grew a
+ * new knob keeps working against an older server.
+ */
+internal fun promptGetJson(prompt: McpPrompt, arguments: Map<String, String>): JsonObject =
+    JsonObject().apply {
+        addProperty("description", prompt.description)
+        add(
+            "messages",
+            com.google.gson.JsonArray().apply {
+                add(
+                    JsonObject().apply {
+                        addProperty("role", "user")
+                        add(
+                            "content",
+                            JsonObject().apply {
+                                addProperty("type", "text")
+                                addProperty("text", prompt.template(arguments))
+                            },
+                        )
+                    },
+                )
+            },
+        )
+    }
+
+/** Value of [arguments] for [name]; an argument that was sent but is null counts as absent. */
+internal fun promptArgument(arguments: JsonObject?, name: String): String? {
+    val element = arguments?.get(name) ?: return null
+
+    return runCatching {
+        element.takeIf { it.isJsonPrimitive && !it.isJsonNull }?.asString
+    }.getOrNull()
+}
+
+/**
+ * Validates the `prompts/get` arguments for [prompt]: returns the resolved values, or the
+ * name of the first missing required argument.
+ */
+internal fun resolvedPromptArguments(
+    prompt: McpPrompt,
+    arguments: JsonObject?,
+): Map<String, String> {
+    val resolved = HashMap<String, String>()
+
+    for (argument in prompt.arguments) {
+        val value = promptArgument(arguments, argument.name)
+
+        if (value != null) {
+            resolved[argument.name] = value
+        } else if (argument.required) {
+            return emptyMap()
+        }
+    }
+
+    return resolved
+}
+
+/** First required argument of [prompt] that [arguments] does not carry, or null when complete. */
+internal fun firstMissingPromptArgument(prompt: McpPrompt, arguments: JsonObject?): String? =
+    prompt.arguments.firstOrNull { it.required && promptArgument(arguments, it.name) == null }?.name

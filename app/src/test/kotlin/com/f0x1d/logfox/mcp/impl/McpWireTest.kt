@@ -135,4 +135,138 @@ class McpWireTest {
 
         assertEquals("logfox://buffer", notification.getAsJsonObject("params").get("uri").asString)
     }
+
+    // ── prompts ─────────────────────────────────────────────────────────────────
+
+    /** One prompt with a required argument plus one optional, for the validation tests. */
+    private val testPrompt = McpPrompt(
+        name = "test_prompt",
+        title = "Test prompt",
+        description = "A prompt used by the tests",
+        arguments = listOf(
+            McpPromptArgument("package", "target package", required = true),
+            McpPromptArgument("limit", "max rows", required = false),
+        ),
+        template = { args -> "audit ${args["package"]} limit=${args["limit"] ?: "all"}" },
+    )
+
+    @Test
+    fun `prompts list carries name title description and argument schema`() {
+        val list = promptsListJson(listOf(testPrompt))
+        val prompts = list.getAsJsonArray("prompts")
+
+        assertEquals(1, prompts.size())
+
+        val prompt = prompts[0].asJsonObject
+        assertEquals("test_prompt", prompt.get("name").asString)
+        assertEquals("Test prompt", prompt.get("title").asString)
+        assertEquals("A prompt used by the tests", prompt.get("description").asString)
+
+        val arguments = prompt.getAsJsonArray("arguments")
+        assertEquals(2, arguments.size())
+        assertEquals("package", arguments[0].asJsonObject.get("name").asString)
+        assertEquals(true, arguments[0].asJsonObject.get("required").asBoolean)
+        assertEquals("limit", arguments[1].asJsonObject.get("name").asString)
+        assertEquals(false, arguments[1].asJsonObject.get("required").asBoolean)
+    }
+
+    @Test
+    fun `prompts list omits the arguments array when a prompt has none`() {
+        val bare = McpPrompt("bare", "Bare", "No arguments", emptyList()) { "hello" }
+        val prompt = promptsListJson(listOf(bare)).getAsJsonArray("prompts")[0].asJsonObject
+
+        assertFalse(prompt.has("arguments"))
+    }
+
+    @Test
+    fun `prompt get renders one user message with the filled template`() {
+        val args = JsonObject().apply { addProperty("package", "com.example") }
+        val result = promptGetJson(testPrompt, resolvedPromptArguments(testPrompt, args))
+
+        assertEquals("A prompt used by the tests", result.get("description").asString)
+
+        val messages = result.getAsJsonArray("messages")
+        assertEquals(1, messages.size())
+
+        val message = messages[0].asJsonObject
+        assertEquals("user", message.get("role").asString)
+
+        val content = message.getAsJsonObject("content")
+        assertEquals("text", content.get("type").asString)
+        assertEquals("audit com.example limit=all", content.get("text").asString)
+    }
+
+    @Test
+    fun `prompt get resolves optional arguments when present`() {
+        val args = JsonObject().apply {
+            addProperty("package", "com.example")
+            addProperty("limit", 5)
+        }
+
+        val rendered = promptGetJson(testPrompt, resolvedPromptArguments(testPrompt, args))
+            .getAsJsonArray("messages")[0].asJsonObject
+            .getAsJsonObject("content")
+            .get("text").asString
+
+        // Numeric arguments arrive as their string form
+        assertEquals("audit com.example limit=5", rendered)
+    }
+
+    @Test
+    fun `missing required argument resolves to nothing and is reported`() {
+        val args = JsonObject().apply { addProperty("limit", 5) }
+
+        assertTrue(resolvedPromptArguments(testPrompt, args).isEmpty())
+        assertEquals("package", firstMissingPromptArgument(testPrompt, args))
+    }
+
+    @Test
+    fun `a null argument value counts as absent`() {
+        val args = JsonObject()
+        args.add("package", com.google.gson.JsonNull.INSTANCE)
+
+        assertEquals("package", firstMissingPromptArgument(testPrompt, args))
+    }
+
+    @Test
+    fun `unknown arguments are ignored, not rejected`() {
+        val args = JsonObject().apply {
+            addProperty("package", "com.example")
+            addProperty("whatever", "x")
+        }
+
+        val resolved = resolvedPromptArguments(testPrompt, args)
+        assertEquals("com.example", resolved["package"])
+        assertFalse(resolved.containsKey("whatever"))
+        assertNull(firstMissingPromptArgument(testPrompt, args))
+    }
+
+    @Test
+    fun `built-in prompts are unique, non-empty and name their required arguments`() {
+        assertTrue(McpPrompts.ALL.size >= 4)
+
+        val names = McpPrompts.ALL.map { it.name }
+        assertEquals(names.size, names.toSet().size)
+
+        for (prompt in McpPrompts.ALL) {
+            assertTrue(prompt.name.isNotEmpty())
+            assertTrue(prompt.title.isNotEmpty())
+            assertTrue(prompt.description.isNotEmpty())
+
+            // An empty rendered template would give the model nothing to follow
+            val required = prompt.arguments.filter { it.required }.associate { it.name to "x" }
+            assertTrue(prompt.template(required).length > 80)
+        }
+    }
+
+    @Test
+    fun `built-in prompt templates substitute every argument value`() {
+        val investigate = McpPrompts.ALL.first { it.name == "investigate_logs" }
+
+        val rendered = investigate.template(mapOf("focus" to "camera failures", "level" to "W"))
+
+        assertTrue(rendered.contains("camera failures"))
+        assertTrue(rendered.contains("W"))
+        assertFalse(rendered.contains("{focus}"))
+    }
 }

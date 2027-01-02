@@ -306,14 +306,19 @@ public class VdMain {
                 } catch (Throwable e) {
                     System.out.println("FATAL: " + e);
                     e.printStackTrace(System.out);
+                } finally {
+                    // The main thread is parked in Looper.loop() below and never returns.
+                    // Without this exit the process outlived its display: `pgrep` kept finding
+                    // a host that had already released everything, so the app's stop sequence
+                    // waited out its whole timeout and the next start could leave a ghost
+                    // process behind. The exit was originally only in the catch branch: a
+                    // *normal* end of work() (the 300 s non-serve session ran out, the serve
+                    // loop saw vdisplay.stop) returned from run() while the main thread sat in
+                    // Looper.loop() forever - the released display left behind a live process
+                    // holding the shell session, exactly the ghost this was meant to prevent.
+                    System.out.flush();
+                    System.exit(0);
                 }
-
-                // The main thread is parked in Looper.loop() below and never returns. Without
-                // this exit the process outlived its display: `pgrep` kept finding a host that
-                // had already released everything, so the app's stop sequence waited out its
-                // whole timeout and the next start could leave a ghost process behind.
-                System.out.flush();
-                System.exit(0);
             }
         });
         t.start();

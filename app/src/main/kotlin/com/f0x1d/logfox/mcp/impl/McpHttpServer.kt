@@ -1948,6 +1948,8 @@ internal class McpHttpServer(
                 successResponse(id, JsonObject().apply { add("resourceTemplates", JsonArray()) })
             METHOD_RESOURCES_SUBSCRIBE -> handleResourcesSubscribe(id, message.objOrNull("params"), session)
             METHOD_RESOURCES_UNSUBSCRIBE -> handleResourcesUnsubscribe(id, message.objOrNull("params"), session)
+            METHOD_PROMPTS_LIST -> successResponse(id, promptsListJson())
+            METHOD_PROMPTS_GET -> handlePromptsGet(id, message.objOrNull("params"))
             METHOD_NOTIFICATIONS_INITIALIZED -> successResponse(id, JsonObject())
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
@@ -2021,6 +2023,14 @@ internal class McpHttpServer(
                 addProperty("subscribe", true)
                 addProperty("listChanged", false)
             },
+        )
+
+        // Ready-made playbooks (crash triage, log investigation, APK audit): a client can
+        // offer them as slash commands without burning a turn to figure out which tool calls
+        // the task needs. The list is static, so there is no listChanged notification.
+        add(
+            "prompts",
+            JsonObject().apply { addProperty("listChanged", false) },
         )
     }
 
@@ -2226,6 +2236,39 @@ internal class McpHttpServer(
     private val resourcesListCache: JsonObject by lazy { buildResourcesListJson() }
 
     private fun resourcesListJson(): JsonObject = resourcesListCache
+
+    private val promptsListCache: JsonObject by lazy { promptsListJson(McpPrompts.ALL) }
+
+    private fun promptsListJson(): JsonObject = promptsListCache
+
+    /**
+     * `prompts/get`: renders the named prompt with the caller's arguments.
+     *
+     * Unknown prompt names and missing required arguments are -32602 (invalid params), the
+     * error class MCP clients map to a user-visible "bad request", not a server fault.
+     */
+    private fun handlePromptsGet(id: JsonElement?, params: JsonObject?): JsonObject {
+        val name = params?.stringOrNull("name").orEmpty()
+        val prompt = McpPrompts.ALL.firstOrNull { it.name == name }
+
+        if (prompt == null) {
+            return errorResponse(
+                id,
+                -32602,
+                "Unknown prompt: $name (available: ${McpPrompts.ALL.joinToString { it.name }})",
+            )
+        }
+
+        val missing = firstMissingPromptArgument(prompt, params?.getAsJsonObject("arguments"))
+
+        if (missing != null) {
+            return errorResponse(id, -32602, "Missing required argument: $missing")
+        }
+
+        val arguments = resolvedPromptArguments(prompt, params?.getAsJsonObject("arguments"))
+
+        return successResponse(id, promptGetJson(prompt, arguments))
+    }
 
     private fun buildResourcesListJson(): JsonObject = JsonObject().apply {
         add(
@@ -5341,6 +5384,8 @@ internal class McpHttpServer(
         private const val METHOD_RESOURCES_TEMPLATES_LIST = "resources/templates/list"
         private const val METHOD_RESOURCES_SUBSCRIBE = "resources/subscribe"
         private const val METHOD_RESOURCES_UNSUBSCRIBE = "resources/unsubscribe"
+        private const val METHOD_PROMPTS_LIST = "prompts/list"
+        private const val METHOD_PROMPTS_GET = "prompts/get"
         private const val METHOD_NOTIFICATIONS_INITIALIZED = "notifications/initialized"
         private const val METHOD_NOTIFICATIONS_CANCELLED = "notifications/cancelled"
 
