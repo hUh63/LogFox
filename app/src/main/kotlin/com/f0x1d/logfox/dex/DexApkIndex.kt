@@ -120,7 +120,10 @@ class DexApkIndex @Inject constructor() {
     }
 
     /**
-     * Searches the string tables of [apkFile] for the strings [accept] returns true for.
+     * Searches the string tables of [apkFile] by a case-insensitive substring ([contains]) or
+     * a regular expression ([regex]). The native parser does the walk and the matching; when
+     * the Rust regex engine cannot evaluate the pattern, [regexFallback] runs over
+     * [DexFileParser.forEachString] instead.
      *
      * One string is decoded at a time and the walk stops at [limit] hits, so the cost does not
      * depend on how many strings the APK holds - only on how long its tables are. Blocking,
@@ -130,9 +133,11 @@ class DexApkIndex @Inject constructor() {
         apkFile: File,
         limit: Int,
         maxLength: Int,
+        contains: String? = null,
+        regex: String? = null,
+        regexFallback: ((String) -> Boolean)? = null,
         limits: DexLimits = DexLimits.Default,
         isCancelled: () -> Boolean = { false },
-        accept: (String) -> Boolean,
     ): DexStringSearchResult {
         val cappedLimit = limit.coerceIn(1, MAX_RESULTS)
         val cappedLength = maxLength.coerceIn(8, limits.maxStringChars)
@@ -141,6 +146,8 @@ class DexApkIndex @Inject constructor() {
 
         var decoded = 0
         var truncated = false
+        val regexMode = regex != null
+        val query = regex ?: contains.orEmpty()
 
         val readNotes = DexFileParser.forEachDexBytes(apkFile, limits, isCancelled = isCancelled) { name, bytes ->
             ensureIndexCancelled(isCancelled)
@@ -150,36 +157,51 @@ class DexApkIndex @Inject constructor() {
             }
 
             val remaining = limits.maxStringsDecoded - decoded
+            var left = cappedLimit - matches.size
 
             try {
-                var left = cappedLimit - matches.size
+                val scan = DexFileParser.searchStrings(
+                    bytes = bytes,
+                    query = query,
+                    regex = regexMode,
+                    maxResults = left,
+                    maxLength = cappedLength,
+                    maxStrings = remaining,
+                    limits = limits,
+                )
 
-                val visit: (Int, String) -> Boolean = { index, value ->
-                    if (left <= 0) {
-                        false
-                    } else if (accept(value)) {
-                        matches.add(
-                            DexStringMatch(
-                                value = value.take(cappedLength),
-                                dexName = name,
-                                index = index,
-                            ),
-                        )
+                if (!scan.fallback) {
+                    decoded += scan.decoded
 
-                        left -= 1
-
-                        left > 0
-                    } else {
-                        true
+                    for (match in scan.matches) {
+                        matches.add(DexStringMatch(value = match.value, dexName = name, index = match.index))
                     }
+
+                    return@forEachDexBytes
                 }
+
+                // The Rust regex engine could not evaluate the pattern: run the Kotlin matcher
+                // over the same strings
+                val accept = regexFallback ?: { _: String -> false }
 
                 decoded += DexFileParser.forEachString(
                     bytes = bytes,
                     limits = limits,
                     maxStrings = remaining,
                     isCancelled = isCancelled,
-                    visit = visit,
+                    visit = { index, value ->
+                        if (left <= 0) {
+                            false
+                        } else if (accept(value)) {
+                            matches.add(DexStringMatch(value = value.take(cappedLength), dexName = name, index = index))
+
+                            left -= 1
+
+                            left > 0
+                        } else {
+                            true
+                        }
+                    },
                 )
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -202,8 +224,8 @@ class DexApkIndex @Inject constructor() {
      * Looks for a fixed set of lowercase needles in the string tables of [apkFile].
      *
      * This is the cheap half of the SuperAnalysis rules: a keyword such as `aes/ecb` or `frida`
-     * is evidence that the code path exists, without anybody having to decompile anything.
-     * Blocking, run it off the main thread.
+     * is evidence that the code path exists, without anybody having to decompile anything. The
+     * per-dex scan runs in Rust. Blocking, run it off the main thread.
      */
     fun scanStrings(
         apkFile: File,
@@ -211,12 +233,17 @@ class DexApkIndex @Inject constructor() {
         limits: DexLimits = DexLimits.Default,
         isCancelled: () -> Boolean = { false },
     ): DexStringScan {
-        val set = DexNeedleSet(needles)
+        // DexNeedleSet semantics: skip empty needles and needles whose first char is not ASCII,
+        // exact duplicates are kept once
+        val usable = needles
+            .filter { needle -> needle.isNotEmpty() && needle[0].code < 128 }
+            .distinct()
 
-        if (set.isEmpty) {
+        if (usable.isEmpty()) {
             return DexStringScan(hits = emptyList(), decoded = 0, truncated = false, notes = emptyList())
         }
 
+        val needleArray = usable.toTypedArray()
         val counts = HashMap<String, Int>(64)
         val examples = HashMap<String, String>(64)
         val sources = HashMap<String, String>(64)
@@ -235,26 +262,18 @@ class DexApkIndex @Inject constructor() {
             val remaining = limits.maxStringsDecoded - decoded
 
             try {
-                val visit: (Int, String) -> Boolean = { _, value ->
-                    set.scan(value.lowercase(Locale.ROOT)) { needle ->
-                        counts[needle] = (counts[needle] ?: 0) + 1
+                val scan = DexFileParser.scanStrings(bytes, needleArray, remaining, limits)
 
-                        if (!examples.containsKey(needle)) {
-                            examples[needle] = value.take(EXAMPLE_LENGTH)
-                            sources[needle] = name
-                        }
+                decoded += scan.decoded
+
+                for (hit in scan.hits) {
+                    counts[hit.needle] = (counts[hit.needle] ?: 0) + hit.count
+
+                    if (!examples.containsKey(hit.needle)) {
+                        examples[hit.needle] = hit.example
+                        sources[hit.needle] = name
                     }
-
-                    true
                 }
-
-                decoded += DexFileParser.forEachString(
-                    bytes = bytes,
-                    limits = limits,
-                    maxStrings = remaining,
-                    isCancelled = isCancelled,
-                    visit = visit,
-                )
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {

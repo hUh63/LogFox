@@ -19,10 +19,12 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -30,6 +32,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -37,6 +41,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
@@ -1260,7 +1265,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     )
                 }
                 .distinctBy { it.component }
-                .sortedBy { it.label.lowercase() }
+                .sortedBy { it.label.lowercase(Locale.ROOT) }
         }.onFailure { Timber.w(it, "Listing launchable apps failed") }
             .getOrDefault(emptyList())
 
@@ -1328,6 +1333,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun previewStream(width: Int): Flow<ByteArray> = channelFlow {
         if (runningDisplayId() == null) return@channelFlow
 
@@ -1436,9 +1442,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
             try {
                 // No frame in the window: not a streaming host (legacy jar) or the display is
-                // frozen - end quietly so the caller falls back to the per-frame capture path
-                val first = withTimeoutOrNull(STREAM_FIRST_FRAME_TIMEOUT_MS) {
-                    frames.receiveCatching().getOrNull()
+                // frozen - end quietly so the caller falls back to the per-frame capture path.
+                // select, not withTimeoutOrNull { receive() }: a frame delivered in the instant
+                // the timeout fires used to be consumed and discarded, costing a whole frame.
+                val first = try {
+                    select<ByteArray?> {
+                        frames.onReceive { it }
+                        onTimeout(STREAM_FIRST_FRAME_TIMEOUT_MS) { null }
+                    }
+                } catch (_: ClosedReceiveChannelException) {
+                    null
                 } ?: return@channelFlow
 
                 send(first)

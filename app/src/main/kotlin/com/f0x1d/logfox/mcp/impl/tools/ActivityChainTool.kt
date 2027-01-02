@@ -113,7 +113,7 @@ class ActivityChainTool(
             ?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotEmpty() }
 
-        val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+        val timeFormat = TIME_FORMAT.get()!!
 
         val summaries = withContext(Dispatchers.Default) { store.summaries() }
         val totalHops = withContext(Dispatchers.Default) { store.hopCount() }
@@ -283,6 +283,11 @@ class ActivityChainTool(
     }
 
     private companion object {
+        /** Thread-local: SimpleDateFormat is expensive to build and not thread-safe. */
+        val TIME_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+        }
+
         const val DEFAULT_LIMIT = 100
         const val MAX_LIMIT = 500
         const val MAX_HOPS = 200

@@ -79,6 +79,15 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
 ) : VirtualDisplayLogRecorder {
 
     private companion object {
+        /** Thread-local: SimpleDateFormat is expensive to build and not thread-safe. */
+        val FILE_NAME_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
+        }
+
+        val DATE_TIME_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        }
+
         const val TAG = "VirtualDisplayLogRec"
         const val FILE_SUFFIX = "-vd"
         const val MAX_RECORDING_NAME_ATTEMPTS = 200
@@ -215,8 +224,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
         try {
             val started = withContext(ioDispatcher) {
                 recordingTime = System.currentTimeMillis()
-                val baseName = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
-                    .format(Date(recordingTime))
+                val baseName = FILE_NAME_FORMAT.get()!!.format(Date(recordingTime))
                 val file = uniqueRecordingFile("$baseName$FILE_SUFFIX")
                     ?: error("could not create a virtual display recording file")
                 recordingFile = file
@@ -793,7 +801,7 @@ class VirtualDisplayLogRecorderImpl @Inject constructor(
     }
 
     private fun formatTimestamp(time: Long): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(time))
+        DATE_TIME_FORMAT.get()!!.format(Date(time))
 
     private fun uniqueRecordingFile(baseName: String): File? {
         if (!recordingsDir.isDirectory && !recordingsDir.mkdirs()) {

@@ -1080,28 +1080,33 @@ class VirtualDisplayTool(
         val sample = ((bounds.outWidth + maxWidth - 1) / maxWidth).coerceAtLeast(1)
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
         val decoded = BitmapFactory.decodeByteArray(frame, 0, frame.size, options) ?: return null
-        val scaled = if (decoded.width > maxWidth) {
-            Bitmap.createScaledBitmap(
-                decoded,
-                maxWidth,
-                (decoded.height.toLong() * maxWidth / decoded.width).toInt().coerceAtLeast(1),
-                true,
-            )
-        } else {
-            decoded
+        val scaled = try {
+            if (decoded.width > maxWidth) {
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    maxWidth,
+                    (decoded.height.toLong() * maxWidth / decoded.width).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else {
+                decoded
+            }
+        } catch (error: Throwable) {
+            // createScaledBitmap throws on allocation failure; the decoded source must not leak
+            decoded.recycle()
+            throw error
         }
 
-        val out = ByteArrayOutputStream((scaled.width * scaled.height / 8).coerceAtLeast(1024))
+        try {
+            val out = ByteArrayOutputStream((scaled.width * scaled.height / 8).coerceAtLeast(1024))
 
-        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)) return null
 
-        val width = scaled.width
-        val height = scaled.height
-
-        if (scaled !== decoded) decoded.recycle()
-        scaled.recycle()
-
-        PreparedImage(out.toByteArray(), "image/jpeg", width, height)
+            PreparedImage(out.toByteArray(), "image/jpeg", scaled.width, scaled.height)
+        } finally {
+            if (scaled !== decoded) decoded.recycle()
+            scaled.recycle()
+        }
     }.getOrNull()
 
     /**

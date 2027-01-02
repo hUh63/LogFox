@@ -14,6 +14,7 @@
 
 pub mod contains;
 pub mod crashlog;
+pub mod dex;
 pub mod logline;
 pub mod pcap;
 pub mod regex;
@@ -304,7 +305,7 @@ fn guarded<R>(on_panic: R, body: impl FnOnce() -> R) -> R {
 /// the cheapest way to get a JNI string into Rust: one `memcpy` from the JVM heap.
 fn read_utf16(env: &mut JNIEnv, text: &JString, out: &mut Vec<u16>) -> bool {
     let raw = env.get_native_interface();
-    let mut length: usize = 0;
+    let length: usize;
 
     unsafe {
         // `raw` points at the JNIEnv variable, which holds the pointer to the function table
@@ -428,7 +429,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePca
 /// (packet limit / file limit reached), -1 = unknown handle.
 #[no_mangle]
 pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapFeed<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject<'local>,
     handle: jlong,
     data: jni::objects::JByteArray<'local>,
@@ -492,7 +493,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePca
 /// `LogFoxNative.nativePcapError(handle: Long): String?`
 #[no_mangle]
 pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePcapError<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject<'local>,
     handle: jlong,
 ) -> jni::sys::jstring {
@@ -581,6 +582,225 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePca
             .unwrap_or_else(|error| error.into_inner())
             .remove(&(handle as u64));
     });
+}
+
+/// Reads a Java string into a Rust `String` (lossy for unpaired surrogates).
+fn read_rust_string(env: &mut JNIEnv, text: &JString) -> Option<String> {
+    let mut units = Vec::new();
+
+    if !read_utf16(env, text, &mut units) {
+        return None;
+    }
+
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn new_jstring(env: &mut JNIEnv, text: String) -> jni::sys::jstring {
+    match env.new_string(text) {
+        Ok(value) => value.into_raw(),
+        Err(_) => {
+            let _ = env.exception_clear();
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn read_limits(env: &mut JNIEnv, limits: &jni::objects::JIntArray) -> Option<Vec<i32>> {
+    let length = match env.get_array_length(limits) {
+        Ok(length) => length,
+        Err(_) => return None,
+    };
+
+    if length <= 0 {
+        return Some(Vec::new());
+    }
+
+    let mut values = vec![0i32; length as usize];
+
+    match env.get_int_array_region(limits, 0, &mut values) {
+        Ok(()) => Some(values),
+        Err(_) => None,
+    }
+}
+
+/// `LogFoxNative.nativeDexParse(bytes: ByteArray, dexName: String, limits: IntArray, verifyChecksum: Boolean): String?`
+///
+/// Parses one dex entry in Rust: header, class definitions, method bodies and the API
+/// reference index. Returns a JSON document (`{"ok":true,"scan":{...}}` or
+/// `{"ok":false,"error":"..."}`), or null when called with an unreadable argument.
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDexParse<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    bytes: jni::objects::JByteArray<'local>,
+    dex_name: JString<'local>,
+    limits: jni::objects::JIntArray<'local>,
+    verify_checksum: jboolean,
+) -> jni::sys::jstring {
+    guarded(std::ptr::null_mut(), || {
+        let data = match env.convert_byte_array(&bytes) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return std::ptr::null_mut();
+            }
+        };
+
+        let name = match read_rust_string(&mut env, &dex_name) {
+            Some(name) => name,
+            None => return std::ptr::null_mut(),
+        };
+
+        let limit_values = match read_limits(&mut env, &limits) {
+            Some(values) => values,
+            None => return std::ptr::null_mut(),
+        };
+
+        let limits = crate::dex::Limits::from_array(&limit_values);
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let json = crate::dex::parse_json(slice, &name, &limits, verify_checksum != 0);
+
+        new_jstring(&mut env, json)
+    })
+}
+
+/// `LogFoxNative.nativeDexParseClassMembers(bytes: ByteArray, classDataOff: Int, limits: IntArray): String?`
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDexParseClassMembers<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    bytes: jni::objects::JByteArray<'local>,
+    class_data_off: jint,
+    limits: jni::objects::JIntArray<'local>,
+) -> jni::sys::jstring {
+    guarded(std::ptr::null_mut(), || {
+        let data = match env.convert_byte_array(&bytes) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return std::ptr::null_mut();
+            }
+        };
+
+        let limit_values = match read_limits(&mut env, &limits) {
+            Some(values) => values,
+            None => return std::ptr::null_mut(),
+        };
+
+        let limits = crate::dex::Limits::from_array(&limit_values);
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let json = crate::dex::class_members_json(slice, class_data_off, &limits);
+
+        new_jstring(&mut env, json)
+    })
+}
+
+/// `LogFoxNative.nativeDexScanStrings(bytes: ByteArray, needles: Array<String>, maxStrings: Int, limits: IntArray): String?`
+#[no_mangle]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDexScanStrings<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    bytes: jni::objects::JByteArray<'local>,
+    needles: jni::objects::JObjectArray<'local>,
+    max_strings: jint,
+    limits: jni::objects::JIntArray<'local>,
+) -> jni::sys::jstring {
+    guarded(std::ptr::null_mut(), || {
+        let data = match env.convert_byte_array(&bytes) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return std::ptr::null_mut();
+            }
+        };
+
+        let count = match env.get_array_length(&needles) {
+            Ok(count) => count,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        let mut values: Vec<String> = Vec::with_capacity(count.max(0) as usize);
+
+        for index in 0..count {
+            let element = match env.get_object_array_element(&needles, index) {
+                Ok(element) => element,
+                Err(_) => return std::ptr::null_mut(),
+            };
+
+            if element.is_null() {
+                continue;
+            }
+
+            let text = JString::from(element);
+
+            match read_rust_string(&mut env, &text) {
+                Some(value) => values.push(value),
+                None => return std::ptr::null_mut(),
+            }
+        }
+
+        let limit_values = match read_limits(&mut env, &limits) {
+            Some(values) => values,
+            None => return std::ptr::null_mut(),
+        };
+
+        let limits = crate::dex::Limits::from_array(&limit_values);
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let json = crate::dex::scan_strings_json(slice, &values, max_strings, &limits);
+
+        new_jstring(&mut env, json)
+    })
+}
+
+/// `LogFoxNative.nativeDexSearchStrings(bytes: ByteArray, query: String, regex: Boolean, ignoreCase: Boolean, maxResults: Int, maxLength: Int, maxStrings: Int, limits: IntArray): String?`
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDexSearchStrings<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    bytes: jni::objects::JByteArray<'local>,
+    query: JString<'local>,
+    regex_mode: jboolean,
+    ignore_case: jboolean,
+    max_results: jint,
+    max_length: jint,
+    max_strings: jint,
+    limits: jni::objects::JIntArray<'local>,
+) -> jni::sys::jstring {
+    guarded(std::ptr::null_mut(), || {
+        let data = match env.convert_byte_array(&bytes) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return std::ptr::null_mut();
+            }
+        };
+
+        let query_text = match read_rust_string(&mut env, &query) {
+            Some(value) => value,
+            None => return std::ptr::null_mut(),
+        };
+
+        let limit_values = match read_limits(&mut env, &limits) {
+            Some(values) => values,
+            None => return std::ptr::null_mut(),
+        };
+
+        let limits = crate::dex::Limits::from_array(&limit_values);
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let json = crate::dex::search_strings_json(
+            slice,
+            &query_text,
+            regex_mode != 0,
+            ignore_case != 0,
+            max_results,
+            max_length,
+            max_strings,
+            &limits,
+        );
+
+        new_jstring(&mut env, json)
+    })
 }
 
 /// `LogFoxNative.nativeCompile(pattern: String, ignoreCase: Boolean): Long`

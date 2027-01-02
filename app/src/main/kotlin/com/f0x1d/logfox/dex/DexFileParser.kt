@@ -1,5 +1,8 @@
 package com.f0x1d.logfox.dex
 
+import com.f0x1d.logfox.nativebridge.LogFoxNative
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -8,8 +11,10 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 /**
- * A dex reader written from the format description, with no dependency on anything but the
- * Kotlin standard library.
+ * A dex reader. The format work - header validation, MUTF-8 strings, tables, class_defs, the
+ * code_item instruction walk and the string-table scans - runs in Rust (`dex` module of
+ * `liblogfox_native.so`). This object only iterates the zip entries of an APK, feeds one dex at
+ * a time to the native parser and maps the JSON result to the model.
  *
  * Why not an existing library (dexlib2, jadx, ASM, CFR): LogFox ships as a single small APK and
  * those are either megabytes of bytecode or a decompiler - neither is needed to answer "which
@@ -21,9 +26,9 @@ import java.util.zip.ZipFile
  * `class_defs_size = 0xFFFFFFFF` is a legal value to read and an impossible one to allocate.
  * When a cap is hit the result is flagged `truncated`, never silently shortened.
  *
- * Reading of the actual strings is MUTF-8 (see [DexReader.mutf8String]), not
- * `String(bytes, ISO_8859_1)`: the latter reads one byte per char, which turns every Chinese or
- * emoji string into mojibake that no keyword can ever match.
+ * Reading of the actual strings is MUTF-8, not `String(bytes, ISO_8859_1)`: the latter reads one
+ * byte per char, which turns every Chinese or emoji string into mojibake that no keyword can
+ * ever match.
  */
 object DexFileParser {
 
@@ -37,82 +42,33 @@ object DexFileParser {
     private const val REVERSE_ENDIAN_CONSTANT = 0x78563412
     private const val NO_INDEX = -1
 
-    /** A `class_data_item` listing more entries than this is not a dex, it is garbage. */
-    private const val MAX_CLASS_DATA_ENTRIES = 65_536
-
-    /** Callers kept per reference: the index is an example list, not a call graph. */
-    private const val MAX_CALLERS_PER_KEY = 32
-
     /** Zip entries inspected before the loop stops (a zip bomb has millions of them). */
     private const val MAX_ZIP_ENTRIES = 200_000
-
-    /** Cap of the per-index resolution caches; they only make repeats cheap. */
-    private const val INDEX_CACHE_ENTRIES = 20_000
 
     /** `dex\n` */
     private val DEX_MAGIC = byteArrayOf(0x64, 0x65, 0x78, 0x0A)
 
     private val DEX_ENTRY_NAME = Regex("^classes[0-9]*\\.dex$")
 
+    // ---------------------------------------------------------------------------------------
+    // native result models
+    // ---------------------------------------------------------------------------------------
+
+    /** One keyword that matched in the string table of a single dex. */
+    class StringHit(val needle: String, val count: Int, val example: String)
+
+    /** The string-table scan of one dex. */
+    class StringTableScan(val decoded: Int, val hits: List<StringHit>)
+
+    /** One string of one dex that matched a search. */
+    class StringMatch(val value: String, val index: Int)
+
     /**
-     * Instruction width in 16 bit code units, indexed by opcode.
-     *
-     * The walker has to step over every instruction of a method to find the ones that carry a
-     * table index (invoke-*, sget/sput, iget/iput, const-class, new-instance, ...). A wrong
-     * width does not crash anything: it desynchronises the walk, and from there every reference
-     * of that method is read out of the middle of another instruction - a plausible looking but
-     * completely invented API name. So the widths are spelled out rather than derived.
-     *
-     * Reserved opcodes keep the default of 1: stepping over one unit is the best available
-     * guess, and the loop always advances by at least one unit.
+     * The string search of one dex. [fallback] is true when the Rust regex engine could not
+     * evaluate the pattern (an unsupported construct or the work budget): the caller then runs
+     * its Kotlin matcher over [forEachString].
      */
-    private val INSN_WIDTHS: IntArray = IntArray(256) { 1 }.apply {
-        // 2 code units
-        this[0x02] = 2 // move/from16
-        this[0x05] = 2 // move-wide/from16
-        this[0x08] = 2 // move-object/from16
-        this[0x13] = 2 // const/16
-        this[0x15] = 2 // const/high16
-        this[0x16] = 2 // const-wide/16
-        this[0x19] = 2 // const-wide/high16
-        this[0x1a] = 2 // const-string
-        this[0x1c] = 2 // const-class
-        this[0x1f] = 2 // check-cast
-        this[0x20] = 2 // instance-of
-        this[0x22] = 2 // new-instance
-        this[0x23] = 2 // new-array
-        this[0x29] = 2 // goto/16
-        for (opcode in 0x32..0x3d) this[opcode] = 2 // if-test, if-testz
-        for (opcode in 0x52..0x6d) this[opcode] = 2 // iget/iput, sget/sput
-        for (opcode in 0xd0..0xe2) this[opcode] = 2 // binop/lit16, binop/lit8
-        this[0xfe] = 2 // const-method-handle
-        this[0xff] = 2 // const-method-type
-
-        // 3 code units
-        this[0x03] = 3 // move/16
-        this[0x06] = 3 // move-wide/16
-        this[0x09] = 3 // move-object/16
-        this[0x14] = 3 // const
-        this[0x17] = 3 // const-wide/32
-        this[0x1b] = 3 // const-string/jumbo
-        this[0x24] = 3 // filled-new-array
-        this[0x25] = 3 // filled-new-array/range
-        this[0x26] = 3 // fill-array-data
-        this[0x2a] = 3 // goto/32
-        this[0x2b] = 3 // packed-switch
-        this[0x2c] = 3 // sparse-switch
-        for (opcode in 0x6e..0x72) this[opcode] = 3 // invoke-virtual/super/direct/static/interface
-        for (opcode in 0x74..0x78) this[opcode] = 3 // the /range forms
-        this[0xfc] = 3 // invoke-custom
-        this[0xfd] = 3 // invoke-custom/range
-
-        // 4 code units
-        this[0xfa] = 4 // invoke-polymorphic
-        this[0xfb] = 4 // invoke-polymorphic/range
-
-        // 5 code units
-        this[0x18] = 5 // const-wide
-    }
+    class SearchTableScan(val decoded: Int, val matches: List<StringMatch>, val fallback: Boolean)
 
     // ---------------------------------------------------------------------------------------
     // header
@@ -228,354 +184,57 @@ object DexFileParser {
         verifyChecksum: Boolean = false,
         isCancelled: () -> Boolean = { false },
     ): DexScan {
-        val header = parseHeader(bytes)
-        val ctx = Ctx(bytes, header, limits, dexName, isCancelled)
+        ensureNotCancelled(isCancelled)
 
-        if (header.fileSize > bytes.size) {
-            ctx.notes.add("$dexName: file_size ${header.fileSize} is larger than the ${bytes.size} bytes read")
-            ctx.truncated = true
+        val json = LogFoxNative.dexParse(bytes, dexName, limits.toArray(), verifyChecksum)
+            ?: throw DexFormatException("the native dex parser is not available")
+
+        val root = decodeRoot(json, "dex")
+
+        val scan = root.getAsJsonObject("scan") ?: throw DexFormatException("unreadable dex parse result")
+
+        val notes = ArrayList<String>()
+        scan.getAsJsonArray("notes")?.forEach { element -> notes.add(element.asString) }
+
+        val classes = ArrayList<DexClassInfo>()
+        scan.getAsJsonArray("classes")?.forEach { element ->
+            val item = element.asJsonObject
+
+            classes.add(
+                DexClassInfo(
+                    javaName = item.stringOrNull("javaName").orEmpty(),
+                    dexName = item.stringOrNull("dexName") ?: dexName,
+                    accessFlags = item.intOrZero("accessFlags"),
+                    superclass = item.stringOrNull("superclass"),
+                    sourceFile = item.stringOrNull("sourceFile"),
+                    methodCount = item.intOrZero("methodCount"),
+                    fieldCount = item.intOrZero("fieldCount"),
+                    classDataOff = item.intOrZero("classDataOff"),
+                ),
+            )
         }
 
-        if (verifyChecksum && !hasValidChecksum(bytes)) {
-            ctx.notes.add("$dexName: adler32 checksum does not match")
+        val apiRefs = HashMap<String, List<String>>()
+        scan.getAsJsonObject("apiRefs")?.entrySet()?.forEach { (key, value) ->
+            apiRefs[key] = value.asJsonArray.map { caller -> caller.asString }
         }
 
-        val declaredClasses = header.classDefsSize
-        val classCount = minOf(declaredClasses, limits.maxClasses)
-
-        if (declaredClasses > classCount) {
-            ctx.truncated = true
-            ctx.notes.add("$dexName: $declaredClasses classes, reading the first $classCount")
-        }
-
-        val classes = ArrayList<DexClassInfo>(minOf(classCount, 4096))
-
-        for (index in 0 until classCount) {
-            if ((index and 0x3F) == 0) ensureNotCancelled(isCancelled)
-            val info = readClassDef(ctx, index) ?: continue
-
-            classes.add(info)
-        }
+        val result = DexScan(
+            dexName = scan.stringOrNull("dexName") ?: dexName,
+            header = headerFromJson(scan.getAsJsonObject("header")),
+            classes = classes,
+            apiRefs = apiRefs,
+            methodCount = scan.intOrZero("methodCount"),
+            fieldCount = scan.intOrZero("fieldCount"),
+            stringCount = scan.intOrZero("stringCount"),
+            truncated = scan.boolOrFalse("truncated"),
+            notes = notes,
+        )
 
         ensureNotCancelled(isCancelled)
 
-        val apiRefs: Map<String, List<String>> = if (ctx.apiRefs.isEmpty()) {
-            emptyMap()
-        } else {
-            val copy = HashMap<String, List<String>>(ctx.apiRefs.size)
-
-            for ((key, callers) in ctx.apiRefs) copy[key] = callers.toList()
-
-            copy
-        }
-
-        return DexScan(
-            dexName = dexName,
-            header = header,
-            classes = classes,
-            apiRefs = apiRefs,
-            methodCount = ctx.methodCount,
-            fieldCount = ctx.fieldCount,
-            stringCount = header.stringIdsSize,
-            truncated = ctx.truncated,
-            notes = ctx.notes.toList(),
-        )
+        return result
     }
-
-    /** One `class_def_item` plus the API references of the methods its `code_item`s hold. */
-    private fun readClassDef(ctx: Ctx, index: Int): DexClassInfo? {
-        val bytes = ctx.bytes
-        val off = ctx.header.classDefsOff + index * 32
-
-        return try {
-            val classIndex = readInt(bytes, off)
-            val accessFlags = readInt(bytes, off + 4)
-            val superIndex = readInt(bytes, off + 8)
-            val sourceIndex = readInt(bytes, off + 16)
-            val classDataOff = readInt(bytes, off + 24)
-
-            val javaName = typeName(ctx, classIndex) ?: return null
-            val superclass = if (superIndex == NO_INDEX) null else typeName(ctx, superIndex)
-            val sourceFile = if (sourceIndex == NO_INDEX) null else stringAt(ctx, sourceIndex)
-
-            var dataOff = classDataOff
-            var staticFields = 0
-            var instanceFields = 0
-            var directMethods = 0
-            var virtualMethods = 0
-            var countsRead = false
-
-            if (dataOff > 0) {
-                if (dataOff >= bytes.size) {
-                    ctx.notes.add("${ctx.dexName}: $javaName has class_data_off $dataOff outside the file")
-                    ctx.truncated = true
-                    dataOff = 0
-                } else {
-                    try {
-                        val cursor = ctx.cursor
-
-                        cursor.seek(dataOff)
-
-                        val parsedStatic = cursor.uleb128()
-                        val parsedInstance = cursor.uleb128()
-                        val parsedDirect = cursor.uleb128()
-                        val parsedVirtual = cursor.uleb128()
-
-                        val plausible = parsedStatic >= 0 && parsedInstance >= 0 && parsedDirect >= 0 && parsedVirtual >= 0 &&
-                            parsedStatic <= MAX_CLASS_DATA_ENTRIES && parsedInstance <= MAX_CLASS_DATA_ENTRIES &&
-                            parsedDirect <= MAX_CLASS_DATA_ENTRIES && parsedVirtual <= MAX_CLASS_DATA_ENTRIES
-
-                        if (plausible) {
-                            staticFields = parsedStatic
-                            instanceFields = parsedInstance
-                            directMethods = parsedDirect
-                            virtualMethods = parsedVirtual
-                            countsRead = true
-                        } else {
-                            ctx.notes.add("${ctx.dexName}: $javaName declares more members than a class can hold")
-                            ctx.truncated = true
-                            dataOff = 0
-                        }
-                    } catch (error: DexFormatException) {
-                        // One unreadable class_data_item costs this class its members; the class
-                        // itself is still listed, which is what makes a partial dump useful
-                        ctx.notes.add("${ctx.dexName}: $javaName has a malformed class_data_item (${error.message})")
-                        ctx.truncated = true
-                        dataOff = 0
-                    }
-                }
-            }
-
-            val methodCount = directMethods + virtualMethods
-            val fieldCount = staticFields + instanceFields
-
-            ctx.methodCount += methodCount
-            ctx.fieldCount += fieldCount
-
-            val info = DexClassInfo(
-                javaName = javaName,
-                dexName = ctx.dexName,
-                accessFlags = accessFlags,
-                superclass = superclass,
-                sourceFile = sourceFile,
-                methodCount = methodCount,
-                fieldCount = fieldCount,
-                classDataOff = dataOff,
-            )
-
-            if (countsRead && dataOff > 0) {
-                try {
-                    scanClassData(ctx, javaName, staticFields, instanceFields, directMethods, virtualMethods)
-                } catch (error: DexFormatException) {
-                    ctx.notes.add("${ctx.dexName}: $javaName has a malformed class_data_item (${error.message})")
-                    ctx.truncated = true
-                }
-            }
-
-            info
-        } catch (error: DexFormatException) {
-            ctx.notes.add("${ctx.dexName}: class #$index is malformed (${error.message})")
-            ctx.truncated = true
-            null
-        }
-    }
-
-    /**
-     * Walks the member lists of one class to reach the method bodies.
-     *
-     * The declared fields are walked only because the method lists come after them and the
-     * format is sequential - the fields themselves carry nothing this pass needs (they are read
-     * on demand by [parseClassMembers]).
-     */
-    private fun scanClassData(
-        ctx: Ctx,
-        caller: String,
-        staticFields: Int,
-        instanceFields: Int,
-        directMethods: Int,
-        virtualMethods: Int,
-    ) {
-        // The declared member counts are already added up by the caller: once a dex claims more
-        // methods or fields than a real one can hold, walking its class_data further would only
-        // spend time on a file that is not going to be understood anyway
-        if (ctx.methodCount > ctx.limits.maxMethods || ctx.fieldCount > ctx.limits.maxFields) {
-            ctx.truncated = true
-            return
-        }
-
-        val cursor = ctx.cursor
-
-        for (slot in 0 until (staticFields + instanceFields)) {
-            if ((slot and 0xFF) == 0) ensureNotCancelled(ctx.isCancelled)
-            cursor.uleb128() // field_idx_diff
-            cursor.uleb128() // access flags
-        }
-
-        if (!scanMethodBodies(ctx, cursor, caller, directMethods)) return
-
-        scanMethodBodies(ctx, cursor, caller, virtualMethods)
-    }
-
-    /**
-     * Reads one encoded_method list and scans the code of each method.
-     *
-     * @return false when the method budget ran out: the list stops mid-way and the caller has
-     *   to give up on the rest of the `class_data_item` (the cursor is inside a list it did not
-     *   finish, so reading the next list would read member metadata as an offset).
-     */
-    private fun scanMethodBodies(ctx: Ctx, cursor: DexReader, caller: String, count: Int): Boolean {
-        for (slot in 0 until count) {
-            if ((slot and 0x3F) == 0) ensureNotCancelled(ctx.isCancelled)
-            cursor.uleb128() // method_idx_diff: index of the declared method, not used here
-
-            cursor.uleb128() // access flags of the declaration
-
-            val codeOff = cursor.uleb128()
-
-            if (ctx.scannedMethods >= ctx.limits.maxMethods) {
-                ctx.truncated = true
-                return false
-            }
-
-            if (codeOff > 0) {
-                ctx.scannedMethods += 1
-                scanCode(ctx, codeOff, caller)
-            }
-        }
-
-        return true
-    }
-
-    /**
-     * Walks the instructions of one `code_item` and records every table index it references.
-     *
-     * Only the reference-carrying opcodes are looked at; the rest are stepped over by
-     * [INSN_WIDTHS]. Two things can go wrong and are handled: a switch / array payload sits in
-     * the middle of the instruction stream (its first unit is a data value that looks like an
-     * opcode, so it is skipped whole), and a `code_item` claiming more units than the file holds
-     * (checked before the loop, and the walk is capped by `maxInsnsPerMethod`).
-     */
-    private fun scanCode(ctx: Ctx, codeOff: Int, caller: String) {
-        val bytes = ctx.bytes
-
-        if (codeOff <= 0 || codeOff > bytes.size - 16) return
-
-        val insnsSize = readInt(bytes, codeOff + 12)
-
-        if (insnsSize <= 0) return
-
-        val insnsOff = codeOff + 16
-        val units = minOf(insnsSize, ctx.limits.maxInsnsPerMethod)
-
-        if (units <= 0) return
-        if (insnsOff.toLong() + units.toLong() * 2L > bytes.size.toLong()) return
-
-        var index = 0
-        var steps = 0
-        val maxSteps = units + 16
-
-        while (index < units && steps < maxSteps) {
-            if ((steps and 0x1FF) == 0) ensureNotCancelled(ctx.isCancelled)
-            steps += 1
-
-            val at = insnsOff + index * 2
-            val unit = readShort(bytes, at)
-            val opcode = unit and 0xFF
-
-            if (opcode == 0x00) {
-                val payload = payloadUnits(bytes, insnsOff, index, units)
-
-                index += if (payload > 0) payload else 1
-
-                continue
-            }
-
-            if (index + 1 < units) {
-                val reference = when {
-                    opcode in 0x6e..0x72 || opcode in 0x74..0x78 -> methodKey(ctx, readShort(bytes, at + 2))
-                    opcode in 0x52..0x6d -> fieldKey(ctx, readShort(bytes, at + 2))
-                    opcode == 0x1c || opcode == 0x1f || opcode == 0x20 || opcode == 0x22 ||
-                        opcode == 0x23 || opcode == 0x24 || opcode == 0x25 -> typeKey(ctx, readShort(bytes, at + 2))
-                    else -> null
-                }
-
-                if (reference != null) record(ctx, caller, reference)
-            }
-
-            val width = INSN_WIDTHS[opcode]
-
-            index += if (width > 0) width else 1
-        }
-    }
-
-    /**
-     * Length in units of the payload pseudo-instruction starting at [index], or 0 when the unit
-     * there is not a payload at all (plain `nop`) or the payload does not fit in [units].
-     */
-    private fun payloadUnits(bytes: ByteArray, insnsOff: Int, index: Int, units: Int): Int {
-        if (index + 3 >= units) return 0
-
-        return when (readShort(bytes, insnsOff + index * 2)) {
-            // packed-switch-payload: ident, size, first_key (2), targets (size * 2)
-            0x0100 -> {
-                val size = readShort(bytes, insnsOff + (index + 1) * 2)
-
-                if (size <= 0) 0 else 4 + size * 2
-            }
-
-            // sparse-switch-payload: ident, size, keys (size * 2), targets (size * 2)
-            0x0200 -> {
-                val size = readShort(bytes, insnsOff + (index + 1) * 2)
-
-                if (size <= 0) 0 else 2 + size * 4
-            }
-
-            // fill-array-data-payload: ident, element_width, size (4 bytes), then the data
-            0x0300 -> {
-                val elementWidth = readShort(bytes, insnsOff + (index + 1) * 2)
-                val size = readInt(bytes, insnsOff + (index + 2) * 2)
-
-                if (elementWidth <= 0 || size <= 0) {
-                    0
-                } else {
-                    val dataUnits = (elementWidth.toLong() * size.toLong() + 1L) / 2L
-
-                    if (dataUnits > units.toLong()) 0 else (4L + dataUnits).toInt()
-                }
-            }
-
-            else -> 0
-        }
-    }
-
-    /** Records that [caller] references [key], within the edge / key budget. */
-    private fun record(ctx: Ctx, caller: String, key: String) {
-        val existing = ctx.apiRefs[key]
-
-        if (existing != null) {
-            if (existing.size < MAX_CALLERS_PER_KEY && ctx.apiEdges < ctx.limits.maxApiEdges) {
-                if (existing.add(caller)) ctx.apiEdges += 1
-            }
-
-            return
-        }
-
-        if (ctx.apiRefs.size >= ctx.limits.maxApiKeys || ctx.apiEdges >= ctx.limits.maxApiEdges) {
-            ctx.truncated = true
-            return
-        }
-
-        val callers = LinkedHashSet<String>(2)
-
-        callers.add(caller)
-
-        ctx.apiRefs[key] = callers
-        ctx.apiEdges += 1
-    }
-
-    // ---------------------------------------------------------------------------------------
-    // members of one class, on demand
-    // ---------------------------------------------------------------------------------------
 
     /**
      * Reads the members of one class from its `class_data_item`.
@@ -587,287 +246,137 @@ object DexFileParser {
      * @throws DexFormatException when the offset or the class_data_item is not readable
      */
     fun parseClassMembers(bytes: ByteArray, classDataOff: Int, limits: DexLimits = DexLimits.Default): DexClassMembers {
-        val header = parseHeader(bytes)
+        val json = LogFoxNative.dexParseClassMembers(bytes, classDataOff, limits.toArray())
+            ?: throw DexFormatException("the native dex parser is not available")
 
-        if (classDataOff <= 0 || classDataOff >= bytes.size) {
-            throw DexFormatException("class_data_off $classDataOff is outside the file")
+        val root = decodeRoot(json, "dex class members")
+        val members = root.getAsJsonObject("members") ?: throw DexFormatException("unreadable dex class members result")
+
+        val methods = ArrayList<DexMethodInfo>()
+        val fields = ArrayList<DexFieldInfo>()
+
+        members.getAsJsonArray("methods")?.forEach { element ->
+            val item = element.asJsonObject
+
+            methods.add(
+                DexMethodInfo(
+                    name = item.stringOrNull("name").orEmpty(),
+                    owner = item.stringOrNull("owner").orEmpty(),
+                    signature = item.stringOrNull("signature").orEmpty(),
+                    accessFlags = item.intOrZero("accessFlags"),
+                    codeOff = item.intOrZero("codeOff"),
+                ),
+            )
         }
 
-        val ctx = Ctx(bytes, header, limits, "members")
-        val cursor = ctx.cursor
+        members.getAsJsonArray("fields")?.forEach { element ->
+            val item = element.asJsonObject
 
-        cursor.seek(classDataOff)
-
-        val staticFields = cursor.uleb128()
-        val instanceFields = cursor.uleb128()
-        val directMethods = cursor.uleb128()
-        val virtualMethods = cursor.uleb128()
-
-        if (staticFields > MAX_CLASS_DATA_ENTRIES || instanceFields > MAX_CLASS_DATA_ENTRIES ||
-            directMethods > MAX_CLASS_DATA_ENTRIES || virtualMethods > MAX_CLASS_DATA_ENTRIES
-        ) {
-            throw DexFormatException("class_data_item declares more members than a class can hold")
+            fields.add(
+                DexFieldInfo(
+                    name = item.stringOrNull("name").orEmpty(),
+                    owner = item.stringOrNull("owner").orEmpty(),
+                    type = item.stringOrNull("type").orEmpty(),
+                    accessFlags = item.intOrZero("accessFlags"),
+                ),
+            )
         }
 
-        val fields = ArrayList<DexFieldInfo>(minOf(staticFields + instanceFields, 64))
-        val methods = ArrayList<DexMethodInfo>(minOf(directMethods + virtualMethods, 64))
-
-        var truncated = false
-        var fieldIndex = 0
-
-        for (slot in 0 until staticFields) {
-            val diff = cursor.uleb128()
-            val access = cursor.uleb128()
-
-            fieldIndex += diff
-
-            val info = if (fields.size >= limits.maxMembersPerClass) {
-                truncated = true
-                null
-            } else {
-                fieldInfo(ctx, fieldIndex, access)
-            }
-
-            if (info != null) fields.add(info)
-        }
-
-        fieldIndex = 0
-
-        for (slot in 0 until instanceFields) {
-            val diff = cursor.uleb128()
-            val access = cursor.uleb128()
-
-            fieldIndex += diff
-
-            val info = if (fields.size >= limits.maxMembersPerClass) {
-                truncated = true
-                null
-            } else {
-                fieldInfo(ctx, fieldIndex, access)
-            }
-
-            if (info != null) fields.add(info)
-        }
-
-        var methodIndex = 0
-
-        for (slot in 0 until directMethods) {
-            val diff = cursor.uleb128()
-            val access = cursor.uleb128()
-            val codeOff = cursor.uleb128()
-
-            methodIndex += diff
-
-            val info = if (methods.size >= limits.maxMembersPerClass) {
-                truncated = true
-                null
-            } else {
-                methodInfo(ctx, methodIndex, access, codeOff)
-            }
-
-            if (info != null) methods.add(info)
-        }
-
-        methodIndex = 0
-
-        for (slot in 0 until virtualMethods) {
-            val diff = cursor.uleb128()
-            val access = cursor.uleb128()
-            val codeOff = cursor.uleb128()
-
-            methodIndex += diff
-
-            val info = if (methods.size >= limits.maxMembersPerClass) {
-                truncated = true
-                null
-            } else {
-                methodInfo(ctx, methodIndex, access, codeOff)
-            }
-
-            if (info != null) methods.add(info)
-        }
-
-        return DexClassMembers(methods = methods, fields = fields, truncated = truncated)
-    }
-
-    private fun fieldInfo(ctx: Ctx, fieldIndex: Int, accessFlags: Int): DexFieldInfo? {
-        if (fieldIndex < 0 || fieldIndex >= ctx.header.fieldIdsSize) return null
-
-        val off = ctx.header.fieldIdsOff + fieldIndex * 8
-        val owner = typeName(ctx, readShort(ctx.bytes, off)) ?: return null
-        val type = typeName(ctx, readShort(ctx.bytes, off + 2)) ?: return null
-        val name = stringAt(ctx, readInt(ctx.bytes, off + 4)) ?: return null
-
-        return DexFieldInfo(name = name, owner = owner, type = type, accessFlags = accessFlags)
-    }
-
-    private fun methodInfo(ctx: Ctx, methodIndex: Int, accessFlags: Int, codeOff: Int): DexMethodInfo? {
-        if (methodIndex < 0 || methodIndex >= ctx.header.methodIdsSize) return null
-
-        val off = ctx.header.methodIdsOff + methodIndex * 8
-        val owner = typeName(ctx, readShort(ctx.bytes, off)) ?: return null
-        val signature = protoSignature(ctx, readShort(ctx.bytes, off + 2)) ?: return null
-        val name = stringAt(ctx, readInt(ctx.bytes, off + 4)) ?: return null
-
-        return DexMethodInfo(
-            name = name,
-            owner = owner,
-            signature = signature,
-            accessFlags = accessFlags,
-            codeOff = codeOff,
+        return DexClassMembers(
+            methods = methods,
+            fields = fields,
+            truncated = members.boolOrFalse("truncated"),
         )
     }
 
-    /** `(int, java.lang.String) -> void` */
-    private fun protoSignature(ctx: Ctx, protoIndex: Int): String? {
-        if (protoIndex < 0 || protoIndex >= ctx.header.protoIdsSize) return null
+    /** Scans the string table of one dex for the fixed keyword needles (in Rust). */
+    fun scanStrings(
+        bytes: ByteArray,
+        needles: Array<String>,
+        maxStrings: Int = Int.MAX_VALUE,
+        limits: DexLimits = DexLimits.Default,
+    ): StringTableScan {
+        val json = LogFoxNative.dexScanStrings(bytes, needles, maxStrings, limits.toArray())
+            ?: throw DexFormatException("the native dex parser is not available")
 
-        val off = ctx.header.protoIdsOff + protoIndex * 12
-        val returnType = typeName(ctx, readInt(ctx.bytes, off + 4)) ?: return null
-        val parametersOff = readInt(ctx.bytes, off + 8)
+        val root = decodeRoot(json, "dex string scan")
 
-        val parameters = StringBuilder()
+        val hits = ArrayList<StringHit>()
+        root.getAsJsonArray("hits")?.forEach { element ->
+            val item = element.asJsonObject
 
-        if (parametersOff > 0 && parametersOff <= ctx.bytes.size - 4) {
-            val size = readInt(ctx.bytes, parametersOff)
-
-            if (size in 0..64 && parametersOff.toLong() + 4L + size.toLong() * 2L <= ctx.bytes.size.toLong()) {
-                for (index in 0 until size) {
-                    val typeIndex = readShort(ctx.bytes, parametersOff + 4 + index * 2)
-                    val name = typeName(ctx, typeIndex)
-
-                    if (parameters.isNotEmpty()) parameters.append(", ")
-
-                    parameters.append(name ?: "?")
-                }
-            }
+            hits.add(
+                StringHit(
+                    needle = item.stringOrNull("needle").orEmpty(),
+                    count = item.intOrZero("count"),
+                    example = item.stringOrNull("example").orEmpty(),
+                ),
+            )
         }
 
-        return "($parameters) -> $returnType"
+        return StringTableScan(decoded = root.intOrZero("decoded"), hits = hits)
     }
 
-    // ---------------------------------------------------------------------------------------
-    // tables
-    // ---------------------------------------------------------------------------------------
-
     /**
-     * Decodes the string with the given index of the `string_ids` table, or null when the entry
-     * cannot be read (the caller keeps going: one bad string is not a reason to drop a dex).
+     * Searches the string table of one dex by case-insensitive substring or regular expression
+     * (in Rust). [SearchTableScan.fallback] asks the caller to run the Kotlin matcher instead.
      */
-    private fun stringAt(ctx: Ctx, index: Int): String? {
-        if (index < 0 || index >= ctx.header.stringIdsSize) return null
-        if (index >= ctx.limits.maxStringsPerDex) return null
+    fun searchStrings(
+        bytes: ByteArray,
+        query: String,
+        regex: Boolean,
+        maxResults: Int,
+        maxLength: Int,
+        maxStrings: Int = Int.MAX_VALUE,
+        ignoreCase: Boolean = true,
+        limits: DexLimits = DexLimits.Default,
+    ): SearchTableScan {
+        val json = LogFoxNative.dexSearchStrings(
+            bytes,
+            query,
+            regex,
+            ignoreCase,
+            maxResults,
+            maxLength,
+            maxStrings,
+            limits.toArray(),
+        ) ?: throw DexFormatException("the native dex parser is not available")
 
-        val dataOff = try {
-            readInt(ctx.bytes, ctx.header.stringIdsOff + index * 4)
-        } catch (error: DexFormatException) {
-            return null
+        val root = try {
+            JsonParser.parseString(json).asJsonObject
+        } catch (error: RuntimeException) {
+            throw DexFormatException("unreadable dex string search result")
         }
 
-        if (dataOff <= 0 || dataOff >= ctx.bytes.size) return null
+        if (root.boolOrFalse("fallback")) return SearchTableScan(0, emptyList(), fallback = true)
 
-        return try {
-            val reader = ctx.stringCursor
-
-            reader.seek(dataOff)
-            reader.uleb128() // utf16 size: a hint only, the terminator is what ends the string
-            reader.mutf8String(ctx.limits.maxStringChars)
-        } catch (error: DexFormatException) {
-            null
-        }
-    }
-
-    /** `Ljava/lang/String;` -> `java.lang.String`, `[I` -> `int[]`. */
-    private fun typeName(ctx: Ctx, typeIndex: Int): String? {
-        if (typeIndex < 0 || typeIndex >= ctx.header.typeIdsSize) return null
-
-        ctx.typeCache[typeIndex]?.let { cached -> return cached }
-
-        val descriptor = stringAt(ctx, readInt(ctx.bytes, ctx.header.typeIdsOff + typeIndex * 4)) ?: return null
-        val name = javaName(descriptor)
-
-        if (ctx.typeCache.size < INDEX_CACHE_ENTRIES) ctx.typeCache[typeIndex] = name
-
-        return name
-    }
-
-    private fun typeKey(ctx: Ctx, typeIndex: Int): String? = typeName(ctx, typeIndex)
-
-    /** `"owner#name"` of a method reference. */
-    private fun methodKey(ctx: Ctx, methodIndex: Int): String? {
-        if (methodIndex < 0 || methodIndex >= ctx.header.methodIdsSize) return null
-
-        ctx.methodKeyCache[methodIndex]?.let { cached -> return cached }
-
-        val off = ctx.header.methodIdsOff + methodIndex * 8
-        val owner = typeName(ctx, readShort(ctx.bytes, off)) ?: return null
-        val name = stringAt(ctx, readInt(ctx.bytes, off + 4)) ?: return null
-        val key = "$owner#$name"
-
-        if (ctx.methodKeyCache.size < INDEX_CACHE_ENTRIES) ctx.methodKeyCache[methodIndex] = key
-
-        return key
-    }
-
-    /** `"owner#name"` of a field reference. */
-    private fun fieldKey(ctx: Ctx, fieldIndex: Int): String? {
-        if (fieldIndex < 0 || fieldIndex >= ctx.header.fieldIdsSize) return null
-
-        ctx.fieldKeyCache[fieldIndex]?.let { cached -> return cached }
-
-        val off = ctx.header.fieldIdsOff + fieldIndex * 8
-        val owner = typeName(ctx, readShort(ctx.bytes, off)) ?: return null
-        val name = stringAt(ctx, readInt(ctx.bytes, off + 4)) ?: return null
-        val key = "$owner#$name"
-
-        if (ctx.fieldKeyCache.size < INDEX_CACHE_ENTRIES) ctx.fieldKeyCache[fieldIndex] = key
-
-        return key
-    }
-
-    /** Turns a type descriptor into the name every other tool uses. */
-    private fun javaName(descriptor: String): String {
-        var dimensions = 0
-
-        while (dimensions < descriptor.length && descriptor[dimensions] == '[') dimensions += 1
-
-        val base = if (dimensions >= descriptor.length) {
-            descriptor
-        } else {
-            when (descriptor[dimensions]) {
-                'L' -> if (descriptor.endsWith(";") && descriptor.length > dimensions + 2) {
-                    descriptor.substring(dimensions + 1, descriptor.length - 1).replace('/', '.')
-                } else {
-                    descriptor.substring(dimensions)
-                }
-                'V' -> "void"
-                'Z' -> "boolean"
-                'B' -> "byte"
-                'S' -> "short"
-                'C' -> "char"
-                'I' -> "int"
-                'J' -> "long"
-                'F' -> "float"
-                'D' -> "double"
-                else -> descriptor.substring(dimensions)
-            }
+        if (!root.boolOrFalse("ok")) {
+            throw DexFormatException(root.stringOrNull("error") ?: "dex string search failed")
         }
 
-        if (dimensions == 0) return base
+        val matches = ArrayList<StringMatch>()
+        root.getAsJsonArray("matches")?.forEach { element ->
+            val item = element.asJsonObject
 
-        return base + "[]".repeat(minOf(dimensions, 8))
+            matches.add(
+                StringMatch(
+                    value = item.stringOrNull("value").orEmpty(),
+                    index = item.intOrZero("index"),
+                ),
+            )
+        }
+
+        return SearchTableScan(decoded = root.intOrZero("decoded"), matches = matches, fallback = false)
     }
 
     // ---------------------------------------------------------------------------------------
-    // string table
+    // string table fallback (regex patterns the Rust engine cannot express)
     // ---------------------------------------------------------------------------------------
 
     /**
-     * Walks the `string_ids` table of one dex, decoding one string at a time.
-     *
-     * The strings are never materialised as a list: a big dex holds a few hundred thousand of
-     * them, and holding them would be tens of MB for a search that usually stops at the first
-     * fifty hits.
+     * Walks the `string_ids` table of one dex, decoding one string at a time in Kotlin. Used
+     * only as the fallback for a regular expression the Rust engine rejected; the native scan
+     * handles the ordinary path.
      *
      * @param maxStrings how many strings of this dex may be decoded (a caller that already
      *   decoded some passes what is left of its budget)
@@ -882,14 +391,18 @@ object DexFileParser {
         visit: (index: Int, value: String) -> Boolean,
     ): Int {
         ensureNotCancelled(isCancelled)
+
         val header = parseHeader(bytes)
-        val ctx = Ctx(bytes, header, limits, "strings", isCancelled)
         val count = minOf(header.stringIdsSize, limits.maxStringsPerDex, maxStrings)
+
+        if (count <= 0) return 0
+
         var decoded = 0
 
         for (index in 0 until count) {
             if ((index and 0xFF) == 0) ensureNotCancelled(isCancelled)
-            val value = stringAt(ctx, index) ?: continue
+
+            val value = stringAt(bytes, header, limits, index) ?: continue
 
             decoded += 1
 
@@ -897,6 +410,29 @@ object DexFileParser {
         }
 
         return decoded
+    }
+
+    private fun stringAt(bytes: ByteArray, header: DexHeader, limits: DexLimits, index: Int): String? {
+        if (index < 0 || index >= header.stringIdsSize) return null
+        if (index >= limits.maxStringsPerDex) return null
+
+        val dataOff = try {
+            readInt(bytes, header.stringIdsOff + index * 4)
+        } catch (error: DexFormatException) {
+            return null
+        }
+
+        if (dataOff <= 0 || dataOff >= bytes.size) return null
+
+        return try {
+            val reader = DexReader(bytes)
+
+            reader.seek(dataOff)
+            reader.uleb128()
+            reader.mutf8String(limits.maxStringChars)
+        } catch (error: DexFormatException) {
+            null
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1228,6 +764,67 @@ object DexFileParser {
     }
 
     // ---------------------------------------------------------------------------------------
+    // native JSON mapping
+    // ---------------------------------------------------------------------------------------
+
+    private fun headerFromJson(header: JsonObject?): DexHeader {
+        if (header == null) throw DexFormatException("unreadable dex header in result")
+
+        return DexHeader(
+            magic = header.stringOrNull("magic").orEmpty(),
+            version = header.stringOrNull("version").orEmpty(),
+            checksum = header.intOrZero("checksum"),
+            fileSize = header.intOrZero("fileSize"),
+            headerSize = header.intOrZero("headerSize"),
+            mapOff = header.intOrZero("mapOff"),
+            stringIdsSize = header.intOrZero("stringIdsSize"),
+            stringIdsOff = header.intOrZero("stringIdsOff"),
+            typeIdsSize = header.intOrZero("typeIdsSize"),
+            typeIdsOff = header.intOrZero("typeIdsOff"),
+            protoIdsSize = header.intOrZero("protoIdsSize"),
+            protoIdsOff = header.intOrZero("protoIdsOff"),
+            fieldIdsSize = header.intOrZero("fieldIdsSize"),
+            fieldIdsOff = header.intOrZero("fieldIdsOff"),
+            methodIdsSize = header.intOrZero("methodIdsSize"),
+            methodIdsOff = header.intOrZero("methodIdsOff"),
+            classDefsSize = header.intOrZero("classDefsSize"),
+            classDefsOff = header.intOrZero("classDefsOff"),
+        )
+    }
+
+    private fun decodeRoot(json: String, what: String): JsonObject {
+        val root = try {
+            JsonParser.parseString(json).asJsonObject
+        } catch (error: RuntimeException) {
+            throw DexFormatException("unreadable $what result")
+        }
+
+        if (!root.boolOrFalse("ok")) {
+            throw DexFormatException(root.stringOrNull("error") ?: "$what failed")
+        }
+
+        return root
+    }
+
+    private fun JsonObject.stringOrNull(name: String): String? {
+        val value = get(name) ?: return null
+
+        return if (value.isJsonNull) null else value.asString
+    }
+
+    private fun JsonObject.intOrZero(name: String): Int {
+        val value = get(name) ?: return 0
+
+        return if (value.isJsonNull) 0 else value.asInt
+    }
+
+    private fun JsonObject.boolOrFalse(name: String): Boolean {
+        val value = get(name) ?: return false
+
+        return !value.isJsonNull && value.asBoolean
+    }
+
+    // ---------------------------------------------------------------------------------------
     // raw reads
     // ---------------------------------------------------------------------------------------
 
@@ -1260,37 +857,6 @@ object DexFileParser {
         if (off < 0 || end > bytesSize.toLong()) {
             throw DexFormatException("$name ($size x $itemSize at $off) does not fit in $bytesSize bytes")
         }
-    }
-
-    /**
-     * Per-dex working state.
-     *
-     * Two cursors on purpose: [cursor] walks structures (`class_data_item`, whose position has
-     * to survive while method metadata is resolved) and [stringCursor] seeks around the
-     * `string_data_item`s - sharing one would have every string read reset the position of the
-     * structural walk.
-     */
-    private class Ctx(
-        val bytes: ByteArray,
-        val header: DexHeader,
-        val limits: DexLimits,
-        val dexName: String,
-        val isCancelled: () -> Boolean = { false },
-    ) {
-        val cursor = DexReader(bytes)
-        val stringCursor = DexReader(bytes)
-
-        val apiRefs = HashMap<String, MutableSet<String>>()
-        val notes = BoundedNotes()
-        val typeCache = HashMap<Int, String>(256)
-        val methodKeyCache = HashMap<Int, String>(256)
-        val fieldKeyCache = HashMap<Int, String>(256)
-
-        var apiEdges = 0
-        var methodCount = 0
-        var fieldCount = 0
-        var scannedMethods = 0
-        var truncated = false
     }
 }
 

@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.api.diagnosis
 
+import java.util.Locale
+
 /**
  * 崩溃诊断知识库（由 CrashLens 1.5.8 的 `CnDictionary` 逐条移植）。
  *
@@ -647,7 +649,7 @@ object CrashKnowledgeBase {
 
         methodMeanings[method]?.let { return it }
 
-        val lower = method.lowercase()
+        val lower = method.lowercase(Locale.ROOT)
         return when {
             lower.startsWith("get") -> "读取属性 " + method.substring(3)
             lower.startsWith("set") -> "设置属性 " + method.substring(3)
@@ -666,7 +668,7 @@ object CrashKnowledgeBase {
     fun anrReason(reason: String?): String {
         if (reason == null) return ""
 
-        val lower = reason.lowercase()
+        val lower = reason.lowercase(Locale.ROOT)
         return when {
             lower.contains("input dispatching timed out") -> "输入事件分发超时：主线程 5 秒内没处理完点击/触摸事件"
             lower.contains("broadcast of intent") -> "广播接收超时：广播在限定时间内没有执行完"

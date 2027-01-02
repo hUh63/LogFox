@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.feature.notes.ui.notes
 
+import java.util.Locale
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.f0x1d.logfox.feature.notes.domain.DeleteNoteByIdUseCase
@@ -67,7 +68,7 @@ internal class NotesViewModel @Inject constructor(
         val sorted = when (order) {
             NotesSort.UPDATED -> notes.sortedByDescending { it.updatedAt }
             NotesSort.CREATED -> notes.sortedByDescending { it.createdAt }
-            NotesSort.TITLE -> notes.sortedBy { it.title.lowercase() }
+            NotesSort.TITLE -> notes.sortedBy { it.title.lowercase(Locale.ROOT) }
         }
 
         sorted.map { note -> NoteRow(note, formatRelativeTime(note.updatedAt, now)) }

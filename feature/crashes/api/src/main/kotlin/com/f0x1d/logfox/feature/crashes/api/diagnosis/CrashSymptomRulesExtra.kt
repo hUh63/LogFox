@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.api.diagnosis
 
+import java.util.Locale
+
 /**
  * 补充症状规则库（在 [CrashSymptomRules] 的 19 条核心规则之后执行）。
  *
@@ -21,10 +23,10 @@ object CrashSymptomRulesExtra {
     fun match(event: ParsedCrashEvent): CrashSymptom? {
         if (event.kind == CrashKind.NATIVE || event.kind == CrashKind.ANR) return null
 
-        val head = event.headline.lowercase()
-        val msg = event.message.lowercase()
-        val causes = event.causes.joinToString("\n").lowercase()
-        val frames = event.frames.joinToString("\n").lowercase()
+        val head = event.headline.lowercase(Locale.ROOT)
+        val msg = event.message.lowercase(Locale.ROOT)
+        val causes = event.causes.joinToString("\n").lowercase(Locale.ROOT)
+        val frames = event.frames.joinToString("\n").lowercase(Locale.ROOT)
         // The four parts are already lower-cased: concatenating them in one builder avoids four
         // intermediate strings (up to ~15 KB of frames each) and a second pass of `lowercase()`
         // over the whole ~15 KB text that could not change anything.

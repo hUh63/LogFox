@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.api.diagnosis
 
+import java.util.Locale
+
 /**
  * 一条「症状」级别诊断的结论。
  *
@@ -65,8 +67,8 @@ object CrashSymptomRules {
 
         val headline = event.headline
         val message = event.message
-        val lowerHeadline = headline.lowercase()
-        val lowerMessage = message.lowercase()
+        val lowerHeadline = headline.lowercase(Locale.ROOT)
+        val lowerMessage = message.lowercase(Locale.ROOT)
         val causeText = event.rootCause.ifEmpty { event.causes.lastOrNull().orEmpty() }
         val allText = buildString {
             append(headline).append('\n').append(message)
@@ -74,7 +76,7 @@ object CrashSymptomRules {
             for (cause in event.causes) append('\n').append(cause)
             for (frame in event.frames) append('\n').append(frame)
         }
-        val lowerAll = allText.lowercase()
+        val lowerAll = allText.lowercase(Locale.ROOT)
         val topFrame = relevantFrame(event)
 
         // ── 0. 堆内存耗尽（OutOfMemoryError） ──────────────────────────────────

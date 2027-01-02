@@ -132,19 +132,10 @@ class DexStringsTool(
         val apkFile = withContext(Dispatchers.IO) { analyzer.apkFile(context, packageName) }
             ?: return ToolResult.Error("Package '$packageName' is not installed", badRequest = true)
 
-        val matcher = compiled
-        val needle = contains.orEmpty()
-
-        // One predicate for both modes: the nullable matcher is copied into a local of the
-        // lambda so the null check is a plain if instead of a smart cast on a captured value
-        val accept: (String) -> Boolean = { value ->
-            val compiledRegex = matcher
-
-            if (compiledRegex != null) {
-                compiledRegex.containsMatchIn(value)
-            } else {
-                value.contains(needle, ignoreCase = true)
-            }
+        // Only used when the native regex engine cannot evaluate the pattern: the normal path
+        // searches and matches inside the Rust parser
+        val fallback: ((String) -> Boolean)? = compiled?.let { matcher ->
+            { value -> matcher.containsMatchIn(value) }
         }
 
         val result = withContext(Dispatchers.IO) {
@@ -152,7 +143,9 @@ class DexStringsTool(
                 apkFile = apkFile,
                 limit = limit,
                 maxLength = maxLength,
-                accept = accept,
+                contains = if (regex == null) contains.orEmpty() else null,
+                regex = regex,
+                regexFallback = fallback,
             )
         }
 

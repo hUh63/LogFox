@@ -42,6 +42,28 @@ data class DexLimits(
     val maxMembersPerClass: Int = 4_000,
 ) {
 
+    /**
+     * Fixed-order int array handed to the Rust parser (`dex::Limits::from_array`).
+     *
+     * Keeping one shared order in one place means a new cap cannot be added to the Kotlin model
+     * and silently forgotten on the native side.
+     */
+    fun toArray(): IntArray = intArrayOf(
+        maxDexFiles,
+        maxBytesPerDex,
+        maxTotalBytes,
+        maxStringsPerDex,
+        maxStringsDecoded,
+        maxStringChars,
+        maxClasses,
+        maxMethods,
+        maxFields,
+        maxInsnsPerMethod,
+        maxApiKeys,
+        maxApiEdges,
+        maxMembersPerClass,
+    )
+
     companion object {
         val Default: DexLimits = DexLimits()
     }

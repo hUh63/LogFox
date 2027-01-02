@@ -84,7 +84,7 @@ object VirtualDisplayScript {
         // trimmed the inner spacing of a `text` step.
         val trimmed = line.trim()
         val splitIndex = trimmed.indexOfFirst { character -> character.isWhitespace() }
-        val keyword = (if (splitIndex < 0) trimmed else trimmed.substring(0, splitIndex)).lowercase()
+        val keyword = (if (splitIndex < 0) trimmed else trimmed.substring(0, splitIndex)).lowercase(Locale.ROOT)
         val rest = if (splitIndex < 0) "" else trimmed.substring(splitIndex).trimStart()
 
         return runCatching {

@@ -219,6 +219,100 @@ object LogFoxNative {
         return if (handle == 0L) null else PcapSession(handle)
     }
 
+    // ---- dex parsing (dex module of the native crate) -----------------------------------------
+
+    private external fun nativeDexParse(
+        bytes: ByteArray,
+        dexName: String,
+        limits: IntArray,
+        verifyChecksum: Boolean,
+    ): String?
+
+    private external fun nativeDexParseClassMembers(
+        bytes: ByteArray,
+        classDataOff: Int,
+        limits: IntArray,
+    ): String?
+
+    private external fun nativeDexScanStrings(
+        bytes: ByteArray,
+        needles: Array<String>,
+        maxStrings: Int,
+        limits: IntArray,
+    ): String?
+
+    private external fun nativeDexSearchStrings(
+        bytes: ByteArray,
+        query: String,
+        regex: Boolean,
+        ignoreCase: Boolean,
+        maxResults: Int,
+        maxLength: Int,
+        maxStrings: Int,
+        limits: IntArray,
+    ): String?
+
+    /**
+     * Parses one dex entry in Rust: header, class definitions, method bodies and the API
+     * reference index. Returns the JSON result, or null when the native library is missing or
+     * the call failed.
+     */
+    fun dexParse(bytes: ByteArray, dexName: String, limits: IntArray, verifyChecksum: Boolean): String? {
+        if (!available) return null
+
+        return try {
+            nativeDexParse(bytes, dexName, limits, verifyChecksum)
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
+    /** Reads the members of one class (`class_data_item`) in Rust. JSON result, or null. */
+    fun dexParseClassMembers(bytes: ByteArray, classDataOff: Int, limits: IntArray): String? {
+        if (!available) return null
+
+        return try {
+            nativeDexParseClassMembers(bytes, classDataOff, limits)
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
+    /** Scans the string table of one dex for fixed keyword needles. JSON result, or null. */
+    fun dexScanStrings(bytes: ByteArray, needles: Array<String>, maxStrings: Int, limits: IntArray): String? {
+        if (!available) return null
+
+        return try {
+            nativeDexScanStrings(bytes, needles, maxStrings, limits)
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Searches the string table of one dex by literal substring or regular expression. JSON
+     * result (with `"fallback":true` when the Rust regex engine cannot handle the pattern), or
+     * null when the native library is missing.
+     */
+    fun dexSearchStrings(
+        bytes: ByteArray,
+        query: String,
+        regex: Boolean,
+        ignoreCase: Boolean,
+        maxResults: Int,
+        maxLength: Int,
+        maxStrings: Int,
+        limits: IntArray,
+    ): String? {
+        if (!available) return null
+
+        return try {
+            nativeDexSearchStrings(bytes, query, regex, ignoreCase, maxResults, maxLength, maxStrings, limits)
+        } catch (error: Throwable) {
+            null
+        }
+    }
+
     // ---- raw JNI ---------------------------------------------------------------------------
 
     /** Compiles [pattern]; 0 means "this engine cannot handle that pattern". */

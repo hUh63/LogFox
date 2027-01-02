@@ -377,7 +377,7 @@ class DnsEventsTool(
     }
 
     private fun describe(matched: Int, buffered: Int, selected: List<DnsEvent>): String {
-        val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+        val timeFormat = TIME_FORMAT.get()!!
 
         return buildString {
             append("DNS events: ").append(matched).append(" matched, ")
@@ -484,6 +484,11 @@ class DnsEventsTool(
     }
 
     private companion object {
+        /** Thread-local: SimpleDateFormat is expensive to build and not thread-safe. */
+        val TIME_FORMAT: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+            SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+        }
+
         const val DEFAULT_LIMIT = 100
         const val MAX_LIMIT = 1000
         const val MAX_APPS_PER_DOMAIN = 3

@@ -583,8 +583,9 @@ class DexBrowserActivity : AppCompatActivity() {
                         apkFile = File(loaded.apkPath),
                         limit = STRING_ROWS,
                         maxLength = STRING_ROW_LENGTH,
+                        contains = needle,
                         isCancelled = { !searchContext.isActive || Thread.currentThread().isInterrupted },
-                    ) { value -> value.contains(needle, ignoreCase = true) }
+                    )
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation

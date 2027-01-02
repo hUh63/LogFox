@@ -652,7 +652,7 @@ pub struct PcapResult {
 
 // ---- JSON --------------------------------------------------------------------------------
 
-fn json_string(out: &mut String, text: &str) {
+pub(crate) fn json_string(out: &mut String, text: &str) {
     out.push('"');
 
     for character in text.chars() {

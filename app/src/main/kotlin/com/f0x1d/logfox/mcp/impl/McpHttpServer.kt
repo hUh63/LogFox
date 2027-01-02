@@ -2299,6 +2299,18 @@ internal class McpHttpServer(
      * Cached for the same short window as the notes resource: a polling client used to cause
      * one privileged `cat` per read whenever no host was running.
      */
+    /**
+     * Like [runCatching] for a suspension point: a cancelled request (client gone, server
+     * stopping) must not be answered from the fallback path as if the probe had failed.
+     */
+    private suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (throwable: Throwable) {
+        Result.failure(throwable)
+    }
+
     private suspend fun virtualDisplayJson(): JsonObject {
         val now = SystemClock.elapsedRealtime()
         val logRecording = virtualDisplayLogRecorder.state.value == VirtualDisplayLogRecordingState.RECORDING
@@ -2314,16 +2326,16 @@ internal class McpHttpServer(
             if (now - at < RESOURCE_CACHE_MS && cachedRecording == logRecording) return value
         }
 
-        val displayId = runCatching { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
+        val displayId = runCatchingCancellable { virtualDisplayUseCase.runningDisplayId() }.getOrNull()
 
         // Real state: the process-local flag is false after a restart while the window is still
         // on the display, and true for a window that was killed from outside. Nothing running
         // means nothing to show.
         val windowVisible = displayId != null &&
-            runCatching { virtualDisplayUseCase.logWindowOnDisplay() }.getOrDefault(false)
+            runCatchingCancellable { virtualDisplayUseCase.logWindowOnDisplay() }.getOrDefault(false)
 
         val size = if (displayId != null) {
-            runCatching { virtualDisplayUseCase.runningDisplaySize() }.getOrNull()
+            runCatchingCancellable { virtualDisplayUseCase.runningDisplaySize() }.getOrNull()
         } else {
             null
         }
@@ -4740,7 +4752,8 @@ internal class McpHttpServer(
      * answers from a fixed set of IO threads, so one buffer each is enough.
      */
     private fun beginGzip(): ByteArrayOutputStream {
-        val sink = gzipBuffer.get()
+        // withInitial always supplies an instance; the explicit !! silences the Java platform type
+        val sink = gzipBuffer.get()!!
 
         sink.reset()
 

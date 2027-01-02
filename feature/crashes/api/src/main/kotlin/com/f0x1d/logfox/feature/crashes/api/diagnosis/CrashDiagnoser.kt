@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.feature.crashes.api.diagnosis
 
+import java.util.Locale
+
 /**
  * 结构化诊断器（移植自 CrashLens 1.5.8 的 `Diagnoser`，并扩展了症状规则引擎）。
  *
@@ -39,7 +41,7 @@ object CrashDiagnoser {
 
     private fun diagnoseInner(event: ParsedCrashEvent): CrashDiagnosis {
         val headline = event.headline
-        val lowerHeadline = headline.lowercase()
+        val lowerHeadline = headline.lowercase(Locale.ROOT)
         val topFrame = CrashTranslator.topUserFrame(event)
         // The top frame's translation (module + semantics, several regexes and a lower-case per
         // frame) was rebuilt three times per diagnosis: once here for the module guess, once
