@@ -458,6 +458,10 @@ class MainActivity :
         }
 
         if (!gesturesAvailable && contrastedNavBarAvailable) {
+            // Deprecated since API 35 (edge-to-edge is enforced there), but on three-button
+            // navigation devices this is the only way to tint the bar; the branch already
+            // only runs when gestures are unavailable.
+            @Suppress("DEPRECATION")
             window.navigationBarColor = when {
                 barShown && !isHorizontalOrientation -> Color.TRANSPARENT
 

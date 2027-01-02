@@ -29,6 +29,7 @@ dependencies {
     implementation(projects.feature.navigation.api)
     implementation(projects.feature.preferences.api)
     implementation(projects.feature.datetime.api)
+    implementation(projects.core.ui.base)
     implementation(projects.core.ui.icons)
     implementation(projects.core.nativelib)
 

@@ -548,7 +548,7 @@ internal class LogsViewStateMapper @Inject constructor(
             // walking every kept row on every tick (tens of thousands of block lookups at 3 Hz)
             // just to recount what was already known is pure waste.
             if (sameFlags) {
-                var carried = base?.selectedCount ?: 0
+                var carried = base.selectedCount
 
                 val evicted = minOf(evictedRows, rows.size)
                 for (index in 0 until evicted) {

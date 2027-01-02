@@ -269,8 +269,8 @@ class AdbStartupCheck @Inject constructor(
     private fun isNetworkAvailable(): Boolean {
         return try {
             val manager = context.getSystemService(ConnectivityManager::class.java)
-            val network = manager?.activeNetwork
-            val capabilities = network?.let { manager?.getNetworkCapabilities(it) }
+            val network = manager.activeNetwork
+            val capabilities = network?.let { manager.getNetworkCapabilities(it) }
 
             // Same tolerant reading as the ADB terminal itself: an unreadable state must not
             // block a link the user configured on purpose (ACCESS_NETWORK_STATE is not declared)
@@ -391,7 +391,7 @@ class AdbStartupCheck @Inject constructor(
     ): AdbDiscoveredDevice? = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
         suspendCancellableCoroutine<AdbDiscoveredDevice?> { continuation ->
             try {
-                manager.resolveService(
+                manager.resolveServiceCompat(
                     serviceInfo,
                     object : NsdManager.ResolveListener {
                         override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {

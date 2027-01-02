@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+
 package com.f0x1d.logfox.feature.logging.impl.data
 
 import com.f0x1d.logfox.core.di.IODispatcher

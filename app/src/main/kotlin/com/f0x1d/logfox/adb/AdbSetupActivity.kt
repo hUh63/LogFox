@@ -1287,7 +1287,7 @@ class AdbSetupActivity : AppCompatActivity() {
                 // resolveService handles one query at a time on older releases: a failure here
                 // simply means the next advertised device gets resolved instead
                 runCatching {
-                    manager.resolveService(
+                    manager.resolveServiceCompat(
                         serviceInfo,
                         object : NsdManager.ResolveListener {
                             override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit

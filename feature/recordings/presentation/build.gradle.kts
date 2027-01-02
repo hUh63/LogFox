@@ -12,6 +12,7 @@ dependencies {
     implementation(projects.feature.database.api)
     implementation(projects.feature.preferences.api)
     implementation(projects.core.tea.android)
+    implementation(projects.core.ui.base)
     implementation(projects.core.ui.compose.fragment)
     implementation(projects.core.ui.icons)
     implementation(projects.core.ui.dialog)

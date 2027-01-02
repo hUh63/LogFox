@@ -211,6 +211,11 @@ class DnsRelay(
     private fun refreshUpstreams() {
         val manager = connectivityManager ?: return
 
+        // `allNetworks` is deprecated since API 31 in favour of a permanent NetworkCallback,
+        // but this is a point-in-time refresh of the relay's upstream set, not an observation
+        // task: a persistent callback would keep a receiver alive for the relay's whole life
+        // to save one enumeration per refresh tick.
+        @Suppress("DEPRECATION")
         val discovered = runCatching {
             manager.allNetworks
                 .asSequence()

@@ -40,6 +40,10 @@ fun TopSearchBar(
             label = "Search bar horizontal padding",
         )
 
+        // The `inputField` overload exists, but in material3 1.4 its InputField only takes
+        // the new `TextFieldState` text API: migrating means changing every caller from
+        // `query/onQueryChange` strings to a TextFieldState, for zero visible difference.
+        @Suppress("DEPRECATION")
         SearchBar(
             modifier = Modifier
                 .fillMaxWidth()

@@ -10,7 +10,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.CompoundButton
 import android.widget.EditText
-import androidx.core.os.bundleOf
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
@@ -135,7 +134,9 @@ fun Context.showCallbackDialog(
 
     runCatching {
         CallbackDialogFragment()
-            .apply { arguments = bundleOf(CallbackDialogFragment.KEY_TAG to tag) }
+            // core:ui:base cannot be imported here (it depends on the theme, which depends on
+            // this module), so the single-string bundle is built inline
+            .apply { arguments = Bundle(1).apply { putString(CallbackDialogFragment.KEY_TAG, tag) } }
             .show(activity.supportFragmentManager, tag)
     }.onFailure { error ->
         host.remove(tag)

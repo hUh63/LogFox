@@ -25,6 +25,10 @@ abstract class ScreenshotTest {
 
     @JvmField
     @Rule
+    // The v2 `createComposeRule` switches to StandardTestDispatcher, which changes the
+    // implicit synchronisation every subclass screenshot test relies on; migrating is a
+    // per-test audit, not a drop-in, so the stable rule stays until that work is scheduled.
+    @Suppress("DEPRECATION")
     val composeRule = createComposeRule()
 
     @JvmField

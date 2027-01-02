@@ -55,8 +55,8 @@ internal class NoteEditFragment : Fragment(R.layout.fragment_note_edit) {
         prefilled = hasSavedDraft
 
         if (hasSavedDraft) {
-            binding.titleInput.setText(savedInstanceState?.getString(STATE_KEY_TITLE).orEmpty())
-            binding.bodyInput.setText(savedInstanceState?.getString(STATE_KEY_BODY).orEmpty())
+            binding.titleInput.setText(savedInstanceState.getString(STATE_KEY_TITLE).orEmpty())
+            binding.bodyInput.setText(savedInstanceState.getString(STATE_KEY_BODY).orEmpty())
         }
 
         val editWatcher = object : TextWatcher {

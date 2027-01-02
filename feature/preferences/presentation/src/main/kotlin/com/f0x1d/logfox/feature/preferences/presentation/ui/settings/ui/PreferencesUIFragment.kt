@@ -282,7 +282,7 @@ internal class PreferencesUIFragment :
         findPreference<Preference>("pref_night_theme")?.summary =
             filledThemeSettings.getOrNull(state.nightTheme) ?: getString(Strings.follow_system)
         findPreference<Preference>("pref_orientation_mode")?.apply {
-            val managedBySystem = context?.isOrientationManagedBySystem == true
+            val managedBySystem = context.isOrientationManagedBySystem == true
             isEnabled = !managedBySystem
             summary = if (managedBySystem) {
                 getString(Strings.orientation_system_managed_hint)

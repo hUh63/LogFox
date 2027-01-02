@@ -23,6 +23,10 @@ fun Window.enableEdgeToEdge(isContrastEnforced: Boolean = true) {
         isAppearanceLightNavigationBars = isLightTheme
     }
 
+    // Deprecated since API 35 (edge-to-edge is enforced there), but the same reasoning as in
+    // MainActivity: three-button navigation devices get their bar tinted from here, and the
+    // branch only runs before the enforcement kicks in.
+    @Suppress("DEPRECATION")
     navigationBarColor = when {
         !contrastedNavBarAvailable -> context.getColor(
             R.color.transparent_black,

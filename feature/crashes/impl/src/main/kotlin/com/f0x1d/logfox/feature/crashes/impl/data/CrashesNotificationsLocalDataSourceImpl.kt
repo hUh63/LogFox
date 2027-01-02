@@ -6,7 +6,7 @@ import android.content.Intent
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.os.bundleOf
+import com.f0x1d.logfox.core.ui.base.ext.bundleOf
 import androidx.navigation.NavDeepLinkBuilder
 import com.f0x1d.logfox.core.context.COPY_CRASH_INTENT_ID
 import com.f0x1d.logfox.core.context.doIfNotificationsAllowed

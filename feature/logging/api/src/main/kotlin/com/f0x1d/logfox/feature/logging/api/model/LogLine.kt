@@ -36,8 +36,14 @@ data class LogLine(
      */
     fun formatOriginal(
         values: ShowLogValues,
-        formatDate: (Long) -> String = { Date(it).toLocaleString() },
-        formatTime: (Long) -> String = { Date(it).toLocaleString() },
+        // `Date.toLocaleString()` is deprecated; this is the exact same call it forwards to
+        // (`DateFormat.getDateTimeInstance(DEFAULT, DEFAULT)` with the default locale)
+        formatDate: (Long) -> String = {
+            java.text.DateFormat.getDateTimeInstance().format(Date(it))
+        },
+        formatTime: (Long) -> String = {
+            java.text.DateFormat.getDateTimeInstance().format(Date(it))
+        },
         includeLevel: Boolean = false,
     ): String = values.run {
         buildString {

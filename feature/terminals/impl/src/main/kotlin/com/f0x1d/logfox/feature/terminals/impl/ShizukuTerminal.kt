@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import androidx.core.content.pm.PackageInfoCompat
 import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
@@ -157,7 +158,9 @@ internal class ShizukuTerminal @Inject constructor(
             .debuggable(BuildConfig.DEBUG)
             .version(
                 context.run {
-                    packageManager.getPackageInfo(packageName, 0).versionCode
+                    // `versionCode` is deprecated since API 28: the compat helper reads
+                    // `longVersionCode` there and falls back on older devices
+                    PackageInfoCompat.getLongVersionCode(packageManager.getPackageInfo(packageName, 0)).toInt()
                 },
             )
             .tag(context.getString(Strings.app_name))

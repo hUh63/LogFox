@@ -118,7 +118,7 @@ internal class DmesgRepositoryImpl @Inject constructor(
         when {
             permissionError != null -> throw DmesgUnavailableException(
                 if (rootAttempted) DmesgUnavailableReason.PERMISSION else DmesgUnavailableReason.SHELL_RESTRICTED,
-                permissionError?.takeIf { it.isNotEmpty() },
+                permissionError.takeIf { it.isNotEmpty() },
             )
 
             empty -> throw DmesgUnavailableException(DmesgUnavailableReason.EMPTY)
