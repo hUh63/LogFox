@@ -3,7 +3,6 @@ package com.f0x1d.logfox.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.f0x1d.logfox.core.compat.startForegroundServiceAvailable
 import com.f0x1d.logfox.core.context.hasPermissionToReadLogs
 import com.f0x1d.logfox.core.context.toast
 import com.f0x1d.logfox.feature.logging.presentation.service.LoggingService
@@ -29,13 +28,7 @@ class BootReceiver : BroadcastReceiver() {
             }
 
             if (context.hasPermissionToReadLogs) {
-                Intent(context, LoggingService::class.java).let {
-                    if (startForegroundServiceAvailable) {
-                        context.startForegroundService(it)
-                    } else {
-                        context.startService(it)
-                    }
-                }
+                Intent(context, LoggingService::class.java).let(context::startForegroundService)
             }
         }
     }

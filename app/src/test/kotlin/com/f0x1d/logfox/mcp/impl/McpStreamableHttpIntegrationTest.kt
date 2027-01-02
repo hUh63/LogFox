@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -468,6 +469,128 @@ class McpStreamableHttpIntegrationTest {
             TimeUnit.MILLISECONDS.sleep(1)
         } finally {
             extraSockets.forEach { runCatching { it.close() } }
+            server.stop()
+        }
+    }
+
+    @Test(timeout = 60_000L)
+    fun `legacy sse endpoints are gone and mcp enforces strict envelope and session rules`() {
+        val port = ServerSocket(0).use { it.localPort }
+        val server = startServer(port)
+        try {
+            // Legacy HTTP+SSE transport endpoints no longer exist on any method.
+            for (legacy in listOf("/sse", "/mcp/sse")) {
+                assertEquals(404, rawRequest(port, "GET", legacy).statusCode)
+            }
+            for (legacy in listOf("/messages?sessionId=x", "/mcp/messages?sessionId=x")) {
+                assertEquals(404, rawRequest(port, "POST", legacy, "{}").statusCode)
+            }
+
+            // Valid JSON that is not an object is -32600 Invalid Request, not -32700 Parse error.
+            val scalarReply = postRpc(port, "\"hello\"")
+            assertEquals(400, scalarReply.statusCode)
+            assertEquals(-32600, scalarReply.json.getAsJsonObject("error").get("code").asInt)
+
+            // Initialize session A and session B.
+            val initA = postRpc(port, """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}""")
+            assertEquals(200, initA.statusCode)
+            assertEquals("2025-06-18", initA.json.getAsJsonObject("result").get("protocolVersion").asString)
+            val sessionA = initA.headers["mcp-session-id"]!!
+            assertNotNull(sessionA)
+
+            // Re-initializing with someone else's session header must NOT kill that session.
+            val initB = postRpc(
+                port,
+                """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}""",
+                sessionId = sessionA,
+            )
+            assertEquals(200, initB.statusCode)
+            val sessionB = initB.headers["mcp-session-id"]!!
+            assertNotEquals(sessionA, sessionB)
+
+            val pingA = postRpc(port, """{"jsonrpc":"2.0","id":2,"method":"ping"}""", sessionId = sessionA)
+            assertEquals(200, pingA.statusCode)
+            assertNull(pingA.json.get("error"))
+
+            // Explicit id:null on a request is -32600 (and answered), not a notification.
+            val nullIdReply = postRpc(
+                port,
+                """{"jsonrpc":"2.0","id":null,"method":"ping"}""",
+                sessionId = sessionA,
+            )
+            assertEquals(200, nullIdReply.statusCode)
+            assertEquals(-32600, nullIdReply.json.getAsJsonObject("error").get("code").asInt)
+
+            // Missing jsonrpc field is -32600 (legacy leniency removed).
+            val noVersion = postRpc(port, """{"id":3,"method":"ping"}""", sessionId = sessionA)
+            assertEquals(-32600, noVersion.json.getAsJsonObject("error").get("code").asInt)
+
+            // A real notification (no id) gets HTTP 202 with empty body.
+            val notification = postRpc(
+                port,
+                """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
+                sessionId = sessionA,
+            )
+            assertEquals(202, notification.statusCode)
+            assertEquals(0, notification.body.size)
+
+            // Session protocol header mismatch (or stateless 2026-07-28 header on 2025-06-18 session) -> 400.
+            val mismatch = postRpc(
+                port,
+                """{"jsonrpc":"2.0","id":4,"method":"ping"}""",
+                sessionId = sessionA,
+            )
+            assertEquals(200, mismatch.statusCode)
+            val mismatchHeaders = mapOf(
+                "Content-Type" to "application/json",
+                "Accept" to "application/json",
+                "Mcp-Session-Id" to sessionA,
+                "Mcp-Protocol-Version" to "2026-07-28",
+            )
+            assertEquals(
+                400,
+                rawRequest(
+                    port,
+                    "POST",
+                    "/mcp",
+                    """{"jsonrpc":"2.0","id":5,"method":"ping"}""",
+                    mismatchHeaders,
+                ).statusCode,
+            )
+            // Legacy protocol header 2024-11-05 is no longer silently accepted on a session.
+            assertEquals(
+                400,
+                rawRequest(
+                    port,
+                    "POST",
+                    "/mcp",
+                    """{"jsonrpc":"2.0","id":6,"method":"ping"}""",
+                    mismatchHeaders + ("Mcp-Protocol-Version" to "2024-11-05"),
+                ).statusCode,
+            )
+
+            // Long JSON-RPC ids (> 64 chars) are still cancellable / deduplicated: normal response works.
+            val longId = "x".repeat(300)
+            val longIdReply = postRpc(
+                port,
+                """{"jsonrpc":"2.0","id":"$longId","method":"ping"}""",
+                sessionId = sessionA,
+            )
+            assertEquals(longId, longIdReply.json.get("id").asString)
+            assertNull(longIdReply.json.get("error"))
+
+            // DELETE status codes: missing header 400, unknown 404, known 204, repeat 404.
+            assertEquals(400, rawRequest(port, "DELETE", "/mcp").statusCode)
+            assertEquals(404, rawRequest(port, "DELETE", "/mcp", headers = mapOf("Mcp-Session-Id" to "nope")).statusCode)
+            assertEquals(204, rawRequest(port, "DELETE", "/mcp", headers = mapOf("Mcp-Session-Id" to sessionB)).statusCode)
+            assertEquals(404, rawRequest(port, "DELETE", "/mcp", headers = mapOf("Mcp-Session-Id" to sessionB)).statusCode)
+
+            val notInHelp = rawRequest(port, "GET", "/help").json
+            val endpointsText = notInHelp.get("endpoints").toString()
+            assertFalse(endpointsText.contains("\"/sse\""))
+            assertFalse(endpointsText.contains("/messages"))
+            assertFalse(endpointsText.contains("legacy"))
+        } finally {
             server.stop()
         }
     }

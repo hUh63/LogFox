@@ -31,6 +31,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
@@ -99,6 +101,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private data class ScreencapCache(
         val at: Long,
         val displayId: Int,
+        val epoch: Long,
         val bytes: ByteArray,
     )
 
@@ -117,12 +120,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     private val actionMutex = Mutex()
 
     /**
-     * Serialises every mutation of the host's stream request file (`vdisplay.stream`):
-     * previewStream's marker write and its cleanup `rm`, and clearStaleStreamMarker. Without a
-     * common lock the old stream's marker check and its `rm` were a TOCTOU window: a new stream
-     * could write its marker after the check and before the `rm` ran. Which stream removes the
-     * marker is decided by [activeStreams] (whoever brings it to zero), not by a generation
-     * number - two overlapping streams can end in either order.
+     * Serialises marker writes/removals shared by the stream hub and clearStaleStreamMarker.
      */
     private val streamMarkerMutex = Mutex()
 
@@ -212,15 +210,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
     /** Guards the check-and-launch of [finishingRecording] (plain lock: the callers are not suspend). */
     private val recordingFinishLock = Any()
 
-    /**
-     * Number of [previewStream] flows of this process currently holding the host's stream request.
-     *
-     * A stream request file (`vdisplay.stream`) left behind by a process that was killed while
-     * streaming makes the host encode and write frames nobody reads, forever. A `start` clears it
-     * - but only when this process is not streaming itself, otherwise it would kill the live
-     * preview that is starting up right now.
-     */
-    private val activeStreams = AtomicInteger(0)
 
     /** Filter + geometry of the last start, so [restart] reproduces the same display. */
     @Volatile
@@ -743,13 +732,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 // is only set by startWith's onSpawn callback, right before startHost runs.
                 if (stopRequestedSince(entryGeneration)) {
                     return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
-                }
-
-                // The host jar is built with d8 --min-api 26 (dex 038): API 24/25 cannot load it
-                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
-                    return@withContext VirtualDisplayUseCase.Result.Failed(
-                        "The virtual display host needs Android 8.0 or newer",
-                    )
                 }
 
                 val reportedId = startWith(
@@ -1334,227 +1316,58 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    override fun previewStream(width: Int): Flow<ByteArray> = channelFlow {
-        if (runningDisplayId() == null) return@channelFlow
-
-        // 0 (the API default) means "host default": it used to be coerced to the 120 px
-        // minimum and every default call got a blurry stream
-        val streamWidth = if (width <= 0) CAPTURE_WIDTH else width.coerceIn(120, MAX_PREVIEW_STREAM_WIDTH)
-
-        // The active-stream counter, the marker write and the cleanup rm all happen under
-        // streamMarkerMutex, and whoever brings the counter to zero removes the marker (two
-        // overlapping streams can end in either order). Everything after the increment lives
-        // inside one try/finally so cancellation between the increment and the script launch
-        // cannot leak the counter.
-        streamMarkerMutex.withLock {
-            activeStreams.incrementAndGet()
-        }
-        // `cat` process once it is running: destroyed in the finally even when a cancellation
-        // discarded the local handle (see the NonCancellable acquisition below)
-        var startedProcess: TerminalProcess? = null
-        try {
-            // Two short privileged calls instead of one background script: the marker write is
-            // synchronous (executeNow) so it has completed before this lock is released, then
-            // the long-lived `cat` reader is started. `exec cat` replaces the shell so
-            // destroying the process closes the only reader.
-            // NonCancellable: `execute` is a blocking call, so a cancellation arriving while it
-            // runs is only delivered when withContext returns - and would discard the process
-            // handle that the caller's finally has to destroy. The handle is remembered in
-            // startedProcess and destroyed in the outer finally; the cancellation itself is
-            // re-checked right after the assignment.
-            val process = withContext(NonCancellable + ioDispatcher) {
-                streamMarkerMutex.withLock {
-                    val marked = try {
-                        shizukuTerminal.executeNow(
-                            "sh",
-                            "-c",
-                            "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
-                                "echo $streamWidth > $STREAM_PATH",
-                        )
-                        true
+    /**
+     * One shared FIFO reader per display: every active collector joins the hub's current
+     * stream generation instead of spawning its own `cat` on the same named pipe (multiple
+     * FIFO readers split byte chunks between them and shred length-prefixed frames).
+     */
+    private val previewStreamHub: VirtualDisplayStreamHub by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        VirtualDisplayStreamHub(
+            ioDispatcher = ioDispatcher,
+            markerMutex = streamMarkerMutex,
+            writeMarker = { width ->
+                val result = shizukuTerminal.executeNow(
+                    "sh",
+                    "-c",
+                    "[ -p $FIFO_PATH ] || mkfifo $FIFO_PATH 2>/dev/null; " +
+                        "printf '%s\\n' '$width' > $STREAM_TMP_PATH && mv -f $STREAM_TMP_PATH $STREAM_PATH",
+                )
+                if (!result.isSuccessful) {
+                    throw IllegalStateException(
+                        "Stream marker write failed (${result.exitCode}): ${result.errorOutput}",
+                    )
+                }
+            },
+            openReader = {
+                val process = withContext(NonCancellable + ioDispatcher) {
+                    try {
+                        shizukuTerminal.execute("sh", "-c", "exec cat $FIFO_PATH")
                     } catch (cancellation: CancellationException) {
-                        // runCatching turned a cancelled flow into "not marked" and returned
-                        // normally instead of propagating the cancellation
                         throw cancellation
                     } catch (throwable: Throwable) {
-                        Timber.w(throwable, "Marking the virtual display stream failed")
-                        false
-                    }
-
-                    if (!marked) {
+                        Timber.w(throwable, "Opening the virtual display FIFO failed")
                         null
-                    } else {
-                        try {
-                            shizukuTerminal.execute("sh", "-c", "exec cat $FIFO_PATH")
-                        } catch (cancellation: CancellationException) {
-                            // the process may already have been started by the canned call: the
-                            // caller's finally destroys it, so the CancellationException has to
-                            // travel instead of becoming null (which leaked a cat holding the
-                            // FIFO read end)
-                            throw cancellation
-                        } catch (throwable: Throwable) {
-                            Timber.w(throwable, "Opening the virtual display FIFO failed")
-                            null
-                        }
                     }
                 }
-            }
-
-            if (process == null) return@channelFlow
-
-            startedProcess = process
-            // Cancellation that arrived while the blocking call ran was deferred by the
-            // NonCancellable block above; act on it now (the outer finally destroys the process)
-            currentCoroutineContext().ensureActive()
-
-            val input = process.output
-            val frames = Channel<ByteArray>(Channel.CONFLATED)
-            val lastFrameAt = AtomicLong(SystemClock.elapsedRealtime())
-
-            val readerJob = launch(ioDispatcher) {
+                process?.let { p ->
+                    VirtualDisplayStreamHub.Reader(p.output) { runCatching { p.destroy() } }
+                }
+            },
+            removeMarker = {
                 try {
-                    while (isActive) {
-                        val frame = readStreamFrame(input) ?: break
-                        lastFrameAt.set(SystemClock.elapsedRealtime())
-                        frames.trySend(frame)
-                    }
-                } finally {
-                    frames.close()
+                    shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH")
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (throwable: Throwable) {
+                    Timber.w(throwable, "Removing virtual display stream marker failed")
                 }
-            }
-
-            // The host replays its last frame every 700 ms while the screen is static, so a long
-            // silence means the host died or stopped encoding. A blocking read on the FIFO would
-            // otherwise keep the stream (and the preview page's "live" state) alive forever on the
-            // last frame; closing the channel ends the flow so the caller can fall back to polling
-            // and detect that the display is gone.
-            val watchdogJob = launch(ioDispatcher) {
-                while (isActive) {
-                    delay(STREAM_WATCHDOG_TICK_MS)
-
-                    if (SystemClock.elapsedRealtime() - lastFrameAt.get() >= STREAM_IDLE_TIMEOUT_MS) {
-                        frames.close()
-                        runCatching { process.destroy() }
-                        break
-                    }
-                }
-            }
-
-            try {
-                // No frame in the window: not a streaming host (legacy jar) or the display is
-                // frozen - end quietly so the caller falls back to the per-frame capture path.
-                // select, not withTimeoutOrNull { receive() }: a frame delivered in the instant
-                // the timeout fires used to be consumed and discarded, costing a whole frame.
-                val first = try {
-                    select<ByteArray?> {
-                        frames.onReceive { it }
-                        onTimeout(STREAM_FIRST_FRAME_TIMEOUT_MS) { null }
-                    }
-                } catch (_: ClosedReceiveChannelException) {
-                    null
-                } ?: return@channelFlow
-
-                // The watchdog can close `frames` while `send(first)` is suspended on a slow
-                // collector; that is a quiet end-of-stream (caller falls back to polling), not
-                // a flow failure. Cancellation still propagates unchanged.
-                try {
-                    send(first)
-
-                    for (frame in frames) {
-                        send(frame)
-                    }
-                } catch (_: ClosedSendChannelException) {
-                    Unit
-                }
-            } finally {
-                readerJob.cancel()
-                watchdogJob.cancel()
-                // Destroying the process closes the pipe end, which is what wakes a reader
-                // blocked in read(): coroutine cancellation cannot interrupt a blocking
-                // syscall, and close() alone may not unblock a concurrent read. Joining the
-                // reader (bounded) gives the IO thread back before the next stream starts.
-                runCatching { process.destroy() }
-                runCatching { input.close() }
-                withContext(NonCancellable) {
-                    withTimeoutOrNull(READER_JOIN_TIMEOUT_MS) { readerJob.join() }
-                }
-            }
-        } finally {
-            // NonCancellable: when the caller cancels the flow the finally block runs in a
-            // cancelled context, where a plain withContext would throw before telling the host
-            // to stop streaming. Only the latest generation may remove the marker - a stale
-            // flow finishing late must not cancel its successor's stream. Decrement first so
-            // [clearStaleStreamMarker] never races with our own marker removal.
-            withContext(NonCancellable + ioDispatcher) {
-                streamMarkerMutex.withLock {
-                    activeStreams.decrementAndGet()
-                    val remaining = activeStreams.get()
-
-                    // Whoever brings the counter to zero removes the marker, even when it is not
-                    // the newest generation: two overlapping streams can end in either order, and
-                    // the newest one finishing first skipped the rm because the older one was
-                    // still counted - then the older one skipped it because it was not "latest",
-                    // leaving the marker on disk while nothing was streaming (the host kept
-                    // encoding into a FIFO nobody read, burning CPU until the display stopped).
-                    // The counter also covers clearStaleStreamMarker's reservation, so a marker
-                    // of a stream that is just starting up is never touched here.
-                    if (remaining == 0) {
-                        runCatching { shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH") }
-                    }
-                }
-
-                // A process whose handle never reached the inner finally (cancelled between the
-                // blocking start and the assignment - the local handle is dropped on the way
-                // out) still has to be destroyed: otherwise its `cat` keeps the FIFO read end
-                startedProcess?.let { p -> runCatching { p.destroy() } }
-            }
-        }
+            },
+        )
     }
 
-    /** Reads one length-prefixed JPEG frame from the stream, or null on EOF / bad data. */
-    private fun readStreamFrame(input: InputStream): ByteArray? {
-        val header = ByteArray(4)
-        if (!readFully(input, header)) return null
-
-        val length = ((header[0].toInt() and 0xFF) shl 24) or
-            ((header[1].toInt() and 0xFF) shl 16) or
-            ((header[2].toInt() and 0xFF) shl 8) or
-            (header[3].toInt() and 0xFF)
-
-        if (length <= 0 || length > MAX_STREAM_FRAME_BYTES) {
-            // Say why the stream is being treated as ended: a desynchronised length (an fd
-            // race or a torn frame) looked exactly like the host exiting
-            Timber.w("Virtual display stream frame out of range: length=%d", length)
-            return null
-        }
-
-        val frame = ByteArray(length)
-
-        return if (readFully(input, frame)) frame else null
-    }
-
-    private fun readFully(input: InputStream, buffer: ByteArray): Boolean {
-        var offset = 0
-        var consecutiveZeros = 0
-
-        while (offset < buffer.size) {
-            val read = runCatching { input.read(buffer, offset, buffer.size - offset) }.getOrDefault(-1)
-            if (read < 0) return false
-
-            // Some pipes / a concurrently closed stream return 0 instead of -1: adding it and
-            // looping would spin this IO thread at 100% forever
-            if (read == 0) {
-                if (Thread.currentThread().isInterrupted) return false
-                if (++consecutiveZeros > 64) return false
-                continue
-            }
-
-            consecutiveZeros = 0
-            offset += read
-        }
-
-        return true
+    override fun previewStream(width: Int): Flow<ByteArray> = flow {
+        if (runningDisplayId() == null) return@flow
+        emitAll(previewStreamHub.stream(width))
     }
 
     /**
@@ -1567,24 +1380,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * the live preview.
      */
     private suspend fun clearStaleStreamMarker() {
-        streamMarkerMutex.withLock {
-            if (activeStreams.get() > 0) return@withLock
-
-            // Reserve a stream slot for the duration of the rm: a previewStream() starting right
-            // after the check above used to have its fresh marker deleted by this rm, stopping
-            // the live stream until its retry window.
-            activeStreams.incrementAndGet()
-
-            try {
-                shizukuTerminal.executeNow("sh", "-c", "rm -f $STREAM_PATH")
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (throwable: Throwable) {
-                Timber.w(throwable, "Clearing a stale virtual display stream request failed")
-            } finally {
-                activeStreams.decrementAndGet()
-            }
-        }
+        previewStreamHub.clearStaleMarkerIfIdle()
     }
 
     /**
@@ -1609,16 +1405,16 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         return streamCommand(script, CAPTURE_TIMEOUT_MS)
     }
 
-    /** Last resort for the legacy host: `screencap -d` writes a PNG that is streamed too. */
+    /**
+     * Fallback when the host capture pipeline stalls: `screencap -d` writes a PNG. Its cache is
+     * bound to the current display session epoch and cleared on input actions, so it can never
+     * return a previous session's or a pre-tap picture.
+     */
     private suspend fun captureWithScreencap(displayId: Int): ByteArray? {
-        // One `screencap -d` is a `sh -c` spawn plus a multi-megabyte PNG written to
-        // /data/local/tmp, while the preview asks for frames several times a second: the same
-        // unchanged screen was captured, written and read back over and over. A capture younger
-        // than [SCREENCAP_CACHE_MS] is reused instead.
+        val epoch = sessionEpoch.get()
         val cached = lastScreencap
 
-        if (cached != null &&
-            cached.displayId == displayId &&
+        if (cached != null && cached.displayId == displayId && cached.epoch == epoch &&
             SystemClock.elapsedRealtime() - cached.at < SCREENCAP_CACHE_MS
         ) {
             return cached.bytes
@@ -1628,11 +1424,12 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             "rm -f $PREVIEW_PATH; screencap -d $displayId -p $PREVIEW_PATH 2>/dev/null; " +
                 "[ -s $PREVIEW_PATH ] && cat $PREVIEW_PATH"
 
-        val epoch = sessionEpoch.get()
         val bytes = streamCommand(script, SCREENCAP_TIMEOUT_MS)
 
-        if (bytes != null && sessionEpoch.get() == epoch) {
-            lastScreencap = ScreencapCache(SystemClock.elapsedRealtime(), displayId, bytes)
+        if (sessionEpoch.get() != epoch) return null
+
+        if (bytes != null) {
+            lastScreencap = ScreencapCache(SystemClock.elapsedRealtime(), displayId, epoch, bytes)
         }
 
         return bytes
@@ -1727,7 +1524,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 what = "Tapping display $displayId failed",
             )
 
-            result != null && !inputFailed(result)
+            (result != null && !inputFailed(result)).also { ok -> if (ok) lastScreencap = null }
         }
     }
 
@@ -1753,7 +1550,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 what = "Swiping display $displayId failed",
             )
 
-            result != null && !inputFailed(result)
+            (result != null && !inputFailed(result)).also { ok -> if (ok) lastScreencap = null }
         }
     }
 
@@ -1827,6 +1624,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     reason = SESSION_LOST_REASON,
                 )
             }
+
+            lastScreencap = null
 
             // Non-wait steps are batched into one shell invocation (twenty steps used to be
             // twenty binder round trips and twenty process spawns), but waits are honoured by
@@ -3113,7 +2912,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         const val BASE_PATH = "/data/local/tmp"
 
-        /** Fixed geometry of the bundled legacy host (it never writes a `size=` line). */
         const val ADAPTIVE_JAR_PATH = "$BASE_PATH/vd-adaptive.jar"
         const val STATE_PATH = "$BASE_PATH/vdisplay.state"
         const val STOP_PATH = "$BASE_PATH/vdisplay.stop"
@@ -3122,19 +2920,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val CAPTURE_PATH = "$BASE_PATH/vdisplay.capture"
         const val LAUNCH_PATH = "$BASE_PATH/vdisplay.launch"
         const val STREAM_PATH = "$BASE_PATH/vdisplay.stream"
+        const val STREAM_TMP_PATH = "$STREAM_PATH.tmp"
         const val FIFO_PATH = "$BASE_PATH/vdisplay.fifo"
-
-        /** Time a streaming preview waits for its first frame before falling back to polling. */
-        const val STREAM_FIRST_FRAME_TIMEOUT_MS = 2_500L
-
-        /**
-         * Silence that ends a running stream: the host replays its last frame every 700 ms
-         * even when the screen is static, so 5 s without a byte means the stream is dead.
-         */
-        const val STREAM_IDLE_TIMEOUT_MS = 5_000L
-        const val STREAM_WATCHDOG_TICK_MS = 500L
-        const val READER_JOIN_TIMEOUT_MS = 250L
-        const val MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024
 
         /** Width asked from the host for a preview JPEG (the dialog shows 360-720 px wide). */
         const val CAPTURE_WIDTH = 720

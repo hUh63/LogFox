@@ -33,9 +33,9 @@ Release builds are signed with the fixed key in `app/keystore` — see
 
 | Path | Method | Description |
 | --- | --- | --- |
-| `/sse` | GET | MCP SSE transport, first event is `endpoint` with the message URL |
-| `/messages?sessionId=<id>` | POST | MCP JSON-RPC messages (responses are pushed over the SSE stream) |
-| `/mcp` | POST | Plain JSON-RPC entry, response returned in place |
+| `/mcp` | POST | Streamable HTTP JSON-RPC entry: tool responses return directly in the HTTP response body; sessionful requests pass `Mcp-Session-Id` |
+| `/mcp` | GET | Server-to-client SSE notification stream (`Accept: text/event-stream` and `Mcp-Session-Id` required; one stream per session, carries notifications only) |
+| `/mcp` | DELETE | End the session given by `Mcp-Session-Id` (`204` on success, `400` without the header, `404` for an unknown session) |
 | `/logs` | GET | SSE stream of new log lines |
 | `/logs/clear` | POST | Clear log buffers |
 | `/query` | GET | Current filter query |
@@ -46,9 +46,19 @@ Release builds are signed with the fixed key in `app/keystore` — see
 | `/health` | GET | Health check |
 | `/help` | GET | Endpoint and tool listing |
 
-Protocol version: `2025-06-18` (clients asking for `2025-03-26` or `2024-11-05` are answered in
-their revision). Connections are HTTP/1.1 keep-alive: several requests are served on one socket
-(up to 128), so polling tools do not pay a TCP handshake per call.
+Protocol & transport: only **Streamable HTTP** on `/mcp` is supported (the legacy HTTP+SSE
+endpoints `/sse`, `/mcp/sse`, `/messages`, `/mcp/messages` return 404, and message-token auth is
+gone). Supported protocol revisions are `2025-06-18` (sessionful `initialize` negotiation) and
+`2026-07-28` (stateless `server/discover` + `params._meta` / header version); `initialize` with
+any other requested revision negotiates `2025-06-18`, and `2024-11-05` / `2025-03-26` are not
+served on the wire. For session requests, an explicit `Mcp-Protocol-Version` header or
+`params._meta` version must match the version negotiated for the session (`400` otherwise).
+Envelopes must be JSON objects with `"jsonrpc": "2.0"`: only an absent `id` is a notification
+(`202`, no body); `"id": null` is rejected with `-32600`, and malformed JSON with `-32700`.
+`initialize` creates a session (`Mcp-Session-Id` response header) only after it succeeds and
+never invalidates other live sessions; sessions live in one LRU table (max 64) and are closed
+on `DELETE` or eviction. Connections are HTTP/1.1 keep-alive: several requests are served on one
+socket (up to 128), so polling tools do not pay a TCP handshake per call.
 
 ## Tools
 
@@ -83,13 +93,14 @@ can cache them instead of spending a tool call on "what is in the buffer right n
 
 ## Client configuration
 
-Example for an SSE capable MCP client (phone IP, default port):
+Example for a Streamable HTTP MCP client (phone IP, default port):
 
 ```json
 {
   "mcpServers": {
     "logfox": {
-      "url": "http://<phone-ip>:8765/sse"
+      "type": "streamable-http",
+      "url": "http://<phone-ip>:8765/mcp"
     }
   }
 }
@@ -102,7 +113,7 @@ For clients that only support stdio, bridge it with `mcp-remote`:
   "mcpServers": {
     "logfox": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "http://<phone-ip>:8765/sse"]
+      "args": ["-y", "mcp-remote", "http://<phone-ip>:8765/mcp", "--transport", "http-only"]
     }
   }
 }

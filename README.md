@@ -39,16 +39,16 @@ Yet another LogCat reader for Android
 
 This fork merges the MCP (Model Context Protocol) server from the `LogFox_1.1`
 build into the current code base: LogFox can serve its logs, filters and query
-state to AI clients over SSE / JSON-RPC on port `8765` (configurable in
-Settings → Service → MCP Server).
+state to AI clients over Streamable HTTP (JSON-RPC + SSE notifications) on port
+`8765` (configurable in Settings → Service → MCP Server).
 
-Endpoints: `GET /sse` + `POST /messages` (legacy SSE transport), `POST /mcp`
-(Streamable HTTP, `Mcp-Session-Id` from `initialize`) and `DELETE /mcp` (end a
-session), `GET /logs` (SSE log stream), `POST /logs/clear`, `GET /query`,
-`POST /query/set`, `GET /filters`, `GET /tools` (`?detail=names|brief|full`),
-`POST /tools/{name}/call`, `GET /exports/{name}` (download a file written by
-`export_logs`), `GET /health`, `GET /help` (also `GET /`). `GET /mcp` answers 405:
-the server to client streams are `GET /sse` and `GET /logs`.
+Endpoints: `POST /mcp` (Streamable HTTP, `Mcp-Session-Id` from `initialize`),
+`GET /mcp` (server-to-client SSE notification stream for a session) and
+`DELETE /mcp` (end a session), `GET /logs` (SSE log stream), `POST /logs/clear`,
+`GET /query`, `POST /query/set`, `GET /filters`, `GET /tools`
+(`?detail=names|brief|full`), `POST /tools/{name}/call`, `GET /exports/{name}`
+(download a file written by `export_logs`), `GET /health`, `GET /help` (also
+`GET /`). The legacy HTTP+SSE endpoints (`/sse`, `/messages`) are not served.
 
 Tools (exactly what `tools/list` reports): `read_logs` (including the long-poll
 `wait_ms`), `search_logs`, `log_stats`, `log_timeline`, `search_and_stats`,

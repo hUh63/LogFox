@@ -13,7 +13,7 @@ import org.junit.Test
  * Regression coverage for the MCP wire layer, in particular the 1.161 `parsedJson` failure:
  * `HttpRequest.readRequestInner` built a head-only request with an empty body and filled in
  * the body later with `copy(body = ...)`, which carried over a `Lazy` that had captured the
- * empty string. No CI test caught it and every POST /mcp, /messages and /tools/{name}/call
+ * empty string. No CI test caught it and every POST /mcp and /tools/{name}/call
  * answered "Invalid JSON" until 1.168.
  */
 class McpWireTest {

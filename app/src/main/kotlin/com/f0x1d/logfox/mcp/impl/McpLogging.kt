@@ -68,12 +68,3 @@ internal fun loggingNotificationJson(level: String, logger: String, data: JsonOb
         )
     }
 
-/**
- * Whether a refused (over-byte-budget) entry on the session queue deserves an `-32000`
- * `errorResponse` back to the client.
- *
- * Only *responses* (they carry an `id` member, so a pending request can match it) get a refusal:
- * for a notification `response.get("id")` is null, and pushing `{"id":null,"error":...}` into
- * the SSE stream produces a bogus JSON-RPC error frame that matches no client request.
- */
-internal fun shouldSendQueueBudgetRefusal(response: JsonObject): Boolean = response.has("id")

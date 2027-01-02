@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color
-import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.OnBackPressedCallback
@@ -22,7 +21,7 @@ import androidx.navigation.ui.setupWithNavController
 import androidx.transition.ChangeBounds
 import androidx.transition.TransitionManager
 import com.f0x1d.logfox.R
-import com.f0x1d.logfox.core.compat.contrastedNavBarAvailable
+import com.f0x1d.logfox.core.compat.gesturesAvailable
 import com.f0x1d.logfox.core.compat.gesturesAvailable
 import com.f0x1d.logfox.core.context.hasNotificationsPermission
 import com.f0x1d.logfox.core.context.hasPermissionToReadLogs
@@ -381,24 +380,14 @@ class MainActivity :
     }
 
     private fun openAppNotificationSettings() {
-        // ACTION_APP_NOTIFICATION_SETTINGS needs API 26 (minSdk here is 24): fall back to the
-        // app details screen, where notifications can be reached as well
         val notificationSettings = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
         }
 
-        val opened = runCatching { startActivity(notificationSettings) }.isSuccess ||
-            runCatching {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:$packageName"),
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            }.onFailure { throwable ->
-                toast(getString(Strings.error, throwable.localizedMessage))
-            }.isSuccess
+        val opened = runCatching { startActivity(notificationSettings) }.onFailure { throwable ->
+            toast(getString(Strings.error, throwable.localizedMessage))
+        }.isSuccess
 
         if (!opened) {
             toast(getString(Strings.error, packageName))
@@ -457,7 +446,7 @@ class MainActivity :
             else -> true
         }
 
-        if (!gesturesAvailable && contrastedNavBarAvailable) {
+        if (!gesturesAvailable) {
             // Deprecated since API 35 (edge-to-edge is enforced there), but on three-button
             // navigation devices this is the only way to tint the bar; the branch already
             // only runs when gestures are unavailable.

@@ -415,8 +415,8 @@ class AdbStartupCheck @Inject constructor(
 
     @Suppress("DEPRECATION")
     private fun NsdServiceInfo.toDiscoveredDevice(): AdbDiscoveredDevice? {
-        // `host` is deprecated on API 34+ but still filled in; the hostAddresses list would
-        // need API 34 and minSdk here is 24
+        // `host` is deprecated on API 34+ but still filled in; `hostAddresses` is API 34+
+        // while minSdk is 26, so keep reading `host` with a suppression.
         val host = host?.hostAddress?.takeIf { it.isNotBlank() }
         val port = port
 

@@ -1,5 +1,6 @@
 package com.f0x1d.logfox.mcp.impl
 
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 
@@ -11,7 +12,12 @@ import com.google.gson.JsonParser
  * Robolectric or a running server. `McpHttpServer` typealiases its `HttpRequest` to
  * [McpRequest] so both the server and the tests exercise the same type.
  */
-internal class McpJsonBody(val value: JsonObject?, val tooDeep: Boolean)
+internal class McpJsonBody(
+    val value: JsonObject?,
+    val tooDeep: Boolean,
+    /** Valid JSON was parsed, but the top-level value was an array or scalar (not an object). */
+    val nonObject: Boolean = false,
+)
 
 internal data class McpRequest(
     val method: String,
@@ -77,11 +83,11 @@ internal const val DEFAULT_MAX_JSON_DEPTH = 64
 internal fun parseMcpJsonBody(body: String, maxDepth: Int = DEFAULT_MAX_JSON_DEPTH): McpJsonBody {
     if (mcpJsonNestingTooDeep(body, maxDepth)) return McpJsonBody(null, true)
 
-    val value = runCatching {
-        JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
-    }.getOrNull()
+    val parsed = runCatching { JsonParser.parseString(body) }.getOrNull()
+        ?: return McpJsonBody(null, tooDeep = false)
 
-    return McpJsonBody(value, false)
+    val value = parsed.takeIf { it.isJsonObject }?.asJsonObject
+    return McpJsonBody(value, false, value == null)
 }
 
 /**
@@ -253,6 +259,91 @@ internal fun resolvedPromptArguments(
 /** First required argument of [prompt] that [arguments] does not carry, or null when complete. */
 internal fun firstMissingPromptArgument(prompt: McpPrompt, arguments: JsonObject?): String? =
     prompt.arguments.firstOrNull { it.required && promptArgument(arguments, it.name) == null }?.name
+
+internal data class JsonRpcEnvelopeError(
+    val code: Int,
+    val message: String,
+    /** False for notifications (no `id` member): JSON-RPC never answers a notification. */
+    val respond: Boolean,
+)
+
+/**
+ * Strict JSON-RPC 2.0 envelope validation (used before any method dispatch).
+ *
+ * Unlike the old lenient check, a missing or non-string `jsonrpc` is rejected, and an explicit
+ * `"id": null` is an Invalid Request (`-32600` with a null-id response) rather than silently
+ * being misclassified as a notification. Only a member `id` that is truly absent is a
+ * notification.
+ */
+internal fun jsonRpcEnvelopeError(message: JsonObject): JsonRpcEnvelopeError? {
+    val isNotification = !message.has("id")
+    val jsonrpc = message.get("jsonrpc")
+    if (jsonrpc == null || !jsonrpc.isJsonPrimitive || !jsonrpc.asJsonPrimitive.isString ||
+        jsonrpc.asString != "2.0"
+    ) {
+        return JsonRpcEnvelopeError(
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+            respond = !isNotification,
+        )
+    }
+
+    if (!isNotification) {
+        val id = message.get("id")
+        if (id.isJsonNull || !id.isJsonPrimitive ||
+            !(id.asJsonPrimitive.isNumber || id.asJsonPrimitive.isString)
+        ) {
+            return JsonRpcEnvelopeError(
+                -32600,
+                "Invalid Request: id must be a string or number",
+                respond = true,
+            )
+        }
+    }
+
+    val method = message.get("method")
+    if (method == null || !method.isJsonPrimitive || !method.asJsonPrimitive.isString ||
+        method.asString.isEmpty()
+    ) {
+        return JsonRpcEnvelopeError(
+            -32600,
+            "Invalid Request: method must be a non-empty string",
+            respond = !isNotification,
+        )
+    }
+
+    return null
+}
+
+/** Bounded, collision-safe in-flight request key (long ids are SHA-256 digested, not dropped). */
+internal fun jsonRpcRequestKey(scope: String, id: JsonElement?): String? {
+    if (id == null || id.isJsonNull || !id.isJsonPrimitive) return null
+
+    val primitive = id.asJsonPrimitive
+    val kind = when {
+        primitive.isNumber -> "n"
+        primitive.isString -> "s"
+        else -> return null
+    }
+
+    val raw = runCatching { primitive.asString }.getOrNull() ?: return null
+    val token = if (raw.length <= 64) {
+        "$kind:$raw"
+    } else {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+        val hex = CharArray(digest.size * 2)
+        val alphabet = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            hex[i * 2] = alphabet[v ushr 4]
+            hex[i * 2 + 1] = alphabet[v and 0x0F]
+        }
+        "h:" + String(hex)
+    }
+
+    return "$scope\u0000$token"
+}
 
 /**
  * Shared `arguments` shape check for `tools/call` and `prompts/get`: returns an error message

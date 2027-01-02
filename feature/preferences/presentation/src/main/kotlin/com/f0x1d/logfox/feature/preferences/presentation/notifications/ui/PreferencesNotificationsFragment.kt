@@ -1,8 +1,6 @@
 package com.f0x1d.logfox.feature.preferences.presentation.notifications.ui
 
-import android.annotation.SuppressLint
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
@@ -36,7 +34,6 @@ internal class PreferencesNotificationsFragment :
 
     override val viewModel by viewModels<PreferencesNotificationsViewModel>()
 
-    @SuppressLint("InlinedApi")
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         addPreferencesFromResource(R.xml.settings_notifications)
 
@@ -85,18 +82,11 @@ internal class PreferencesNotificationsFragment :
     }
 
     override fun render(state: PreferencesNotificationsViewState) {
-        findPreference<Preference>("pref_logging_notification")?.apply {
-            isVisible = state.notificationsChannelsAvailable
-        }
-        findPreference<Preference>("pref_per_app_notifications_settings")?.apply {
-            isVisible = state.notificationsChannelsAvailable
-        }
         findPreference<Preference>("pref_notifications_permission")?.apply {
             isVisible = !state.hasNotificationsPermission
         }
     }
 
-    @SuppressLint("InlinedApi")
     override fun handleSideEffect(sideEffect: PreferencesNotificationsSideEffect) {
         when (sideEffect) {
             is PreferencesNotificationsSideEffect.OpenLoggingChannelSettings -> {
@@ -119,13 +109,23 @@ internal class PreferencesNotificationsFragment :
                             putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
                         },
                     )
-                }.isSuccess || runCatching {
-                    // ACTION_APP_NOTIFICATION_SETTINGS is API 26+, the app supports 24
+                }.isSuccess
+
+                if (!opened) {
+                    context.toast(Strings.no_notification_permission)
+                }
+            }
+
+            is PreferencesNotificationsSideEffect.OpenChannelsListSettings -> {
+                val context = requireContext()
+
+                val opened = runCatching {
                     startActivity(
-                        Intent(
-                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:${context.packageName}"),
-                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        // Literal action: Settings.ACTION_NOTIFICATION_CHANNELS_SETTINGS is @hide in the SDK.
+                        Intent("android.settings.NOTIFICATION_CHANNELS_SETTINGS").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        },
                     )
                 }.isSuccess
 

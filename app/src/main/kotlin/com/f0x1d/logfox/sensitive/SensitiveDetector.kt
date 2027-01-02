@@ -1,6 +1,5 @@
 package com.f0x1d.logfox.sensitive
 
-import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 /**
@@ -103,8 +102,6 @@ object SensitiveDetector {
 
     /** `SHA-?1|SHA-?224|SHA-?256|SHA-?384|SHA-?512`, tried in this order like the regex did. */
     private val ALGORITHM_SHA_SUFFIXES: Array<String> = arrayOf("1", "224", "256", "384", "512")
-
-    private const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
     /** `Authorization: Bearer x` - the word in front of the credential is not the credential. */
     private val HTTP_AUTH_SCHEMES = setOf("bearer", "basic", "digest", "negotiate")
@@ -436,40 +433,14 @@ object SensitiveDetector {
     }
 
     /**
-     * Decodes base64 (url-safe or standard) into UTF-8 text.
-     *
-     * Hand-written on purpose: `java.util.Base64` needs API 26 and minSdk here is 24, and
-     * `android.util.Base64` would make this object untestable on the JVM. Malformed input
-     * returns null instead of throwing.
+     * Decodes base64 (url-safe or standard) into UTF-8 text using `java.util.Base64` (API 26+).
+     * Malformed input returns null instead of throwing.
      */
     private fun decodeBase64(input: String, urlSafe: Boolean): String? {
         if (input.isEmpty()) return null
-
-        val output = ByteArrayOutputStream(input.length / 4 * 3 + 3)
-        var buffer = 0
-        var bits = 0
-
-        for (char in input) {
-            val value = when (char) {
-                '=' -> continue
-                '-' -> if (urlSafe) 62 else return null
-                '_' -> if (urlSafe) 63 else return null
-                '+' -> if (urlSafe) return null else 62
-                '/' -> if (urlSafe) return null else 63
-                else -> BASE64_ALPHABET.indexOf(char)
-            }
-
-            if (value < 0) return null
-
-            buffer = (buffer shl 6) or value
-            bits += 6
-
-            if (bits >= 8) {
-                bits -= 8
-                output.write((buffer shr bits) and 0xFF)
-            }
-        }
-
-        return runCatching { String(output.toByteArray(), Charsets.UTF_8) }.getOrNull()
+        return runCatching {
+            val decoder = if (urlSafe) java.util.Base64.getUrlDecoder() else java.util.Base64.getDecoder()
+            String(decoder.decode(input), Charsets.UTF_8)
+        }.getOrNull()
     }
 }

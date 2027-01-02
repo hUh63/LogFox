@@ -21,7 +21,6 @@ import androidx.core.text.toSpannable
 import androidx.core.view.isVisible
 import androidx.fragment.app.viewModels
 import androidx.navigation.fragment.findNavController
-import com.f0x1d.logfox.core.compat.notificationsChannelsAvailable
 import com.f0x1d.logfox.core.context.shareFileIntent
 import com.f0x1d.logfox.core.context.shareIntent
 import com.f0x1d.logfox.core.context.viewTextFile
@@ -337,8 +336,7 @@ internal class CrashDetailsFragment :
     override fun render(state: CrashDetailsViewState) {
         val diagnosisAvailable = !state.diagnosisText.isNullOrEmpty()
         val flags = MenuFlags(
-            notifications = notificationsChannelsAvailable &&
-                state.useSeparateNotificationsChannelsForCrashes,
+            notifications = state.useSeparateNotificationsChannelsForCrashes,
             wrapLines = state.wrapCrashLogLines,
             dumpAvailable = state.crash?.logDumpFile != null,
             mappingAvailable = state.mappingAvailable,

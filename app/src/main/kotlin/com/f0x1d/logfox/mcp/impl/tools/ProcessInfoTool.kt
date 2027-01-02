@@ -3,7 +3,6 @@ package com.f0x1d.logfox.mcp.impl.tools
 import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Process
 import com.f0x1d.logfox.feature.logging.api.domain.GetLogsSnapshotUseCase
 import com.f0x1d.logfox.mcp.api.McpTool
@@ -174,12 +173,7 @@ class ProcessInfoTool(
         val packageManager = context.packageManager
 
         val uid = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                packageManager.getPackageUid(packageName, 0)
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getApplicationInfo(packageName, 0).uid
-            }
+            packageManager.getPackageUid(packageName, 0)
         } catch (e: PackageManager.NameNotFoundException) {
             return Resolved(emptyList(), "package")
         }

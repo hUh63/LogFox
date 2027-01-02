@@ -42,7 +42,6 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.firstOrNull
@@ -75,14 +74,13 @@ private typealias HttpRequest = McpRequest
 private typealias JsonBody = McpJsonBody
 
 /**
- * Minimal, dependency-free HTTP server exposing LogFox logs over MCP
- * (Server-Sent Events transport) plus a small REST API.
+ * Minimal, dependency-free Streamable HTTP MCP server plus a small REST API.
  *
- * Supported endpoints:
- * - `GET /sse` - MCP SSE transport (returns `endpoint` event with message URL)
- * - `POST /messages?sessionId=<id>` - MCP JSON-RPC message endpoint
+ * MCP speaks a single transport — Streamable HTTP on `/mcp` (the legacy HTTP+SSE `/sse` and
+ * `/messages` endpoints are gone). Supported endpoints:
  * - `POST /mcp` - Streamable HTTP JSON-RPC entry (response returned in place)
  * - `GET /mcp` - Streamable HTTP server-to-client SSE stream (Mcp-Session-Id header)
+ * - `DELETE /mcp` - End a Streamable HTTP session
  * - `GET /logs` - SSE stream of new log lines
  * - `POST /logs/clear`, `GET /query`, `POST /query/set`, `GET /filters`
  * - `GET /tools`, `POST /tools/{name}/call`
@@ -217,85 +215,13 @@ internal class McpHttpServer(
     // open with nobody owning it while the manager reported "not running" - every later
     // start then failed with "port already in use" until the process died
     private val stopped = AtomicBoolean(false)
-    private val sessions = ConcurrentHashMap<String, McpSession>()
-
-    /**
-     * One-time SSE session token -> session id.
-     *
-     * The legacy SSE transport hands the client a `/messages?sessionId=..&token=..` URL. That URL
-     * used to embed the server's shared secret; it now carries a per-session token that is only
-     * good for that session's message endpoint and dies with the stream.
-     */
-    private val sessionTokens = ConcurrentHashMap<String, String>()
+    private val sessionRegistry = McpSessionRegistry()
 
     // Keep-alive connections outlive a single request, so stop() has to close them itself
     // instead of waiting for the socket read timeout to expire
     private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
 
-    // Streamable HTTP sessions created by initialize and ended by DELETE (or LRU eviction).
-    // Each holds the real McpSession push state (log level, resource subscriptions, bounded
-    // byte-budgeted queue) so POST /mcp requests and the GET /mcp server-to-client SSE stream
-    // share one session. Access-order LinkedHashMap keeps LRU order and makes
-    // lookup/touch + insert + eviction one atomic operation under httpSessionLock.
-    private val httpSessionLock = Any()
-    private val httpSessions = LinkedHashMap<String, McpSession>(16, 0.75f, true)
-
-    /** Looks up a known session and touches its LRU position atomically. */
-    private fun findHttpSession(id: String): McpSession? = synchronized(httpSessionLock) {
-        // `[]` updates access order on an access-order LinkedHashMap (containsKey does not).
-        httpSessions[id]
-    }
-
-    private fun httpSessionList(): List<McpSession> = synchronized(httpSessionLock) {
-        httpSessions.values.toList()
-    }
-
-    /** Atomically evicts the least recently used session(s) if needed and registers a new one. */
-    private fun createHttpSession(negotiatedProtocol: String? = null): Pair<String, McpSession> =
-        synchronized(httpSessionLock) {
-            val evicted = ArrayList<McpSession>()
-            while (httpSessions.size >= McpProtocol.MAX_SESSIONS) {
-                val eldest = httpSessions.keys.firstOrNull() ?: break
-                httpSessions.remove(eldest)?.let(evicted::add)
-            }
-
-            val session = McpSession(
-                id = UUID.randomUUID().toString(),
-                messageToken = "",
-            )
-            session.negotiatedProtocol = negotiatedProtocol
-            httpSessions[session.id] = session
-
-            evicted.forEach(::closeSessionQuietly)
-            session.id to session
-        }
-
-    private fun removeHttpSession(id: String): Boolean {
-        val removed = synchronized(httpSessionLock) { httpSessions.remove(id) } ?: return false
-        closeSessionQuietly(removed)
-        return true
-    }
-
-    private fun closeSessionQuietly(session: McpSession) {
-        session.cancelJobs()
-        runCatching { session.channel.close() }
-    }
-
-    private fun clearHttpSessions() {
-        val removed = synchronized(httpSessionLock) {
-            val all = httpSessions.values.toList()
-            httpSessions.clear()
-            all
-        }
-        removed.forEach(::closeSessionQuietly)
-    }
-
     private val clientSemaphore = Semaphore(MAX_CLIENTS)
-
-    // Bounded queue of /messages (legacy SSE POST) bodies waiting to be processed. Admission is
-    // non-blocking and happens BEFORE 202 Accepted is written and before a coroutine is launched,
-    // so a flood cannot queue thousands of suspended coroutines holding parsed JSON trees.
-    private val messagePendingSemaphore = Semaphore(MAX_PENDING_MESSAGES)
 
     // Connection count alone was not enough: one client could fire hundreds of concurrent
     // tools/call requests on a single connection (read_logs collects 5 s of live output)
@@ -371,13 +297,7 @@ internal class McpHttpServer(
         activeClients.forEach { client -> runCatching { client.close() } }
         activeClients.clear()
 
-        sessions.values.forEach { session ->
-            session.cancelJobs()
-            runCatching { session.channel.close() }
-        }
-        sessions.clear()
-        sessionTokens.clear()
-        clearHttpSessions()
+        sessionRegistry.clear()
 
         // cancelChildren() left the scope active, so work started after stop() (or by a
         // restarted instance sharing the same scope) was never cancelled
@@ -537,7 +457,7 @@ internal class McpHttpServer(
                 if (streaming) {
                     // Streams own the socket until the client leaves; they are bounded by
                     // MAX_CONCURRENT_STREAMS, not by the request budget. Counted here for every
-                    // streaming path (/sse, /logs, /mcp GET): before, only /mcp GET was counted,
+                    // streaming path (/logs, /mcp GET): before, only /mcp GET was counted,
                     // so 32 idle /logs streams could occupy all MAX_CLIENTS slots forever
                     if (activeStreams.incrementAndGet() > MAX_CONCURRENT_STREAMS) {
                         activeStreams.decrementAndGet()
@@ -755,9 +675,6 @@ internal class McpHttpServer(
 
         if (path == "/health" || path == "/help" || path == "/" || path == "/tools") return Admission.META
 
-        // POST /messages answers 202 at once and takes a permit of its own for the work
-        if (path == "/messages" || path == "/mcp/messages") return Admission.META
-
         if (path == "/mcp") {
             if (request.method == "DELETE") return Admission.META
             if (request.method != "POST") return Admission.META
@@ -822,9 +739,7 @@ internal class McpHttpServer(
      * with the headers alone in [route].
      */
     private fun isStreamingPath(request: HttpRequest): Boolean =
-        request.path == "/sse" ||
-            request.path == "/mcp/sse" ||
-            request.path == "/logs" ||
+        request.path == "/logs" ||
             (request.path == "/mcp" && (request.method == "GET" || request.method == "HEAD"))
 
     /** Encoded once: every request used to allocate it (twice per request). */
@@ -853,24 +768,7 @@ internal class McpHttpServer(
 
         if (MessageDigest.isEqual(queryToken.toByteArray(), expected)) return true
 
-        // Legacy SSE message URL: a per-session one-time token instead of the shared secret
-        return isSessionTokenValid(request, queryToken)
-    }
-
-    /**
-     * Accepts the one-time token [handleSse] hands out.
-     *
-     * Bound to `/messages` and to that exact session id, so a token that leaked through a log or
-     * a proxy cannot be replayed against `/logs`, `/mcp` or another client's session.
-     */
-    private fun isSessionTokenValid(request: HttpRequest, presented: String): Boolean {
-        if (request.path != "/messages" && request.path != "/mcp/messages") return false
-
-        val sessionId = sessionTokens[presented] ?: return false
-
-        if (request.query["sessionId"] != sessionId) return false
-
-        return sessions.containsKey(sessionId)
+        return false
     }
 
     private fun isAllowedOrigin(request: HttpRequest): Boolean {
@@ -1123,29 +1021,11 @@ internal class McpHttpServer(
                 mapOf("Cache-Control" to "no-cache", "Connection" to "close"),
             )
 
-            path == "/sse" || path == "/mcp/sse" -> handleSse(output, client)
-
-            path == "/messages" || path == "/mcp/messages" -> {
-                if (request.method == "POST") {
-                    handleMessagePost(request, output)
-                } else {
-                    writeJson(
-                        output,
-                        JsonObject().apply { addProperty("error", "Method Not Allowed") },
-                        status = "405 Method Not Allowed",
-                        extraHeaders = mapOf("Allow" to "POST", "Connection" to "close"),
-                    )
-                }
-            }
-
             path == "/mcp" && request.method == "POST" -> handleMcpPost(request, output)
 
-            // Streamable HTTP "Listening for Messages from the Server": the client opens GET /mcp
-            // with its Mcp-Session-Id to receive notifications/progress, notifications/message
-            // (logging/setLevel) and notifications/resources/updated (resources/subscribe) that
-            // POST requests enqueue. Previously GET /mcp answered 405 AND session state was not
-            // passed to handleJsonRpc, so logging/setLevel on Streamable HTTP was a silent no-op
-            // and subscriptions were rejected - those capabilities only worked on legacy /sse.
+            // Streamable HTTP server -> client notifications: notifications/progress,
+            // notifications/message (logging/setLevel) and notifications/resources/updated
+            // (resources/subscribe) pushed to sessions opened by initialize.
             path == "/mcp" && request.method == "GET" -> handleMcpStreamGet(request, output, client)
 
             path == "/mcp" && request.method == "DELETE" -> handleMcpDelete(request, output)
@@ -1337,187 +1217,32 @@ internal class McpHttpServer(
      * queue up to ~1.5x its byte budget when the responses carried Chinese text (log lines,
      * diagnosis reports). Four-byte characters (surrogate pairs) count as 4.
      */
-    private fun utf8Length(text: String): Int = mcpUtf8Length(text)
-
     /**
-     * Queues one JSON-RPC response for the session's SSE writer.
+     * Queues a server -> client JSON-RPC notification for the session's `GET /mcp` stream.
      *
-     * The payload is serialised here (once) so its size is known: the session queue is bounded
-     * in bytes, not in messages. A client that stops reading used to accumulate suspended
-     * coroutines and their payloads until the process ran out of memory; now the response is
-     * refused with -32000 and counted in /health.
-     *
-     * Bounded wait: a send that cannot make progress is abandoned instead of pinning the caller.
+     * The stream carries notifications only (tool responses travel on the POST response), so
+     * an over-budget or back-pressured queue drops the notification and counts it in
+     * `session_queue_rejects` — never fabricates an `id:null` error frame and never parks a
+     * tool coroutine waiting up to 10 s on an unread socket. The JSON is serialised once and
+     * kept as UTF-8 bytes, so the writer writes the byte array straight into the socket buffer.
      */
-    private suspend fun enqueueSessionResponse(session: McpSession, response: JsonObject, label: String) {
-        // A detached POST handler can reach here after the SSE stream closed and cancelled it.
-        if (session.channel.isClosedForSend) return
-
-        val payload = gson.toJson(response)
-        val cost = utf8Length(payload)
-
-        if (!session.reserve(cost)) {
-            sessionQueueRejects.incrementAndGet()
-
-            // Notifications are droppable: answering a notification with an error frame would
-            // put {"id":null,"error":...} on the SSE stream, which matches no pending request.
-            if (!shouldSendQueueBudgetRefusal(response)) {
-                Timber.d("[MCP] Session queue over its byte budget, dropping notification %s", label)
-                return
-            }
-
-            Timber.w("[MCP] Session queue over its byte budget, refusing a %d byte response for %s", cost, label)
-
-            if (session.channel.isClosedForSend) return
-
-            // Tell the client why it got nothing, in a compact answer that always fits
-            val refusal = gson.toJson(
-                errorResponse(
-                    response.get("id"),
-                    -32000,
-                    "Session queue over budget: a response of $cost bytes was refused",
-                ),
-            )
-            val refusalCost = utf8Length(refusal)
-
-            if (session.reserve(refusalCost)) {
-                var queued = false
-
-                try {
-                    if (!session.channel.isClosedForSend) {
-                        queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
-                            session.channel.send(QueuedResponse(refusal, refusalCost))
-                        } != null
-                    }
-                } catch (closed: ClosedSendChannelException) {
-                    // The SSE stream closed between the isClosedForSend check and send()
-                    queued = false
-                } finally {
-                    // The SSE reader releases the cost only after it takes an element off the
-                    // channel, so release here exactly when the handoff did not happen.
-                    if (!queued) session.release(refusalCost)
-                }
-            }
-
-            return
-        }
-
-        var queued = false
-
-        try {
-            if (!session.channel.isClosedForSend) {
-                queued = withTimeoutOrNull(CHANNEL_SEND_TIMEOUT_MS) {
-                    session.channel.send(QueuedResponse(payload, cost))
-                } != null
-            }
-        } catch (closed: ClosedSendChannelException) {
-            // Same TOCTOU as the refusal path: treat a closed stream as "nothing was queued"
-            queued = false
-        } finally {
-            if (!queued) session.release(cost)
-        }
-    }
-
-    private suspend fun handleSse(output: OutputStream, client: Socket) {
-        val session = McpSession(
-            id = UUID.randomUUID().toString(),
-            messageToken = UUID.randomUUID().toString(),
-        )
-
-        sessions[session.id] = session
-        sessionTokens[session.messageToken] = session.id
-
-        // Buffered: an event is three writes (prefix, payload, terminator), and every response
-        // used to turn into three syscalls on the raw socket
-        val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
-
-        // Events go through a char writer: a response used to be serialised to a String and then
-        // copied into a byte array before it reached the socket
-        val writer = OutputStreamWriter(buffered, Charsets.UTF_8)
-
-        val watchdog = StreamWriteWatchdog(client)
-        watchdog.start()
-
-        try {
-            // Both writes are inside try: they used to sit outside, so a client that
-            // disconnected immediately left a session in the map forever and every later
-            // POST kept pushing responses into a channel nobody reads
-            writeSseHeaders(buffered)
-            watchdog.progress()
-
-            // The message URL carries a one-time token of this session, not the shared secret:
-            // the URL ends up in client logs, shell history and proxy logs, and the long-lived
-            // token must never travel there. A client that sends the main token still works.
-            val endpointSuffix = token.takeIf { it.isNotEmpty() }?.let { "&token=${session.messageToken}" }.orEmpty()
-
-            writeEventText(writer, EVENT_ENDPOINT, "/messages?sessionId=${session.id}$endpointSuffix")
-            writer.flush()
-            watchdog.progress()
-
-            Timber.d("[MCP] SSE opened, sessionId=%s", session.id)
-
-            // A socket has a read timeout but no write timeout: a client that stops reading
-            // (frozen app, paused laptop) blocks flush() forever and the stream slot is never
-            // released. The stream is therefore time-bounded - SSE clients reconnect.
-            val deadline = SystemClock.elapsedRealtime() + STREAM_MAX_LIFETIME_MS
-
-            while (running.get() && SystemClock.elapsedRealtime() < deadline) {
-                // select: withTimeoutOrNull { channel.receive() } can drop an element that was
-                // resumed in the same instant the timeout cancelled the coroutine - that lost a
-                // JSON-RPC response the client was waiting for
-                val response = select<QueuedResponse?> {
-                    session.channel.onReceive { it }
-                    onTimeout(SSE_KEEPALIVE_MS) { null }
-                }
-
-                if (response == null) {
-                    writer.write(SSE_KEEPALIVE_TEXT)
-                    writer.flush()
-                    watchdog.progress()
-                } else {
-                    // The queue's byte budget is released as soon as the response left it -
-                    // with the cost measured at enqueue time instead of measuring the string again
-                    session.release(response.cost)
-
-                    writeEventText(writer, EVENT_MESSAGE, response.payload)
-                    writer.flush()
-                    watchdog.progress()
-                }
-            }
-        } catch (throwable: Throwable) {
-            if (throwable is CancellationException) throw throwable
-
-            Timber.d("[MCP] SSE closed for %s: %s", session.id, throwable.message)
-        } finally {
-            watchdog.stop()
-
-            // Cancel derived message-processing jobs before closing the channel so none of
-            // them can send into a closed channel or keep running for an abandoned session
-            session.cancelJobs()
-            sessions.remove(session.id)
-            sessionTokens.remove(session.messageToken)
-            session.channel.close()
-
-            Timber.d("[MCP] SSE closed for %s", session.id)
-        }
+    private fun enqueueSessionNotification(session: McpSession, notification: JsonObject) {
+        if (session.isClosed) return
+        val payload = gson.toJson(notification).toByteArray(Charsets.UTF_8)
+        if (!session.offer(payload)) sessionQueueRejects.incrementAndGet()
     }
 
     /**
-     * `GET /mcp` (Streamable HTTP server-to-client stream, protocol 2025-03-26 / 2025-06-18).
+     * `GET /mcp` (Streamable HTTP server-to-client SSE stream, protocol 2025-06-18).
      *
-     * Unlike legacy `/sse`, closing this stream does NOT end the session: a Streamable HTTP
-     * client may reconnect `GET /mcp` at any time with the same `Mcp-Session-Id` and keeps its
-     * `logging/setLevel` threshold, resource subscriptions and queued notifications. Only
-     * `DELETE /mcp`, LRU eviction or server stop ends the session (which closes [McpSession.channel]
-     * and wakes the `onReceiveCatching` branch immediately, without waiting for a 15 s keepalive).
-     *
-     * Only one GET stream may read a session's queue at a time (a second one gets 409): two
-     * readers competing on one channel would split the notifications between them, losing
-     * messages on both streams.
+     * Closing this stream does NOT end the session: a client may reconnect at any time with
+     * the same `Mcp-Session-Id` and keeps its `logging/setLevel` threshold, subscriptions and
+     * already-queued notifications. Only `DELETE /mcp`, LRU eviction or server stop ends it.
+     * One GET stream per session (a second concurrent GET gets 409).
      */
     private suspend fun handleMcpStreamGet(request: HttpRequest, output: OutputStream, client: Socket) {
         val sessionId = request.headers[HEADER_SESSION_ID.lowercase(Locale.ROOT)]
-        val session = sessionId?.let(::findHttpSession)
+        val session = sessionRegistry.find(sessionId)
 
         val preRejection = streamableGetRejection(
             sessionId = sessionId,
@@ -1554,23 +1279,18 @@ internal class McpHttpServer(
         }
 
         val buffered = BufferedOutputStream(output, SSE_BUFFER_BYTES)
-        val writer = OutputStreamWriter(buffered, Charsets.UTF_8)
         val watchdog = StreamWriteWatchdog(client)
         watchdog.start()
 
         try {
             writeSseHeaders(buffered)
-            // Immediate comment frame: confirms the stream to the client (and flushes proxy
-            // buffers) without delivering a JSON-RPC message that has no meaning.
-            writer.write(SSE_KEEPALIVE_TEXT)
-            writer.flush()
+            buffered.write(SSE_KEEPALIVE_BYTES)
+            buffered.flush()
             watchdog.progress()
 
             val deadline = SystemClock.elapsedRealtime() + STREAM_MAX_LIFETIME_MS
 
             coroutineScope {
-                // Watch for peer TCP close (FIN/RST) so a reconnecting client can reopen GET /mcp
-                // immediately instead of waiting up to SSE_KEEPALIVE for the next write to fail.
                 val peerClosed = launch(Dispatchers.IO) {
                     runInterruptible {
                         runCatching {
@@ -1584,25 +1304,27 @@ internal class McpHttpServer(
                 }
                 try {
                     while (running.get() && SystemClock.elapsedRealtime() < deadline) {
-                        val response = select<Any?> {
+                        val next: Any? = select {
                             session.channel.onReceive { it }
                             peerClosed.onJoin { PeerDisconnected }
                             onTimeout(SSE_KEEPALIVE_MS) { null }
                         }
 
                         when {
-                            response === PeerDisconnected -> break
+                            next === PeerDisconnected -> break
 
-                            response == null -> {
-                                writer.write(SSE_KEEPALIVE_TEXT)
-                                writer.flush()
+                            next == null -> {
+                                buffered.write(SSE_KEEPALIVE_BYTES)
+                                buffered.flush()
                                 watchdog.progress()
                             }
 
-                            response is QueuedResponse -> {
-                                session.release(response.cost)
-                                writeEventText(writer, EVENT_MESSAGE, response.payload)
-                                writer.flush()
+                            next is McpSession.QueuedResponse -> {
+                                session.release(next.payload.size)
+                                buffered.write(MESSAGE_PREFIX_BYTES)
+                                buffered.write(next.payload)
+                                buffered.write(SSE_END_BYTES)
+                                buffered.flush()
                                 watchdog.progress()
                             }
                         }
@@ -1611,6 +1333,8 @@ internal class McpHttpServer(
                     peerClosed.cancel()
                 }
             }
+        } catch (closed: kotlinx.coroutines.channels.ClosedReceiveChannelException) {
+            Timber.d("[MCP] /mcp session closed for %s", session.id)
         } catch (throwable: Throwable) {
             if (throwable is CancellationException) throw throwable
             Timber.d("[MCP] /mcp stream closed for %s: %s", session.id, throwable.message)
@@ -1620,207 +1344,13 @@ internal class McpHttpServer(
         }
     }
 
-    private suspend fun handleMessagePost(request: HttpRequest, output: OutputStream) {
-        val sessionId = request.query["sessionId"]
-
-        if (sessionId.isNullOrEmpty()) {
-            writeJson(
-                output,
-                JsonObject().apply { addProperty("error", "Missing sessionId") },
-                status = "400 Bad Request",
-            )
-            return
-        }
-
-        val session = sessions[sessionId]
-
-        if (session == null) {
-            writeJson(
-                output,
-                JsonObject().apply { addProperty("error", "Unknown sessionId: $sessionId") },
-                status = "404 Not Found",
-            )
-            return
-        }
-
-        // Same answer as /mcp: a batch array is a valid JSON value but not a JSON-RPC request
-        if (request.body.trimStart().startsWith("[")) {
-            writeJson(
-                output,
-                errorResponse(null, -32600, "JSON-RPC batches are not supported by protocol $PROTOCOL_VERSION"),
-                status = "400 Bad Request",
-            )
-            return
-        }
-
-        // Parsed at most once per request: admission and routing already share this result
-        val parsedBody = request.parsedJson.value
-
-        if (parsedBody.tooDeep) {
-            writeJson(
-                output,
-                errorResponse(null, -32700, "JSON nesting too deep (max $MAX_JSON_DEPTH)"),
-                status = "400 Bad Request",
-            )
-            return
-        }
-
-        val message = parsedBody.value
-
-        if (message == null) {
-            writeJson(
-                output,
-                JsonObject().apply { addProperty("error", "Invalid JSON") },
-                status = "400 Bad Request",
-            )
-            return
-        }
-        Timber.d("[MCP] Processing msg for %s", sessionId)
-
-        // Non-blocking bounded admission BEFORE 202 Accepted and BEFORE scope.launch:
-        // a flood that exceeds the global (64) or per-session (16) pending queue budget gets an
-        // immediate HTTP 429 with Retry-After and creates no coroutine and no JSON-RPC task.
-        // Normal serial clients have 1-4 in flight and never hit this cap.
-        val globalPendingAcquired = messagePendingSemaphore.tryAcquire()
-        val sessionPendingAcquired = if (globalPendingAcquired) session.tryAcquirePending() else false
-
-        if (!sessionPendingAcquired) {
-            if (globalPendingAcquired) messagePendingSemaphore.release()
-            rejectedBusy.incrementAndGet()
-
-            writeJson(
-                output,
-                JsonObject().apply { addProperty("error", "Too many pending messages, retry later") },
-                status = "429 Too Many Requests",
-                extraHeaders = mapOf("Retry-After" to "1"),
-            )
-            return
-        }
-
-        // Idempotent, thread-safe release of the two pending-queue slots only (the execution
-        // admission semaphore below has its own independent acquire/release pair).
-        val pendingReleased = AtomicBoolean(false)
-        val releasePendingSlots: () -> Unit = {
-            if (pendingReleased.compareAndSet(false, true)) {
-                session.releasePending()
-                messagePendingSemaphore.release()
-            }
-        }
-
-        try {
-            writeResponse(output, "202 Accepted", CONTENT_TYPE_TEXT, "Accepted".toByteArray())
-
-            val job = scope.launch {
-                // Register this detached job with the session so closing the SSE stream can cancel
-                // the in-flight tool call instead of leaving it to finish into a closed channel.
-                val currentJob = currentCoroutineContext()[Job]
-
-                if (currentJob != null) session.track(currentJob)
-
-                try {
-                    // The HTTP request's permit is released as soon as 202 is written, so the work done
-                    // here must take a permit of its own: otherwise a single SSE connection could run
-                    // unlimited concurrent tool calls outside the request budget.
-                    // A long poll takes the long-poll budget instead, exactly like the /mcp path.
-                    // Decided from the parsed message: the path-based admission classifies every
-                    // /messages post as plain metadata, so long polls on the legacy SSE transport
-                    // used to hold request permits for their whole 20 s wait.
-                    val rpcToolName = if (message.stringOrNull("method") == "tools/call") {
-                        message.objOrNull("params")?.stringOrNull("name")
-                    } else {
-                        null
-                    }
-                    val rpcArgs = message.objOrNull("params")?.objOrNull("arguments") ?: JsonObject()
-                    val admission = if (rpcToolName != null && isLongPollCall(rpcToolName, rpcArgs)) {
-                        longPollSemaphore
-                    } else {
-                        requestSemaphore
-                    }
-                    val admitted = withTimeoutOrNull(QUEUE_TIMEOUT_MS) { admission.acquire() } != null
-
-                    if (!admitted) {
-                        rejectedBusy.incrementAndGet()
-
-                        val busyError = jsonRpcRequestErrorOrNull(
-                            message,
-                            -32000,
-                            "Server busy, retry later",
-                        )
-                        if (busyError != null) {
-                            enqueueSessionResponse(session, busyError, "sse:$sessionId")
-                        }
-
-                        return@launch
-                    }
-
-                    // The permit is released as soon as the tool work finishes (see the finally on
-                    // this inner try). The old code released it in an outer finally that wrapped the
-                    // channel.send as well, so a client that stopped reading held a permit for up to
-                    // 10 s per request and 16 such sessions starved the whole server.
-                    val response = try {
-                        try {
-                            // A tool that never returns (a hung terminal, a blocking file read) used to
-                            // hold a permit forever. Bound the work itself, not the HTTP hop.
-                            // RpcOutcome keeps "completed with no response" (a notification) apart from
-                            // "timed out": withTimeoutOrNull returns null for both, so every notification
-                            // was answered with a -32603 Request timed out error
-                            val outcome = withTimeoutOrNull(toolTimeoutMs(rpcToolName(message))) {
-                                RpcOutcome(withCancellable("sse:$sessionId", message.get("id")) { handleJsonRpc(message, "sse:$sessionId", session) })
-                            }
-                            if (outcome == null) {
-                                jsonRpcRequestErrorOrNull(message, -32603, "Request timed out")
-                            } else {
-                                outcome.value
-                            }
-                        } catch (cancelled: RequestCancelledException) {
-                            // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
-                            null
-                        } catch (duplicate: DuplicateRequestException) {
-                            jsonRpcRequestErrorOrNull(message, -32600, "Duplicate in-flight request id")
-                        } catch (e: Throwable) {
-                            // Throwable, not Exception: an Error (OOM while building a big result, ...)
-                            // escaping this detached launch killed the whole process (the scope has a
-                            // handler now, but the client would still get no JSON-RPC error)
-                            if (e is CancellationException) throw e
-                            Timber.e(e, "[MCP] Failed to process message for $sessionId")
-
-                            // The HTTP layer already answered 202: without a JSON-RPC error the client
-                            // waits on the SSE channel until its own timeout, with nothing to correlate
-                            // (the /mcp endpoint answers -32603 in the same situation)
-                            jsonRpcRequestErrorOrNull(
-                                message,
-                                -32603,
-                                "Internal error (${e::class.java.simpleName})",
-                            )
-                        }
-                    } finally {
-                        admission.release()
-                    }
-
-                    if (response != null) {
-                        enqueueSessionResponse(session, response, "sse:$sessionId")
-                    }
-                } finally {
-                    if (currentJob != null) session.untrack(currentJob)
-                    releasePendingSlots()
-                }
-            }
-
-            job.invokeOnCompletion { releasePendingSlots() }
-        } catch (t: Throwable) {
-            // writeResponse(202) failed, or launch was rejected/cancelled before starting
-            releasePendingSlots()
-            throw t
-        }
-    }
-
     /**
-     * Streamable HTTP endpoint (protocol 2025-06-18).
+     * Streamable HTTP entry (`POST /mcp`, protocol 2025-06-18 and stateless 2026-07-28).
      *
-     * One endpoint handles every JSON-RPC message. `initialize` opens a session and returns
-     * it in the `Mcp-Session-Id` header; later requests may echo it (an unknown id is a 404,
-     * as the spec requires). Responses are plain JSON here - the spec lets a server choose
-     * JSON or an SSE stream for a POST, and JSON is what every client accepts.
+     * `initialize` opens a fresh session in [sessionRegistry] and returns its id in
+     * `Mcp-Session-Id` (a caller-supplied header on initialize never tears down another
+     * session). Later requests echo that header; an unknown id is a 404 as required by the
+     * spec, and an explicit revision header that disagrees with the session is a 400.
      */
     private suspend fun handleMcpPost(request: HttpRequest, output: OutputStream) {
         if (!acceptsMcpResponse(request)) {
@@ -1834,8 +1364,7 @@ internal class McpHttpServer(
             return
         }
 
-        // 2025-06-18 removed JSON-RPC batching from the protocol. Parsing an array as a
-        // single object used to produce a confusing "invalid request"; say what happened.
+        // Protocol 2025-06-18 removed JSON-RPC batching.
         if (request.body.trimStart().startsWith("[")) {
             writeJson(
                 output,
@@ -1845,7 +1374,6 @@ internal class McpHttpServer(
             return
         }
 
-        // Parsed at most once per request: admission and routing already share this result
         val parsedBody = request.parsedJson.value
 
         if (parsedBody.tooDeep) {
@@ -1860,61 +1388,45 @@ internal class McpHttpServer(
         val message = parsedBody.value
 
         if (message == null) {
+            val nonObject = parsedBody.nonObject
             writeJson(
                 output,
-                errorResponse(null, -32700, "Parse error"),
+                errorResponse(
+                    null,
+                    if (nonObject) -32600 else -32700,
+                    if (nonObject) "Invalid Request: expected a JSON-RPC object" else "Parse error",
+                ),
                 status = "400 Bad Request",
             )
             return
         }
 
-        val method = message.stringOrNull("method")
-        val isInitialize = method == METHOD_INITIALIZE
-
-        // 2026-07-28 (stateless): every request names the revision it speaks, in params._meta
-        // or in the Mcp-Protocol-Version header - both must agree when both are present. A
-        // revision this server cannot speak is refused before anything runs (the spec's
-        // UnsupportedProtocolVersionError) instead of silently answering in an older dialect.
+        val isInitialize = message.stringOrNull("method") == METHOD_INITIALIZE
         val metaProtocol = message.objOrNull("params")?.objOrNull("_meta")
             ?.stringOrNull(META_PROTOCOL_VERSION)
-        val headerProtocol = request.headers[McpProtocol.HEADER_PROTOCOL_VERSION]?.takeIf { it.isNotBlank() }
-        val requestedProtocol = metaProtocol ?: headerProtocol
+        val headerProtocol = request.headers[McpProtocol.HEADER_PROTOCOL_VERSION]
+            ?.takeIf { it.isNotBlank() }
 
-        if (metaProtocol != null && headerProtocol != null && metaProtocol != headerProtocol) {
-            writeJson(
-                output,
-                errorResponse(
-                    message.get("id"),
-                    -32602,
-                    "Protocol version mismatch: params._meta says $metaProtocol, " +
-                        "${McpProtocol.HEADER_PROTOCOL_VERSION} header says $headerProtocol",
-                ),
-                status = "400 Bad Request",
-            )
-            return
-        }
-
-        if (requestedProtocol != null && requestedProtocol !in SUPPORTED_PROTOCOL_VERSIONS) {
-            writeJson(
-                output,
-                errorResponse(
-                    message.get("id"),
-                    -32602,
-                    "Unsupported protocol version: $requestedProtocol " +
-                        "(supported: ${SUPPORTED_PROTOCOL_VERSIONS.joinToString()})",
-                ),
-                status = "400 Bad Request",
-            )
-            return
+        if (!isInitialize) {
+            val explicit = metaProtocol ?: headerProtocol
+            if (explicit != null && explicit !in SUPPORTED_PROTOCOL_VERSIONS) {
+                writeJson(
+                    output,
+                    errorResponse(
+                        message.get("id"),
+                        -32602,
+                        "Unsupported protocol version: $explicit " +
+                            "(supported: ${SUPPORTED_PROTOCOL_VERSIONS.joinToString()})",
+                    ),
+                    status = "400 Bad Request",
+                )
+                return
+            }
         }
 
         val providedSession = request.headers[HEADER_SESSION_ID.lowercase(Locale.ROOT)]
-
-        // A client that sends a session id we do not know must be told so, otherwise it keeps
-        // retrying against a server that pretends everything is fine. Lookup + LRU touch is
-        // one atomic operation inside findHttpSession.
-        val existingHttpSession = if (!isInitialize && providedSession != null) {
-            findHttpSession(providedSession) ?: run {
+        val existingSession: McpSession? = if (!isInitialize && !providedSession.isNullOrBlank()) {
+            sessionRegistry.find(providedSession) ?: run {
                 writeJson(
                     output,
                     JsonObject().apply { addProperty("error", "Unknown session") },
@@ -1926,27 +1438,29 @@ internal class McpHttpServer(
             null
         }
 
-        var pushSession: McpSession? = existingHttpSession
-        val newSessionId = if (isInitialize) {
-            // Re-initializing on an existing session must not leave the old id in the map.
-            // Bounded atomically: a client looping on initialize must not grow this map forever;
-            // the least recently used sessions are closed and forgotten (next request -> 404).
-            providedSession?.let { removeHttpSession(it) }
-            val negotiated = negotiateProtocolVersion(
-                message.objOrNull("params")?.stringOrNull("protocolVersion"),
+        if (!isInitialize) {
+            val conflict = mcpProtocolVersionConflict(
+                sessionProtocol = existingSession?.negotiatedProtocol,
+                headerProtocol = headerProtocol,
+                metaProtocol = metaProtocol,
             )
-            val (id, session) = createHttpSession(negotiated)
-            pushSession = session
-            id
-        } else {
-            null
+            if (conflict != null) {
+                writeJson(
+                    output,
+                    errorResponse(message.get("id"), -32602, conflict),
+                    status = "400 Bad Request",
+                )
+                return
+            }
         }
 
-        // In-flight requests are scoped by session: JSON-RPC ids are only unique per session, so
-        // a global id map let another client's notifications/cancelled (or a same-id request)
-        // abort this session's long tool call
+        val pushSession: McpSession? = existingSession
         val sessionScope = pushSession?.let { "http:${it.id}" }
             ?: "http-anon:${request.peerHost}:${request.connectionId}"
+        val clientProtocolVersion = when {
+            isInitialize -> null
+            else -> headerProtocol ?: metaProtocol ?: pushSession?.negotiatedProtocol
+        }
 
         val hints = ToolHints()
         val response = try {
@@ -1957,31 +1471,24 @@ internal class McpHttpServer(
                             message,
                             sessionScope,
                             session = pushSession,
-                            clientProtocolVersion = requestedProtocol ?: pushSession?.negotiatedProtocol,
+                            clientProtocolVersion = clientProtocolVersion,
                             hints = hints,
                         )
                     },
                 )
             }
             if (outcome == null) {
-                // A notification that ran past its timeout must not be answered with an
-                // `id:null` error object (JSON-RPC forbids responding to notifications).
                 jsonRpcRequestErrorOrNull(message, -32603, "Request timed out")
             } else {
                 outcome.value
             }
         } catch (cancelled: RequestCancelledException) {
-            // notifications/cancelled: JSON-RPC forbids a response for a cancelled request
             null
         } catch (duplicate: DuplicateRequestException) {
-            // The same id is still running: answering -32600 tells the client that the first
-            // request is alive instead of silently replacing it
             jsonRpcRequestErrorOrNull(message, -32600, "Duplicate in-flight request id")
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Timber.e(e, "[MCP] /mcp error")
-            // The exception text can contain absolute paths and SQL fragments; the class name
-            // is enough for a client to tell "my request is wrong" from "the device failed"
             jsonRpcRequestErrorOrNull(
                 message,
                 -32603,
@@ -1989,14 +1496,19 @@ internal class McpHttpServer(
             )
         }
 
-        // If initialize failed or was cancelled, no client ever received this session id:
-        // drop it now instead of letting it occupy a slot until LRU eviction.
-        if (newSessionId != null && (response == null || response.get("result") == null)) {
-            removeHttpSession(newSessionId)
+        // Register the session only once initialize actually produced a result: a failed or
+        // cancelled initialize never allocates an entry to clean up afterwards.
+        val newSession: McpSession? = if (isInitialize && response != null && response.get("result") != null) {
+            val negotiated = negotiateProtocolVersion(
+                message.objOrNull("params")?.stringOrNull("protocolVersion"),
+            )
+            sessionRegistry.create(negotiated)
+        } else {
+            null
         }
 
-        val extraHeaders = if (newSessionId != null && response?.get("result") != null) {
-            mapOf(HEADER_SESSION_ID to newSessionId)
+        val extraHeaders = if (newSession != null) {
+            mapOf(HEADER_SESSION_ID to newSession.id)
         } else {
             emptyMap()
         }
@@ -2014,15 +1526,24 @@ internal class McpHttpServer(
         }
     }
 
-    /** Open SSE streams (`/sse`, `/logs`, `GET /mcp` push stream) for stream-slot admission. */
+    /** Open SSE streams (`/logs`, `GET /mcp` push stream) for stream-slot admission. */
     private val activeStreams = java.util.concurrent.atomic.AtomicInteger()
 
     private fun handleMcpDelete(request: HttpRequest, output: OutputStream) {
         val sessionId = request.headers[HEADER_SESSION_ID.lowercase(Locale.ROOT)]
 
+        if (sessionId.isNullOrBlank()) {
+            writeJson(
+                output,
+                JsonObject().apply { addProperty("error", "Missing Mcp-Session-Id header") },
+                status = "400 Bad Request",
+            )
+            return
+        }
+
         // Streamable HTTP: DELETE on an unknown session is 404; a 204 would tell the client the
         // session was terminated normally, so a client with a stale id would never re-initialize
-        if (sessionId == null || !removeHttpSession(sessionId)) {
+        if (!sessionRegistry.remove(sessionId)) {
             writeJson(
                 output,
                 JsonObject().apply { addProperty("error", "Unknown session") },
@@ -2049,34 +1570,23 @@ internal class McpHttpServer(
         clientProtocolVersion: String? = null,
         hints: ToolHints? = null,
     ): JsonObject? {
-        val method = message.stringOrNull("method")
         val id = message.get("id")
+
+        jsonRpcEnvelopeError(message)?.let { envelopeError ->
+            return if (envelopeError.respond) {
+                errorResponse(id, envelopeError.code, envelopeError.message)
+            } else {
+                null
+            }
+        }
+
+        val method = message.stringOrNull("method") ?: return null
 
         Timber.d("[MCP] JSON-RPC: method=%s", method)
 
-        // JSON-RPC 2.0 allows a string, a number or null as id. An arbitrary JSON tree was
-        // echoed back as-is, and Gson writes nested arrays recursively: one 1 MB deeply nested
-        // id blew the stack with a StackOverflowError (an Error, not caught by Exception).
-        if (id != null && !id.isJsonNull &&
-            !(id.isJsonPrimitive && (id.asJsonPrimitive.isNumber || id.asJsonPrimitive.isString))
-        ) {
-            return errorResponse(null, -32600, "Invalid Request: id must be a string, number or null")
-        }
-
-        if (method == null) {
-            return errorResponse(id, -32600, "Invalid Request")
-        }
-
-        // JSON-RPC 2.0 requires jsonrpc:"2.0". Only a *present but wrong* value is rejected: a
-        // client that omits the field entirely keeps working exactly as it did.
-        val jsonrpc = message.stringOrNull("jsonrpc")
-
-        if (jsonrpc != null && jsonrpc != JSONRPC_VERSION) {
-            return errorResponse(id, -32600, "Invalid Request: jsonrpc must be \"$JSONRPC_VERSION\"")
-        }
-
-        // Notifications never receive a response
-        if (id == null || id.isJsonNull) {
+        // Only a truly absent `id` is a notification (`"id": null` was already rejected above).
+        // Notifications never receive a response.
+        if (!message.has("id")) {
             // notifications/cancelled is the one notification with a side effect: abort the
             // in-flight request it names so a long tool call frees its request permit now
             if (method == METHOD_NOTIFICATIONS_CANCELLED) {
@@ -2231,24 +1741,8 @@ internal class McpHttpServer(
     /** In-flight JSON-RPC requests by id, so notifications/cancelled can find and cancel one. */
     private val inFlightRequests = ConcurrentHashMap<String, Job>()
 
-    private fun requestKey(scope: String, id: JsonElement?): String? {
-        if (id == null || id.isJsonNull || !id.isJsonPrimitive) return null
-
-        val primitive = id.asJsonPrimitive
-        // 1 (number) and "1" (string) are different JSON-RPC ids
-        val kind = when {
-            primitive.isNumber -> "n"
-            primitive.isString -> "s"
-            else -> return null
-        }
-
-        val raw = runCatching { primitive.asString }.getOrNull() ?: return null
-
-        // Bounded: a huge id used to build an equally huge map key
-        if (raw.length > MAX_REQUEST_ID_CHARS) return null
-
-        return scope + "\u0000" + kind + ":" + raw
-    }
+    private fun requestKey(scope: String, id: JsonElement?): String? =
+        jsonRpcRequestKey(scope, id)
 
     private suspend fun <T> withCancellable(scope: String, id: JsonElement?, block: suspend () -> T): T {
         val key = requestKey(scope, id) ?: return block()
@@ -2382,7 +1876,7 @@ internal class McpHttpServer(
                 }
 
                 try {
-                    enqueueSessionResponse(session, notification, "progress:${session.id}")
+                    enqueueSessionNotification(session, notification)
                 } catch (e: Throwable) {
                     if (e is CancellationException) throw e
                     Timber.w(e, "[MCP] Failed to enqueue progress notification")
@@ -2412,7 +1906,7 @@ internal class McpHttpServer(
                 )
 
                 try {
-                    enqueueSessionResponse(session, logNotification, "log:${session.id}")
+                    enqueueSessionNotification(session, logNotification)
                 } catch (e: Throwable) {
                     if (e is CancellationException) throw e
                     Timber.w(e, "[MCP] Failed to enqueue log notification")
@@ -2708,13 +2202,12 @@ internal class McpHttpServer(
 
     /** Pushes `notifications/resources/updated` for [uri] to every session subscribed to it. */
     private suspend fun notifyResourceSubscribers(uri: String) {
-        for (session in sessions.values.toList() + httpSessionList()) {
+        for (session in sessionRegistry.list()) {
             if (uri in session.subscribedResources) {
                 try {
-                    enqueueSessionResponse(
+                    enqueueSessionNotification(
                         session,
                         resourceUpdatedNotification(uri),
-                        "resource update $uri",
                     )
                 } catch (e: Throwable) {
                     if (e is CancellationException) throw e
@@ -2883,8 +2376,7 @@ internal class McpHttpServer(
         )
         addProperty("threads", Thread.activeCount())
 
-        addProperty("sse_sessions", sessions.size)
-        addProperty("http_sessions", synchronized(httpSessionLock) { httpSessions.size })
+        addProperty("sessions", sessionRegistry.size)
 
         // Failures, so "is the server healthy" is answerable without reading logcat
         addProperty("errors", errorResponses.get())
@@ -4037,7 +3529,7 @@ internal class McpHttpServer(
         addProperty("port", port)
         addProperty(
             "description",
-            "LogFox MCP Server - Streamable HTTP (POST /mcp), legacy SSE (GET /sse) and REST API",
+            "LogFox MCP Server - Streamable HTTP (/mcp) and REST API",
         )
         // Tools can be listed with less detail: see the tools/list params.detail field
         addProperty("tools_detail_values", "full, brief, names (default full)")
@@ -4049,8 +3541,8 @@ internal class McpHttpServer(
             JsonObject().apply {
                 addProperty("streamable_http_endpoint", "POST /mcp")
                 addProperty("streamable_http_session_header", HEADER_SESSION_ID)
-                addProperty("sse_endpoint", "GET /sse (legacy)")
-                addProperty("message_endpoint", "POST /messages?sessionId=<id> (legacy)")
+                addProperty("streamable_http_push_endpoint", "GET /mcp (Accept: text/event-stream)")
+                addProperty("streamable_http_session_end", "DELETE /mcp (Mcp-Session-Id)")
                 addProperty("protocol_version", PROTOCOL_VERSION)
                 add(
                     "supported_protocol_versions",
@@ -5271,20 +4763,6 @@ internal class McpHttpServer(
         if (flush) output.flush()
     }
 
-    /**
-     * [writeEvent] for a char writer: `event: X\ndata: <data>\n\n`.
-     *
-     * The SSE transport writes its payload through an [OutputStreamWriter] straight into the
-     * socket buffer instead of serialising it to a String and then copying it into a byte array.
-     */
-    private fun writeEventText(writer: OutputStreamWriter, event: String, data: String) {
-        writer.write("event: ")
-        writer.write(event)
-        writer.write("\ndata: ")
-        writer.write(data)
-        writer.write(SSE_END_TEXT)
-    }
-
     /** `/query/set` takes JSON or a raw string body; both become `{"action":"set", ...}`. */
     private fun querySetBody(raw: String): String {
         val parsed = parseJson(raw)
@@ -5321,130 +4799,6 @@ internal class McpHttpServer(
     }
 
     // endregion
-
-    /**
-     * One serialised JSON-RPC response waiting for the session's SSE writer, with the UTF-8
-     * size that was already measured when it was queued (released on dequeue).
-     */
-    private class QueuedResponse(val payload: String, val cost: Int)
-
-    private class McpSession(
-        val id: String,
-        /** One-time token for this session's `/messages?sessionId=..&token=..` URL. */
-        val messageToken: String,
-    ) {
-        /**
-         * Resource URIs this session subscribed to via `resources/subscribe`. Lives on the
-         * session on purpose: when the SSE stream ends the whole session object is dropped,
-         * so the subscription is cleaned up without a separate unregister walk.
-         */
-        val subscribedResources: MutableSet<String> =
-            java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-
-        /** Opt-in protocol log threshold from `logging/setLevel` (null = do not push log notifications). */
-        @Volatile
-        var logLevel: String? = null
-
-        /** Session revision negotiated at `initialize` (used when a later POST omits the header). */
-        @Volatile
-        var negotiatedProtocol: String? = null
-
-        /** Guards the single active `GET /mcp` reader attached to this Streamable HTTP session. */
-        private val getStreamOpen = java.util.concurrent.atomic.AtomicBoolean(false)
-
-        fun tryAcquireGetStream(): Boolean = getStreamOpen.compareAndSet(false, true)
-
-        fun releaseGetStream() {
-            getStreamOpen.set(false)
-        }
-
-        // Bounded, and blocking instead of dropping. Dropping silently lost responses for
-        // requests that already received 202 Accepted - the client just waited until its
-        // own timeout. Backpressure suspends the producing coroutine (which holds a request
-        // permit), so a slow reader throttles itself instead of losing data or OOMing.
-        //
-        // The queue holds the *serialised* response: its size is exact, so the byte budget below
-        // can be enforced and the writer does not have to serialise the payload again.
-        // 16 messages is only an upper bound - 16 x 512 KB x 8 streams was still ~64 MB per
-        // session set, which is why [SESSION_QUEUE_MAX_BYTES] caps the real memory use.
-        //
-        // The entry carries the UTF-8 cost that was measured when it was queued, so releasing
-        // the budget does not walk the (up to 512 KB) string a second time.
-        val channel = Channel<QueuedResponse>(capacity = SESSION_QUEUE_MAX_MESSAGES)
-
-        /**
-         * Detached message-processing coroutines spawned for this session. They outlive the
-         * HTTP POST (which answers 202 immediately), so closing the SSE stream has to cancel
-         * them before closing [channel] - otherwise a tool still running can send into a closed
-         * channel or hang on a full one until its own timeout.
-         */
-        val jobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
-
-        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-
-        fun track(job: Job) {
-            if (closed.get()) {
-                // cancelJobs() already ran before this job was registered (SSE ended right
-                // after scope.launch); without this check the job would outlive the session,
-                // hold a semaphore permit and send into a closed channel.
-                job.cancel()
-                return
-            }
-
-            jobs.add(job)
-
-            if (closed.get() && jobs.remove(job)) job.cancel()
-        }
-
-        fun untrack(job: Job) {
-            jobs.remove(job)
-        }
-
-        fun cancelJobs() {
-            closed.set(true)
-            val snapshot = jobs.toList()
-            jobs.clear()
-            snapshot.forEach { it.cancel() }
-            // Re-check after clearing: a concurrent track() that added between the snapshot
-            // and clear() is already covered by the closed flag in track().
-        }
-
-        private val queuedBytes = java.util.concurrent.atomic.AtomicInteger(0)
-
-        /** Reserves room for one response; false when it would exceed the session's budget. */
-        fun reserve(bytes: Int): Boolean {
-            while (true) {
-                val current = queuedBytes.get()
-
-                if (current + bytes > SESSION_QUEUE_MAX_BYTES) return false
-
-                if (queuedBytes.compareAndSet(current, current + bytes)) return true
-            }
-        }
-
-        fun release(bytes: Int) {
-            // Never below zero: a cancelled send can deliver the element anyway and then run
-            // the rejection path as well, releasing the same budget twice and disabling the
-            // 2 MB queue cap for the rest of the session
-            queuedBytes.updateAndGet { (it - bytes).coerceAtLeast(0) }
-        }
-
-        /** Non-blocking in-flight /messages count for this session (bounded by MAX_PENDING_PER_SESSION). */
-        private val pendingMessages = java.util.concurrent.atomic.AtomicInteger(0)
-
-        fun tryAcquirePending(): Boolean {
-            val next = pendingMessages.incrementAndGet()
-            if (next > MAX_PENDING_PER_SESSION) {
-                pendingMessages.decrementAndGet()
-                return false
-            }
-            return true
-        }
-
-        fun releasePending() {
-            pendingMessages.decrementAndGet()
-        }
-    }
 
     /**
      * Lets the first write (the response head) through and drops everything after it.
@@ -5754,7 +5108,6 @@ internal class McpHttpServer(
          */
         private val DESTRUCTIVE_TOOLS = setOf("logs", "notes", "query", "virtual_display")
 
-        private const val EVENT_ENDPOINT = "endpoint"
         private const val EVENT_MESSAGE = "message"
 
         private const val CONTENT_TYPE_TEXT = "text/plain; charset=utf-8"
@@ -5896,10 +5249,10 @@ internal class McpHttpServer(
         private const val REQUEST_TIMEOUT_MS = 30_000L
 
         /**
-         * `virtual_display` start deploys the host jar over Shizuku, launches it, waits for its
-         * state file and may fall back to the legacy jar; on a slow device that takes longer
-         * than the default budget, and a timeout cancels the start (stopping the host it just
-         * launched). 120 s covers the worst case measured on the adaptive -> legacy path.
+         * `virtual_display` start deploys the host jar over Shizuku, launches it and waits for
+         * its state file; on a slow device that takes longer than the default budget, and a
+         * timeout cancels the start (stopping the host it just launched). 120 s covers a cold
+         * host deploy + boot on a slow device.
          */
         private const val VIRTUAL_DISPLAY_TIMEOUT_MS = 120_000L
 
@@ -5949,12 +5302,6 @@ internal class McpHttpServer(
 
         const val MAX_CLIENTS = 32
         const val MAX_CONCURRENT_REQUESTS = 16
-
-        /** Global non-blocking pending queue cap for `/messages` POSTs (429 + Retry-After above it). */
-        private const val MAX_PENDING_MESSAGES = 64
-
-        /** Per-session cap on pending `/messages` POSTs (serial clients use 1-4). */
-        private const val MAX_PENDING_PER_SESSION = 16
 
         /**
          * Work threads (tools, resource reads, REST aliases) out of the shared IO pool.
@@ -6070,7 +5417,6 @@ internal class McpHttpServer(
         private const val MAX_BODY_BYTES = 1024 * 1024
         private const val MAX_HEADERS = 100
         private const val MAX_LINE_BYTES = 8 * 1024
-        private const val MAX_REQUEST_ID_CHARS = 64
         private const val SOCKET_TIMEOUT_MS = 15_000
 
         /**
@@ -6082,20 +5428,7 @@ internal class McpHttpServer(
         private const val MAX_REQUESTS_PER_CONNECTION = 128
         private const val CHANNEL_SEND_TIMEOUT_MS = 10_000L
 
-        /** Upper bound on queued SSE responses per session (the queue is byte-bounded below). */
-        private const val SESSION_QUEUE_MAX_MESSAGES = 16
-
-        /**
-         * Memory a session's response queue may pin, in UTF-16 bytes (a String is 2 bytes/char).
-         *
-         * 16 slots x MAX_CONTENT_BYTES per session meant ~8 MB per stream and ~64 MB for the 8
-         * allowed streams: a client that simply never read its SSE stream could hold that.
-         */
-        private const val SESSION_QUEUE_MAX_BYTES = 2 * 1024 * 1024
-
         private val ENDPOINTS = listOf(
-            Triple("/sse", "GET", "MCP SSE transport"),
-            Triple("/messages?sessionId=xxx", "POST", "MCP JSON-RPC"),
             Triple("/logs", "GET", "SSE log stream (optional level=, tag= filters)"),
             Triple("/logs/clear", "POST", "Alias of tool clear_logs"),
             Triple("/query", "GET", "Alias of tool query {action:get}"),

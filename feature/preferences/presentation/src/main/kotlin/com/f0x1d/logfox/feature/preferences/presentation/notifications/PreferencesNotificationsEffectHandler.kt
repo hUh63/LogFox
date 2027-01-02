@@ -26,6 +26,7 @@ internal class PreferencesNotificationsEffectHandler @Inject constructor(
             // UI side effects - handled by Fragment
             is PreferencesNotificationsSideEffect.OpenLoggingChannelSettings -> Unit
             is PreferencesNotificationsSideEffect.OpenAppNotificationSettings -> Unit
+            is PreferencesNotificationsSideEffect.OpenChannelsListSettings -> Unit
         }
     }
 }

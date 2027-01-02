@@ -148,7 +148,6 @@ internal val serverDiagnosticsOutputSchema: JsonObject = objectSchema(
     "queued_requests" to prop("integer"),
     "threads" to prop("integer"),
     "sessions" to prop("integer"),
-    "sse_sessions" to prop("integer"),
     "errors" to prop("integer"),
     "write_timeouts" to prop("integer"),
     "stream_stalls" to prop("integer"),

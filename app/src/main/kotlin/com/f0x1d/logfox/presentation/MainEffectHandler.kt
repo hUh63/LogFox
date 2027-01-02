@@ -2,7 +2,6 @@ package com.f0x1d.logfox.presentation
 
 import android.content.Context
 import android.content.Intent
-import com.f0x1d.logfox.core.compat.startForegroundServiceAvailable
 import com.f0x1d.logfox.core.context.hasPermissionToReadLogs
 import com.f0x1d.logfox.core.tea.EffectHandler
 import com.f0x1d.logfox.feature.logging.api.presentation.LoggingServiceDelegate
@@ -32,13 +31,7 @@ internal class MainEffectHandler @Inject constructor(
                     // used to swallow the exception and leave the user on an empty log list
                     // with no explanation and no way to reach the setup screen
                     val started = runCatching {
-                        Intent(context, LoggingService::class.java).let {
-                            if (startForegroundServiceAvailable) {
-                                context.startForegroundService(it)
-                            } else {
-                                context.startService(it)
-                            }
-                        }
+                        Intent(context, LoggingService::class.java).let(context::startForegroundService)
                     }.onFailure { throwable ->
                         Timber.e(throwable, "Failed to start the logging service")
                     }.isSuccess

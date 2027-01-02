@@ -17,13 +17,13 @@ object McpProtocol {
     const val VERSION = "2026-07-28"
 
     /**
-     * Revisions this server implements overall, newest first. During `initialize` only the
-     * session-based entries qualify; asking for the stateless [VERSION] or an unknown value
-     * yields [SESSION_VERSION] (see [negotiateSessionVersion]).
+     * Revisions this server implements, newest first: the stateless revision [VERSION] and
+     * the current session-based Streamable HTTP revision [SESSION_VERSION]. Legacy revisions
+     * (2024-11-05, 2025-03-26) and the HTTP+SSE transport are intentionally not supported.
      */
-    val SUPPORTED_VERSIONS = listOf("2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05")
+    val SUPPORTED_VERSIONS = listOf("2026-07-28", "2025-06-18")
 
-    /** Last revision that still opens a protocol session through `initialize`. */
+    /** Revision used by the `initialize` session handshake. */
     const val SESSION_VERSION = "2025-06-18"
 
     /** Streamable HTTP session header (returned by `initialize`, echoed by the client). */
@@ -39,7 +39,7 @@ object McpProtocol {
     /** The one RPC a 2026-07-28 client can call before knowing anything about the server. */
     const val METHOD_SERVER_DISCOVER = "server/discover"
 
-    const val TRANSPORT_DESCRIPTION = "streamable-http (/mcp) with legacy sse (/sse)"
+    const val TRANSPORT_DESCRIPTION = "streamable-http (/mcp)"
 
     /** Hard cap on remembered sessions, so a client that keeps re-initializing cannot grow it. */
     const val MAX_SESSIONS = 64
@@ -54,9 +54,5 @@ object McpProtocol {
      * disconnects or re-initializes on a session revision instead of entering a broken hybrid).
      */
     fun negotiateSessionVersion(requested: String?): String =
-        if (requested != null && requested in SUPPORTED_VERSIONS && requested != VERSION) {
-            requested
-        } else {
-            SESSION_VERSION
-        }
+        if (requested == SESSION_VERSION) requested else SESSION_VERSION
 }

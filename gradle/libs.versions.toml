@@ -2,7 +2,7 @@
 
 compileSdk = "36"
 buildTools = "36.1.0"
-minSdk = "24"
+minSdk = "26"
 targetSdk = "36"
 
 kotlin = "2.3.21"

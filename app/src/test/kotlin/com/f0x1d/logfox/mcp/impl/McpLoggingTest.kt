@@ -61,20 +61,4 @@ class McpLoggingTest {
         assertEquals("logs", params.getAsJsonObject("data").get("tool").asString)
     }
 
-    @Test
-    fun `queue budget refusal is sent for responses only never for notifications`() {
-        val response = JsonParser.parseString("""{"jsonrpc":"2.0","id":7,"result":{}}""").asJsonObject
-        val nullIdResponse = JsonObject().apply {
-            addProperty("jsonrpc", "2.0")
-            add("id", JsonNull.INSTANCE)
-            addProperty("result", "x")
-        }
-        val notification = resourceUpdatedNotification("logfox://buffer")
-        val logNotification = loggingNotificationJson("info", "logger", JsonObject())
-
-        assertTrue(shouldSendQueueBudgetRefusal(response))
-        assertTrue(shouldSendQueueBudgetRefusal(nullIdResponse))
-        assertFalse(shouldSendQueueBudgetRefusal(notification))
-        assertFalse(shouldSendQueueBudgetRefusal(logNotification))
-    }
 }

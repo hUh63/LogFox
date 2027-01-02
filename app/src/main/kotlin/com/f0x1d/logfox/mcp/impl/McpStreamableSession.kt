@@ -1,5 +1,7 @@
 package com.f0x1d.logfox.mcp.impl
 
+import com.f0x1d.logfox.mcp.api.McpProtocol
+
 /**
  * Pure rules for session-scoped MCP features on Streamable HTTP and for the `GET /mcp`
  * server-to-client SSE stream.
@@ -14,15 +16,42 @@ internal const val SESSION_REQUIRED_ERROR_CODE = -32602
 
 internal const val LOGGING_SESSION_REQUIRED_MESSAGE: String =
     "Invalid params: logging/setLevel requires a session: send the Mcp-Session-Id header " +
-        "returned by initialize on /mcp (or use the legacy /sse transport)"
+        "returned by initialize on /mcp"
 
 internal const val SUBSCRIBE_SESSION_REQUIRED_MESSAGE: String =
     "Invalid params: resources/subscribe requires a session: send the Mcp-Session-Id header " +
-        "returned by initialize on /mcp (or use the legacy /sse transport)"
+        "returned by initialize on /mcp"
 
 internal const val UNSUBSCRIBE_SESSION_REQUIRED_MESSAGE: String =
     "Invalid params: resources/unsubscribe requires a session: send the Mcp-Session-Id header " +
-        "returned by initialize on /mcp (or use the legacy /sse transport)"
+        "returned by initialize on /mcp"
+
+/**
+ * Pure version-conflict check for a non-initialize `POST /mcp` request.
+ *
+ * `params._meta` and `Mcp-Protocol-Version` must agree when both are present, and a request
+ * carrying `Mcp-Session-Id` must speak the revision that session negotiated at `initialize`
+ * (otherwise a 2025-06-18 session could be driven in a different revision's dialect).
+ * Returns the human-readable reason to put in an HTTP 400 / JSON-RPC error, or null.
+ */
+internal fun mcpProtocolVersionConflict(
+    sessionProtocol: String?,
+    headerProtocol: String?,
+    metaProtocol: String?,
+): String? {
+    if (metaProtocol != null && headerProtocol != null && metaProtocol != headerProtocol) {
+        return "Protocol version mismatch: params._meta says $metaProtocol, " +
+            "${McpProtocol.HEADER_PROTOCOL_VERSION} header says $headerProtocol"
+    }
+
+    val explicit = metaProtocol ?: headerProtocol
+    if (sessionProtocol != null && explicit != null && explicit != sessionProtocol) {
+        return "Protocol version mismatch: session negotiated $sessionProtocol, " +
+            "request says $explicit"
+    }
+
+    return null
+}
 
 /** HTTP status line + error message when a `GET /mcp` request cannot open an SSE stream. */
 internal data class StreamableGetRejection(val status: String, val message: String)

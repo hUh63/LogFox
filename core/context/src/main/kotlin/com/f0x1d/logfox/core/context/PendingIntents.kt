@@ -23,11 +23,7 @@ const val ADB_PAIRING_OPEN_SETUP_INTENT_ID = 9
 
 // IMMUTABLE: nothing in the app relies on the system filling in extras, while a mutable
 // PendingIntent lets any app with notification access inject a clipboard payload
-val pendingIntentFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-} else {
-    PendingIntent.FLAG_UPDATE_CURRENT
-}
+const val pendingIntentFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
 
 /**
  * Only for notification actions carrying a [androidx.core.app.RemoteInput] (API 31+ requires

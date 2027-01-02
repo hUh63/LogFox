@@ -7,4 +7,5 @@ internal sealed interface PreferencesNotificationsSideEffect {
     // UI side effects - handled by Fragment
     data object OpenLoggingChannelSettings : PreferencesNotificationsSideEffect
     data object OpenAppNotificationSettings : PreferencesNotificationsSideEffect
+    data object OpenChannelsListSettings : PreferencesNotificationsSideEffect
 }

@@ -16,14 +16,18 @@ import org.junit.Test
 class McpStreamableSessionTest {
 
     @Test
-    fun `initialize never negotiates the stateless revision`() {
+    fun `initialize only negotiates the current session revision`() {
         assertEquals("2025-06-18", McpProtocol.negotiateSessionVersion("2025-06-18"))
-        assertEquals("2025-03-26", McpProtocol.negotiateSessionVersion("2025-03-26"))
-        assertEquals("2024-11-05", McpProtocol.negotiateSessionVersion("2024-11-05"))
 
+        // Legacy session revisions and the stateless revision are not echoed back.
+        assertEquals("2025-06-18", McpProtocol.negotiateSessionVersion("2025-03-26"))
+        assertEquals("2025-06-18", McpProtocol.negotiateSessionVersion("2024-11-05"))
         assertEquals("2025-06-18", McpProtocol.negotiateSessionVersion("2026-07-28"))
         assertEquals("2025-06-18", McpProtocol.negotiateSessionVersion("2099-01-01"))
         assertEquals("2025-06-18", McpProtocol.negotiateSessionVersion(null))
+
+        assertEquals(listOf("2026-07-28", "2025-06-18"), McpProtocol.SUPPORTED_VERSIONS)
+        assertEquals("streamable-http (/mcp)", McpProtocol.TRANSPORT_DESCRIPTION)
     }
 
     @Test

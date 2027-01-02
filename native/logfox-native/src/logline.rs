@@ -362,28 +362,33 @@ pub fn parse_lines_into(units: &[u16], out: &mut Vec<i64>) {
     parse_lines_into_limited(units, out, usize::MAX);
 }
 
-/// Parses into `out` only when the newline count is within `max_lines`.
+/// Parses into `out` only when the line count is within `max_lines`.
 ///
-/// Checking before `reserve` is essential: a 3M-newline input would otherwise reserve ~288 MB
-/// before the JNI caller got a chance to reject it (an allocator abort cannot be caught).
-/// Returns false without touching `out` when the limit is exceeded.
+/// Single pass over the buffer: an upfront newline-counting pass doubled the memory traffic on
+/// every chunk just to size one `reserve`. Instead, reserve a modest input-derived estimate and
+/// let `Vec` grow amortised, checking the line budget per line — so an over-limit 3M-newline
+/// input stops after `max_lines + 1` lines instead of scanning the whole 6 MB buffer first, and
+/// never reserves more than a small multiple of `max_lines`. On failure `out` is cleared again,
+/// leaving the exact same observable state as before.
 pub fn parse_lines_into_limited(units: &[u16], out: &mut Vec<i64>, max_lines: usize) -> bool {
     out.clear();
-
-    // Count the actual lines first: the old units.len()/16 estimate reserved ~3-4x more than a
-    // typical batch needs (21 MB for a 3.5M-unit chunk) only to shrink it afterwards. The line
-    // count also lets us split with lines_keep_trailing: a batch whose last element is an empty
-    // line ends in '\n', and `lines()` dropped that empty line, which made the Kotlin caller
-    // reject the whole chunk and fall back to per-line parsing.
-    let line_count = units.iter().filter(|&&unit| unit == b'\n' as u16).count() + 1;
-
-    if line_count > max_lines {
+    if max_lines == 0 {
         return false;
     }
 
-    out.reserve(line_count * RECORD_STRIDE);
+    // ~32 UTF-16 units per log line is typical; cap the upfront reservation at 4096 lines
+    // (~384 KB) so short-line / long-line inputs neither over-allocate nor grow too often.
+    let estimated_lines = (units.len() / 32 + 1).min(max_lines).min(4_096);
+    out.reserve(estimated_lines * RECORD_STRIDE);
 
+    let mut count = 0usize;
     for line in lines_keep_trailing(units) {
+        count += 1;
+        if count > max_lines {
+            out.clear();
+            return false;
+        }
+        out.reserve(RECORD_STRIDE);
         write_record(line, out);
     }
 
@@ -552,6 +557,25 @@ mod tests {
 
         let small: Vec<u16> = "a\nb".encode_utf16().collect();
         assert!(parse_lines_into_limited(&small, &mut out, 2));
+        assert_eq!(out.len(), 2 * RECORD_STRIDE);
+
+        assert!(!parse_lines_into_limited(&small, &mut out, 0));
+        assert!(out.is_empty());
+
+        // Exactly at the limit succeeds (and produces the same records as unlimited parsing).
+        let mut unlimited = Vec::new();
+        parse_lines_into(&small, &mut unlimited);
+        assert!(parse_lines_into_limited(&small, &mut out, 2));
+        assert_eq!(out, unlimited);
+
+        // One line over the limit fails and leaves `out` empty.
+        assert!(!parse_lines_into_limited(&small, &mut out, 1));
+        assert!(out.is_empty());
+
+        // Trailing newline keeps its trailing empty line: "a\n" is 2 lines, not 1.
+        let trailing: Vec<u16> = "a\n".encode_utf16().collect();
+        assert!(!parse_lines_into_limited(&trailing, &mut out, 1));
+        assert!(parse_lines_into_limited(&trailing, &mut out, 2));
         assert_eq!(out.len(), 2 * RECORD_STRIDE);
     }
 

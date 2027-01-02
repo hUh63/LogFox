@@ -230,6 +230,8 @@ public class VdMain {
 
     /** Last frame pushed on the stream: replayed as a heartbeat while the screen is static. */
     static volatile byte[] lastStreamJpeg = null;
+    /** Width in pixels of lastStreamJpeg, so heartbeats never replay a frame of another geometry. */
+    static volatile int lastStreamJpegWidth = 0;
     static volatile long lastStreamPushAt = 0L;
     static final long STREAM_HEARTBEAT_MS = 700L;
 
@@ -855,6 +857,8 @@ public class VdMain {
         }
         // Closed outside FIFO_LOCK: close() waits for an in-flight Os.write (fdLock), and
         // holding FIFO_LOCK across that parked every FIFO user behind a slow write
+        lastStreamJpeg = null;
+        lastStreamJpegWidth = 0;
         if (out != null) out.close();
         if (pending != null) pending.close();
     }
@@ -996,8 +1000,16 @@ public class VdMain {
         }
     }
 
+    static int streamWidthOrDefault() {
+        return streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH;
+    }
+
     /** Encodes the cached raw frame (screen not drawing) to a stream JPEG; null if none. */
     static byte[] encodeFromCache() {
+        return encodeFromCache(streamWidthOrDefault());
+    }
+
+    static byte[] encodeFromCache(int wantedWidth) {
         byte[] pixels;
         Frame frame;
         synchronized (FRAME_LOCK) {
@@ -1021,7 +1033,7 @@ public class VdMain {
                         frame.rowStride,
                         frame.pixelStride,
                         ByteBuffer.wrap(pixels, 0, frame.length),
-                        streamWidth > 0 ? streamWidth : STREAM_DEFAULT_WIDTH
+                        wantedWidth
                 );
 
                 if (out == null) return null;
@@ -1090,6 +1102,7 @@ public class VdMain {
 
                 if (jpeg != null) {
                     lastStreamJpeg = jpeg;
+                    lastStreamJpegWidth = out.getWidth();
                     writeFifoFrame(jpeg);
                     lastStreamPushAt = SystemClock.uptimeMillis();
                 }
@@ -1281,9 +1294,14 @@ public class VdMain {
                         // so an idle display still opens the preview instead of timing out
                         now = SystemClock.uptimeMillis();
                         if (fifoOut != null && now - lastStreamPushAt >= STREAM_HEARTBEAT_MS) {
-                            byte[] heartbeat = lastStreamJpeg;
-                            if (heartbeat == null) heartbeat = encodeFromCache();
+                            int wantedWidth = streamWidthOrDefault();
+                            // Never replay a frame encoded at another width after a marker change.
+                            byte[] cached = (lastStreamJpeg != null && lastStreamJpegWidth == wantedWidth)
+                                    ? lastStreamJpeg : null;
+                            byte[] heartbeat = cached != null ? cached : encodeFromCache(wantedWidth);
                             if (heartbeat != null) {
+                                lastStreamJpeg = heartbeat;
+                                lastStreamJpegWidth = wantedWidth;
                                 writeFifoFrame(heartbeat);
                                 lastStreamPushAt = now;
                             }
@@ -1558,28 +1576,20 @@ public class VdMain {
             File capture = new File(BASE + "/vdisplay.capture");
             File launch = new File(BASE + "/vdisplay.launch");
             File stream = new File(STREAM_FILE);
-            long lastStreamModified = -1;
-            long lastStreamLength = -1;
+            long lastStreamReadAt = 0L;
             try {
             while (!stop.exists()) {
                 if (stream.exists()) {
-                    // Live preview attached: remember its width; the stream thread encodes.
-                    // The request file is written once, so re-read it only when it changed (this
-                    // loop used to open/read/close it 40 times per second)
-                    long modified = stream.lastModified();
-                    long length = stream.length();
-                    if (!streamingRequested || modified != lastStreamModified
-                            || length != lastStreamLength) {
+                    long now = SystemClock.uptimeMillis();
+                    if (!streamingRequested || now - lastStreamReadAt >= 250L) {
                         streamWidth = parseWidth(readRequest(stream, 32));
-                        lastStreamModified = modified;
-                        lastStreamLength = length;
+                        lastStreamReadAt = now;
                     }
                     streamingRequested = true;
                 } else if (streamingRequested) {
                     streamingRequested = false;
                     closeFifo();
                 }
-
                 if (capture.exists()) {
                     // Read the requested width before deleting the request file
                     String request = readRequest(capture, 64);

@@ -23,6 +23,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -32,6 +34,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +44,7 @@ import com.f0x1d.logfox.compose.base.preview.DayNightPreview
 import com.f0x1d.logfox.compose.designsystem.component.button.NavigationBackButton
 import com.f0x1d.logfox.compose.designsystem.component.search.TopSearchBar
 import com.f0x1d.logfox.compose.designsystem.theme.LogFoxTheme
+import com.f0x1d.logfox.core.ui.icons.Icons
 import com.f0x1d.logfox.feature.apps.picker.api.InstalledApp
 import com.f0x1d.logfox.feature.apps.picker.presentation.AppsPickerViewState
 import com.f0x1d.logfox.feature.apps.picker.presentation.ui.AppsPickerScreenListener
@@ -105,6 +109,18 @@ private fun AppsSearchBar(
             )
         },
         leadingIcon = { NavigationBackButton(onClick = listener.onBackClicked) },
+        trailingIcon = if (state.searchActive && state.query.isNotEmpty()) {
+            {
+                IconButton(onClick = { listener.onQueryChanged("") }) {
+                    Icon(
+                        painter = painterResource(Icons.ic_clear),
+                        contentDescription = stringResource(Strings.clear),
+                    )
+                }
+            }
+        } else {
+            null
+        },
     ) {
         AppsContent(
             items = state.searchedApps,
@@ -169,8 +185,8 @@ private fun AppsContent(
                 if (index != items.lastIndex) {
                     HorizontalDivider(
                         modifier = Modifier.padding(
-                            start = 80.dp,
-                            end = 10.dp,
+                            start = 68.dp,
+                            end = 16.dp,
                         ),
                     )
                 }
@@ -191,32 +207,35 @@ internal fun AppContent(
         modifier = modifier
             .fillMaxWidth()
             // min, not fixed: a large system font scale cropped the two text lines
-            .heightIn(min = 85.dp)
+            .heightIn(min = 72.dp)
             .clickable { onClick(item) }
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         AsyncImage(
-            modifier = Modifier.size(60.dp),
+            modifier = Modifier.size(40.dp),
             model = item,
             contentDescription = null,
         )
 
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.Center,
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
         ) {
             Text(
                 text = item.title,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
 
             Text(
                 text = item.packageName,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

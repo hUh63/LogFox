@@ -6,7 +6,6 @@ import android.util.TypedValue
 import android.view.Window
 import androidx.annotation.AttrRes
 import androidx.core.view.WindowCompat
-import com.f0x1d.logfox.core.compat.contrastedNavBarAvailable
 import com.f0x1d.logfox.core.compat.gesturesAvailable
 import com.f0x1d.logfox.core.ui.theme.R
 
@@ -28,10 +27,6 @@ fun Window.enableEdgeToEdge(isContrastEnforced: Boolean = true) {
     // branch only runs before the enforcement kicks in.
     @Suppress("DEPRECATION")
     navigationBarColor = when {
-        !contrastedNavBarAvailable -> context.getColor(
-            R.color.transparent_black,
-        )
-
         !gesturesAvailable && isContrastEnforced -> context.getColor(
             R.color.navbar_transparent_background,
         )

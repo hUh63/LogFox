@@ -43,7 +43,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.f0x1d.logfox.compose.base.preview.DayNightPreview
 import com.f0x1d.logfox.compose.designsystem.component.placeholder.ListPlaceholder
 import com.f0x1d.logfox.compose.designsystem.theme.LogFoxTheme
@@ -226,14 +225,16 @@ private fun RecordingItem(
             Text(
                 text = item.title,
                 color = MaterialTheme.colorScheme.onSurface,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
 
             Text(
                 text = item.formattedDate,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -245,7 +246,7 @@ private fun RecordingItem(
             Icon(
                 painter = painterResource(Icons.ic_delete),
                 tint = MaterialTheme.colorScheme.error,
-                contentDescription = null,
+                contentDescription = stringResource(Strings.delete),
             )
         }
     }
