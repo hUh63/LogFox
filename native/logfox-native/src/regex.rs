@@ -1418,12 +1418,7 @@ impl<'a> Parser<'a> {
         let mut start = NO_STATE;
         let mut outs: Vec<i32> = Vec::new();
 
-        loop {
-            let unit = match self.peek() {
-                Some(unit) => unit,
-                None => break,
-            };
-
+        while let Some(unit) = self.peek() {
             if unit == b'|' as u16 || unit == b')' as u16 {
                 break;
             }
@@ -1659,9 +1654,7 @@ impl<'a> Parser<'a> {
 
             first = false;
 
-            let low: u32;
-
-            if unit == b'\\' as u16 {
+            let low: u32 = if unit == b'\\' as u16 {
                 self.take();
 
                 let next = match self.peek() {
@@ -1690,16 +1683,16 @@ impl<'a> Parser<'a> {
 
                 self.take();
 
-                low = match next {
+                match next {
                     _ if next == b'n' as u16 => 10,
                     _ if next == b't' as u16 => 9,
                     _ if next == b'r' as u16 => 13,
                     _ => next as u32,
-                };
+                }
             } else {
                 self.take();
-                low = unit as u32;
-            }
+                unit as u32
+            };
 
             let has_range = self.peek() == Some(b'-' as u16)
                 && self.index + 1 < self.pat.len()
@@ -2226,7 +2219,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(_, line)| {
-                    compiled.is_match(&to_units(*line), &mut per_line_runner) == Outcome::Matched
+                    compiled.is_match(&to_units(line), &mut per_line_runner) == Outcome::Matched
                 })
                 .map(|(index, _)| index as u32)
                 .collect();
@@ -2256,7 +2249,7 @@ mod tests {
         let started = std::time::Instant::now();
         let mut matched = 0usize;
         for line in &lines {
-            if compiled.is_match(&to_units(*line), &mut runner) == Outcome::Matched {
+            if compiled.is_match(&to_units(line), &mut runner) == Outcome::Matched {
                 matched += 1;
             }
         }

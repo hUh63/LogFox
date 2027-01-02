@@ -460,7 +460,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativePca
             return -1;
         }
 
-        let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(offset) as *const u8, length) };
+        let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(offset), length) };
 
         let mut registry = pcap_registry()
             .lock()
@@ -659,7 +659,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDex
         };
 
         let limits = crate::dex::Limits::from_array(&limit_values);
-        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
         let json = crate::dex::parse_json(slice, &name, &limits, verify_checksum != 0);
 
         new_jstring(&mut env, json)
@@ -690,7 +690,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDex
         };
 
         let limits = crate::dex::Limits::from_array(&limit_values);
-        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
         let json = crate::dex::class_members_json(slice, class_data_off, &limits);
 
         new_jstring(&mut env, json)
@@ -747,7 +747,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDex
         };
 
         let limits = crate::dex::Limits::from_array(&limit_values);
-        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
         let json = crate::dex::scan_strings_json(slice, &values, max_strings, &limits);
 
         new_jstring(&mut env, json)
@@ -789,7 +789,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeDex
         };
 
         let limits = crate::dex::Limits::from_array(&limit_values);
-        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
         let json = crate::dex::search_strings_json(
             slice,
             &query_text,
@@ -832,14 +832,13 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeApk
         // capacity can exceed the number of bytes actually read from a zip entry.
         let mut data = vec![0u8; length as usize];
 
-        if length > 0 {
-            if let Err(_) = env.get_byte_array_region(&bytes, 0, unsafe {
+        if length > 0
+            && env.get_byte_array_region(&bytes, 0, unsafe {
                 std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut i8, data.len())
-            }) {
+            }).is_err() {
                 let _ = env.exception_clear();
                 return std::ptr::null_mut();
             }
-        }
 
         let count = match env.get_array_length(&keywords) {
             Ok(count) => count,
@@ -873,7 +872,7 @@ pub extern "system" fn Java_com_f0x1d_logfox_nativebridge_LogFoxNative_nativeApk
 
         match env.new_int_array(hits.len() as jsize) {
             Ok(array) => {
-                if let Err(_) = env.set_int_array_region(&array, 0, &hits) {
+                if env.set_int_array_region(&array, 0, &hits).is_err() {
                     let _ = env.exception_clear();
                     return std::ptr::null_mut();
                 }

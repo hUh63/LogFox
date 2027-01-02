@@ -443,7 +443,7 @@ impl Collector {
         while buffer.data.len() >= 2 {
             let message_length = ((buffer.data[0] as usize) << 8) | buffer.data[1] as usize;
 
-            if message_length < 12 || message_length > DNS_TCP_MAX_MESSAGE {
+            if !(12..=DNS_TCP_MAX_MESSAGE).contains(&message_length) {
                 buffer.data.clear();
 
                 break;
@@ -1448,7 +1448,7 @@ fn snoop_step(
         return Step::NeedMore;
     }
 
-    let padded = ((packet_length + 3) / 4) * 4;
+    let padded = packet_length.div_ceil(4) * 4;
     let declared_remainder = if record_length >= 24 + included_length
         && record_length <= 24 + MAX_RECORD_BYTES + 8
     {
@@ -1618,7 +1618,7 @@ fn ng_step(
 
         let total_length = u32_at(available, 0, little) as u64;
 
-        if total_length < PCAPNG_MIN_BLOCK || total_length > MAX_BLOCK_BYTES {
+        if !(PCAPNG_MIN_BLOCK..=MAX_BLOCK_BYTES).contains(&total_length) {
             ng.dangling_notes.add(format!(
                 "a block claims {} bytes and ends the import",
                 total_length
@@ -1695,7 +1695,7 @@ fn ng_step(
 
         let total_length = u32_at(available, 4, little) as u64;
 
-        if total_length < PCAPNG_MIN_BLOCK || total_length > MAX_BLOCK_BYTES {
+        if !(PCAPNG_MIN_BLOCK..=MAX_BLOCK_BYTES).contains(&total_length) {
             ng.dangling_notes.add(format!(
                 "a block claims {} bytes and ends the import",
                 total_length
@@ -1722,7 +1722,7 @@ fn ng_step(
 
     let total_length = u32_at(available, 4, ng.little) as u64;
 
-    if total_length < PCAPNG_MIN_BLOCK || total_length > MAX_BLOCK_BYTES {
+    if !(PCAPNG_MIN_BLOCK..=MAX_BLOCK_BYTES).contains(&total_length) {
         ng.dangling_notes.add(format!(
             "a block claims {} bytes and ends the import",
             total_length

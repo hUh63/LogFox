@@ -402,6 +402,7 @@ impl TcpTracker {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // packet tuple fields passed explicitly
     pub fn on_segment(
         &mut self,
         timestamp_ms: i64,
@@ -640,9 +641,7 @@ impl TcpTracker {
     pub fn finish(&mut self) -> TrackerResult {
         let mut streams_out = Vec::with_capacity(self.streams.len());
         let mut http_out = Vec::new();
-        let mut next_id: u32 = 1;
-
-        for (key, stream) in &self.streams {
+        for (next_id, (key, stream)) in (1_u32..).zip(self.streams.iter()) {
             let from_a = parse_http(&stream.a_to_b.preview);
             let from_b = parse_http(&stream.b_to_a.preview);
 
@@ -694,7 +693,6 @@ impl TcpTracker {
 
             let is_http = request.is_some() || response.is_some();
             let id = next_id;
-            next_id += 1;
 
             streams_out.push(TcpStreamRow {
                 id,

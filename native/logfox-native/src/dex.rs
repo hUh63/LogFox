@@ -55,15 +55,9 @@ fn build_insn_widths() -> [u8; 256] {
     for opcode in [0x02u16, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x20, 0x22, 0x23, 0x29] {
         widths[opcode as usize] = 2;
     }
-    for opcode in 0x32..=0x3d {
-        widths[opcode] = 2;
-    }
-    for opcode in 0x52..=0x6d {
-        widths[opcode] = 2;
-    }
-    for opcode in 0xd0..=0xe2 {
-        widths[opcode] = 2;
-    }
+    widths[0x32..=0x3d].fill(2);
+    widths[0x52..=0x6d].fill(2);
+    widths[0xd0..=0xe2].fill(2);
     widths[0xfe] = 2;
     widths[0xff] = 2;
 
@@ -71,12 +65,8 @@ fn build_insn_widths() -> [u8; 256] {
     for opcode in [0x03u16, 0x06, 0x09, 0x14, 0x17, 0x1b, 0x24, 0x25, 0x26, 0x2a, 0x2b, 0x2c, 0xfc, 0xfd] {
         widths[opcode as usize] = 3;
     }
-    for opcode in 0x6e..=0x72 {
-        widths[opcode] = 3;
-    }
-    for opcode in 0x74..=0x78 {
-        widths[opcode] = 3;
-    }
+    widths[0x6e..=0x72].fill(3);
+    widths[0x74..=0x78].fill(3);
 
     // 4 code units
     widths[0xfa] = 4;
@@ -1067,11 +1057,11 @@ fn record(ctx: &mut Ctx, caller: &str, key: &str) {
         let max_edges = ctx.limits.max_api_edges;
         let callers = &mut ctx.api_refs[index].1;
 
-        if callers.len() < MAX_CALLERS_PER_KEY && ctx.api_edges < max_edges {
-            if !callers.iter().any(|existing| existing == caller) {
-                callers.push(caller.to_string());
-                ctx.api_edges += 1;
-            }
+        if callers.len() < MAX_CALLERS_PER_KEY && ctx.api_edges < max_edges
+            && !callers.iter().any(|existing| existing == caller)
+        {
+            callers.push(caller.to_string());
+            ctx.api_edges += 1;
         }
 
         return;
@@ -1733,6 +1723,7 @@ fn take_units(value: &str, max_length: i32) -> String {
 
 /// Searches the string tables of one dex by literal substring (case-insensitive) or by regular
 /// expression, stopping at `max_results` matches.
+#[allow(clippy::too_many_arguments)] // fixed ABI parameter list
 pub fn search_strings(
     bytes: &[u8],
     query: &str,
@@ -2187,7 +2178,7 @@ mod tests {
 
         // code_item for the method: registers=1, ins=0, outs=1, tries=0, debug=0, insns_size=3
         // aligned to 4
-        while dex.len() % 4 != 0 {
+        while !dex.len().is_multiple_of(4) {
             dex.push(0);
         }
 

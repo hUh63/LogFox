@@ -253,3 +253,37 @@ internal fun resolvedPromptArguments(
 /** First required argument of [prompt] that [arguments] does not carry, or null when complete. */
 internal fun firstMissingPromptArgument(prompt: McpPrompt, arguments: JsonObject?): String? =
     prompt.arguments.firstOrNull { it.required && promptArgument(arguments, it.name) == null }?.name
+
+/**
+ * Shared `arguments` shape check for `tools/call` and `prompts/get`: returns an error message
+ * when `arguments` is present (and not `null`) but is not a JSON object, else null.
+ *
+ * Never cast via `JsonObject.getAsJsonObject(key)` on untrusted params: Gson implements that
+ * as a plain cast, so `"arguments": "abc"` threw `ClassCastException` and surfaced to the
+ * client as `-32603 Internal error` instead of `-32602`.
+ */
+internal fun nonObjectArgumentsError(params: JsonObject?): String? {
+    val element = params?.get("arguments") ?: return null
+
+    return if (element.isJsonNull || element.isJsonObject) {
+        null
+    } else {
+        "Invalid params: arguments must be an object"
+    }
+}
+
+/**
+ * Top-level JSON-RPC `params` shape check for this server (every MCP method we implement uses
+ * object params, never positional array params): non-object, non-null `params` is rejected with
+ * -32602 instead of being silently treated as `{}` (which produced misleading "missing field"
+ * errors like "Missing resource uri").
+ */
+internal fun nonObjectParamsError(message: JsonObject): String? {
+    val params = message.get("params") ?: return null
+
+    return if (params.isJsonNull || params.isJsonObject) {
+        null
+    } else {
+        "Invalid params: params must be an object"
+    }
+}

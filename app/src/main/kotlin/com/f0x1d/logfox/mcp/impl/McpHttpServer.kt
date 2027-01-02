@@ -1914,6 +1914,10 @@ internal class McpHttpServer(
             return null
         }
 
+        // params must be an object when present: silently reading non-object params as null made
+        // e.g. `"params": "x"` answer "Missing resource uri" instead of "params must be an object"
+        nonObjectParamsError(message)?.let { return errorResponse(id, -32602, it) }
+
         val response = when (method) {
             // 2026-07-28: there is no initialize handshake, so a client learns the supported
             // revisions, capabilities and server identity with this stateless RPC
@@ -1950,6 +1954,7 @@ internal class McpHttpServer(
             METHOD_RESOURCES_UNSUBSCRIBE -> handleResourcesUnsubscribe(id, message.objOrNull("params"), session)
             METHOD_PROMPTS_LIST -> successResponse(id, promptsListJson())
             METHOD_PROMPTS_GET -> handlePromptsGet(id, message.objOrNull("params"))
+            METHOD_COMPLETION_COMPLETE -> handleCompletionComplete(id, message.objOrNull("params"))
             METHOD_NOTIFICATIONS_INITIALIZED -> successResponse(id, JsonObject())
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
@@ -2032,6 +2037,9 @@ internal class McpHttpServer(
             "prompts",
             JsonObject().apply { addProperty("listChanged", false) },
         )
+
+        // Prompt argument auto-completion (`completion/complete` with ref/prompt)
+        add("completions", JsonObject())
     }
 
     /** Distinguishes "finished with no response" (a notification) from "timed out". */
@@ -2146,11 +2154,7 @@ internal class McpHttpServer(
             return errorResponse(id, -32602, "Unknown tool: $name (available: ${tools.keys.joinToString()})")
         }
 
-        val arguments = params.get("arguments")
-
-        if (arguments != null && !arguments.isJsonNull && !arguments.isJsonObject) {
-            return errorResponse(id, -32602, "Invalid params: arguments must be an object")
-        }
+        nonObjectArgumentsError(params)?.let { return errorResponse(id, -32602, it) }
 
         // Optional opt-in: `_meta.omit_text = true` drops the duplicated `content[].text` when
         // the same rows are already in `structuredContent`. Both copies used to be sent on every
@@ -2222,7 +2226,19 @@ internal class McpHttpServer(
 
         val arguments = params?.objOrNull("arguments") ?: JsonObject()
 
-        val result = tool.call(arguments)
+        val result = try {
+            tool.call(arguments)
+        } catch (invalid: IllegalArgumentException) {
+            // Unified parameter-error contract (previously only honoured by the tools that
+            // remembered their own try/catch): tools like `logs` / `log_timeline` throw
+            // IllegalArgumentException for a bad level, from_ms > to_ms or a bad span_ms, and
+            // those escaped to the outer handler as `-32603 Internal error (IllegalArgumentException)`
+            // plus a scary ERROR log line. Return the field-naming message as a normal tool
+            // error (isError=true) just like ReadLogsTool / ExportLogsTool already do.
+            // The message comes from our own strict* / LogQuerySpec validators and is written
+            // for the caller, never an internal stack trace or file path.
+            ToolResult.Error(invalid.message ?: "Invalid argument", badRequest = true)
+        }
 
         // A write through the notes tool must not be hidden by the resource cache: an agent
         // that creates a note and immediately reads logfox://notes saw the old list
@@ -2248,6 +2264,8 @@ internal class McpHttpServer(
      * error class MCP clients map to a user-visible "bad request", not a server fault.
      */
     private fun handlePromptsGet(id: JsonElement?, params: JsonObject?): JsonObject {
+        nonObjectArgumentsError(params)?.let { return errorResponse(id, -32602, it) }
+
         val name = params?.stringOrNull("name").orEmpty()
         val prompt = McpPrompts.ALL.firstOrNull { it.name == name }
 
@@ -2259,15 +2277,25 @@ internal class McpHttpServer(
             )
         }
 
-        val missing = firstMissingPromptArgument(prompt, params?.getAsJsonObject("arguments"))
+        val argumentsObject = params?.objOrNull("arguments")
+        val missing = firstMissingPromptArgument(prompt, argumentsObject)
 
         if (missing != null) {
             return errorResponse(id, -32602, "Missing required argument: $missing")
         }
 
-        val arguments = resolvedPromptArguments(prompt, params?.getAsJsonObject("arguments"))
+        val arguments = resolvedPromptArguments(prompt, argumentsObject)
 
         return successResponse(id, promptGetJson(prompt, arguments))
+    }
+
+    /** `completion/complete`: prompt argument suggestions (see [evaluateCompletionComplete]). */
+    private fun handleCompletionComplete(id: JsonElement?, params: JsonObject?): JsonObject {
+        val result = evaluateCompletionComplete(params, McpPrompts.ALL)
+
+        result.error?.let { return errorResponse(id, -32602, it) }
+
+        return successResponse(id, completionResultJson(result))
     }
 
     private fun buildResourcesListJson(): JsonObject = JsonObject().apply {
@@ -3511,6 +3539,13 @@ internal class McpHttpServer(
         val result = try {
             withTimeoutOrNull(toolTimeoutMs(name)) { tool.call(arguments) }
                 ?: ToolResult.Error("Tool timed out")
+        } catch (invalid: IllegalArgumentException) {
+            // Argument errors are client errors (400), never 500s: previously they fell into the
+            // generic branch below, logged at ERROR and relied on restStatus guessing keywords in
+            // the message ("out of range" matched nothing and answered 500).
+            Timber.d("[MCP] tool %s rejected arguments: %s", name, invalid.message)
+
+            ToolResult.Error(invalid.message ?: "Invalid argument", badRequest = true)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
 
@@ -5386,6 +5421,7 @@ internal class McpHttpServer(
         private const val METHOD_RESOURCES_UNSUBSCRIBE = "resources/unsubscribe"
         private const val METHOD_PROMPTS_LIST = "prompts/list"
         private const val METHOD_PROMPTS_GET = "prompts/get"
+        private const val METHOD_COMPLETION_COMPLETE = "completion/complete"
         private const val METHOD_NOTIFICATIONS_INITIALIZED = "notifications/initialized"
         private const val METHOD_NOTIFICATIONS_CANCELLED = "notifications/cancelled"
 

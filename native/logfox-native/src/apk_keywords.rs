@@ -187,7 +187,7 @@ fn contains_ascii_fold(haystack: &[u8], needle: &[u8]) -> bool {
 
     haystack.windows(needle.len()).any(|window| {
         window.iter().zip(needle.iter()).all(|(&h, &n)| {
-            let folded = if h >= b'A' && h <= b'Z' { h + 32 } else { h };
+            let folded = if h.is_ascii_uppercase() { h + 32 } else { h };
             folded == n
         })
     })
