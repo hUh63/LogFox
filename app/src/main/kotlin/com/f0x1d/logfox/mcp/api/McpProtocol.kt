@@ -39,6 +39,8 @@ object McpProtocol {
     /** The one RPC a 2026-07-28 client can call before knowing anything about the server. */
     const val METHOD_SERVER_DISCOVER = "server/discover"
 
+    const val TRANSPORT_DESCRIPTION = "streamable-http (/mcp) with legacy sse (/sse)"
+
     /** Hard cap on remembered sessions, so a client that keeps re-initializing cannot grow it. */
     const val MAX_SESSIONS = 64
 }

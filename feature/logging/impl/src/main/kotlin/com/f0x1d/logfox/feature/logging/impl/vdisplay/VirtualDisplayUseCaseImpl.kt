@@ -3,7 +3,6 @@ package com.f0x1d.logfox.feature.logging.impl.vdisplay
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import android.preference.PreferenceManager
 import android.util.Base64
 import com.f0x1d.logfox.core.di.IODispatcher
 import com.f0x1d.logfox.feature.logging.api.domain.VirtualDisplayAction
@@ -249,10 +248,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         val probe: LogWindowProbe,
     )
 
-    /** Display id whose size was already probed without a result (legacy host has no size line). */
-    @Volatile
-    private var sizeProbedFor: Int? = null
-
     /**
      * Set after repeated capture failures: an id we still believe in may belong to a host that
      * crashed or was killed, and every surface used to keep reporting that ghost as running.
@@ -446,7 +441,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             knownDisplayId = null
             knownDisplayIdVerifiedAt = 0L
             knownSize = null
-            sizeProbedFor = null
             hostSuspectDead = false
             lastEmptyStateAt = now
             // The host (and with it every window on its display) is gone: the activity's
@@ -478,7 +472,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         knownDisplayId = null
         knownDisplayIdVerifiedAt = 0L
         knownSize = null
-        sizeProbedFor = null
         hostSuspectDead = false
         logWindowVisible = false
         lastLogWindowProbe = null
@@ -526,24 +519,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         knownSize?.let { return@withContext it }
 
-        // A host that never reports a size (the bundled legacy one) would otherwise be probed
-        // on every preview capture - one privileged `cat` per second
-        if (sizeProbedFor == id) return@withContext LEGACY_GEOMETRY
-
         val probe = probeState()
         val size = (probe as? StateProbe.Running)?.size
 
-        // Mark as probed only when the host answered: an Unknown (binder blip / host still
-        // starting) used to be remembered forever, leaving the size unknown and every tap offset
-        if (probe is StateProbe.Running) {
-            sizeProbedFor = id
+        // The host always writes `size=` now: a Running state without one reports null
+        // (callers treat it as geometry_unknown) instead of inventing a fixed geometry
+        if (probe is StateProbe.Running && size != null) {
+            knownSize = size
 
-            // A running host that reports no size is the bundled legacy one, whose geometry is
-            // fixed: without this fallback callers got null and dropped every tap
-            val resolved = size ?: LEGACY_GEOMETRY
-            knownSize = resolved
-
-            return@withContext resolved
+            return@withContext size
         }
 
         null
@@ -612,7 +596,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
             displayId = displayId,
             // A running host with no `size=` line is the bundled legacy host (fixed 720x1280):
             // reporting null left the preview without geometry, so every tap was dropped
-            geometry = probe.state.size ?: knownSize ?: LEGACY_GEOMETRY,
+            geometry = probe.state.size ?: knownSize,
             logWindowVisible = window == LogWindowProbe.VISIBLE ||
                 (window == LogWindowProbe.UNKNOWN && logWindowVisible),
             logWindowKnown = window != LogWindowProbe.UNKNOWN,
@@ -755,111 +739,69 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
                 }
 
-                // The adaptive jar is built with d8 --min-api 26 (dex 038): API 24/25 cannot load
-                // it, so probing it there only costs a deploy + app_process start every time
-                if (!isAdaptiveDisabled() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    // Preferred build: display size/density read from the real main display
-                    val reportedId = startWith(
-                        ASSET_ADAPTIVE,
-                        ADAPTIVE_JAR_PATH,
-                        probe = true,
-                        size = safeSize,
-                        generation = entryGeneration,
-                        onSpawn = { spawnedNewHost = true },
+                // The host jar is built with d8 --min-api 26 (dex 038): API 24/25 cannot load it
+                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+                    return@withContext VirtualDisplayUseCase.Result.Failed(
+                        "The virtual display host needs Android 8.0 or newer",
                     )
-
-                    // A stop that arrived during the deploy/host start wins: the teardown at the
-                    // end of this method (and stop() itself) releases whatever came up
-                    if (stopRequestedSince(entryGeneration)) {
-                        return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
-                    }
-
-                    // One missed state file is not proof that the jar is incompatible: the
-                    // host start already waits ~3.6 s, and a slow device can bring the display
-                    // up right after that. Probing twice more stays well inside the 5 s budget
-                    // of a single privileged call and keeps a slow start from disabling the
-                    // adaptive host for [ADAPTIVE_RETRY_MS].
-                    val adaptiveId = reportedId ?: awaitAdaptiveDisplayId(entryGeneration)
-
-                    // The recovery probes take seconds as well: check again before treating the
-                    // missing display id as a broken jar
-                    if (stopRequestedSince(entryGeneration)) {
-                        return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
-                    }
-
-                    if (adaptiveId != null) {
-                        knownDisplayId = adaptiveId
-                        knownDisplayIdVerifiedAt = SystemClock.elapsedRealtime()
-                        knownSize = null
-                        sizeProbedFor = null
-                        hostCaptureBlockedUntil = 0L
-                        captureFailures = 0
-                        hostSuspectDead = false
-                        lastEmptyStateAt = 0L
-
-                        return@withContext launchOn(
-                            adaptiveId,
-                            filter,
-                            showLogWindow,
-                            size = safeSize,
-                            generation = entryGeneration,
-                        )
-                    }
-
-                    // That build could not start here (old ART, hidden-API enforcement, ...).
-                    // Remember it for a while so the next start does not pay another timeout,
-                    // and fall back to the known-good 720x1280 host. A deploy failure is a
-                    // Shizuku transport hiccup, not proof that the jar is incompatible.
-                    val failure = lastHostFailure
-
-                    if (failure == null || !failure.startsWith("deploy failed")) {
-                        disableAdaptive(failure ?: "no display id")
-                    }
-
-                    stopHost()
                 }
 
-                // Same as above: a stop that arrived during the adaptive attempt ends the start
-                // before the bundled host is deployed
-                if (stopRequestedSince(entryGeneration)) {
-                    return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
-                }
-
-                // No probe for the bundled host: it predates `--probe`, and running it with
-                // an unknown argument would create a display and then idle for five minutes.
-                // The bundled host has a fixed geometry: a requested size cannot be honoured
-                val legacyId = startWith(
-                    ASSET_LEGACY,
-                    LEGACY_JAR_PATH,
-                    probe = false,
-                    size = null,
+                val reportedId = startWith(
+                    ASSET_ADAPTIVE,
+                    ADAPTIVE_JAR_PATH,
+                    probe = true,
+                    size = safeSize,
                     generation = entryGeneration,
                     onSpawn = { spawnedNewHost = true },
                 )
 
-                if (legacyId == null) {
-                    // A stop that arrived during the start is not a host failure: it must say so
-                    // instead of blaming the host for a display nobody is going to look at
-                    if (stopRequestedSince(entryGeneration)) {
-                        return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
-                    }
+                // A stop that arrived during the deploy/host start wins: the teardown at the
+                // end of this method (and stop() itself) releases whatever came up
+                if (stopRequestedSince(entryGeneration)) {
+                    return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
+                }
 
-                    return@withContext VirtualDisplayUseCase.Result.Failed(
-                        lastHostFailure ?: "the host did not report a display id",
+                // One missed state file is not proof that the jar is incompatible: the
+                // host start already waits ~3.6 s, and a slow device can bring the display
+                // up right after that. Two short recovery probes stay well inside the 5 s
+                // budget of a single privileged call.
+                val adaptiveId = reportedId ?: awaitAdaptiveDisplayId(entryGeneration)
+
+                // The recovery probes take seconds as well: check again before treating the
+                // missing display id as a failure
+                if (stopRequestedSince(entryGeneration)) {
+                    return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
+                }
+
+                if (adaptiveId != null) {
+                    knownDisplayId = adaptiveId
+                    knownDisplayIdVerifiedAt = SystemClock.elapsedRealtime()
+                    knownSize = null
+                    hostCaptureBlockedUntil = 0L
+                    captureFailures = 0
+                    hostSuspectDead = false
+                    lastEmptyStateAt = 0L
+
+                    return@withContext launchOn(
+                        adaptiveId,
+                        filter,
+                        showLogWindow,
+                        size = safeSize,
+                        generation = entryGeneration,
                     )
                 }
 
-                knownDisplayId = legacyId
-                knownDisplayIdVerifiedAt = SystemClock.elapsedRealtime()
-                // The bundled host has a fixed 720x1280@320 geometry and writes no `size=` line
-                knownSize = LEGACY_GEOMETRY
-                sizeProbedFor = null
-                hostCaptureBlockedUntil = 0L
-                captureFailures = 0
-                hostSuspectDead = false
-                lastEmptyStateAt = 0L
+                // No fallback host any more: a host that did not come up is cleaned up and the
+                // start reports why (the probe failure text lives in lastHostFailure)
+                stopHost()
 
-                launchOn(legacyId, filter, showLogWindow, size = null, generation = entryGeneration)
+                if (stopRequestedSince(entryGeneration)) {
+                    return@withContext VirtualDisplayUseCase.Result.Failed(START_CANCELLED_MESSAGE)
+                }
+
+                return@withContext VirtualDisplayUseCase.Result.Failed(
+                    lastHostFailure ?: "the host did not report a display id",
+                )
             }
 
             if (stopRequestedSince(entryGeneration)) {
@@ -909,7 +851,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         knownDisplayIdVerifiedAt = 0L
         // lastHostFailure is kept on purpose: a start that was cancelled (e.g. an MCP call that
         // timed out) should still explain why the host was not there
-        sizeProbedFor = null
         knownSize = null
         logWindowVisible = false
         lastLogWindowProbe = null
@@ -1144,7 +1085,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         onSpawn()
         val displayId = startHost(jarPath, size)
 
-        // A cancelled start must not fall through to disableAdaptive() / stopHost()
+        // A cancelled start must not fall through to stopHost()
         currentCoroutineContext().ensureActive()
 
         if (displayId == null && !stopRequestedSince(generation)) {
@@ -2475,7 +2416,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         // id next
         sessionEpoch.incrementAndGet()
         knownSize = null
-        sizeProbedFor = null
         logWindowVisible = false
         lastLogWindowProbe = null
         // The window that was launched on this display is gone with it: leaving its nonce
@@ -2880,7 +2820,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                     "*) kill -0 \"\$pid\" 2>/dev/null;; " +
                     "esac; } >/dev/null 2>&1 && " +
                     "[ \$i -lt $STOP_WAIT_CHECKS ]; do sleep 0.1; i=\$((i+1)); done; " +
-                    "case \"\$pid\" in ''|*[!0-9]*) ;; *) kill -9 \"\$pid\" 2>/dev/null;; esac; " +
+                    "case \"\$pid\" in ''|*[!0-9]*) ;; *) kill -0 \"\$pid\" 2>/dev/null && kill -9 \"\$pid\" 2>/dev/null;; esac; " +
                     // pkill only when no pid was recorded: an unconditional pkill killed a
                     // host that belonged to someone else (manual app_process run, another
                     // install) on every stop of this process
@@ -2898,35 +2838,6 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * the adaptive host - and with it the requested display size - until the app's data was
      * cleared. The same logic has a timed cooldown now, like [hostCaptureBlockedUntil].
      */
-    private fun isAdaptiveDisabled(): Boolean = runCatching {
-        val preferences = PreferenceManager.getDefaultSharedPreferences(context)
-
-        // Old builds stored a permanent flag: drop it so those installs retry as well
-        if (preferences.getBoolean(PREF_ADAPTIVE_FAILED, false)) {
-            preferences.edit().remove(PREF_ADAPTIVE_FAILED).apply()
-
-            return@runCatching false
-        }
-
-        val failedAt = preferences.getLong(PREF_ADAPTIVE_FAILED_AT, 0L)
-        val now = SystemClock.elapsedRealtime()
-
-        // A reboot resets elapsedRealtime: a timestamp from before the boot is ignored
-        failedAt != 0L && now >= failedAt && now - failedAt < ADAPTIVE_RETRY_MS
-    }.getOrDefault(false)
-
-    private fun disableAdaptive(reason: String) {
-        Timber.w("Adaptive virtual display host unusable for now, using the legacy host: $reason")
-
-        runCatching {
-            PreferenceManager.getDefaultSharedPreferences(context)
-                .edit()
-                .putLong(PREF_ADAPTIVE_FAILED_AT, SystemClock.elapsedRealtime())
-                .remove(PREF_ADAPTIVE_FAILED)
-                .apply()
-        }
-    }
-
     override suspend fun hostLogTail(): String? = runCatchingCancellable {
         shizukuTerminal.executeNow("sh", "-c", "tail -n 5 $LOG_PATH 2>/dev/null")
             .output
@@ -2989,15 +2900,15 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
      * Previously `state()` ran `cat` then `pgrep` as two `sh -c` commands (a TOCTOU window
      * between them), and every status refresh paid two binder round trips. The host now
      * writes `pid=` into [STATE_PATH] (see VdMain.java), so the same command checks that exact
-     * pid with `kill -0`; the global `pgrep` remains only as a fallback for a legacy state file
-     * without `pid=`. Both markers are matched as whole lines so text in the state file can
-     * never be mistaken for a probe marker.
+     * pid with `kill -0`; a state file without `pid=` is reported as gone. Both markers are
+     * matched as whole lines so text in the state file can never be mistaken for a probe
+     * marker.
      */
     private suspend fun probeStateAndHost(): CombinedProbe {
         val hostCheck =
             "{ pid=\$(sed -n 's/^pid=//p' $STATE_PATH 2>/dev/null); " +
                 "case \"\$pid\" in " +
-                "''|*[!0-9]*) pgrep -f 'vd[.]VdMai[n]' >/dev/null 2>&1 && echo VD_PROBE_HOST=ALIVE || echo VD_PROBE_HOST=GONE;; " +
+                "''|*[!0-9]*) echo VD_PROBE_HOST=GONE;; " +
                 "*) kill -0 \"\$pid\" 2>/dev/null && echo VD_PROBE_HOST=ALIVE || echo VD_PROBE_HOST=GONE;; " +
                 "esac; }"
 
@@ -3033,7 +2944,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
                 ?.toIntOrNull()
 
             if (displayId == null) {
-                StateProbe.None
+                // A non-empty state file that does not parse (a torn read while the host
+                // rewrites it) says nothing: None would tear down a healthy host
+                StateProbe.Unknown
             } else {
                 val size = lines
                     .firstOrNull { it.startsWith("size=") }
@@ -3176,10 +3089,8 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         }
 
         const val BASE_PATH = "/data/local/tmp"
-        const val LEGACY_JAR_PATH = "$BASE_PATH/vd.jar"
 
         /** Fixed geometry of the bundled legacy host (it never writes a `size=` line). */
-        const val LEGACY_GEOMETRY = "720x1280@320"
         const val ADAPTIVE_JAR_PATH = "$BASE_PATH/vd-adaptive.jar"
         const val STATE_PATH = "$BASE_PATH/vdisplay.state"
         const val STOP_PATH = "$BASE_PATH/vdisplay.stop"
@@ -3257,16 +3168,7 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
 
         /** 10 x 100 ms: the host exits itself on stop now, the wait is only a short grace. */
         const val STOP_WAIT_CHECKS = 10
-        const val ASSET_LEGACY = "vdisplay/vd.jar"
         const val ASSET_ADAPTIVE = "vdisplay/vd-adaptive.jar"
-
-        /** Legacy permanent flag from old builds; only read to migrate it away. */
-        const val PREF_ADAPTIVE_FAILED = "pref_vd_adaptive_failed"
-
-        const val PREF_ADAPTIVE_FAILED_AT = "pref_vd_adaptive_failed_at"
-
-        /** How long a failed adaptive host is skipped before it is tried again. */
-        const val ADAPTIVE_RETRY_MS = 10 * 60 * 1000L
 
         const val HEX_DIGITS = "0123456789abcdef"
 
@@ -3419,10 +3321,9 @@ internal class VirtualDisplayUseCaseImpl @Inject constructor(
         const val MAX_SWIPE_MS = 3_000
 
         /**
-         * Extra probes for an adaptive host whose state file was not there yet when [startWith]
-         * stopped waiting (~3.6 s). Two short probes keep the recovery inside the 5 s deadline
-         * of one privileged call, and let a slow device start instead of disabling the adaptive
-         * host for [ADAPTIVE_RETRY_MS].
+         * Extra probes for a host whose state file was not there yet when [startWith] stopped
+         * waiting (~3.6 s). Two short probes keep the recovery inside the 5 s deadline of one
+         * privileged call, and let a slow device start instead of failing the start.
          */
         const val ADAPTIVE_RECOVERY_CHECKS = 2
         const val ADAPTIVE_RECOVERY_INTERVAL_MS = 200L

@@ -46,6 +46,20 @@ constructor(
     @Volatile
     private var cachedDate: CachedFormatter? = null
 
+    /**
+     * Last formatted timestamp per kind: crash/stack bursts log dozens of lines within the same
+     * millisecond, and every one paid an ICU `SimpleDateFormat.format` call (the most expensive
+     * part of a full mapping pass). A one-entry memo keyed by the millisecond and the sampled
+     * environment answers the duplicates without any formatting work.
+     */
+    private class TimeMemo(val millis: Long, val environment: Environment?, val text: String)
+
+    @Volatile
+    private var lastDateMemo: TimeMemo? = null
+
+    @Volatile
+    private var lastTimeMemo: TimeMemo? = null
+
     @Volatile
     private var cachedTime: CachedFormatter? = null
 
@@ -55,14 +69,28 @@ constructor(
     // pass did 20 000 synchronous preference reads.
     override fun formatDate(time: Long): String {
         val environment = environment()
+        val memo = lastDateMemo
 
-        return tryFormatBy(dateFormatterFor(environment.datePattern, environment), time)
+        if (memo != null && memo.millis == time && memo.environment === environment) return memo.text
+
+        val text = tryFormatBy(dateFormatterFor(environment.datePattern, environment), time)
+
+        lastDateMemo = TimeMemo(time, environment, text)
+
+        return text
     }
 
     override fun formatTime(time: Long): String {
         val environment = environment()
+        val memo = lastTimeMemo
 
-        return tryFormatBy(timeFormatterFor(environment.timePattern, environment), time)
+        if (memo != null && memo.millis == time && memo.environment === environment) return memo.text
+
+        val text = tryFormatBy(timeFormatterFor(environment.timePattern, environment), time)
+
+        lastTimeMemo = TimeMemo(time, environment, text)
+
+        return text
     }
 
     override fun formatForExport(time: Long) = formatDate(time)

@@ -122,8 +122,10 @@ internal class LogLineParserImpl @Inject constructor(
                 for (offset in batchStart until end) {
                     val line = lines[offset]
                     val native = parsed[offset - batchStart]
+                    // One unparsable line must drop that line, not abort the whole batch (and
+                    // with it the collection flow): the single-line path already catches
                     result.add(
-                        native?.let { toLogLine(startId + offset, line, it) }
+                        native?.let { runCatching { toLogLine(startId + offset, line, it) }.getOrNull() }
                             ?: parse(startId + offset, line),
                     )
                 }
@@ -252,9 +254,13 @@ internal class LogLineParserImpl @Inject constructor(
 
         WELL_KNOWN_UIDS[uid]?.let { return it }
 
+        // toIntOrNull: a malformed u<digits>_a<digits> with a huge number threw
+        // NumberFormatException out of the batch parse and stopped log collection
         return uidRegex.find(uid)?.let { matchResult ->
-            val userId = matchResult.groupValues[1].toInt()
-            val appId = matchResult.groupValues[2].toInt()
+            val userId = matchResult.groupValues[1].toIntOrNull() ?: return@let null
+            val appId = matchResult.groupValues[2].toIntOrNull() ?: return@let null
+
+            if (userId > Int.MAX_VALUE / USER_UID_MULTIPLIER) return@let null
 
             USER_UID_MULTIPLIER * userId + APP_UID_OFFSET + appId
         }

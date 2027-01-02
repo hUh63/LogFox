@@ -129,9 +129,13 @@ internal class LogsBufferDataSourceImpl @Inject constructor() : LogsBufferDataSo
                 // dead lines (a multi-line stack trace can be hundreds of KB)
                 val evicted = first[headSkip]
 
-                if (evicted != null) {
-                    estimatedBytes -= estimatedLineBytes(evicted)
+                if (evicted == null) {
+                    // A slot without a line means the byte accounting drifted: stop evicting
+                    // instead of walking over live rows
+                    break
                 }
+
+                estimatedBytes -= estimatedLineBytes(evicted)
 
                 first[headSkip] = null
                 headSkip++

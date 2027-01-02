@@ -11,6 +11,24 @@ import java.util.concurrent.atomic.AtomicLong
 /** Text above this length is only matched on its prefix by user regexes. */
 private const val MAX_REGEX_TEXT_CHARS = 8 * 1024
 
+/** Upper bound on the UTF-16 units of one joined literal-search chunk (two strings). */
+private const val BATCH_LITERAL_MAX_UNITS = 2_000_000
+
+/**
+ * Truncates to [MAX_REGEX_TEXT_CHARS] without splitting a surrogate pair: half an emoji is an
+ * invalid UTF-16 sequence that the JVM regex and the native UTF-16 engine treat differently
+ * (the hit test and the highlight could then disagree by one character).
+ */
+private fun String.truncatedForRegex(): String {
+    if (length <= MAX_REGEX_TEXT_CHARS) return this
+    val end = if (Character.isHighSurrogate(this[MAX_REGEX_TEXT_CHARS - 1])) {
+        MAX_REGEX_TEXT_CHARS - 1
+    } else {
+        MAX_REGEX_TEXT_CHARS
+    }
+    return substring(0, end)
+}
+
 /** Marks one rendered line may carry before the highlight stops (a pathological pattern). */
 private const val MAX_HIGHLIGHT_SPANS = 64
 
@@ -66,8 +84,11 @@ private fun hasLazyQuantifier(pattern: String): Boolean {
 }
 
 /** [this] cut to at most [limit] characters; the text itself while it is short enough. */
-private fun CharSequence.truncatedTo(limit: Int): CharSequence =
-    if (length <= limit) this else TruncatedCharSequence(this, limit)
+private fun CharSequence.truncatedTo(limit: Int): CharSequence {
+    if (length <= limit) return this
+    val end = if (Character.isHighSurrogate(this[limit - 1])) limit - 1 else limit
+    return TruncatedCharSequence(this, end)
+}
 
 /**
  * The quick-search query, compiled once.
@@ -136,11 +157,7 @@ class CompiledLogQuery private constructor(
         val handle = nativeHandle
 
         if (handle != 0L) {
-            val bounded = if (text.length <= MAX_REGEX_TEXT_CHARS) {
-                text
-            } else {
-                text.substring(0, MAX_REGEX_TEXT_CHARS)
-            }
+            val bounded = text.truncatedForRegex()
 
             when (LogFoxNative.containsMatchIn(handle, bounded)) {
                 LogFoxNative.MatchResult.MATCHED -> return true
@@ -215,7 +232,10 @@ class CompiledLogQuery private constructor(
      * the per-line cap are left unknown so the per-line path keeps its exact semantics.
      */
     fun batchMatches(lines: List<LogLine>): ByteArray? {
-        if (mode != LogSearchMode.REGEX || !hasQuery) return null
+        val pattern = query?.takeIf { it.isNotEmpty() } ?: return null
+
+        // NORMAL / INVERT: the same joined-chunk trick with the native substring scanner
+        if (mode != LogSearchMode.REGEX) return batchLiteralMatches(lines, pattern)
 
         val handle = nativeHandle
 
@@ -275,6 +295,89 @@ class CompiledLogQuery private constructor(
             }
 
             chunkStart = chunkEnd
+        }
+
+        return verdicts
+    }
+
+    /**
+     * Batch verdicts of the literal (NORMAL / INVERT) query.
+     *
+     * The default search mode used to skip the batch path entirely: every line paid two Kotlin
+     * `String.contains(ignoreCase = true)` walks. The native scanner answers the whole joined
+     * chunk at once with the same folding rule (verified in the Rust tests), so a search in the
+     * default mode costs one JNI call per field per chunk instead of two per line.
+     */
+    private fun batchLiteralMatches(lines: List<LogLine>, pattern: String): ByteArray? {
+        if (lines.isEmpty() || !LogFoxNative.available) return null
+
+        val verdicts = ByteArray(lines.size) { -1 }
+        val tags = StringBuilder()
+        val contents = StringBuilder()
+        val mapping = IntArray(minOf(lines.size, BATCH_QUERY_LINES))
+        val ignoreCase = !caseSensitive
+        val inverted = mode == LogSearchMode.INVERT
+        val hitValue: Byte = if (inverted) 0 else 1
+
+        var chunkStart = 0
+
+        while (chunkStart < lines.size) {
+            tags.setLength(0)
+            contents.setLength(0)
+            var count = 0
+            var units = 0
+            var position = chunkStart
+            val chunkLimit = minOf(chunkStart + BATCH_QUERY_LINES, lines.size)
+
+            while (position < chunkLimit) {
+                val line = lines[position]
+                val tag = line.tag
+                val content = line.content
+
+                if (tag.indexOf('\n') >= 0 || content.indexOf('\n') >= 0) {
+                    position++
+                    continue
+                }
+
+                if (tag.length > MAX_REGEX_TEXT_CHARS || content.length > MAX_REGEX_TEXT_CHARS) {
+                    position++
+                    continue
+                }
+
+                val lineUnits = tag.length + content.length + 2
+
+                if (count > 0 && units + lineUnits > BATCH_LITERAL_MAX_UNITS) break
+
+                if (count > 0) {
+                    tags.append('\n')
+                    contents.append('\n')
+                }
+
+                tags.append(tag)
+                contents.append(content)
+                units += lineUnits
+                mapping[count++] = position
+                position++
+            }
+
+            if (count > 0) {
+                val tagScan = LogFoxNative.scanContainsLines(tags.toString(), pattern, ignoreCase)
+                    ?: return null
+                val contentScan = LogFoxNative.scanContainsLines(contents.toString(), pattern, ignoreCase)
+                    ?: return null
+
+                for (index in 0 until count) verdicts[mapping[index]] = if (inverted) 1 else 0
+
+                for (index in tagScan) {
+                    if (index in 0 until count) verdicts[mapping[index]] = hitValue
+                }
+
+                for (index in contentScan) {
+                    if (index in 0 until count) verdicts[mapping[index]] = hitValue
+                }
+            }
+
+            chunkStart = if (position > chunkStart) position else chunkStart + 1
         }
 
         return verdicts
@@ -361,13 +464,7 @@ class CompiledLogQuery private constructor(
 
         if (lazyQuantifier) return null
 
-        val text = if (source.length <= MAX_REGEX_TEXT_CHARS) {
-            source
-        } else {
-            source.substring(0, MAX_REGEX_TEXT_CHARS)
-        }
-
-        return LogFoxNative.findRanges(handle, text, limit)
+        return LogFoxNative.findRanges(handle, source.truncatedForRegex(), limit)
     }
 
     companion object {
