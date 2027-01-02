@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Compile vd.jar
         run: |
@@ -51,7 +51,7 @@ jobs:
           unzip -l vd.jar
           unzip -p vd.jar classes.dex | head -c 8 | xxd
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: vdjar
           path: vd.jar

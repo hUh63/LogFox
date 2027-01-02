@@ -267,12 +267,23 @@ object CrashLogAnalyzer {
         val writerPid = prefixPid
 
         forEachLineInRange(text, blockStart, blockEnd) { lineStart, line ->
+            // The scan record answers both the writer-PID check and the frame flags: the
+            // prefix PID arrives with the line in the native table (no regex finds and no
+            // MatchResult allocation per line), and the same record's flags are reused below.
+            val record = lineScan?.indexOf(lineStart) ?: -1
+
             // A prefix from another process means we left the target crash's stack section.
-            // Only probed when there is a writer pid to compare against: `prefixPidOf` runs up
-            // to two Regex.find (and allocates a MatchResult) per line and its answer was
-            // thrown away on every line when no printed prefix had a pid.
+            // Only probed when there is a writer pid to compare against. The table PID is
+            // used only when the standard prefix matched completely (body >= 0): the native
+            // parse additionally requires the `Tag:` colon while the `prefixPidOf` regexes
+            // do not, so a colon-less prefixed line falls back to the regexes and the result
+            // matches the per-line path exactly.
             if (writerPid > 0) {
-                val linePid = prefixPidOf(line)
+                val linePid = if (record >= 0 && lineScan!!.bodyStart(record) >= 0) {
+                    lineScan.pid(record)
+                } else {
+                    prefixPidOf(line)
+                }
                 if (linePid > 0 && linePid != writerPid) return@forEachLineInRange false
             }
 
@@ -302,8 +313,7 @@ object CrashLogAnalyzer {
 
             // The single-pass flags are a superset of the two frame regexes: a clear flag
             // proves the regex cannot match, a set flag still runs the regex, so the result is
-            // exactly the per-line path's
-            val record = lineScan?.indexOf(lineStart) ?: -1
+            // exactly the per-line path's (the record was already looked up above)
             val flags = if (record >= 0) lineScan!!.flags(record) else 0
 
             if ((record < 0 || (flags and CrashLineScan.FLAG_JAVA_FRAME) != 0) &&

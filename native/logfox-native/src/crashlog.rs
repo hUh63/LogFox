@@ -14,7 +14,7 @@ fn is_space(unit: u16) -> bool {
 }
 
 fn is_digit(unit: u16) -> bool {
-    unit >= 0x30 && unit <= 0x39
+    matches!(unit, 0x30..=0x39)
 }
 
 /// Log levels accepted by the prefixes: V D I W E F A S.
@@ -61,10 +61,8 @@ fn take_fixed_digits(units: &[u16], index: usize, count: usize) -> Option<usize>
         return None;
     }
 
-    for position in index..index + count {
-        if !is_digit(units[position]) {
-            return None;
-        }
+    if units[index..index + count].iter().any(|&unit| !is_digit(unit)) {
+        return None;
     }
 
     Some(index + count)
@@ -146,8 +144,9 @@ fn take_threadtime(units: &[u16], index: usize) -> Option<usize> {
 }
 
 /// `\s+(?:\S{1,32}\s+)?\d{1,10}\s+\d{1,10}\s+[VDIWEFAS]\s+(.*?):\s?` starting right after the
-/// timestamp; returns the body start index.
-fn prefix_after_stamp(units: &[u16], index: usize, with_uid: bool) -> Option<usize> {
+/// timestamp; returns the body start index plus the prefix PID (0 when it overflows `i32`,
+/// mirroring the Kotlin `toIntOrNull() ?: 0` on the regex group).
+fn prefix_after_stamp(units: &[u16], index: usize, with_uid: bool) -> Option<(usize, i32)> {
     let mut i = skip_spaces_plus(units, index)?;
 
     if with_uid {
@@ -176,7 +175,9 @@ fn prefix_after_stamp(units: &[u16], index: usize, with_uid: bool) -> Option<usi
     }
 
     // pid and tid columns
+    let pid_start = i;
     i = take_digits(units, i, 1, 10)?;
+    let pid = digits_to_pid(&units[pid_start..i]);
     i = skip_spaces_plus(units, i)?;
     i = take_digits(units, i, 1, 10)?;
     i = skip_spaces_plus(units, i)?;
@@ -210,7 +211,23 @@ fn prefix_after_stamp(units: &[u16], index: usize, with_uid: bool) -> Option<usi
         body += 1;
     }
 
-    Some(body)
+    Some((body, pid))
+}
+
+/// The Kotlin regexes capture the pid group as a string and parse it with
+/// `toIntOrNull() ?: 0`: any value above `i32::MAX` (or a `u64` overflow) becomes 0.
+fn digits_to_pid(digits: &[u16]) -> i32 {
+    let mut value: u64 = 0;
+
+    for &digit in digits {
+        value = value.saturating_mul(10).saturating_add((digit & 0x0F) as u64);
+    }
+
+    if value > i32::MAX as u64 {
+        0
+    } else {
+        value as i32
+    }
 }
 
 /// `:(?:\s([\s\S]*))?$` of the brief formats: the body start, or the end of the line when the
@@ -227,8 +244,8 @@ fn after_brief_colon(units: &[u16], colon: usize) -> Option<usize> {
     }
 }
 
-/// `^\s*[VDIWEFAS]\s+[^\s:]{1,64}:(?:\s([\s\S]*))?$`
-fn brief_body_start(units: &[u16]) -> Option<usize> {
+/// `^\s*[VDIWEFAS]\s+[^\s:]{1,64}:(?:\s([\s\S]*))?$` - the brief format carries no PID.
+fn brief_body_start(units: &[u16]) -> Option<(usize, i32)> {
     let mut i = 0;
 
     while i < units.len() && is_space(units[i]) {
@@ -258,11 +275,12 @@ fn brief_body_start(units: &[u16]) -> Option<usize> {
         return None;
     }
 
-    after_brief_colon(units, i)
+    after_brief_colon(units, i).map(|body| (body, 0))
 }
 
-/// `^\s*[VDIWEFAS]/[^(:]{1,64}\(\s*\d+\):(?:\s([\s\S]*))?$`
-fn brief_pid_body_start(units: &[u16]) -> Option<usize> {
+/// `^\s*[VDIWEFAS]/[^(:]{1,64}\(\s*\d+\):(?:\s([\s\S]*))?$`; also captures the PID in
+/// parentheses (the Kotlin `briefPidNumber` group).
+fn brief_pid_body_start(units: &[u16]) -> Option<(usize, i32)> {
     let mut i = 0;
 
     while i < units.len() && is_space(units[i]) {
@@ -314,6 +332,8 @@ fn brief_pid_body_start(units: &[u16]) -> Option<usize> {
         return None;
     }
 
+    let pid = digits_to_pid(&units[digits_start..i]);
+
     if i >= units.len() || units[i] != b')' as u16 {
         return None;
     }
@@ -324,45 +344,49 @@ fn brief_pid_body_start(units: &[u16]) -> Option<usize> {
         return None;
     }
 
-    after_brief_colon(units, i)
+    after_brief_colon(units, i).map(|body| (body, pid))
 }
 
-/// Body start index after a standard logcat prefix, or `None` when the line has no standard
-/// prefix (the same gating as `CrashLogAnalyzer.bodyOf`: only digit-led lines try the
-/// timestamp formats and only whitespace/level-led lines try the brief formats).
-pub fn strip_prefix_body_start(units: &[u16]) -> Option<usize> {
-    let first = match units.first() {
-        Some(first) => *first,
-        None => return None,
-    };
+/// Body start index after a standard logcat prefix plus the prefix PID (0 = none), or `None`
+/// when the line has no standard prefix (the same gating as `CrashLogAnalyzer.bodyOf`: only
+/// digit-led lines try the timestamp formats and only whitespace/level-led lines try the brief
+/// formats).
+pub fn strip_prefix_parts(units: &[u16]) -> Option<(usize, i32)> {
+    let first = *units.first()?;
 
     if is_digit(first) {
         if units.len() > 2 && is_digit(units[1]) && units[2] == b'-' as u16 {
             let stamp = take_threadtime(units, 0)?;
 
-            if let Some(body) = prefix_after_stamp(units, stamp, true) {
-                return Some(body);
+            if let Some(parts) = prefix_after_stamp(units, stamp, true) {
+                return Some(parts);
             }
 
             prefix_after_stamp(units, stamp, false)
         } else {
             let stamp = take_epoch(units, 0)?;
 
-            if let Some(body) = prefix_after_stamp(units, stamp, true) {
-                return Some(body);
+            if let Some(parts) = prefix_after_stamp(units, stamp, true) {
+                return Some(parts);
             }
 
             prefix_after_stamp(units, stamp, false)
         }
     } else if is_level(first) || is_space(first) {
-        if let Some(body) = brief_body_start(units) {
-            return Some(body);
+        if let Some(parts) = brief_body_start(units) {
+            return Some(parts);
         }
 
         brief_pid_body_start(units)
     } else {
         None
     }
+}
+
+/// Body start index only (see [`strip_prefix_parts`]): the JNI entry point and the Kotlin
+/// `bodyOf` fallback only ever needed the body offset.
+pub fn strip_prefix_body_start(units: &[u16]) -> Option<usize> {
+    strip_prefix_parts(units).map(|(body, _pid)| body)
 }
 
 
@@ -384,7 +408,7 @@ pub const CRASH_LINE_NATIVE_FRAME: i32 = 4;
 pub const CRASH_LINE_EXCEPTION_CANDIDATE: i32 = 8;
 
 /// Number of `i32` values per line in the output of [`scan_crash_lines`].
-pub const CRASH_LINE_RECORD: usize = 3;
+pub const CRASH_LINE_RECORD: usize = 4;
 
 fn is_body_space(unit: u16) -> bool {
     matches!(unit, 0x20 | 0x09 | 0x0B | 0x0C | 0x0D)
@@ -402,21 +426,24 @@ fn is_exception_unit(unit: u16) -> bool {
     )
 }
 
-/// Appends `[line_start, body_start_relative, flags]` for every line of `units`.
+/// Appends `[line_start, body_start_relative, flags, prefix_pid]` for every line of `units`.
 ///
 /// `line_start` is the absolute UTF-16 index of the first code unit of the line (0 and every
 /// index right after a `\n`); `body_start_relative` is the index *within the line* where the
 /// body begins after a standard prefix (`strip_prefix_body_start`), or -1 when the line has no
-/// standard prefix (the Kotlin fallbacks handle those). The split is the same one the Kotlin
-/// `forEachLineInRange` uses: lines never include the `\n`, a trailing `\n` yields a final empty
-/// line, and a `\r` before the `\n` stays on the line.
+/// standard prefix (the Kotlin fallbacks handle those); `prefix_pid` is the PID parsed out of
+/// the standard prefix (`E/Tag( 1234):` included), 0 when absent — the same value the Kotlin
+/// `prefixPidOf` regexes produce, without one or two regex finds and a `MatchResult` per line.
+/// The split is the same one the Kotlin `forEachLineInRange` uses: lines never include the
+/// `\n`, a trailing `\n` yields a final empty line, and a `\r` before the `\n` stays on the
+/// line.
 pub fn scan_crash_lines(units: &[u16], out: &mut Vec<i32>) {
     out.clear();
 
     let length = units.len();
 
     if length == 0 {
-        out.extend_from_slice(&[0, -1, CRASH_LINE_BLANK]);
+        out.extend_from_slice(&[0, -1, CRASH_LINE_BLANK, 0]);
         return;
     }
 
@@ -431,16 +458,9 @@ pub fn scan_crash_lines(units: &[u16], out: &mut Vec<i32>) {
         let line_end = index;
         let line = &units[line_start..line_end];
 
-        let prefix = strip_prefix_body_start(line);
-
-        let body_relative = match prefix {
-            Some(relative) => relative as i32,
-            None => -1,
-        };
-
-        let body_from = match prefix {
-            Some(relative) => relative,
-            None => 0,
+        let (body_relative, prefix_pid, body_from) = match strip_prefix_parts(line) {
+            Some((relative, pid)) => (relative as i32, pid, relative),
+            None => (-1, 0, 0),
         };
 
         let body = &line[body_from..];
@@ -492,6 +512,7 @@ pub fn scan_crash_lines(units: &[u16], out: &mut Vec<i32>) {
         out.push(line_start as i32);
         out.push(body_relative);
         out.push(flags);
+        out.push(prefix_pid);
 
         if index >= length {
             // The text ended right after this line (no trailing newline)
@@ -579,20 +600,23 @@ mod tests {
         let mut out = Vec::new();
         scan_crash_lines(&units, &mut out);
 
-        assert_eq!(out.len() % 3, 0);
-        assert_eq!(out.chunks(3).count(), 5);
+        assert_eq!(out.len() % 4, 0);
+        assert_eq!(out.chunks(4).count(), 5);
 
-        let rows: Vec<(i32, i32, i32)> = out.chunks(3).map(|c| (c[0], c[1], c[2])).collect();
+        let rows: Vec<(i32, i32, i32, i32)> =
+            out.chunks(4).map(|c| (c[0], c[1], c[2], c[3])).collect();
 
         // Line 0: prefixed, body starts after "AndroidRuntime: ", exception candidate
         assert_eq!(rows[0].0, 0);
         assert!(rows[0].1 > 0);
         let body_start = rows[0].1 as usize;
         assert!(text[body_start..].starts_with("java.lang.IllegalStateException"));
-        assert_eq!(rows[0].2 & CRASH_LINE_EXCEPTION_CANDIDATE != 0, false);
+        assert!(!(rows[0].2 & CRASH_LINE_EXCEPTION_CANDIDATE != 0));
+        assert_eq!(rows[0].3, 1234);
 
         // Line 1: unprefixed `    at ...` -> no standard prefix, Java frame flag
         assert_eq!(rows[1].1, -1);
+        assert_eq!(rows[1].3, 0);
         assert!(rows[1].2 & CRASH_LINE_JAVA_FRAME != 0);
 
         // Line 2: native frame
@@ -601,10 +625,12 @@ mod tests {
 
         // Line 3: prefixed but body only whitespace -> blank
         assert!(rows[3].1 > 0);
+        assert_eq!(rows[3].3, 1234);
         assert!(rows[3].2 & CRASH_LINE_BLANK != 0);
 
         // Line 4: plain continuation
         assert_eq!(rows[4].1, -1);
+        assert_eq!(rows[4].3, 0);
         assert_eq!(rows[4].2 & CRASH_LINE_JAVA_FRAME, 0);
     }
 
@@ -617,13 +643,51 @@ mod tests {
         let mut out = Vec::new();
         scan_crash_lines(&units, &mut out);
 
-        for record in out.chunks(3) {
+        let all_units: Vec<u16> = text.encode_utf16().collect();
+
+        for record in out.chunks(4) {
             let start = record[0] as usize;
-            let line_end = text[..].encode_utf16().collect::<Vec<_>>()[start..]
+            let line_end = all_units[start..]
                 .iter().position(|&u| u == b'\n' as u16).map(|p| start + p).unwrap_or(units.len());
             let expected = strip_prefix_body_start(&units[start..line_end]);
             assert_eq!(record[1], expected.map(|v| v as i32).unwrap_or(-1));
         }
+
+        // Prefix PIDs: epoch+uid carries pid 1234 (10123 is the uid), the plain brief
+        // carries none, the brief-with-pid form carries 1234, unprefixed lines carry none
+        assert_eq!(out[3], 1234);
+        assert_eq!(out[7], 0);
+        assert_eq!(out[11], 1234);
+        assert_eq!(out[15], 0);
+    }
+
+    #[test]
+    fn prefix_pid_matches_kotlin_regex_semantics() {
+        use super::strip_prefix_parts;
+
+        fn pid(text: &str) -> i32 {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            strip_prefix_parts(&units).map(|(_, pid)| pid).unwrap_or(0)
+        }
+
+        // epoch + uid + pid + tid + level + tag
+        assert_eq!(pid("1701850000.123 10234 1234 5678 I Tag: body"), 1234);
+        // epoch + pid + tid
+        assert_eq!(pid("1701850000 1234 5678 E Tag: body"), 1234);
+        // threadtime + uid
+        assert_eq!(pid("12-28 10:00:00.123 10234 1234 5678 I Tag: body"), 1234);
+        // threadtime
+        assert_eq!(pid("12-28 10:00:00.123 1234 5678 E Tag: body"), 1234);
+        // brief without pid
+        assert_eq!(pid("E AndroidRuntime: body"), 0);
+        // brief with pid
+        assert_eq!(pid("E/AndroidRuntime( 1234): body"), 1234);
+        assert_eq!(pid("E/AndroidRuntime(1234): body"), 1234);
+        // overflow -> 0, like `toIntOrNull() ?: 0`
+        assert_eq!(pid("1701850000.123 10234 9999999999 5678 I Tag: body"), 0);
+        // unprefixed lines never carry a pid
+        assert_eq!(pid("    at com.foo.Bar.baz(Bar.kt:1)"), 0);
+        assert_eq!(pid(""), 0);
     }
 
     #[test]
@@ -634,9 +698,10 @@ mod tests {
         let mut out = Vec::new();
         scan_crash_lines(&units, &mut out);
         // "token=..." has no standard prefix; the trailing '\n' makes a final empty line
-        assert_eq!(out.len(), 6);
-        assert_eq!(out[3], units.len() as i32);
-        assert_eq!(out[4], -1);
-        assert!(out[5] & CRASH_LINE_BLANK != 0);
+        assert_eq!(out.len(), 8);
+        assert_eq!(out[4], units.len() as i32);
+        assert_eq!(out[5], -1);
+        assert!(out[6] & CRASH_LINE_BLANK != 0);
+        assert_eq!(out[7], 0);
     }
 }

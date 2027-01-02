@@ -30,10 +30,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: 21
           distribution: oracle
@@ -41,7 +41,7 @@ jobs:
 
       - name: Checkout keystore repository
         if: ${{ inputs.checkout_keystore }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ${{ secrets.KEYSTORE_GIT_REPOSITORY }}
           token: ${{ secrets.KEYSTORE_ACCESS_TOKEN }}
@@ -51,7 +51,7 @@ jobs:
         run: bash ./gradlew :app:assembleRelease --stacktrace --no-daemon
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: logfox-release
           compression-level: 0

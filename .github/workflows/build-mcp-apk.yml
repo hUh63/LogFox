@@ -31,7 +31,7 @@ env:
   # workflow_dispatch with empty inputs that stale default took precedence over the tag - a
   # 1.61 build shipped as "1.15" (versionCode 95, lower than the installed one). The default
   # inputs are empty now, and the tag is checked first regardless of how the run started.
-  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.177' }}
+  VERSION_NAME: ${{ (startsWith(github.ref, 'refs/tags/') && github.ref_name) || inputs.version_name || '2.1.10-hUh63-1.178' }}
   # Derived from the version name below when not passed explicitly (…-1.16 → 96). It used to
   # be a hard-coded literal, which was forgotten on every bump - the release then shipped with
   # the previous build's code and could not be installed over it
@@ -44,7 +44,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Resolve version
         run: |
@@ -62,7 +62,7 @@ jobs:
         run: python3 scripts/check_layouts.py
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -215,7 +215,7 @@ jobs:
           done
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: logfox-release-apk
           path: apk-out/*.apk

@@ -13,8 +13,9 @@ import com.f0x1d.logfox.nativebridge.LogFoxNative
  *
  * - where the body starts after the standard logcat prefix (relative to the line, -1 = no
  *   standard prefix, the Kotlin fallbacks stay in charge),
- * - cheap flags: blank body, Java-frame candidate, native-frame candidate, exception-class
- *   candidate.
+ * - cheap flags: blank body, Java-frame / native-frame / exception-class candidates,
+ * - the PID parsed out of the line's standard prefix (0 when absent), so the writer-PID
+ *   continuity check no longer runs one or two regex finds per line.
  *
  * The flags are a superset of the Kotlin regexes, so a flag being clear is a proof the regex
  * cannot match, and a flag being set still runs the regex: the result is identical to the
@@ -43,14 +44,21 @@ internal class CrashLineScan private constructor(private val packed: IntArray) {
 
     fun flags(record: Int): Int = packed[record * RECORD + 2]
 
+    /**
+     * PID parsed out of the line's standard prefix (`E/Tag( 1234):` included), 0 when the
+     * line carries none - the same value the regex fallback in
+     * [CrashLogAnalyzer.prefixPidOf] would produce, without the per-line regex finds.
+     */
+    fun pid(record: Int): Int = packed[record * RECORD + 3]
+
     companion object {
         const val FLAG_BLANK = 1
         const val FLAG_JAVA_FRAME = 2
         const val FLAG_NATIVE_FRAME = 4
         const val FLAG_EXCEPTION_CANDIDATE = 8
 
-        /** 3 ints per line: line start, body start, flags. */
-        private const val RECORD = 3
+        /** 4 ints per line: line start, body start, flags, prefix PID. */
+        private const val RECORD = 4
 
         fun of(text: String): CrashLineScan? {
             val packed = LogFoxNative.scanCrashLines(text) ?: return null
